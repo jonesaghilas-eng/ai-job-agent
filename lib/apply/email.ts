@@ -18,7 +18,6 @@ export interface EmailPackage {
 export function composeApplicationEmail(args: {
   to: string;
   jobTitle: string;
-  company: string;
   applicantName: string;
   coverLetter: string;
 }): EmailPackage {

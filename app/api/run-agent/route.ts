@@ -21,34 +21,51 @@ const MIN_SCORE_CAP = 0.50;
 
 export async function POST() {
   const startTime = Date.now();
-  
+  let run: Awaited<ReturnType<typeof prisma.agentRun.findFirst>> = null;
+
   try {
-    // 1. Single Active Run Lock
+    // Self-heal: expire RUNNING runs that crashed (started > 2 min ago) so the
+    // lock never wedges permanently.
     const twoMinutesAgo = new Date(Date.now() - 120000);
-    const activeRun = await prisma.agentRun.findFirst({
-      where: { 
-        status: "RUNNING",
-        started_at: { gte: twoMinutesAgo } // Only consider it active if it started < 2 mins ago
-      }
+    await prisma.agentRun.updateMany({
+      where: { status: "RUNNING", started_at: { lt: twoMinutesAgo } },
+      data: { status: "FAILED", ended_at: new Date() },
     });
 
-    if (activeRun) {
-      return NextResponse.json({ 
-        success: false, 
-        error: "A workflow is already currently running. Aborting to prevent cron overlap." 
-      }, { status: 409 });
+    // Acquire the single active run atomically. A partial unique index on
+    // status = 'RUNNING' guarantees exclusivity; a concurrent acquirer hits
+    // P2002 and is told a run is already in progress (no TOCTOU race).
+    try {
+      const partial = await prisma.agentRun.findFirst({
+        where: { status: "PARTIAL" },
+        orderBy: { started_at: 'desc' },
+      });
+      if (partial) {
+        await prisma.agentRun.update({
+          where: { id: partial.id },
+          data: { status: "RUNNING", started_at: new Date() },
+        });
+        run = partial;
+      } else {
+        run = await prisma.agentRun.create({
+          data: { status: "RUNNING", cursor_state: JSON.stringify({ phase: "FETCH" }) },
+        });
+      }
+    } catch (lockErr) {
+      if (
+        lockErr && typeof lockErr === 'object' && 'code' in lockErr &&
+        (lockErr as { code?: string }).code === 'P2002'
+      ) {
+        return NextResponse.json(
+          { success: false, error: "A workflow is already running. Aborting to prevent overlap." },
+          { status: 409 },
+        );
+      }
+      throw lockErr;
     }
 
-    // 2. Resume or Start Run
-    let run = await prisma.agentRun.findFirst({
-      where: { status: "PARTIAL" },
-      orderBy: { started_at: 'desc' }
-    });
-
     if (!run) {
-      run = await prisma.agentRun.create({ data: { status: "RUNNING", cursor_state: JSON.stringify({ phase: "FETCH" }) } });
-    } else {
-      await prisma.agentRun.update({ where: { id: run.id }, data: { status: "RUNNING", started_at: new Date() } }); // Update started_at to lock it
+      return NextResponse.json({ success: false, error: "Failed to acquire run" }, { status: 500 });
     }
 
     const canProceed = () => {
@@ -69,6 +86,8 @@ export async function POST() {
     // Resolve the user's LLM config (decrypted BYOK + chosen models). If absent,
     // we still fetch jobs but skip the AI phases rather than crashing.
     const llm = await resolveLlmForUser(user);
+    // The AI phases need a CV to score/tailor against — skip them if it's empty.
+    const hasCv = Boolean(user.cv_text && user.cv_text.trim());
 
     let fetchedCount = run.jobs_fetched;
     let scoredCount = run.jobs_scored;
@@ -123,7 +142,7 @@ export async function POST() {
     // ==========================================
     // PHASE 2: SCORE (Batch Limited)
     // ==========================================
-    if (llm && canProceed()) {
+    if (llm && hasCv && canProceed()) {
       await updateCursor("SCORE");
       const jobsToScore = await prisma.job.findMany({
         where: { status: "FETCHED" },
@@ -188,7 +207,7 @@ export async function POST() {
     // ==========================================
     // PHASE 4: STRATEGY → DRAFT → CRITIQUE
     // ==========================================
-    if (llm && canProceed()) {
+    if (llm && hasCv && canProceed()) {
       await updateCursor("GENERATE");
       const jobsToDraft = await prisma.job.findMany({
         where: { status: "RANKED" },
@@ -261,6 +280,12 @@ export async function POST() {
 
   } catch (error) {
     console.error("Agent Run Error:", error);
+    // Release the lock: never leave the run stuck in RUNNING.
+    if (run) {
+      await prisma.agentRun
+        .update({ where: { id: run.id }, data: { status: "FAILED", ended_at: new Date() } })
+        .catch(() => {});
+    }
     const message = error instanceof Error ? error.message : String(error);
     return NextResponse.json({ success: false, error: message }, { status: 500 });
   }

@@ -72,11 +72,17 @@ export async function POST(req: Request) {
     return NextResponse.json({ success: false, error: message }, { status: 502 });
   }
 
-  // Mark applied (parity with /api/apply; state-machine routing is a separate QA item).
-  await prisma.job.update({ where: { id: job.id }, data: { status: 'APPLIED' } });
-  if (application) {
-    await prisma.application.update({ where: { id: application.id }, data: { status: 'SUBMITTED' } });
-  }
+  // Mark applied atomically: guard the job transition and update both rows in one
+  // transaction so we never leave the job/application statuses inconsistent.
+  await prisma.$transaction(async (tx) => {
+    await tx.job.updateMany({
+      where: { id: job.id, status: { notIn: ['APPLIED', 'REJECTED'] } },
+      data: { status: 'APPLIED' },
+    });
+    if (application) {
+      await tx.application.update({ where: { id: application.id }, data: { status: 'SUBMITTED' } });
+    }
+  });
 
   return NextResponse.json({ success: true, sent: true });
 }

@@ -106,7 +106,25 @@ CREATE INDEX "ApiKey_user_id_idx" ON "ApiKey"("user_id");
 CREATE UNIQUE INDEX "Job_url_key" ON "Job"("url");
 
 -- CreateIndex
+CREATE INDEX "Job_run_id_idx" ON "Job"("run_id");
+
+-- CreateIndex
+CREATE INDEX "Job_status_idx" ON "Job"("status");
+
+-- CreateIndex
+CREATE INDEX "Job_next_retry_at_idx" ON "Job"("next_retry_at");
+
+-- CreateIndex
+CREATE INDEX "Application_job_id_idx" ON "Application"("job_id");
+
+-- CreateIndex
 CREATE UNIQUE INDEX "AiLog_ai_call_id_key" ON "AiLog"("ai_call_id");
+
+-- CreateIndex
+CREATE INDEX "AiLog_run_id_idx" ON "AiLog"("run_id");
+
+-- CreateIndex
+CREATE INDEX "AiLog_job_id_idx" ON "AiLog"("job_id");
 
 -- AddForeignKey
 ALTER TABLE "ApiKey" ADD CONSTRAINT "ApiKey_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE;

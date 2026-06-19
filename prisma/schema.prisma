@@ -70,6 +70,10 @@ model Job {
   updated_at     DateTime      @updatedAt
   applications   Application[]
   logs           AiLog[]
+
+  @@index([run_id])
+  @@index([status])
+  @@index([next_retry_at])
 }
 
 model Application {
@@ -81,6 +85,8 @@ model Application {
   status       String   @default("DRAFTED") // DRAFTED, APPROVED, SUBMITTED, REJECTED
   timestamp    DateTime @default(now())
   updated_at   DateTime @updatedAt
+
+  @@index([job_id])
 }
 
 model AiLog {
@@ -97,4 +103,7 @@ model AiLog {
   raw_response     String   @db.Text
   latency_ms       Int
   created_at       DateTime @default(now())
+
+  @@index([run_id])
+  @@index([job_id])
 }

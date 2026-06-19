@@ -16,11 +16,12 @@ interface ApplicationData {
  */
 export async function autoApply(data: ApplicationData): Promise<{ success: boolean; message: string }> {
   console.log("Starting browser automation for:", data.url);
-  
+
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | null = null;
   try {
-    const browser = await chromium.launch({ headless: false }); // Set to true in prod
+    browser = await chromium.launch({ headless: false }); // Set to true in prod
     const page = await browser.newPage();
-    
+
     await page.goto(data.url, { waitUntil: 'networkidle' });
 
     // Note: Form fields vary wildly across ATS (Applicant Tracking Systems).
@@ -58,12 +59,14 @@ export async function autoApply(data: ApplicationData): Promise<{ success: boole
     console.log("Form filled. Awaiting manual review in browser or uncomment submit to automate.");
     
     await page.waitForTimeout(5000); // Wait to observe the result
-    await browser.close();
 
     return { success: true, message: "Application automation completed." };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error("Browser apply failed:", error);
     return { success: false, message: `Failed: ${message}` };
+  } finally {
+    // Always release the browser, even on error, to avoid leaking instances.
+    await browser?.close().catch(() => {});
   }
 }

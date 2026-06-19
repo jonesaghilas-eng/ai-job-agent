@@ -130,11 +130,17 @@ export async function scoreJob(
 
   const existingLog = await prisma.aiLog.findUnique({ where: { ai_call_id: aiCallId } });
   if (existingLog) {
-    const parsed = scoreSchema.partial().safeParse(JSON.parse(existingLog.raw_response));
-    return {
-      score: parsed.success ? parsed.data.score ?? 0 : 0,
-      reasoning: parsed.success ? parsed.data.reasoning ?? 'No reasoning' : 'No reasoning',
-    };
+    try {
+      const parsed = scoreSchema.partial().safeParse(JSON.parse(existingLog.raw_response));
+      if (parsed.success) {
+        return {
+          score: parsed.data.score ?? 0,
+          reasoning: parsed.data.reasoning ?? 'No reasoning',
+        };
+      }
+    } catch {
+      // Corrupt cached response — fall through and re-score.
+    }
   }
 
   const { object } = await runObject(cfg, {
@@ -179,8 +185,12 @@ export async function buildStrategy(
 
   const existingLog = await prisma.aiLog.findUnique({ where: { ai_call_id: aiCallId } });
   if (existingLog) {
-    const parsed = strategySchema.safeParse(JSON.parse(existingLog.raw_response));
-    if (parsed.success) return parsed.data;
+    try {
+      const parsed = strategySchema.safeParse(JSON.parse(existingLog.raw_response));
+      if (parsed.success) return parsed.data;
+    } catch {
+      // Corrupt cached response — fall through and rebuild the strategy.
+    }
   }
 
   const { object } = await runObject(cfg, {
@@ -271,8 +281,12 @@ export async function critiqueCoverLetter(
 
   const existingLog = await prisma.aiLog.findUnique({ where: { ai_call_id: aiCallId } });
   if (existingLog) {
-    const parsed = critiqueSchema.safeParse(JSON.parse(existingLog.raw_response));
-    if (parsed.success) return parsed.data;
+    try {
+      const parsed = critiqueSchema.safeParse(JSON.parse(existingLog.raw_response));
+      if (parsed.success) return parsed.data;
+    } catch {
+      // Corrupt cached response — fall through and re-critique.
+    }
   }
 
   const { object } = await runObject(cfg, {

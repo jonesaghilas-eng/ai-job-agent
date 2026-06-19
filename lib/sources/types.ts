@@ -24,8 +24,7 @@ export interface JobSource {
 
 /** Stable dedupe key across sources (same ad from Platsbanken + Adzuna collapses). */
 export function contentHash(job: Pick<RawJob, 'title' | 'company' | 'location'>): string {
-  return crypto
-    .createHash('sha256')
-    .update(`${job.title}|${job.company}|${job.location ?? ''}`.toLowerCase().trim())
-    .digest('hex');
+  const norm = (s: string) => s.trim().toLowerCase().replace(/\s+/g, ' ');
+  const key = [norm(job.title), norm(job.company), norm(job.location ?? '')].join('|');
+  return crypto.createHash('sha256').update(key).digest('hex');
 }
