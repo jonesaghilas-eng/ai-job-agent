@@ -60,6 +60,11 @@ export async function POST() {
 
     const preferences = user.preferences_json ? JSON.parse(user.preferences_json) : {};
     const query = preferences.query || "utvecklare";
+    // Respect the user's configured minimum match score (Profile page), with a
+    // hard floor so we never draft for clearly-irrelevant jobs.
+    const minScore = typeof preferences.min_score === 'number'
+      ? Math.max(preferences.min_score, MIN_SCORE_CAP)
+      : 0.75;
 
     // Resolve the user's LLM config (decrypted BYOK + chosen models). If absent,
     // we still fetch jobs but skip the AI phases rather than crashing.
@@ -152,7 +157,7 @@ export async function POST() {
       const rankedJobs = await prisma.job.findMany({
         where: { 
           status: { in: ["SCORED", "SCORED_OLD"] },
-          score: { gte: MIN_SCORE_CAP }
+          score: { gte: minScore }
         },
         orderBy: { score: 'desc' },
         take: MAX_GENERATE
