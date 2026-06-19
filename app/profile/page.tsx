@@ -6,6 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/com
 import { Button } from '@/components/ui/button';
 import { Input, Textarea, Label } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
+import { PageHeader } from '@/components/ui/page-header';
 
 type ProfileForm = {
   name: string;
@@ -74,13 +75,12 @@ export default function ProfilePage() {
   };
 
   return (
-    <div className="mx-auto max-w-3xl px-6 py-10 md:px-10">
-      <header className="mb-8">
-        <h1 className="text-2xl font-bold tracking-tight">Profile</h1>
-        <p className="mt-1 text-sm text-muted">
-          The agent uses this to score jobs and write cover letters in your voice.
-        </p>
-      </header>
+    <div className="mx-auto max-w-3xl px-5 py-8 sm:px-8 md:py-10">
+      <PageHeader
+        eyebrow="You"
+        title="Profile"
+        description="The agent uses this to score jobs and write cover letters in your voice."
+      />
 
       {status && (
         <div

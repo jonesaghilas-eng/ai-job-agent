@@ -1,80 +1,98 @@
 @import "tailwindcss";
 
 /* ============================================================
-   Nexus design tokens (dark, Swiss-minimal + micro-interactions)
-   Exposed as Tailwind v4 theme vars → bg-surface, text-muted, etc.
+   Nexus design system — dark, Swiss-minimal, senior-grade.
+   Tokens exposed as Tailwind v4 theme vars (bg-surface, text-muted…).
    ============================================================ */
 @theme {
   --font-sans: var(--font-jakarta), ui-sans-serif, system-ui, sans-serif;
 
-  --color-background: #0b0d12;
-  --color-surface: #12151c;
-  --color-surface-2: #171b24;
-  --color-foreground: #f8fafc;
-  --color-muted: #9aa4b2; /* ≥4.5:1 on background */
-  --color-border: #232834;
+  /* Base canvas + elevation steps */
+  --color-background: #0a0c11;
+  --color-surface: #11141b;     /* cards */
+  --color-surface-2: #161a22;   /* inputs, raised */
+  --color-surface-3: #1c212b;   /* hover / popovers */
+  --color-foreground: #f7f9fc;
+  --color-muted: #98a2b3;       /* ≥4.5:1 on background */
+  --color-faint: #6b7480;       /* labels, ≥3:1 (non-text) */
+  --color-border: #232a36;
+  --color-border-strong: #313a48;
 
+  /* Brand + semantics */
   --color-primary: #3b82f6;
   --color-primary-fg: #ffffff;
-  --color-accent: #10b981;
-  --color-danger: #ef4444;
-  --color-warning: #f59e0b;
+  --color-accent: #10b981;      /* success / "run" */
+  --color-danger: #f1576b;
+  --color-warning: #f5a524;
+
   --color-ring: #3b82f6;
 
   --radius: 0.75rem;
+
+  /* Elevation */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 6px 24px -8px rgba(0, 0, 0, 0.5);
+  --shadow-lg: 0 24px 60px -20px rgba(0, 0, 0, 0.65);
+}
+
+html {
+  color-scheme: dark;
 }
 
 body {
   background-color: var(--color-background);
   color: var(--color-foreground);
   font-family: var(--font-sans);
+  font-feature-settings: "cv11", "ss01";
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   background-image:
-    radial-gradient(circle at 12% 8%, rgba(59, 130, 246, 0.10), transparent 30%),
-    radial-gradient(circle at 88% 0%, rgba(16, 185, 129, 0.08), transparent 28%);
+    radial-gradient(60rem 40rem at 100% -10%, rgba(59, 130, 246, 0.07), transparent 60%),
+    radial-gradient(50rem 36rem at -10% 0%, rgba(16, 185, 129, 0.05), transparent 60%);
   background-attachment: fixed;
   min-height: 100vh;
 }
 
-/* Visible keyboard focus on every interactive element. */
+::selection {
+  background: color-mix(in srgb, var(--color-primary) 32%, transparent);
+}
+
+/* Visible keyboard focus everywhere; never bare outline:none. */
 :focus-visible {
   outline: 2px solid var(--color-ring);
   outline-offset: 2px;
-  border-radius: 4px;
+  border-radius: 6px;
 }
 
-/* Surfaces (reused across cards/panels). */
+/* Reusable surface used by cards/panels. */
 .surface {
-  background: color-mix(in srgb, var(--color-surface) 92%, transparent);
+  background: var(--color-surface);
   border: 1px solid var(--color-border);
   border-radius: var(--radius);
 }
 
-/* Legacy glass panel kept until the dashboard is rebuilt on primitives. */
-.glass-panel {
-  background: rgba(23, 27, 36, 0.7);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius);
+/* Thin, unobtrusive scrollbar. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-border-strong) transparent;
 }
-.glass-panel-hover {
-  transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
-}
-.glass-panel-hover:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.2);
-  border-color: color-mix(in srgb, var(--color-foreground) 18%, transparent);
-}
-
-/* Custom scrollbar */
-::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.18); border-radius: 4px; }
-::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.28); }
+::-webkit-scrollbar-thumb {
+  background: var(--color-border-strong);
+  border-radius: 999px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover { background: #3d4655; background-clip: content-box; }
 
-/* Respect reduced-motion: disable all non-essential animation. */
+@keyframes nexus-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.animate-in { animation: nexus-in 0.25s cubic-bezier(0.16, 1, 0.3, 1) both; }
+
+/* Respect reduced-motion: disable non-essential animation. */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

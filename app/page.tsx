@@ -2,13 +2,16 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import {
-  Play, Loader2, Check, X, Briefcase, FileText, MapPin, KeyRound, ArrowUpRight, Target, Send,
+  Play, Loader2, Check, X, Briefcase, FileText, MapPin, KeyRound, ArrowUpRight,
+  Target, Send, CheckCircle2, Layers, XCircle, Mail, Inbox,
 } from 'lucide-react';
 import Link from 'next/link';
-import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
+import { PageHeader } from '@/components/ui/page-header';
+import { Stat } from '@/components/ui/stat';
+import { EmptyState } from '@/components/ui/empty-state';
 
 type Application = { id: string; cover_letter: string; status: string };
 type Job = {
@@ -43,11 +46,17 @@ function parseStrategy(json: string | null): Strategy | null {
 }
 
 const COLUMNS = [
-  { key: 'DRAFTED', label: 'Needs approval', match: ['DRAFTED'], tone: 'info' as const },
-  { key: 'APPLIED', label: 'Approved / applied', match: ['APPROVED', 'APPLIED'], tone: 'success' as const },
-  { key: 'POOL', label: 'Candidate pool', match: ['SCORED_OLD', 'CANDIDATE_BACKLOG'], tone: 'neutral' as const },
-  { key: 'REJECTED', label: 'Rejected', match: ['REJECTED', 'DISCARDED'], tone: 'danger' as const },
+  { key: 'DRAFTED', label: 'Needs approval', match: ['DRAFTED'], tone: 'info' as const, icon: FileText },
+  { key: 'APPLIED', label: 'Applied', match: ['APPROVED', 'APPLIED'], tone: 'success' as const, icon: CheckCircle2 },
+  { key: 'POOL', label: 'Candidate pool', match: ['SCORED_OLD', 'CANDIDATE_BACKLOG'], tone: 'neutral' as const, icon: Layers },
+  { key: 'REJECTED', label: 'Rejected', match: ['REJECTED', 'DISCARDED'], tone: 'danger' as const, icon: XCircle },
 ];
+
+function scoreClasses(score: number) {
+  if (score >= 0.75) return { bar: 'bg-accent', text: 'text-accent' };
+  if (score >= 0.5) return { bar: 'bg-primary', text: 'text-primary' };
+  return { bar: 'bg-faint', text: 'text-faint' };
+}
 
 export default function Dashboard() {
   const [jobs, setJobs] = useState<Job[]>([]);
@@ -70,9 +79,7 @@ export default function Dashboard() {
   }, []);
 
   useEffect(() => {
-    // Initial load. refresh() only calls setState after awaiting fetch (async),
-    // so it does not cause synchronous cascading renders; the lint rule can't
-    // see through the helper.
+    // refresh() only setStates after awaiting fetch (async), so no cascading renders.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void refresh();
   }, [refresh]);
@@ -88,7 +95,7 @@ export default function Dashboard() {
       } else if (data.llm_configured === false) {
         setRunStatus('Add an API key');
       } else {
-        setRunStatus(data.status === 'PARTIAL' ? 'Paused (resumes next run)' : 'Completed');
+        setRunStatus(data.status === 'PARTIAL' ? 'Paused — resumes next run' : 'Completed');
       }
       await refresh();
     } catch {
@@ -114,43 +121,43 @@ export default function Dashboard() {
   const count = (match: string[]) => jobs.filter((j) => match.includes(j.status)).length;
 
   return (
-    <div className="mx-auto max-w-7xl px-6 py-10 md:px-10">
-      <header className="mb-8 flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">Dashboard</h1>
-          <p className="mt-1 text-sm text-muted">Review and approve what the agent prepared for you.</p>
-        </div>
-        <div className="flex items-center gap-3">
-          {runStatus && <span className="text-sm text-muted">{runStatus}</span>}
-          <Button onClick={runAgent} disabled={running}>
-            {running ? (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-            ) : (
-              <Play className="h-4 w-4" aria-hidden="true" />
-            )}
-            {running ? 'Running' : 'Run agent'}
-          </Button>
-        </div>
-      </header>
+    <div className="mx-auto max-w-7xl px-5 py-8 sm:px-8 md:py-10">
+      <PageHeader
+        eyebrow="Agent"
+        title="Dashboard"
+        description="Review and approve what the agent prepared for you."
+        actions={
+          <>
+            {runStatus && <span className="hidden text-sm text-muted sm:inline">{runStatus}</span>}
+            <Button onClick={runAgent} disabled={running} size="lg">
+              {running ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <Play className="h-4 w-4" aria-hidden="true" />
+              )}
+              {running ? 'Running' : 'Run agent'}
+            </Button>
+          </>
+        }
+      />
 
       {hasActiveKey === false && (
         <Link
           href="/settings"
-          className="mb-8 flex items-center gap-3 rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning transition-colors hover:bg-warning/15"
+          className="mb-8 flex items-center gap-3 rounded-xl border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning transition-colors hover:bg-warning/15"
         >
           <KeyRound className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span className="flex-1">No active API key — the agent can fetch jobs but can&apos;t score or write letters yet.</span>
-          <span className="inline-flex items-center gap-1 font-medium">Add a key <ArrowUpRight className="h-4 w-4" aria-hidden="true" /></span>
+          <span className="inline-flex shrink-0 items-center gap-1 font-medium">
+            Add a key <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
+          </span>
         </Link>
       )}
 
       {/* Stats */}
-      <div className="mb-8 grid grid-cols-2 gap-4 sm:grid-cols-4">
+      <div className="mb-8 grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
         {COLUMNS.map((c) => (
-          <Card key={c.key} className="p-4">
-            <div className="text-2xl font-semibold tabular-nums">{loading ? '—' : count(c.match)}</div>
-            <div className="mt-1 text-xs font-medium uppercase tracking-wide text-muted">{c.label}</div>
-          </Card>
+          <Stat key={c.key} icon={c.icon} tone={c.tone} label={c.label} value={count(c.match)} loading={loading} />
         ))}
       </div>
 
@@ -171,41 +178,45 @@ export default function Dashboard() {
             const items = jobs.filter((j) => column.match.includes(j.status));
             return (
               <section key={column.key} aria-label={column.label} className="flex flex-col gap-3">
-                <h2 className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-muted">
+                <h2 className="flex items-center justify-between px-0.5 text-xs font-semibold uppercase tracking-wider text-muted">
                   {column.label}
                   <Badge tone={column.tone}>{items.length}</Badge>
                 </h2>
                 {items.length === 0 ? (
-                  <p className="rounded-lg border border-dashed border-border px-3 py-6 text-center text-xs text-muted">
-                    Nothing here yet
-                  </p>
+                  <EmptyState icon={Inbox} title="Nothing here yet" className="py-8" />
                 ) : (
-                  items.map((job) => (
-                    <button
-                      key={job.id}
-                      onClick={() => setSelected(job)}
-                      className="surface w-full cursor-pointer p-4 text-left transition-colors hover:border-primary/40"
-                    >
-                      <h3 className="line-clamp-2 text-sm font-medium leading-snug">{job.title}</h3>
-                      <p className="mt-1.5 flex items-center gap-1.5 text-xs text-muted">
-                        <Briefcase className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span className="truncate">{job.company}</span>
-                      </p>
-                      {job.score !== null && (
-                        <div className="mt-3 flex items-center gap-2">
-                          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-2">
-                            <div
-                              className="h-full rounded-full bg-primary"
-                              style={{ width: `${Math.round((job.score ?? 0) * 100)}%` }}
-                            />
+                  items.map((job) => {
+                    const sc = job.score !== null ? scoreClasses(job.score) : null;
+                    return (
+                      <button
+                        key={job.id}
+                        onClick={() => setSelected(job)}
+                        className="surface animate-in w-full cursor-pointer p-4 text-left transition-colors duration-200 hover:border-border-strong hover:bg-surface-2/40 focus-visible:border-primary"
+                      >
+                        <h3 className="line-clamp-2 text-sm font-medium leading-snug">{job.title}</h3>
+                        <p className="mt-1.5 flex items-center gap-1.5 text-xs text-muted">
+                          <Briefcase className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span className="truncate">{job.company}</span>
+                        </p>
+                        {job.location && (
+                          <p className="mt-1 flex items-center gap-1.5 text-xs text-faint">
+                            <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span className="truncate">{job.location}</span>
+                          </p>
+                        )}
+                        {sc && job.score !== null && (
+                          <div className="mt-3 flex items-center gap-2">
+                            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-3">
+                              <div className={`h-full rounded-full ${sc.bar}`} style={{ width: `${Math.round(job.score * 100)}%` }} />
+                            </div>
+                            <span className={`text-xs font-semibold tabular-nums ${sc.text}`}>
+                              {Math.round(job.score * 100)}%
+                            </span>
                           </div>
-                          <span className="text-xs font-medium tabular-nums text-muted">
-                            {Math.round((job.score ?? 0) * 100)}%
-                          </span>
-                        </div>
-                      )}
-                    </button>
-                  ))
+                        )}
+                      </button>
+                    );
+                  })
                 )}
               </section>
             );
@@ -253,7 +264,6 @@ function JobModal({
   const canReject = !['REJECTED', 'DISCARDED', 'APPLIED'].includes(job.status);
   const isEmail = job.apply_method === 'EMAIL' && Boolean(job.apply_target);
 
-  // Email apply: auto-send via Resend if configured, else open a pre-filled draft.
   const sendEmail = async () => {
     setBusy(true);
     setNote(null);
@@ -269,13 +279,9 @@ function JobModal({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ jobId: job.id }),
         }).then((r) => r.json());
-        if (sent.success) {
-          onApplied();
-        } else {
-          setNote(sent.error ?? 'Send failed.');
-        }
+        if (sent.success) onApplied();
+        else setNote(sent.error ?? 'Send failed.');
       } else {
-        // Open the user's mail client pre-filled, then mark applied.
         window.open(planRes.plan.mailto, '_blank');
         onAction(job.id, 'APPROVE', app?.id);
         onApplied();
@@ -287,7 +293,7 @@ function JobModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
       role="presentation"
     >
@@ -296,12 +302,12 @@ function JobModal({
         aria-modal="true"
         aria-label={job.title}
         onClick={(e) => e.stopPropagation()}
-        className="surface flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden"
+        className="surface animate-in flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-b-none shadow-[var(--shadow-lg)] sm:max-h-[85vh] sm:rounded-xl"
       >
-        <div className="flex items-start justify-between gap-4 border-b border-border p-6">
+        <div className="flex items-start justify-between gap-4 border-b border-border p-5 sm:p-6">
           <div className="min-w-0">
-            <h2 className="text-xl font-bold">{job.title}</h2>
-            <div className="mt-1 flex flex-wrap items-center gap-3 text-sm text-muted">
+            <h2 className="text-lg font-bold leading-tight sm:text-xl">{job.title}</h2>
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted">
               <span className="flex items-center gap-1">
                 <Briefcase className="h-4 w-4" aria-hidden="true" /> {job.company}
               </span>
@@ -310,30 +316,17 @@ function JobModal({
                   <MapPin className="h-4 w-4" aria-hidden="true" /> {job.location}
                 </span>
               )}
+              {job.score !== null && (
+                <Badge tone={job.score >= 0.75 ? 'success' : 'info'}>{Math.round(job.score * 100)}% match</Badge>
+              )}
             </div>
           </div>
-          <Button variant="ghost" size="sm" onClick={onClose} aria-label="Close">
+          <Button variant="ghost" size="icon" onClick={onClose} aria-label="Close">
             <X className="h-5 w-5" aria-hidden="true" />
           </Button>
         </div>
 
-        <div className="flex-1 space-y-6 overflow-y-auto p-6">
-          <section>
-            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted">Job description</h3>
-            <div className="rounded-lg border border-border bg-surface-2/50 p-4 text-sm leading-relaxed text-foreground/90">
-              {job.description.slice(0, 600)}
-              {job.description.length > 600 ? '…' : ''}
-              <a
-                href={job.url}
-                target="_blank"
-                rel="noreferrer"
-                className="ml-2 inline-flex items-center gap-1 text-primary hover:underline"
-              >
-                Full ad <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
-              </a>
-            </div>
-          </section>
-
+        <div className="flex-1 space-y-6 overflow-y-auto p-5 sm:p-6">
           {strategy && (
             <section>
               <h3 className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted">
@@ -341,15 +334,15 @@ function JobModal({
               </h3>
               <div className="space-y-3 rounded-lg border border-border bg-surface-2/50 p-4 text-sm">
                 {strategy.candidate_angle && (
-                  <p className="text-foreground/90">
+                  <p className="leading-relaxed text-foreground/90">
                     <span className="font-medium text-foreground">Angle: </span>
                     {strategy.candidate_angle}
                   </p>
                 )}
                 {strategy.employer_wants && strategy.employer_wants.length > 0 && (
                   <div>
-                    <p className="mb-1 text-xs font-medium uppercase tracking-wide text-muted">Employer wants</p>
-                    <ul className="list-inside list-disc space-y-0.5 text-foreground/90">
+                    <p className="mb-1 text-xs font-medium uppercase tracking-wide text-faint">Employer wants</p>
+                    <ul className="list-inside list-disc space-y-0.5 leading-relaxed text-foreground/90">
                       {strategy.employer_wants.map((w, i) => (
                         <li key={i}>{w}</li>
                       ))}
@@ -367,6 +360,22 @@ function JobModal({
             </section>
           )}
 
+          <section>
+            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted">Job description</h3>
+            <div className="rounded-lg border border-border bg-surface-2/50 p-4 text-sm leading-relaxed text-foreground/90">
+              {job.description.slice(0, 600)}
+              {job.description.length > 600 ? '…' : ''}
+              <a
+                href={job.url}
+                target="_blank"
+                rel="noreferrer"
+                className="ml-2 inline-flex items-center gap-1 text-primary hover:underline"
+              >
+                Full ad <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+              </a>
+            </div>
+          </section>
+
           {app && (
             <section>
               <h3 className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted">
@@ -379,13 +388,13 @@ function JobModal({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-surface-2/40 p-6">
-          <div className="flex items-center gap-2 text-xs text-muted">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-surface-2/40 p-5 sm:p-6">
+          <div className="flex min-w-0 items-center gap-2 text-xs text-muted">
             {job.apply_method && (
               <>
                 <span>Apply via</span>
                 <Badge tone={isEmail ? 'success' : 'neutral'}>{job.apply_method}</Badge>
-                {job.apply_target && isEmail && <code className="truncate">{job.apply_target}</code>}
+                {isEmail && job.apply_target && <code className="truncate text-faint">{job.apply_target}</code>}
               </>
             )}
             {note && <span className="text-danger">{note}</span>}
@@ -397,8 +406,9 @@ function JobModal({
               </Button>
             )}
             {job.status === 'DRAFTED' && isEmail && (
-              <Button onClick={sendEmail} disabled={busy}>
-                <Send className="h-4 w-4" aria-hidden="true" /> {busy ? 'Sending…' : 'Send application'}
+              <Button variant="success" onClick={sendEmail} disabled={busy}>
+                {busy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Send className="h-4 w-4" aria-hidden="true" />}
+                {busy ? 'Sending…' : 'Send application'}
               </Button>
             )}
             {job.status === 'DRAFTED' && !isEmail && (
@@ -407,11 +417,11 @@ function JobModal({
                   href={job.apply_target || job.url}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex h-11 cursor-pointer items-center justify-center gap-2 rounded-lg border border-border bg-surface-2 px-5 text-sm font-medium text-foreground transition-colors hover:bg-surface-2/70"
+                  className="inline-flex h-10 cursor-pointer items-center justify-center gap-2 rounded-lg border border-border bg-surface-2 px-4 text-sm font-medium text-foreground transition-colors hover:bg-surface-3"
                 >
-                  Open application <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
+                  <Mail className="h-4 w-4" aria-hidden="true" /> Open application
                 </a>
-                <Button onClick={() => onAction(job.id, 'APPROVE', app?.id)}>
+                <Button variant="success" onClick={() => onAction(job.id, 'APPROVE', app?.id)}>
                   <Check className="h-4 w-4" aria-hidden="true" /> Mark applied
                 </Button>
               </>
