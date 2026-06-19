@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { scrapePlatsbankenJobs } from '@/lib/scraper';
+import { fetchAllSources } from '@/lib/sources';
 import {
   scoreJob,
   buildStrategy,
@@ -86,7 +86,7 @@ export async function POST() {
     // ==========================================
     if (canProceed()) {
       await updateCursor("FETCH");
-      const rawJobs = await scrapePlatsbankenJobs(query, MAX_FETCH);
+      const rawJobs = await fetchAllSources(query, MAX_FETCH);
       
       for (const jobData of rawJobs) {
         if (!canProceed()) break;
