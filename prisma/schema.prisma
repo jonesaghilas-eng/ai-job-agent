@@ -1,0 +1,100 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model User {
+  id               String   @id @default(uuid())
+  name             String
+  cv_text          String   @db.Text
+  preferences_json String?  @db.Text
+  // Provider-agnostic model selection (full gateway ids, e.g. "deepseek/deepseek-v4-flash").
+  default_provider String?  // 'anthropic' | 'openai' | 'xai' | 'deepseek'
+  default_model    String?  // cheap, high-volume model used for scoring
+  premium_model    String?  // stronger model used for cover letters
+  created_at       DateTime @default(now())
+  updated_at       DateTime @updatedAt
+  apiKeys          ApiKey[]
+}
+
+model ApiKey {
+  id         String   @id @default(uuid())
+  user_id    String
+  user       User     @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  provider   String   // 'anthropic' | 'openai' | 'xai' | 'deepseek'
+  label      String?
+  ciphertext String   @db.Text // AES-256-GCM encrypted provider key (never plaintext)
+  masked     String   // display hint, e.g. "sk-a…4f9c"
+  is_active  Boolean  @default(true)
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  @@index([user_id])
+}
+
+model AgentRun {
+  id             String   @id @default(uuid())
+  status         String   @default("RUNNING") // RUNNING, COMPLETED, PARTIAL, FAILED
+  cursor_state   String?  @db.Text // JSON string representing execution state
+  time_budget_ms Int      @default(50000)
+  started_at     DateTime @default(now())
+  ended_at       DateTime?
+  jobs_fetched   Int      @default(0)
+  jobs_scored    Int      @default(0)
+  jobs_ranked    Int      @default(0)
+  logs           AiLog[]
+  jobs           Job[]
+}
+
+model Job {
+  id             String        @id @default(uuid())
+  run_id         String?
+  run            AgentRun?     @relation(fields: [run_id], references: [id])
+  title          String
+  company        String
+  description    String        @db.Text
+  url            String        @unique
+  location       String?
+  score          Float?
+  strategy_json  String?       @db.Text // AI strategy: what the employer wants + the candidate's angle
+  apply_method   String?       // EMAIL | FORM | EXTERNAL — how to apply
+  apply_target   String?       // email address or application URL
+  status         String        @default("NEW") // NEW, FETCHED, SCORING, SCORED, RANKED, DRAFTING, DRAFTED, APPROVED, APPLIED, CANDIDATE_BACKLOG, SCORED_OLD, RETRY_PENDING, FAILED
+  retry_count    Int           @default(0)
+  next_retry_at  DateTime?
+  last_error     String?       @db.Text
+  created_at     DateTime      @default(now())
+  updated_at     DateTime      @updatedAt
+  applications   Application[]
+  logs           AiLog[]
+}
+
+model Application {
+  id           String   @id @default(uuid())
+  job_id       String
+  job          Job      @relation(fields: [job_id], references: [id])
+  cover_letter String   @db.Text
+  critique_json String? @db.Text // AI self-critique: score + issues for the drafted letter
+  status       String   @default("DRAFTED") // DRAFTED, APPROVED, SUBMITTED, REJECTED
+  timestamp    DateTime @default(now())
+  updated_at   DateTime @updatedAt
+}
+
+model AiLog {
+  id               String   @id @default(uuid())
+  ai_call_id       String   @unique // Idempotency key: hash(job_id + action + prompt_version + run_id)
+  run_id           String
+  run              AgentRun @relation(fields: [run_id], references: [id])
+  job_id           String?
+  job              Job?     @relation(fields: [job_id], references: [id])
+  action           String   // e.g. "SCORE_JOB", "GENERATE_COVER_LETTER"
+  prompt_version   String   // e.g. "score_v1"
+  model_version    String
+  prompt_snapshot  String   @db.Text
+  raw_response     String   @db.Text
+  latency_ms       Int
+  created_at       DateTime @default(now())
+}

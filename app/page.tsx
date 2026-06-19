@@ -1,65 +1,424 @@
-import Image from "next/image";
+'use client';
 
-export default function Home() {
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Play, Loader2, Check, X, Briefcase, FileText, MapPin, KeyRound, ArrowUpRight, Target, Send,
+} from 'lucide-react';
+import Link from 'next/link';
+import { Card } from '@/components/ui/card';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Skeleton } from '@/components/ui/skeleton';
+
+type Application = { id: string; cover_letter: string; status: string };
+type Job = {
+  id: string;
+  title: string;
+  company: string;
+  description: string;
+  url: string;
+  location: string | null;
+  score: number | null;
+  status: string;
+  strategy_json: string | null;
+  apply_method: string | null;
+  apply_target: string | null;
+  applications: Application[];
+};
+
+type Strategy = {
+  employer_wants?: string[];
+  candidate_angle?: string;
+  key_points?: string[];
+  tone?: string;
+};
+
+function parseStrategy(json: string | null): Strategy | null {
+  if (!json) return null;
+  try {
+    return JSON.parse(json) as Strategy;
+  } catch {
+    return null;
+  }
+}
+
+const COLUMNS = [
+  { key: 'DRAFTED', label: 'Needs approval', match: ['DRAFTED'], tone: 'info' as const },
+  { key: 'APPLIED', label: 'Approved / applied', match: ['APPROVED', 'APPLIED'], tone: 'success' as const },
+  { key: 'POOL', label: 'Candidate pool', match: ['SCORED_OLD', 'CANDIDATE_BACKLOG'], tone: 'neutral' as const },
+  { key: 'REJECTED', label: 'Rejected', match: ['REJECTED', 'DISCARDED'], tone: 'danger' as const },
+];
+
+export default function Dashboard() {
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [hasActiveKey, setHasActiveKey] = useState<boolean | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [running, setRunning] = useState(false);
+  const [runStatus, setRunStatus] = useState<string | null>(null);
+  const [selected, setSelected] = useState<Job | null>(null);
+
+  const refresh = useCallback(async () => {
+    const [jobsRes, keysRes] = await Promise.all([
+      fetch('/api/jobs').then((r) => r.json()).catch(() => null),
+      fetch('/api/keys').then((r) => r.json()).catch(() => null),
+    ]);
+    if (jobsRes?.success) setJobs(jobsRes.jobs);
+    if (keysRes?.success) {
+      setHasActiveKey(keysRes.keys.some((k: { is_active: boolean }) => k.is_active));
+    }
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    // Initial load. refresh() only calls setState after awaiting fetch (async),
+    // so it does not cause synchronous cascading renders; the lint rule can't
+    // see through the helper.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void refresh();
+  }, [refresh]);
+
+  const runAgent = async () => {
+    setRunning(true);
+    setRunStatus('Running…');
+    try {
+      const res = await fetch('/api/run-agent', { method: 'POST' });
+      const data = await res.json();
+      if (data.success === false) {
+        setRunStatus(data.error?.includes('already') ? 'Already running' : 'Failed');
+      } else if (data.llm_configured === false) {
+        setRunStatus('Add an API key');
+      } else {
+        setRunStatus(data.status === 'PARTIAL' ? 'Paused (resumes next run)' : 'Completed');
+      }
+      await refresh();
+    } catch {
+      setRunStatus('Failed');
+    } finally {
+      setRunning(false);
+      setTimeout(() => setRunStatus(null), 4000);
+    }
+  };
+
+  const act = async (jobId: string, action: 'APPROVE' | 'REJECT', applicationId?: string) => {
+    const res = await fetch('/api/apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jobId, action, applicationId }),
+    });
+    if (res.ok) {
+      setSelected(null);
+      await refresh();
+    }
+  };
+
+  const count = (match: string[]) => jobs.filter((j) => match.includes(j.status)).length;
+
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
+    <div className="mx-auto max-w-7xl px-6 py-10 md:px-10">
+      <header className="mb-8 flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight">Dashboard</h1>
+          <p className="mt-1 text-sm text-muted">Review and approve what the agent prepared for you.</p>
+        </div>
+        <div className="flex items-center gap-3">
+          {runStatus && <span className="text-sm text-muted">{runStatus}</span>}
+          <Button onClick={runAgent} disabled={running}>
+            {running ? (
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <Play className="h-4 w-4" aria-hidden="true" />
+            )}
+            {running ? 'Running' : 'Run agent'}
+          </Button>
+        </div>
+      </header>
+
+      {hasActiveKey === false && (
+        <Link
+          href="/settings"
+          className="mb-8 flex items-center gap-3 rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning transition-colors hover:bg-warning/15"
+        >
+          <KeyRound className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span className="flex-1">No active API key — the agent can fetch jobs but can&apos;t score or write letters yet.</span>
+          <span className="inline-flex items-center gap-1 font-medium">Add a key <ArrowUpRight className="h-4 w-4" aria-hidden="true" /></span>
+        </Link>
+      )}
+
+      {/* Stats */}
+      <div className="mb-8 grid grid-cols-2 gap-4 sm:grid-cols-4">
+        {COLUMNS.map((c) => (
+          <Card key={c.key} className="p-4">
+            <div className="text-2xl font-semibold tabular-nums">{loading ? '—' : count(c.match)}</div>
+            <div className="mt-1 text-xs font-medium uppercase tracking-wide text-muted">{c.label}</div>
+          </Card>
+        ))}
+      </div>
+
+      {/* Pipeline */}
+      {loading ? (
+        <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-4">
+          {COLUMNS.map((c) => (
+            <div key={c.key} className="space-y-3">
+              <Skeleton className="h-5 w-32" />
+              <Skeleton className="h-28 w-full" />
+              <Skeleton className="h-28 w-full" />
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-4">
+          {COLUMNS.map((column) => {
+            const items = jobs.filter((j) => column.match.includes(j.status));
+            return (
+              <section key={column.key} aria-label={column.label} className="flex flex-col gap-3">
+                <h2 className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-muted">
+                  {column.label}
+                  <Badge tone={column.tone}>{items.length}</Badge>
+                </h2>
+                {items.length === 0 ? (
+                  <p className="rounded-lg border border-dashed border-border px-3 py-6 text-center text-xs text-muted">
+                    Nothing here yet
+                  </p>
+                ) : (
+                  items.map((job) => (
+                    <button
+                      key={job.id}
+                      onClick={() => setSelected(job)}
+                      className="surface w-full cursor-pointer p-4 text-left transition-colors hover:border-primary/40"
+                    >
+                      <h3 className="line-clamp-2 text-sm font-medium leading-snug">{job.title}</h3>
+                      <p className="mt-1.5 flex items-center gap-1.5 text-xs text-muted">
+                        <Briefcase className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span className="truncate">{job.company}</span>
+                      </p>
+                      {job.score !== null && (
+                        <div className="mt-3 flex items-center gap-2">
+                          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-2">
+                            <div
+                              className="h-full rounded-full bg-primary"
+                              style={{ width: `${Math.round((job.score ?? 0) * 100)}%` }}
+                            />
+                          </div>
+                          <span className="text-xs font-medium tabular-nums text-muted">
+                            {Math.round((job.score ?? 0) * 100)}%
+                          </span>
+                        </div>
+                      )}
+                    </button>
+                  ))
+                )}
+              </section>
+            );
+          })}
+        </div>
+      )}
+
+      {selected && (
+        <JobModal
+          job={selected}
+          onClose={() => setSelected(null)}
+          onAction={act}
+          onApplied={() => {
+            setSelected(null);
+            void refresh();
+          }}
         />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the page.tsx file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
+      )}
+    </div>
+  );
+}
+
+function JobModal({
+  job,
+  onClose,
+  onAction,
+  onApplied,
+}: {
+  job: Job;
+  onClose: () => void;
+  onAction: (jobId: string, action: 'APPROVE' | 'REJECT', applicationId?: string) => void;
+  onApplied: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  const app = job.applications?.[0];
+  const strategy = parseStrategy(job.strategy_json);
+  const canReject = !['REJECTED', 'DISCARDED', 'APPLIED'].includes(job.status);
+  const isEmail = job.apply_method === 'EMAIL' && Boolean(job.apply_target);
+
+  // Email apply: auto-send via Resend if configured, else open a pre-filled draft.
+  const sendEmail = async () => {
+    setBusy(true);
+    setNote(null);
+    try {
+      const planRes = await fetch(`/api/apply/email?jobId=${encodeURIComponent(job.id)}`).then((r) => r.json());
+      if (!planRes.success || planRes.plan?.method !== 'EMAIL') {
+        setNote('Could not build the email.');
+        return;
+      }
+      if (planRes.plan.canAutoSend) {
+        const sent = await fetch('/api/apply/email', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jobId: job.id }),
+        }).then((r) => r.json());
+        if (sent.success) {
+          onApplied();
+        } else {
+          setNote(sent.error ?? 'Send failed.');
+        }
+      } else {
+        // Open the user's mail client pre-filled, then mark applied.
+        window.open(planRes.plan.mailto, '_blank');
+        onAction(job.id, 'APPROVE', app?.id);
+        onApplied();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+      onClick={onClose}
+      role="presentation"
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={job.title}
+        onClick={(e) => e.stopPropagation()}
+        className="surface flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden"
+      >
+        <div className="flex items-start justify-between gap-4 border-b border-border p-6">
+          <div className="min-w-0">
+            <h2 className="text-xl font-bold">{job.title}</h2>
+            <div className="mt-1 flex flex-wrap items-center gap-3 text-sm text-muted">
+              <span className="flex items-center gap-1">
+                <Briefcase className="h-4 w-4" aria-hidden="true" /> {job.company}
+              </span>
+              {job.location && (
+                <span className="flex items-center gap-1">
+                  <MapPin className="h-4 w-4" aria-hidden="true" /> {job.location}
+                </span>
+              )}
+            </div>
+          </div>
+          <Button variant="ghost" size="sm" onClick={onClose} aria-label="Close">
+            <X className="h-5 w-5" aria-hidden="true" />
+          </Button>
         </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={16}
-            />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
+
+        <div className="flex-1 space-y-6 overflow-y-auto p-6">
+          <section>
+            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted">Job description</h3>
+            <div className="rounded-lg border border-border bg-surface-2/50 p-4 text-sm leading-relaxed text-foreground/90">
+              {job.description.slice(0, 600)}
+              {job.description.length > 600 ? '…' : ''}
+              <a
+                href={job.url}
+                target="_blank"
+                rel="noreferrer"
+                className="ml-2 inline-flex items-center gap-1 text-primary hover:underline"
+              >
+                Full ad <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+              </a>
+            </div>
+          </section>
+
+          {strategy && (
+            <section>
+              <h3 className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted">
+                <Target className="h-4 w-4" aria-hidden="true" /> Agent strategy
+              </h3>
+              <div className="space-y-3 rounded-lg border border-border bg-surface-2/50 p-4 text-sm">
+                {strategy.candidate_angle && (
+                  <p className="text-foreground/90">
+                    <span className="font-medium text-foreground">Angle: </span>
+                    {strategy.candidate_angle}
+                  </p>
+                )}
+                {strategy.employer_wants && strategy.employer_wants.length > 0 && (
+                  <div>
+                    <p className="mb-1 text-xs font-medium uppercase tracking-wide text-muted">Employer wants</p>
+                    <ul className="list-inside list-disc space-y-0.5 text-foreground/90">
+                      {strategy.employer_wants.map((w, i) => (
+                        <li key={i}>{w}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {strategy.key_points && strategy.key_points.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {strategy.key_points.map((p, i) => (
+                      <Badge key={i} tone="info">{p}</Badge>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+
+          {app && (
+            <section>
+              <h3 className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted">
+                <FileText className="h-4 w-4" aria-hidden="true" /> AI-generated cover letter
+              </h3>
+              <div className="whitespace-pre-wrap rounded-lg border border-accent/20 bg-accent/5 p-5 text-sm leading-relaxed text-foreground/90">
+                {app.cover_letter}
+              </div>
+            </section>
+          )}
         </div>
-      </main>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-surface-2/40 p-6">
+          <div className="flex items-center gap-2 text-xs text-muted">
+            {job.apply_method && (
+              <>
+                <span>Apply via</span>
+                <Badge tone={isEmail ? 'success' : 'neutral'}>{job.apply_method}</Badge>
+                {job.apply_target && isEmail && <code className="truncate">{job.apply_target}</code>}
+              </>
+            )}
+            {note && <span className="text-danger">{note}</span>}
+          </div>
+          <div className="flex gap-3">
+            {canReject && (
+              <Button variant="danger" onClick={() => onAction(job.id, 'REJECT', app?.id)}>
+                <X className="h-4 w-4" aria-hidden="true" /> Reject
+              </Button>
+            )}
+            {job.status === 'DRAFTED' && isEmail && (
+              <Button onClick={sendEmail} disabled={busy}>
+                <Send className="h-4 w-4" aria-hidden="true" /> {busy ? 'Sending…' : 'Send application'}
+              </Button>
+            )}
+            {job.status === 'DRAFTED' && !isEmail && (
+              <>
+                <a
+                  href={job.apply_target || job.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex h-11 cursor-pointer items-center justify-center gap-2 rounded-lg border border-border bg-surface-2 px-5 text-sm font-medium text-foreground transition-colors hover:bg-surface-2/70"
+                >
+                  Open application <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
+                </a>
+                <Button onClick={() => onAction(job.id, 'APPROVE', app?.id)}>
+                  <Check className="h-4 w-4" aria-hidden="true" /> Mark applied
+                </Button>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
     </div>
   );
 }

@@ -1,0 +1,338 @@
+import crypto from 'crypto';
+import { z } from 'zod';
+import type { User } from '@prisma/client';
+import { prisma } from './db';
+import { decryptSecret } from './crypto';
+import {
+  PROVIDERS,
+  providerFromModel,
+  runObject,
+  runText,
+  type LlmConfig,
+  type ProviderId,
+} from './ai';
+
+/**
+ * Provider-agnostic AI tasks (scoring, cover-letter drafting).
+ *
+ * Each task is idempotent: before calling a model we check AiLog for a matching
+ * ai_call_id (a hash of job + action + prompt version + run). On a hit we replay
+ * the stored response instead of spending tokens again.
+ */
+
+export const PROMPTS = {
+  SCORE_V1: 'score_v1',
+  STRATEGY_V1: 'strategy_v1',
+  COVER_LETTER_V1: 'cover_letter_v1',
+  CRITIQUE_V1: 'critique_v1',
+} as const;
+
+function generateAiCallId(jobId: string, action: string, promptVersion: string, runId: string) {
+  return crypto
+    .createHash('sha256')
+    .update(`${jobId}-${action}-${promptVersion}-${runId}`)
+    .digest('hex');
+}
+
+const scoreSchema = z.object({
+  score: z.number().min(0).max(1),
+  reasoning: z.string(),
+});
+
+const strategySchema = z.object({
+  employer_wants: z.array(z.string()).describe('Top things this employer is really hiring for'),
+  candidate_angle: z.string().describe("The strongest positioning of THIS candidate for THIS role"),
+  key_points: z.array(z.string()).describe('Concrete experiences/achievements to hit in the letter'),
+  tone: z.string().describe('Recommended tone, e.g. confident, warm, technical'),
+});
+export type JobStrategy = z.infer<typeof strategySchema>;
+
+const critiqueSchema = z.object({
+  score: z.number().min(0).max(1).describe('How well the letter fits the ad and the strategy'),
+  issues: z.array(z.string()).describe('Concrete weaknesses, if any'),
+  revised_letter: z
+    .string()
+    .nullable()
+    .describe('A fully improved letter when the draft is weak; otherwise null'),
+});
+export type CoverLetterCritique = z.infer<typeof critiqueSchema>;
+
+/** Below this critique score, prefer the model's revised letter. */
+export const CRITIQUE_REVISE_THRESHOLD = 0.7;
+
+/**
+ * Resolve the LLM configuration for a user from their stored (encrypted) keys.
+ * Returns a cheap config for high-volume scoring and a stronger config for
+ * cover letters, or null if the user has not configured a usable key yet.
+ */
+export interface ResolvedLlm {
+  score: LlmConfig;
+  cover: LlmConfig;
+}
+
+export async function resolveLlmForUser(user: User): Promise<ResolvedLlm | null> {
+  const key = await prisma.apiKey.findFirst({
+    where: { user_id: user.id, is_active: true },
+    orderBy: { updated_at: 'desc' },
+  });
+  if (!key) return null;
+
+  const provider = key.provider as ProviderId;
+  const info = PROVIDERS[provider];
+  if (!info) return null;
+
+  let apiKey: string;
+  try {
+    apiKey = decryptSecret(key.ciphertext);
+  } catch {
+    return null;
+  }
+
+  const modelsForProvider = info.models.map((m) => m.id);
+  const cheapest =
+    info.models.find((m) => m.tier === 'cheap')?.id ??
+    info.models[info.models.length - 1]?.id ??
+    modelsForProvider[0];
+  const strongest =
+    info.models.find((m) => m.tier === 'premium')?.id ??
+    info.models[0]?.id ??
+    modelsForProvider[0];
+
+  // Honor the user's explicit picks only if they belong to the active provider.
+  const scoreModel =
+    user.default_model && providerFromModel(user.default_model) === provider
+      ? user.default_model
+      : cheapest;
+  const coverModel =
+    user.premium_model && providerFromModel(user.premium_model) === provider
+      ? user.premium_model
+      : strongest;
+
+  const base = { provider, apiKey, userId: user.id };
+  return {
+    score: { ...base, model: scoreModel, fallbackModels: modelsForProvider.filter((m) => m !== scoreModel) },
+    cover: { ...base, model: coverModel, fallbackModels: modelsForProvider.filter((m) => m !== coverModel) },
+  };
+}
+
+export async function scoreJob(
+  cfg: LlmConfig,
+  jobId: string,
+  jobDescription: string,
+  cvText: string,
+  runId: string,
+): Promise<{ score: number; reasoning: string }> {
+  const start = Date.now();
+  const action = 'SCORE_JOB';
+  const promptVersion = PROMPTS.SCORE_V1;
+  const promptSnapshot = `CV:\n${cvText}\n\nJob:\n${jobDescription}`;
+  const aiCallId = generateAiCallId(jobId, action, promptVersion, runId);
+
+  const existingLog = await prisma.aiLog.findUnique({ where: { ai_call_id: aiCallId } });
+  if (existingLog) {
+    const parsed = scoreSchema.partial().safeParse(JSON.parse(existingLog.raw_response));
+    return {
+      score: parsed.success ? parsed.data.score ?? 0 : 0,
+      reasoning: parsed.success ? parsed.data.reasoning ?? 'No reasoning' : 'No reasoning',
+    };
+  }
+
+  const { object } = await runObject(cfg, {
+    schema: scoreSchema,
+    system:
+      'You are a recruitment analyst. Score how well this job fits the candidate from 0 to 1, considering skills, seniority and domain. Be discerning.',
+    prompt: promptSnapshot,
+    tags: ['score', promptVersion],
+  });
+
+  await persistLog({
+    aiCallId,
+    runId,
+    jobId,
+    action,
+    promptVersion,
+    modelVersion: cfg.model,
+    promptSnapshot,
+    rawResponse: JSON.stringify(object),
+    latencyMs: Date.now() - start,
+  });
+
+  return object;
+}
+
+/**
+ * Step 1 of drafting: read the ad + CV and form an explicit strategy — what the
+ * employer is really hiring for and the strongest angle for THIS candidate.
+ */
+export async function buildStrategy(
+  cfg: LlmConfig,
+  jobId: string,
+  job: { title: string; company: string; description: string },
+  cvText: string,
+  runId: string,
+): Promise<JobStrategy> {
+  const start = Date.now();
+  const action = 'BUILD_STRATEGY';
+  const promptVersion = PROMPTS.STRATEGY_V1;
+  const promptSnapshot = `CV:\n${cvText}\n\nJob: ${job.title}\nCompany: ${job.company}\nDesc:\n${job.description}`;
+  const aiCallId = generateAiCallId(jobId, action, promptVersion, runId);
+
+  const existingLog = await prisma.aiLog.findUnique({ where: { ai_call_id: aiCallId } });
+  if (existingLog) {
+    const parsed = strategySchema.safeParse(JSON.parse(existingLog.raw_response));
+    if (parsed.success) return parsed.data;
+  }
+
+  const { object } = await runObject(cfg, {
+    schema: strategySchema,
+    system:
+      'You are a senior career strategist. Read the job ad and the candidate CV, then produce a concrete application strategy: what this employer actually values, the candidate\'s strongest honest angle, the specific points to hit, and the right tone. Ground everything in the real CV — never invent experience.',
+    prompt: promptSnapshot,
+    tags: ['strategy', promptVersion],
+  });
+
+  await persistLog({
+    aiCallId,
+    runId,
+    jobId,
+    action,
+    promptVersion,
+    modelVersion: cfg.model,
+    promptSnapshot,
+    rawResponse: JSON.stringify(object),
+    latencyMs: Date.now() - start,
+  });
+
+  return object;
+}
+
+export async function generateCoverLetter(
+  cfg: LlmConfig,
+  jobId: string,
+  job: { title: string; company: string; description: string },
+  cvText: string,
+  strategy: JobStrategy,
+  runId: string,
+): Promise<string> {
+  const start = Date.now();
+  const action = 'GENERATE_COVER_LETTER';
+  const promptVersion = PROMPTS.COVER_LETTER_V1;
+  const promptSnapshot =
+    `CV:\n${cvText}\n\nJob: ${job.title}\nCompany: ${job.company}\nDesc:\n${job.description}\n\n` +
+    `STRATEGY:\n${JSON.stringify(strategy, null, 2)}`;
+  const aiCallId = generateAiCallId(jobId, action, promptVersion, runId);
+
+  const existingLog = await prisma.aiLog.findUnique({ where: { ai_call_id: aiCallId } });
+  if (existingLog) {
+    return existingLog.raw_response;
+  }
+
+  const { text } = await runText(cfg, {
+    system:
+      'Write a specific, non-generic cover letter that executes the provided STRATEGY: hit its key points, adopt its tone, and map the candidate\'s real experience to this job. Open with a concrete hook, avoid clichés, keep it under 300 words. Return only the letter text.',
+    prompt: promptSnapshot,
+    tags: ['cover_letter', promptVersion],
+  });
+
+  await persistLog({
+    aiCallId,
+    runId,
+    jobId,
+    action,
+    promptVersion,
+    modelVersion: cfg.model,
+    promptSnapshot,
+    rawResponse: text,
+    latencyMs: Date.now() - start,
+  });
+
+  return text;
+}
+
+/**
+ * Step 3 of drafting: critique the letter against the ad + strategy and, when it
+ * falls short, return an improved version in the same call (saves a round trip).
+ */
+export async function critiqueCoverLetter(
+  cfg: LlmConfig,
+  jobId: string,
+  job: { title: string; company: string; description: string },
+  coverLetter: string,
+  strategy: JobStrategy,
+  runId: string,
+): Promise<CoverLetterCritique> {
+  const start = Date.now();
+  const action = 'CRITIQUE_COVER_LETTER';
+  const promptVersion = PROMPTS.CRITIQUE_V1;
+  const promptSnapshot =
+    `Job: ${job.title} @ ${job.company}\nDesc:\n${job.description}\n\n` +
+    `STRATEGY:\n${JSON.stringify(strategy)}\n\nLETTER:\n${coverLetter}`;
+  const aiCallId = generateAiCallId(jobId, action, promptVersion, runId);
+
+  const existingLog = await prisma.aiLog.findUnique({ where: { ai_call_id: aiCallId } });
+  if (existingLog) {
+    const parsed = critiqueSchema.safeParse(JSON.parse(existingLog.raw_response));
+    if (parsed.success) return parsed.data;
+  }
+
+  const { object } = await runObject(cfg, {
+    schema: critiqueSchema,
+    system:
+      'You are a demanding hiring manager. Score how well the cover letter fits the ad and executes the strategy (0–1), list concrete weaknesses, and if the letter is weak provide a fully revised letter (else null). Never invent experience the CV does not support.',
+    prompt: promptSnapshot,
+    tags: ['critique', promptVersion],
+  });
+
+  await persistLog({
+    aiCallId,
+    runId,
+    jobId,
+    action,
+    promptVersion,
+    modelVersion: cfg.model,
+    promptSnapshot,
+    rawResponse: JSON.stringify(object),
+    latencyMs: Date.now() - start,
+  });
+
+  return object;
+}
+
+async function persistLog(entry: {
+  aiCallId: string;
+  runId: string;
+  jobId: string;
+  action: string;
+  promptVersion: string;
+  modelVersion: string;
+  promptSnapshot: string;
+  rawResponse: string;
+  latencyMs: number;
+}) {
+  try {
+    await prisma.aiLog.create({
+      data: {
+        ai_call_id: entry.aiCallId,
+        run_id: entry.runId,
+        job_id: entry.jobId,
+        action: entry.action,
+        prompt_version: entry.promptVersion,
+        model_version: entry.modelVersion,
+        prompt_snapshot: entry.promptSnapshot,
+        raw_response: entry.rawResponse,
+        latency_ms: entry.latencyMs,
+      },
+    });
+  } catch (dbError: unknown) {
+    // Idempotency race: another worker logged the same call first. Safe to ignore.
+    if (
+      typeof dbError === 'object' &&
+      dbError !== null &&
+      'code' in dbError &&
+      (dbError as { code?: string }).code === 'P2002'
+    ) {
+      return;
+    }
+    throw dbError;
+  }
+}

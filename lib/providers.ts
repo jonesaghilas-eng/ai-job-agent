@@ -1,0 +1,78 @@
+/**
+ * Pure provider/model registry — no SDK imports, safe to use in client
+ * components (Settings/Profile dropdowns) without pulling the AI SDK into the
+ * browser bundle. The runtime engine in `lib/ai.ts` re-exports these.
+ */
+
+export type ProviderId = 'anthropic' | 'openai' | 'xai' | 'deepseek';
+
+export type ModelTier = 'cheap' | 'balanced' | 'premium';
+
+export interface ModelOption {
+  /** Full gateway model id, e.g. "deepseek/deepseek-v4-flash". */
+  id: string;
+  label: string;
+  tier: ModelTier;
+}
+
+export interface ProviderInfo {
+  id: ProviderId;
+  label: string;
+  /** Placeholder shown in the key input. */
+  keyHint: string;
+  /** Where the user creates a key. */
+  consoleUrl: string;
+  /** Curated models (model ids fetched live from the gateway; refresh periodically). */
+  models: ModelOption[];
+}
+
+export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
+  anthropic: {
+    id: 'anthropic',
+    label: 'Anthropic (Claude)',
+    keyHint: 'sk-ant-…',
+    consoleUrl: 'https://console.anthropic.com/settings/keys',
+    models: [
+      { id: 'anthropic/claude-opus-4.8', label: 'Claude Opus 4.8', tier: 'premium' },
+      { id: 'anthropic/claude-sonnet-4.6', label: 'Claude Sonnet 4.6', tier: 'balanced' },
+    ],
+  },
+  openai: {
+    id: 'openai',
+    label: 'OpenAI (GPT)',
+    keyHint: 'sk-…',
+    consoleUrl: 'https://platform.openai.com/api-keys',
+    models: [
+      { id: 'openai/gpt-5.5', label: 'GPT-5.5', tier: 'premium' },
+      { id: 'openai/gpt-5.4-mini', label: 'GPT-5.4 mini', tier: 'balanced' },
+      { id: 'openai/gpt-5.4-nano', label: 'GPT-5.4 nano', tier: 'cheap' },
+    ],
+  },
+  xai: {
+    id: 'xai',
+    label: 'xAI (Grok)',
+    keyHint: 'xai-…',
+    consoleUrl: 'https://console.x.ai',
+    models: [{ id: 'xai/grok-4.3', label: 'Grok 4.3', tier: 'balanced' }],
+  },
+  deepseek: {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    keyHint: 'sk-…',
+    consoleUrl: 'https://platform.deepseek.com/api_keys',
+    models: [
+      { id: 'deepseek/deepseek-v4-pro', label: 'DeepSeek V4 Pro', tier: 'balanced' },
+      { id: 'deepseek/deepseek-v4-flash', label: 'DeepSeek V4 Flash', tier: 'cheap' },
+    ],
+  },
+};
+
+export function isProviderId(value: string): value is ProviderId {
+  return value in PROVIDERS;
+}
+
+/** Derive the provider slug from a "provider/model" gateway id. */
+export function providerFromModel(modelId: string): ProviderId | null {
+  const slug = modelId.split('/')[0];
+  return slug && isProviderId(slug) ? slug : null;
+}
