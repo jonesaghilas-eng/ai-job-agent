@@ -1,96 +1,85 @@
 'use client';
 
-import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { Bot, Menu, X } from 'lucide-react';
-import { cn } from '@/lib/utils';
+import { Menu, Search } from 'lucide-react';
 import { Sidebar } from './sidebar';
+import { CommandPalette } from './command-palette';
+import { RunAgentButton } from './run-agent-button';
 import { NAV_ITEMS, isActive } from './nav';
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet';
+import { Button } from '@/components/ui/button';
+import { cn } from '@/lib/utils';
+
+function openCommand() {
+  window.dispatchEvent(new Event('nexus:command'));
+}
 
 export function AppShell({ children }: { children: React.ReactNode }) {
-  const [open, setOpen] = useState(false);
   const pathname = usePathname();
-
-  // Close the mobile drawer on navigation. Benign UI sync, not a render cascade.
-  // eslint-disable-next-line react-hooks/set-state-in-effect
-  useEffect(() => setOpen(false), [pathname]);
 
   return (
     <div className="flex min-h-screen">
       <Sidebar />
 
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Mobile top bar */}
-        <header className="sticky top-0 z-30 flex items-center justify-between border-b border-border bg-background/80 px-4 py-3 backdrop-blur-md md:hidden">
-          <Link href="/" className="flex items-center gap-2">
-            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary/15">
-              <Bot className="h-4 w-4 text-primary" aria-hidden="true" />
-            </span>
-            <span className="font-display text-base">Nexus</span>
-          </Link>
+        <header className="sticky top-0 z-30 flex h-14 items-center gap-3 border-b border-border bg-background/80 px-4 backdrop-blur md:px-6">
+          {/* Mobile menu */}
+          <Sheet>
+            <SheetTrigger
+              render={
+                <Button variant="ghost" size="icon" className="md:hidden" aria-label="Open menu" />
+              }
+            >
+              <Menu aria-hidden="true" />
+            </SheetTrigger>
+            <SheetContent side="left" className="w-72 p-0">
+              <SheetHeader className="border-b border-border px-5 py-4">
+                <SheetTitle className="font-display text-lg">Nexus</SheetTitle>
+              </SheetHeader>
+              <nav className="flex flex-col gap-1 p-3" aria-label="Primary">
+                {NAV_ITEMS.map(({ href, label, icon: Icon }) => (
+                  <Link
+                    key={href}
+                    href={href}
+                    aria-current={isActive(pathname, href) ? 'page' : undefined}
+                    className={cn(
+                      'flex items-center gap-3 rounded-md px-3 py-2.5 text-sm transition-colors',
+                      isActive(pathname, href)
+                        ? 'bg-accent font-medium text-foreground'
+                        : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground',
+                    )}
+                  >
+                    <Icon className="size-4" aria-hidden="true" />
+                    {label}
+                  </Link>
+                ))}
+              </nav>
+            </SheetContent>
+          </Sheet>
+
+          {/* Command palette trigger */}
           <button
             type="button"
-            onClick={() => setOpen(true)}
-            aria-label="Open menu"
-            className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-lg text-muted transition-colors hover:bg-surface-2 hover:text-foreground"
+            onClick={openCommand}
+            className="flex h-9 w-full max-w-xs cursor-pointer items-center gap-2 rounded-md border border-border bg-card px-3 text-sm text-muted-foreground transition-colors hover:bg-accent/50"
           >
-            <Menu className="h-5 w-5" aria-hidden="true" />
+            <Search className="size-4" aria-hidden="true" />
+            Search…
+            <kbd className="ml-auto hidden rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] sm:inline-block">
+              ⌘K
+            </kbd>
           </button>
-        </header>
 
-        {/* Mobile drawer */}
-        {open && (
-          <div className="fixed inset-0 z-50 md:hidden" role="dialog" aria-modal="true" aria-label="Menu">
-            <div
-              className="absolute inset-0 bg-black/60 backdrop-blur-sm"
-              onClick={() => setOpen(false)}
-              role="presentation"
-            />
-            <nav className="surface animate-in absolute left-0 top-0 flex h-full w-72 flex-col rounded-none border-y-0 border-l-0 px-4 py-5">
-              <div className="mb-6 flex items-center justify-between px-2">
-                <span className="flex items-center gap-2.5">
-                  <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary/15">
-                    <Bot className="h-5 w-5 text-primary" aria-hidden="true" />
-                  </span>
-                  <span className="font-display text-lg">Nexus</span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setOpen(false)}
-                  aria-label="Close menu"
-                  className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg text-muted transition-colors hover:bg-surface-2 hover:text-foreground"
-                >
-                  <X className="h-5 w-5" aria-hidden="true" />
-                </button>
-              </div>
-              <div className="flex flex-col gap-1">
-                {NAV_ITEMS.map(({ href, label, icon: Icon }) => {
-                  const active = isActive(pathname, href);
-                  return (
-                    <Link
-                      key={href}
-                      href={href}
-                      aria-current={active ? 'page' : undefined}
-                      className={cn(
-                        'flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors',
-                        active
-                          ? 'bg-surface-2 text-foreground'
-                          : 'text-muted hover:bg-surface-2/60 hover:text-foreground',
-                      )}
-                    >
-                      <Icon className="h-4 w-4" aria-hidden="true" />
-                      {label}
-                    </Link>
-                  );
-                })}
-              </div>
-            </nav>
+          <div className="ml-auto">
+            <RunAgentButton size="sm" />
           </div>
-        )}
+        </header>
 
         <main className="min-w-0 flex-1">{children}</main>
       </div>
+
+      <CommandPalette />
     </div>
   );
 }

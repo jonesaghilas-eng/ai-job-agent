@@ -2,7 +2,7 @@ import * as React from 'react';
 import type { LucideIcon } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
-/** Friendly empty state: never a blank screen. */
+/** Friendly empty state — never a blank panel. */
 export function EmptyState({
   icon: Icon,
   title,
@@ -24,12 +24,12 @@ export function EmptyState({
       )}
     >
       {Icon && (
-        <span className="mb-3 flex h-11 w-11 items-center justify-center rounded-full bg-surface-2 text-muted">
-          <Icon className="h-5 w-5" aria-hidden="true" />
+        <span className="mb-3 flex size-11 items-center justify-center rounded-full bg-muted text-muted-foreground">
+          <Icon className="size-5" aria-hidden="true" />
         </span>
       )}
       <p className="text-sm font-medium text-foreground">{title}</p>
-      {description && <p className="mt-1 max-w-sm text-sm text-muted">{description}</p>}
+      {description && <p className="mt-1 max-w-sm text-sm text-muted-foreground">{description}</p>}
       {action && <div className="mt-4">{action}</div>}
     </div>
   );

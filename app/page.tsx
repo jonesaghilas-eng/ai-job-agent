@@ -1,406 +1,193 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
-import {
-  Play, Loader2, Check, X, Briefcase, FileText, MapPin, KeyRound, ArrowUpRight,
-  Target, Send, Mail, Inbox,
-} from 'lucide-react';
 import Link from 'next/link';
-import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
-import { Skeleton } from '@/components/ui/skeleton';
+import { KeyRound, ArrowUpRight, Inbox, Briefcase, MapPin } from 'lucide-react';
+import { useJobs, useRuns, useKeys, type Job } from '@/lib/api';
+import { PageHeader } from '@/components/ui/page-header';
+import { Counter } from '@/components/ui/counter';
 import { EmptyState } from '@/components/ui/empty-state';
 import { ScoreRing } from '@/components/ui/score-ring';
+import { RunAgentButton } from '@/components/app/run-agent-button';
+import { TrendArea } from '@/components/charts';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Skeleton } from '@/components/ui/skeleton';
 
-type Application = { id: string; cover_letter: string; status: string };
-type Job = {
-  id: string;
-  title: string;
-  company: string;
-  description: string;
-  url: string;
-  location: string | null;
-  score: number | null;
-  status: string;
-  strategy_json: string | null;
-  apply_method: string | null;
-  apply_target: string | null;
-  applications: Application[];
-};
-
-type Strategy = {
-  employer_wants?: string[];
-  candidate_angle?: string;
-  key_points?: string[];
-  tone?: string;
-};
-
-function parseStrategy(json: string | null): Strategy | null {
-  if (!json) return null;
-  try {
-    return JSON.parse(json) as Strategy;
-  } catch {
-    return null;
-  }
+function statusOf(jobs: Job[], match: string[]) {
+  return jobs.filter((j) => match.includes(j.status)).length;
 }
 
-const COLUMNS = [
-  { key: 'DRAFTED', label: 'Needs approval', match: ['DRAFTED'], tone: 'info' as const },
-  { key: 'APPLIED', label: 'Applied', match: ['APPROVED', 'APPLIED'], tone: 'success' as const },
-  { key: 'POOL', label: 'Candidate pool', match: ['SCORED_OLD', 'CANDIDATE_BACKLOG'], tone: 'neutral' as const },
-  { key: 'REJECTED', label: 'Rejected', match: ['REJECTED', 'DISCARDED'], tone: 'danger' as const },
-];
+function buildTrend(jobs: Job[]) {
+  const days = 14;
+  const today = new Date();
+  const out: { label: string; value: number }[] = [];
+  for (let i = days - 1; i >= 0; i--) {
+    const d = new Date(today);
+    d.setDate(today.getDate() - i);
+    const key = d.toISOString().slice(0, 10);
+    const label = d.toLocaleDateString('en', { day: 'numeric', month: 'short' });
+    const value = jobs.filter((j) => j.created_at?.slice(0, 10) === key).length;
+    out.push({ label, value });
+  }
+  return out;
+}
 
-export default function Dashboard() {
-  const [jobs, setJobs] = useState<Job[]>([]);
-  const [hasActiveKey, setHasActiveKey] = useState<boolean | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [running, setRunning] = useState(false);
-  const [runStatus, setRunStatus] = useState<string | null>(null);
-  const [selected, setSelected] = useState<Job | null>(null);
+const runTone: Record<string, string> = {
+  COMPLETED: 'text-brand',
+  RUNNING: 'text-brand',
+  PARTIAL: 'text-muted-foreground',
+  FAILED: 'text-destructive',
+};
 
-  const refresh = useCallback(async () => {
-    const [jobsRes, keysRes] = await Promise.all([
-      fetch('/api/jobs').then((r) => r.json()).catch(() => null),
-      fetch('/api/keys').then((r) => r.json()).catch(() => null),
-    ]);
-    if (jobsRes?.success) setJobs(jobsRes.jobs);
-    if (keysRes?.success) setHasActiveKey(keysRes.keys.some((k: { is_active: boolean }) => k.is_active));
-    setLoading(false);
-  }, []);
+export default function Overview() {
+  const jobsQ = useJobs();
+  const runsQ = useRuns();
+  const keysQ = useKeys();
 
-  useEffect(() => {
-    // refresh() only setStates after awaiting fetch (async) — no render cascade.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    void refresh();
-  }, [refresh]);
+  const jobs = jobsQ.data?.jobs ?? [];
+  const runs = runsQ.data?.runs ?? [];
+  const hasActiveKey = keysQ.data?.keys.some((k) => k.is_active);
+  const loading = jobsQ.isLoading;
 
-  const runAgent = async () => {
-    setRunning(true);
-    setRunStatus('Sourcing & drafting…');
-    try {
-      const res = await fetch('/api/run-agent', { method: 'POST' });
-      const data = await res.json();
-      if (data.success === false) setRunStatus(data.error?.includes('already') ? 'Already running' : 'Run failed');
-      else if (data.llm_configured === false) setRunStatus('No API key configured');
-      else setRunStatus(data.status === 'PARTIAL' ? 'Paused — resumes next run' : 'Run complete');
-      await refresh();
-    } catch {
-      setRunStatus('Run failed');
-    } finally {
-      setRunning(false);
-      setTimeout(() => setRunStatus(null), 6000);
-    }
-  };
-
-  const act = async (jobId: string, action: 'APPROVE' | 'REJECT', applicationId?: string) => {
-    const res = await fetch('/api/apply', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jobId, action, applicationId }),
-    });
-    if (res.ok) {
-      setSelected(null);
-      await refresh();
-    }
-  };
-
-  const count = (match: string[]) => jobs.filter((j) => match.includes(j.status)).length;
   const metrics = [
     { label: 'Sourced', value: jobs.length },
-    { label: 'Needs approval', value: count(['DRAFTED']) },
-    { label: 'Applied', value: count(['APPROVED', 'APPLIED']) },
-    { label: 'Rejected', value: count(['REJECTED', 'DISCARDED']) },
+    { label: 'Needs approval', value: statusOf(jobs, ['DRAFTED']) },
+    { label: 'Applied', value: statusOf(jobs, ['APPROVED', 'APPLIED']) },
+    { label: 'Rejected', value: statusOf(jobs, ['REJECTED', 'DISCARDED']) },
   ];
+  const queue = jobs.filter((j) => j.status === 'DRAFTED').slice(0, 5);
 
   return (
-    <div className="mx-auto max-w-7xl px-5 py-8 sm:px-8 md:py-10">
-      <h1 className="sr-only">Nexus agent command center</h1>
-
-      {/* Hero */}
-      <section className="panel mb-10 p-7 sm:p-10">
-        <div className="flex flex-wrap items-start justify-between gap-6">
-          <div className="min-w-0">
-            <span className="inline-flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.18em] text-muted">
-              <span className={`pulse-dot h-1.5 w-1.5 rounded-full ${running ? 'bg-primary' : 'bg-accent'}`} aria-hidden="true" />
-              {running ? 'Running' : 'Agent online'}
+    <div className="mx-auto max-w-6xl px-5 py-10 sm:px-8">
+      <PageHeader
+        eyebrow="Agent"
+        title="Overview"
+        description="Everything the agent prepared, at a glance."
+        actions={
+          <div className="flex items-center gap-3">
+            <span className="hidden items-center gap-2 text-xs font-medium uppercase tracking-[0.14em] text-muted-foreground sm:flex">
+              <span className="pulse-dot size-1.5 rounded-full bg-brand" aria-hidden="true" />
+              Online
             </span>
-            <h2 className="font-display mt-4 text-[2.5rem] leading-[1.05] sm:text-5xl">Command center</h2>
-            <p className="mt-3 max-w-md text-[15px] leading-relaxed text-muted">
-              {running ? 'Sourcing jobs, scoring and drafting applications.' : runStatus ?? 'Idle — ready to run the next sweep.'}
-            </p>
+            <RunAgentButton />
           </div>
+        }
+      />
 
-          <Button onClick={runAgent} disabled={running} size="lg" variant="success">
-            {running ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Play className="h-4 w-4" aria-hidden="true" />}
-            {running ? 'Running' : 'Run agent'}
-          </Button>
-        </div>
-
-        {/* Headline metrics */}
-        <div className="mt-10 grid grid-cols-2 gap-x-6 gap-y-7 border-t border-border pt-8 sm:grid-cols-4">
-          {metrics.map((m, i) => (
-            <div key={m.label} className={i > 0 ? 'sm:border-l sm:border-border sm:pl-6' : ''}>
-              <div className="font-display text-4xl tabular-nums sm:text-5xl">{loading ? '—' : m.value}</div>
-              <div className="mt-2 text-[11px] font-medium uppercase tracking-[0.14em] text-faint">{m.label}</div>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      {hasActiveKey === false && (
+      {keysQ.isSuccess && !hasActiveKey && (
         <Link
           href="/settings"
-          className="mb-6 flex items-center gap-3 rounded-xl border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning transition-colors hover:bg-warning/15"
+          className="mb-8 flex items-center gap-3 rounded-lg border border-border bg-card px-4 py-3 text-sm transition-colors hover:bg-accent/50"
         >
-          <KeyRound className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span className="flex-1">No active API key — the agent can fetch jobs but can&apos;t score or write letters yet.</span>
-          <span className="inline-flex shrink-0 items-center gap-1 font-medium">Add a key <ArrowUpRight className="h-4 w-4" aria-hidden="true" /></span>
+          <KeyRound className="size-4 shrink-0 text-brand" aria-hidden="true" />
+          <span className="flex-1">Add an API key so the agent can score jobs and write letters.</span>
+          <span className="inline-flex shrink-0 items-center gap-1 font-medium text-brand">
+            Settings <ArrowUpRight className="size-4" aria-hidden="true" />
+          </span>
         </Link>
       )}
 
-      {/* Pipeline */}
-      {loading ? (
-        <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-4">
-          {COLUMNS.map((c) => (
-            <div key={c.key} className="space-y-3">
-              <Skeleton className="h-6 w-32" />
-              <Skeleton className="h-24 w-full" />
-              <Skeleton className="h-24 w-full" />
+      {/* KPIs */}
+      <div className="mb-10 grid grid-cols-2 gap-y-7 rounded-xl border border-border bg-card px-6 py-7 sm:grid-cols-4 sm:gap-x-6">
+        {metrics.map((m, i) => (
+          <div key={m.label} className={i > 0 ? 'sm:border-l sm:border-border sm:pl-6' : ''}>
+            <div className="font-display text-4xl tabular-nums sm:text-5xl">
+              {loading ? '—' : <Counter value={m.value} />}
             </div>
-          ))}
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-4">
-          {COLUMNS.map((column) => {
-            const items = jobs.filter((j) => column.match.includes(j.status));
-            return (
-              <section key={column.key} aria-label={column.label} className="flex flex-col gap-3">
-                <h2 className="flex items-center justify-between border-b border-border px-1 pb-2.5 text-[11px] font-medium uppercase tracking-[0.14em] text-faint">
-                  {column.label}
-                  <span className="tabular-nums text-muted">{items.length}</span>
-                </h2>
-                {items.length === 0 ? (
-                  <EmptyState icon={Inbox} title="Empty" className="py-7" />
-                ) : (
-                  items.map((job) => (
-                    <button
-                      key={job.id}
-                      onClick={() => setSelected(job)}
-                      className="panel animate-in w-full cursor-pointer p-4 text-left transition-colors duration-200 hover:border-border-strong focus-visible:border-primary"
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <h3 className="line-clamp-2 text-sm font-medium leading-snug">{job.title}</h3>
-                          <p className="mt-1.5 flex items-center gap-1.5 text-xs text-muted">
-                            <Briefcase className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                            <span className="truncate">{job.company}</span>
-                          </p>
-                          {job.location && (
-                            <p className="mt-1 flex items-center gap-1.5 text-xs text-faint">
-                              <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                              <span className="truncate">{job.location}</span>
-                            </p>
-                          )}
-                        </div>
-                        {job.score !== null && <ScoreRing value={job.score} />}
-                      </div>
-                    </button>
-                  ))
-                )}
-              </section>
-            );
-          })}
-        </div>
-      )}
-
-      {selected && (
-        <JobModal
-          job={selected}
-          onClose={() => setSelected(null)}
-          onAction={act}
-          onApplied={() => {
-            setSelected(null);
-            void refresh();
-          }}
-        />
-      )}
-    </div>
-  );
-}
-
-function JobModal({
-  job,
-  onClose,
-  onAction,
-  onApplied,
-}: {
-  job: Job;
-  onClose: () => void;
-  onAction: (jobId: string, action: 'APPROVE' | 'REJECT', applicationId?: string) => void;
-  onApplied: () => void;
-}) {
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState<string | null>(null);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
-  const app = job.applications?.[0];
-  const strategy = parseStrategy(job.strategy_json);
-  const canReject = !['REJECTED', 'DISCARDED', 'APPLIED'].includes(job.status);
-  const isEmail = job.apply_method === 'EMAIL' && Boolean(job.apply_target);
-
-  const sendEmail = async () => {
-    setBusy(true);
-    setNote(null);
-    try {
-      const planRes = await fetch(`/api/apply/email?jobId=${encodeURIComponent(job.id)}`).then((r) => r.json());
-      if (!planRes.success || planRes.plan?.method !== 'EMAIL') {
-        setNote('Could not build the email.');
-        return;
-      }
-      if (planRes.plan.canAutoSend) {
-        const sent = await fetch('/api/apply/email', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ jobId: job.id }),
-        }).then((r) => r.json());
-        if (sent.success) onApplied();
-        else setNote(sent.error ?? 'Send failed.');
-      } else {
-        window.open(planRes.plan.mailto, '_blank');
-        onAction(job.id, 'APPROVE', app?.id);
-        onApplied();
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/65 p-0 backdrop-blur-sm sm:items-center sm:p-4"
-      onClick={onClose}
-      role="presentation"
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={job.title}
-        onClick={(e) => e.stopPropagation()}
-        className="panel animate-in flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-b-none shadow-[var(--shadow-lg)] sm:max-h-[85vh] sm:rounded-xl"
-      >
-        <div className="flex items-start justify-between gap-4 border-b border-border p-5 sm:p-6">
-          <div className="min-w-0">
-            <h2 className="font-display text-xl leading-tight sm:text-2xl">{job.title}</h2>
-            <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted">
-              <span className="flex items-center gap-1"><Briefcase className="h-4 w-4" aria-hidden="true" /> {job.company}</span>
-              {job.location && <span className="flex items-center gap-1"><MapPin className="h-4 w-4" aria-hidden="true" /> {job.location}</span>}
-              {job.score !== null && (
-                <Badge tone={job.score >= 0.75 ? 'success' : 'info'}>{Math.round(job.score * 100)}% match</Badge>
-              )}
+            <div className="mt-2 text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground">
+              {m.label}
             </div>
           </div>
-          <Button variant="ghost" size="icon" onClick={onClose} aria-label="Close">
-            <X className="h-5 w-5" aria-hidden="true" />
-          </Button>
-        </div>
+        ))}
+      </div>
 
-        <div className="flex-1 space-y-6 overflow-y-auto p-5 sm:p-6">
-          {strategy && (
-            <section>
-              <h3 className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted">
-                <Target className="h-4 w-4" aria-hidden="true" /> Agent strategy
-              </h3>
-              <div className="space-y-3 rounded-lg border border-border bg-surface-2/50 p-4 text-sm">
-                {strategy.candidate_angle && (
-                  <p className="leading-relaxed text-foreground/90">
-                    <span className="font-medium text-foreground">Angle: </span>{strategy.candidate_angle}
+      {/* Trend */}
+      <Card className="mb-8">
+        <CardHeader>
+          <CardTitle className="text-[13px] font-medium uppercase tracking-[0.12em] text-muted-foreground">
+            Sourced · last 14 days
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          {loading ? <Skeleton className="h-[220px] w-full" /> : <TrendArea data={buildTrend(jobs)} />}
+        </CardContent>
+      </Card>
+
+      <div className="grid gap-8 lg:grid-cols-2">
+        {/* Review queue */}
+        <section>
+          <div className="mb-3 flex items-baseline justify-between">
+            <h2 className="font-display text-2xl">Review queue</h2>
+            <Link href="/applications" className="text-sm text-brand hover:underline">
+              All applications
+            </Link>
+          </div>
+          {loading ? (
+            <div className="space-y-2">
+              <Skeleton className="h-16 w-full" />
+              <Skeleton className="h-16 w-full" />
+            </div>
+          ) : queue.length === 0 ? (
+            <EmptyState icon={Inbox} title="Nothing to review" description="Run the agent to source and draft applications." />
+          ) : (
+            <ul className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
+              {queue.map((job) => (
+                <li key={job.id}>
+                  <Link href="/applications" className="flex items-center gap-4 px-4 py-3.5 transition-colors hover:bg-accent/50">
+                    {job.score !== null && <ScoreRing value={job.score} size={36} />}
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-medium">{job.title}</p>
+                      <p className="mt-0.5 flex items-center gap-1.5 truncate text-xs text-muted-foreground">
+                        <Briefcase className="size-3.5 shrink-0" aria-hidden="true" />
+                        {job.company}
+                        {job.location && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <MapPin className="size-3.5 shrink-0" aria-hidden="true" />
+                            {job.location}
+                          </>
+                        )}
+                      </p>
+                    </div>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        {/* Recent runs */}
+        <section>
+          <div className="mb-3 flex items-baseline justify-between">
+            <h2 className="font-display text-2xl">Recent runs</h2>
+            <Link href="/runs" className="text-sm text-brand hover:underline">
+              All runs
+            </Link>
+          </div>
+          {runsQ.isLoading ? (
+            <div className="space-y-2">
+              <Skeleton className="h-14 w-full" />
+              <Skeleton className="h-14 w-full" />
+            </div>
+          ) : runs.length === 0 ? (
+            <EmptyState icon={Inbox} title="No runs yet" />
+          ) : (
+            <ul className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
+              {runs.slice(0, 5).map((run) => (
+                <li key={run.id} className="flex items-center justify-between gap-3 px-4 py-3.5">
+                  <div className="min-w-0">
+                    <p className={`text-sm font-medium ${runTone[run.status] ?? 'text-foreground'}`}>{run.status}</p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      {new Date(run.started_at).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' })}
+                    </p>
+                  </div>
+                  <p className="shrink-0 text-xs tabular-nums text-muted-foreground">
+                    {run.jobs_fetched} sourced · {run.jobs_ranked} drafted
                   </p>
-                )}
-                {strategy.employer_wants && strategy.employer_wants.length > 0 && (
-                  <div>
-                    <p className="mb-1 text-xs font-medium uppercase tracking-wide text-faint">Employer wants</p>
-                    <ul className="list-inside list-disc space-y-0.5 leading-relaxed text-foreground/90">
-                      {strategy.employer_wants.map((w, i) => <li key={i}>{w}</li>)}
-                    </ul>
-                  </div>
-                )}
-                {strategy.key_points && strategy.key_points.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {strategy.key_points.map((p, i) => <Badge key={i} tone="info">{p}</Badge>)}
-                  </div>
-                )}
-              </div>
-            </section>
+                </li>
+              ))}
+            </ul>
           )}
-
-          <section>
-            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted">Job description</h3>
-            <div className="rounded-lg border border-border bg-surface-2/50 p-4 text-sm leading-relaxed text-foreground/90">
-              {job.description.slice(0, 600)}{job.description.length > 600 ? '…' : ''}
-              <a href={job.url} target="_blank" rel="noreferrer" className="ml-2 inline-flex items-center gap-1 text-primary hover:underline">
-                Full ad <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
-              </a>
-            </div>
-          </section>
-
-          {app && (
-            <section>
-              <h3 className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted">
-                <FileText className="h-4 w-4" aria-hidden="true" /> AI-generated cover letter
-              </h3>
-              <div className="whitespace-pre-wrap rounded-lg border border-accent/20 bg-accent/5 p-5 text-sm leading-relaxed text-foreground/90">
-                {app.cover_letter}
-              </div>
-            </section>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-surface-2/40 p-5 sm:p-6">
-          <div className="flex min-w-0 items-center gap-2 text-xs text-muted">
-            {job.apply_method && (
-              <>
-                <span>Apply via</span>
-                <Badge tone={isEmail ? 'success' : 'neutral'}>{job.apply_method}</Badge>
-                {isEmail && job.apply_target && <code className="truncate text-faint">{job.apply_target}</code>}
-              </>
-            )}
-            {note && <span className="text-danger">{note}</span>}
-          </div>
-          <div className="flex gap-3">
-            {canReject && (
-              <Button variant="danger" onClick={() => onAction(job.id, 'REJECT', app?.id)}>
-                <X className="h-4 w-4" aria-hidden="true" /> Reject
-              </Button>
-            )}
-            {job.status === 'DRAFTED' && isEmail && (
-              <Button variant="success" onClick={sendEmail} disabled={busy}>
-                {busy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Send className="h-4 w-4" aria-hidden="true" />}
-                {busy ? 'Sending…' : 'Send application'}
-              </Button>
-            )}
-            {job.status === 'DRAFTED' && !isEmail && (
-              <>
-                <a
-                  href={job.apply_target || job.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex h-10 cursor-pointer items-center justify-center gap-2 rounded-lg border border-border bg-surface-2 px-4 text-sm font-medium text-foreground transition-colors hover:bg-surface-3"
-                >
-                  <Mail className="h-4 w-4" aria-hidden="true" /> Open application
-                </a>
-                <Button variant="success" onClick={() => onAction(job.id, 'APPROVE', app?.id)}>
-                  <Check className="h-4 w-4" aria-hidden="true" /> Mark applied
-                </Button>
-              </>
-            )}
-          </div>
-        </div>
+        </section>
       </div>
     </div>
   );

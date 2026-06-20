@@ -1,13 +1,13 @@
 import type { Metadata } from "next";
-import { Plus_Jakarta_Sans, Fraunces } from "next/font/google";
+import { Geist, Fraunces } from "next/font/google";
 import "./globals.css";
+import { cn } from "@/lib/utils";
+import { QueryProvider } from "@/lib/query";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { Toaster } from "@/components/ui/sonner";
 import { AppShell } from "@/components/app/app-shell";
 
-const jakarta = Plus_Jakarta_Sans({
-  subsets: ["latin"],
-  variable: "--font-jakarta",
-  weight: ["400", "500", "600", "700"],
-});
+const geist = Geist({ subsets: ["latin"], variable: "--font-sans" });
 
 const fraunces = Fraunces({
   subsets: ["latin"],
@@ -27,9 +27,14 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className={`${jakarta.variable} ${fraunces.variable}`}>
+    <html lang="en" className={cn(geist.variable, fraunces.variable, "font-sans")}>
       <body className="min-h-screen antialiased">
-        <AppShell>{children}</AppShell>
+        <QueryProvider>
+          <TooltipProvider>
+            <AppShell>{children}</AppShell>
+            <Toaster position="bottom-right" />
+          </TooltipProvider>
+        </QueryProvider>
       </body>
     </html>
   );

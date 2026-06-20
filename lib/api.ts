@@ -1,0 +1,74 @@
+import { useQuery } from '@tanstack/react-query';
+
+export type Application = { id: string; cover_letter: string; critique_json?: string | null; status: string };
+
+export type Job = {
+  id: string;
+  title: string;
+  company: string;
+  description: string;
+  url: string;
+  location: string | null;
+  score: number | null;
+  status: string;
+  strategy_json: string | null;
+  apply_method: string | null;
+  apply_target: string | null;
+  created_at: string;
+  applications: Application[];
+};
+
+export type Run = {
+  id: string;
+  status: string;
+  started_at: string;
+  ended_at: string | null;
+  jobs_fetched: number;
+  jobs_scored: number;
+  jobs_ranked: number;
+};
+
+export type ApiKeyInfo = { id: string; provider: string; label: string | null; masked: string; is_active: boolean };
+
+export type Insights = {
+  totalCalls: number;
+  avgLatencyMs: number;
+  byAction: { action: string; count: number; avgLatencyMs: number }[];
+  byModel: { model: string; count: number }[];
+  scoreDistribution: { label: string; count: number }[];
+};
+
+async function getJSON<T>(url: string): Promise<T> {
+  const res = await fetch(url);
+  const data = await res.json();
+  if (!data?.success) throw new Error(data?.error ?? 'Request failed');
+  return data as T;
+}
+
+export const useJobs = () =>
+  useQuery({ queryKey: ['jobs'], queryFn: () => getJSON<{ jobs: Job[] }>('/api/jobs') });
+
+export const useRuns = () =>
+  useQuery({ queryKey: ['runs'], queryFn: () => getJSON<{ runs: Run[] }>('/api/runs') });
+
+export const useKeys = () =>
+  useQuery({ queryKey: ['keys'], queryFn: () => getJSON<{ keys: ApiKeyInfo[] }>('/api/keys') });
+
+export const useInsights = () =>
+  useQuery({ queryKey: ['insights'], queryFn: () => getJSON<{ insights: Insights }>('/api/insights') });
+
+export type Strategy = {
+  employer_wants?: string[];
+  candidate_angle?: string;
+  key_points?: string[];
+  tone?: string;
+};
+
+export function parseStrategy(json: string | null): Strategy | null {
+  if (!json) return null;
+  try {
+    return JSON.parse(json) as Strategy;
+  } catch {
+    return null;
+  }
+}

@@ -1,15 +1,21 @@
-import { LayoutDashboard, Settings, User, type LucideIcon } from 'lucide-react';
+import {
+  LayoutDashboard, ListChecks, History, BarChart3, User, Settings, type LucideIcon,
+} from 'lucide-react';
 
 export interface NavItem {
   href: string;
   label: string;
   icon: LucideIcon;
+  group: 'main' | 'account';
 }
 
 export const NAV_ITEMS: NavItem[] = [
-  { href: '/', label: 'Dashboard', icon: LayoutDashboard },
-  { href: '/profile', label: 'Profile', icon: User },
-  { href: '/settings', label: 'Settings', icon: Settings },
+  { href: '/', label: 'Overview', icon: LayoutDashboard, group: 'main' },
+  { href: '/applications', label: 'Applications', icon: ListChecks, group: 'main' },
+  { href: '/runs', label: 'Runs', icon: History, group: 'main' },
+  { href: '/insights', label: 'Insights', icon: BarChart3, group: 'main' },
+  { href: '/profile', label: 'Profile', icon: User, group: 'account' },
+  { href: '/settings', label: 'Settings', icon: Settings, group: 'account' },
 ];
 
 export function isActive(pathname: string, href: string): boolean {

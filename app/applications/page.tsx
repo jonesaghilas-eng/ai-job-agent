@@ -1,0 +1,307 @@
+'use client';
+
+import { useMemo, useState } from 'react';
+import {
+  type ColumnDef, flexRender, getCoreRowModel, getFilteredRowModel, getSortedRowModel,
+  type SortingState, useReactTable,
+} from '@tanstack/react-table';
+import { useQueryClient } from '@tanstack/react-query';
+import { toast } from 'sonner';
+import {
+  ArrowUpDown, Briefcase, MapPin, FileText, Target, Mail, Send, Check, X, ArrowUpRight, ListChecks,
+} from 'lucide-react';
+import { useJobs, parseStrategy, type Job } from '@/lib/api';
+import { PageHeader } from '@/components/ui/page-header';
+import { ScoreRing } from '@/components/ui/score-ring';
+import { EmptyState } from '@/components/ui/empty-state';
+import { Input } from '@/components/ui/input';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Skeleton } from '@/components/ui/skeleton';
+import {
+  Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
+} from '@/components/ui/table';
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
+
+const statusVariant = (status: string): 'default' | 'secondary' | 'destructive' | 'outline' => {
+  if (['APPROVED', 'APPLIED'].includes(status)) return 'default';
+  if (['REJECTED', 'DISCARDED', 'FAILED'].includes(status)) return 'destructive';
+  if (status === 'DRAFTED') return 'secondary';
+  return 'outline';
+};
+
+export default function ApplicationsPage() {
+  const { data, isLoading } = useJobs();
+  const jobs = useMemo(() => data?.jobs ?? [], [data]);
+  const [sorting, setSorting] = useState<SortingState>([{ id: 'score', desc: true }]);
+  const [globalFilter, setGlobalFilter] = useState('');
+  const [selected, setSelected] = useState<Job | null>(null);
+
+  const columns = useMemo<ColumnDef<Job>[]>(
+    () => [
+      {
+        accessorKey: 'title',
+        header: 'Role',
+        cell: ({ row }) => (
+          <div className="min-w-0">
+            <p className="truncate font-medium">{row.original.title}</p>
+            <p className="mt-0.5 flex items-center gap-1.5 truncate text-xs text-muted-foreground">
+              <Briefcase className="size-3.5 shrink-0" aria-hidden="true" />
+              {row.original.company}
+            </p>
+          </div>
+        ),
+      },
+      {
+        accessorKey: 'location',
+        header: 'Location',
+        cell: ({ getValue }) => (
+          <span className="text-sm text-muted-foreground">{(getValue() as string) || '—'}</span>
+        ),
+      },
+      {
+        accessorKey: 'status',
+        header: 'Status',
+        cell: ({ getValue }) => {
+          const s = getValue() as string;
+          return <Badge variant={statusVariant(s)}>{s.toLowerCase().replace('_', ' ')}</Badge>;
+        },
+      },
+      {
+        accessorKey: 'score',
+        header: 'Match',
+        cell: ({ getValue }) => {
+          const v = getValue() as number | null;
+          return v === null ? <span className="text-muted-foreground">—</span> : <ScoreRing value={v} size={34} />;
+        },
+        sortUndefined: 'last',
+      },
+    ],
+    [],
+  );
+
+  const table = useReactTable({
+    data: jobs,
+    columns,
+    state: { sorting, globalFilter },
+    onSortingChange: setSorting,
+    onGlobalFilterChange: setGlobalFilter,
+    getCoreRowModel: getCoreRowModel(),
+    getSortedRowModel: getSortedRowModel(),
+    getFilteredRowModel: getFilteredRowModel(),
+    globalFilterFn: 'includesString',
+  });
+
+  return (
+    <div className="mx-auto max-w-6xl px-5 py-10 sm:px-8">
+      <PageHeader
+        eyebrow="Pipeline"
+        title="Applications"
+        description="Every role the agent sourced, scored and drafted for you."
+        actions={
+          <Input
+            placeholder="Search roles or companies…"
+            value={globalFilter}
+            onChange={(e) => setGlobalFilter(e.target.value)}
+            className="h-9 w-56"
+          />
+        }
+      />
+
+      {isLoading ? (
+        <div className="space-y-2">
+          {Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-14 w-full" />)}
+        </div>
+      ) : jobs.length === 0 ? (
+        <EmptyState icon={ListChecks} title="No applications yet" description="Run the agent to populate your pipeline." />
+      ) : (
+        <div className="overflow-hidden rounded-xl border border-border bg-card">
+          <Table>
+            <TableHeader>
+              {table.getHeaderGroups().map((hg) => (
+                <TableRow key={hg.id}>
+                  {hg.headers.map((header) => (
+                    <TableHead key={header.id}>
+                      {header.column.getCanSort() ? (
+                        <button
+                          type="button"
+                          onClick={header.column.getToggleSortingHandler()}
+                          className="inline-flex cursor-pointer items-center gap-1 hover:text-foreground"
+                        >
+                          {flexRender(header.column.columnDef.header, header.getContext())}
+                          <ArrowUpDown className="size-3" aria-hidden="true" />
+                        </button>
+                      ) : (
+                        flexRender(header.column.columnDef.header, header.getContext())
+                      )}
+                    </TableHead>
+                  ))}
+                </TableRow>
+              ))}
+            </TableHeader>
+            <TableBody>
+              {table.getRowModel().rows.map((row) => (
+                <TableRow
+                  key={row.id}
+                  onClick={() => setSelected(row.original)}
+                  className="cursor-pointer"
+                >
+                  {row.getVisibleCells().map((cell) => (
+                    <TableCell key={cell.id}>{flexRender(cell.column.columnDef.cell, cell.getContext())}</TableCell>
+                  ))}
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      )}
+
+      <JobDrawer job={selected} onClose={() => setSelected(null)} />
+    </div>
+  );
+}
+
+function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
+  const queryClient = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  const strategy = job ? parseStrategy(job.strategy_json) : null;
+  const app = job?.applications?.[0];
+  const isEmail = job?.apply_method === 'EMAIL' && Boolean(job.apply_target);
+  const canReject = job ? !['REJECTED', 'DISCARDED', 'APPLIED'].includes(job.status) : false;
+
+  const act = async (action: 'APPROVE' | 'REJECT') => {
+    if (!job) return;
+    setBusy(true);
+    try {
+      const res = await fetch('/api/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jobId: job.id, action, applicationId: app?.id }),
+      });
+      if (res.ok) {
+        toast.success(action === 'APPROVE' ? 'Marked as applied.' : 'Rejected.');
+        await queryClient.invalidateQueries();
+        onClose();
+      } else {
+        toast.error('Could not update.');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const sendEmail = async () => {
+    if (!job) return;
+    setBusy(true);
+    try {
+      const plan = await fetch(`/api/apply/email?jobId=${encodeURIComponent(job.id)}`).then((r) => r.json());
+      if (!plan.success || plan.plan?.method !== 'EMAIL') {
+        toast.error('Could not build the email.');
+        return;
+      }
+      if (plan.plan.canAutoSend) {
+        const sent = await fetch('/api/apply/email', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jobId: job.id }),
+        }).then((r) => r.json());
+        if (sent.success) {
+          toast.success('Application sent.');
+          await queryClient.invalidateQueries();
+          onClose();
+        } else {
+          toast.error(sent.error ?? 'Send failed.');
+        }
+      } else {
+        window.open(plan.plan.mailto, '_blank');
+        await act('APPROVE');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Sheet open={Boolean(job)} onOpenChange={(o) => !o && onClose()}>
+      <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 sm:max-w-xl">
+        {job && (
+          <>
+            <SheetHeader className="border-b border-border px-6 py-5">
+              <SheetTitle className="font-display text-2xl leading-tight">{job.title}</SheetTitle>
+              <SheetDescription className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span className="flex items-center gap-1"><Briefcase className="size-4" aria-hidden="true" />{job.company}</span>
+                {job.location && <span className="flex items-center gap-1"><MapPin className="size-4" aria-hidden="true" />{job.location}</span>}
+                {job.score !== null && <Badge variant="secondary">{Math.round(job.score * 100)}% match</Badge>}
+              </SheetDescription>
+            </SheetHeader>
+
+            <div className="flex-1 space-y-6 overflow-y-auto px-6 py-5">
+              {strategy && (
+                <section>
+                  <h3 className="mb-2 flex items-center gap-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+                    <Target className="size-4" aria-hidden="true" /> Agent strategy
+                  </h3>
+                  <div className="space-y-3 rounded-lg border border-border bg-muted/40 p-4 text-sm">
+                    {strategy.candidate_angle && (
+                      <p className="leading-relaxed"><span className="font-medium">Angle: </span>{strategy.candidate_angle}</p>
+                    )}
+                    {strategy.employer_wants && strategy.employer_wants.length > 0 && (
+                      <ul className="list-inside list-disc space-y-0.5 leading-relaxed text-muted-foreground">
+                        {strategy.employer_wants.map((w, i) => <li key={i}>{w}</li>)}
+                      </ul>
+                    )}
+                    {strategy.key_points && strategy.key_points.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {strategy.key_points.map((p, i) => <Badge key={i} variant="outline">{p}</Badge>)}
+                      </div>
+                    )}
+                  </div>
+                </section>
+              )}
+
+              <section>
+                <h3 className="mb-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">Job description</h3>
+                <div className="rounded-lg border border-border bg-muted/40 p-4 text-sm leading-relaxed text-foreground/90">
+                  {job.description.slice(0, 700)}{job.description.length > 700 ? '…' : ''}
+                  <a href={job.url} target="_blank" rel="noreferrer" className="ml-2 inline-flex items-center gap-1 text-brand hover:underline">
+                    Full ad <ArrowUpRight className="size-3" aria-hidden="true" />
+                  </a>
+                </div>
+              </section>
+
+              {app && (
+                <section>
+                  <h3 className="mb-2 flex items-center gap-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+                    <FileText className="size-4" aria-hidden="true" /> Cover letter
+                  </h3>
+                  <div className="whitespace-pre-wrap rounded-lg border border-border bg-card p-5 text-sm leading-relaxed text-foreground/90">
+                    {app.cover_letter}
+                  </div>
+                </section>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-3 border-t border-border px-6 py-4">
+              {canReject && (
+                <Button variant="destructive" disabled={busy} onClick={() => act('REJECT')}>
+                  <X aria-hidden="true" /> Reject
+                </Button>
+              )}
+              {job.status === 'DRAFTED' && isEmail && (
+                <Button disabled={busy} onClick={sendEmail}><Send aria-hidden="true" /> Send application</Button>
+              )}
+              {job.status === 'DRAFTED' && !isEmail && (
+                <>
+                  <Button variant="outline" disabled={busy} render={<a href={job.apply_target || job.url} target="_blank" rel="noreferrer" />}>
+                    <Mail aria-hidden="true" /> Open
+                  </Button>
+                  <Button disabled={busy} onClick={() => act('APPROVE')}><Check aria-hidden="true" /> Mark applied</Button>
+                </>
+              )}
+            </div>
+          </>
+        )}
+      </SheetContent>
+    </Sheet>
+  );
+}
