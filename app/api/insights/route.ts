@@ -4,7 +4,7 @@ import { prisma } from '@/lib/db';
 /** AI transparency: aggregates over the AiLog audit trail + score distribution. */
 export async function GET() {
   try {
-    const [byAction, byModel, totals, jobs] = await Promise.all([
+    const [byAction, byModel, totals, bucketRows] = await Promise.all([
       prisma.aiLog.groupBy({
         by: ['action'],
         _count: { _all: true },
@@ -12,19 +12,16 @@ export async function GET() {
       }),
       prisma.aiLog.groupBy({ by: ['model_version'], _count: { _all: true } }),
       prisma.aiLog.aggregate({ _count: { _all: true }, _avg: { latency_ms: true } }),
-      prisma.job.findMany({ where: { score: { not: null } }, select: { score: true } }),
+      // Bucket scores into deciles in the database (no full-table scan into memory).
+      prisma.$queryRaw<{ bucket: number; count: number }[]>`
+        SELECT LEAST(width_bucket(score, 0, 1, 10), 10) AS bucket, COUNT(*)::int AS count
+        FROM "Job" WHERE score IS NOT NULL GROUP BY 1`,
     ]);
 
-    // Score distribution in 10 buckets (0–100%).
-    const buckets = Array.from({ length: 10 }, (_, i) => ({
+    const scoreDistribution = Array.from({ length: 10 }, (_, i) => ({
       label: `${i * 10}–${i * 10 + 10}`,
-      count: 0,
+      count: Number(bucketRows.find((r) => Number(r.bucket) === i + 1)?.count ?? 0),
     }));
-    for (const j of jobs) {
-      const s = j.score ?? 0;
-      const idx = Math.min(9, Math.max(0, Math.floor(s * 10)));
-      buckets[idx].count += 1;
-    }
 
     return NextResponse.json({
       success: true,
@@ -37,11 +34,11 @@ export async function GET() {
           avgLatencyMs: Math.round(a._avg.latency_ms ?? 0),
         })),
         byModel: byModel.map((m) => ({ model: m.model_version, count: m._count._all })),
-        scoreDistribution: buckets,
+        scoreDistribution,
       },
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    console.error('GET /api/insights failed:', error);
+    return NextResponse.json({ success: false, error: 'Failed to load insights.' }, { status: 500 });
   }
 }

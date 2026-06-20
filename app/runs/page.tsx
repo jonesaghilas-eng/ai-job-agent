@@ -20,14 +20,16 @@ const variant = (s: string): 'default' | 'secondary' | 'destructive' | 'outline'
   s === 'COMPLETED' || s === 'RUNNING' ? 'default' : s === 'FAILED' ? 'destructive' : 'secondary';
 
 export default function RunsPage() {
-  const { data, isLoading } = useRuns();
+  const { data, isLoading, isError } = useRuns();
   const runs = data?.runs ?? [];
 
   return (
     <div className="mx-auto max-w-5xl px-5 py-10 sm:px-8">
       <PageHeader eyebrow="Activity" title="Runs" description="Every agent sweep — durable, resumable, audited." />
 
-      {isLoading ? (
+      {isError ? (
+        <EmptyState icon={History} title="Couldn't load runs" description="Please try again in a moment." />
+      ) : isLoading ? (
         <div className="space-y-2">
           {Array.from({ length: 5 }).map((_, i) => <Skeleton key={i} className="h-14 w-full" />)}
         </div>

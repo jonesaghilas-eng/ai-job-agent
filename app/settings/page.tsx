@@ -26,13 +26,18 @@ export default function SettingsPage() {
   const [saving, setSaving] = useState(false);
 
   const load = async () => {
-    const [k, p] = await Promise.all([
-      fetch('/api/keys').then((r) => r.json()),
-      fetch('/api/profile').then((r) => r.json()),
-    ]);
-    if (k.success) setKeys(k.keys);
-    if (p.success) setProfile(p.profile);
-    setLoading(false);
+    try {
+      const [k, p] = await Promise.all([
+        fetch('/api/keys').then((r) => r.json()),
+        fetch('/api/profile').then((r) => r.json()),
+      ]);
+      if (k.success) setKeys(k.keys);
+      if (p.success) setProfile(p.profile);
+    } catch {
+      toast.error('Could not load settings.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {

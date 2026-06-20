@@ -16,7 +16,9 @@ export function useRunAgent() {
     const id = toast.loading('Agent running — sourcing & drafting…');
     try {
       const res = await fetch('/api/run-agent', { method: 'POST' });
-      const data = await res.json();
+      const data = await res
+        .json()
+        .catch(() => ({ success: false, error: `Request failed (${res.status})` }));
       if (data.success === false) {
         toast.error(data.error?.includes('already') ? 'A run is already in progress.' : 'Run failed.', { id });
       } else if (data.llm_configured === false) {

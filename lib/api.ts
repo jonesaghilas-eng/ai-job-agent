@@ -40,6 +40,9 @@ export type Insights = {
 
 async function getJSON<T>(url: string): Promise<T> {
   const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`Request failed (${res.status})`);
+  }
   const data = await res.json();
   if (!data?.success) throw new Error(data?.error ?? 'Request failed');
   return data as T;

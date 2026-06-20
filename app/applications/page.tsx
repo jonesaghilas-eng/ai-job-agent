@@ -31,7 +31,7 @@ const statusVariant = (status: string): 'default' | 'secondary' | 'destructive' 
 };
 
 export default function ApplicationsPage() {
-  const { data, isLoading } = useJobs();
+  const { data, isLoading, isError } = useJobs();
   const jobs = useMemo(() => data?.jobs ?? [], [data]);
   const [sorting, setSorting] = useState<SortingState>([{ id: 'score', desc: true }]);
   const [globalFilter, setGlobalFilter] = useState('');
@@ -108,7 +108,9 @@ export default function ApplicationsPage() {
         }
       />
 
-      {isLoading ? (
+      {isError ? (
+        <EmptyState icon={ListChecks} title="Couldn't load applications" description="Please try again in a moment." />
+      ) : isLoading ? (
         <div className="space-y-2">
           {Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-14 w-full" />)}
         </div>

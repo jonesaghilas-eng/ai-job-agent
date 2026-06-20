@@ -56,6 +56,15 @@ export default function Overview() {
   ];
   const queue = jobs.filter((j) => j.status === 'DRAFTED').slice(0, 5);
 
+  if (jobsQ.isError) {
+    return (
+      <div className="mx-auto max-w-6xl px-5 py-10 sm:px-8">
+        <PageHeader eyebrow="Agent" title="Overview" description="Everything the agent prepared, at a glance." />
+        <EmptyState icon={Inbox} title="Couldn't load your dashboard" description="Please try again in a moment." />
+      </div>
+    );
+  }
+
   return (
     <div className="mx-auto max-w-6xl px-5 py-10 sm:px-8">
       <PageHeader

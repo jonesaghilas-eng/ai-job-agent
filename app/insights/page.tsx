@@ -13,7 +13,7 @@ const actionLabel = (a: string) =>
   ({ SCORE_JOB: 'Scoring', BUILD_STRATEGY: 'Strategy', GENERATE_COVER_LETTER: 'Cover letter', CRITIQUE_COVER_LETTER: 'Critique' } as Record<string, string>)[a] ?? a;
 
 export default function InsightsPage() {
-  const { data, isLoading } = useInsights();
+  const { data, isLoading, isError } = useInsights();
   const ins = data?.insights;
 
   return (
@@ -24,7 +24,9 @@ export default function InsightsPage() {
         description="What the agent actually did — every model call, latency and score, audited."
       />
 
-      {isLoading ? (
+      {isError ? (
+        <EmptyState icon={BarChart3} title="Couldn't load insights" description="Please try again in a moment." />
+      ) : isLoading ? (
         <div className="space-y-6">
           <Skeleton className="h-28 w-full" />
           <Skeleton className="h-64 w-full" />

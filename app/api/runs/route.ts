@@ -19,7 +19,7 @@ export async function GET() {
     });
     return NextResponse.json({ success: true, runs });
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    console.error('GET /api/runs failed:', error);
+    return NextResponse.json({ success: false, error: 'Failed to load runs.' }, { status: 500 });
   }
 }
