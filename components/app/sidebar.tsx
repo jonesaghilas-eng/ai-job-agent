@@ -15,10 +15,10 @@ export function Sidebar() {
         <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary/15 ring-1 ring-inset ring-primary/25">
           <Bot className="h-5 w-5 text-primary" aria-hidden="true" />
         </span>
-        <span className="text-[15px] font-semibold tracking-tight">Nexus</span>
+        <span className="font-display text-lg">Nexus</span>
       </Link>
 
-      <p className="mb-2 px-3 text-[11px] font-semibold uppercase tracking-wider text-faint">Menu</p>
+      <p className="mb-2 px-3 text-[11px] font-medium uppercase tracking-[0.16em] text-faint">Menu</p>
       <nav className="flex flex-col gap-1" aria-label="Primary">
         {NAV_ITEMS.map(({ href, label, icon: Icon }) => {
           const active = isActive(pathname, href);

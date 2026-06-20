@@ -117,35 +117,32 @@ export default function Dashboard() {
     <div className="mx-auto max-w-7xl px-5 py-8 sm:px-8 md:py-10">
       <h1 className="sr-only">Nexus agent command center</h1>
 
-      {/* Command-center hero */}
-      <section className="glass glow-primary grid-texture relative mb-6 overflow-hidden p-6 sm:p-8">
-        <div className="aura -right-10 -top-16 h-56 w-56" style={{ background: 'var(--color-primary)' }} aria-hidden="true" />
-        <div className="aura -bottom-24 left-1/3 h-48 w-48" style={{ background: 'var(--color-accent)' }} aria-hidden="true" />
-
-        <div className="relative flex flex-wrap items-start justify-between gap-5">
+      {/* Hero */}
+      <section className="panel mb-10 p-7 sm:p-10">
+        <div className="flex flex-wrap items-start justify-between gap-6">
           <div className="min-w-0">
-            <span className="inline-flex items-center gap-2 rounded-full border border-border bg-surface/60 px-3 py-1 text-xs font-semibold uppercase tracking-wider">
-              <span className={`pulse-dot h-2 w-2 rounded-full ${running ? 'bg-primary' : 'bg-accent'}`} aria-hidden="true" />
-              <span className={running ? 'text-primary' : 'text-accent'}>{running ? 'Running' : 'Agent online'}</span>
+            <span className="inline-flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.18em] text-muted">
+              <span className={`pulse-dot h-1.5 w-1.5 rounded-full ${running ? 'bg-primary' : 'bg-accent'}`} aria-hidden="true" />
+              {running ? 'Running' : 'Agent online'}
             </span>
-            <h2 className="mt-3 text-3xl font-bold tracking-tight">Command center</h2>
-            <p className="mt-1.5 text-sm text-muted">
-              {running ? 'Sourcing jobs, scoring and drafting applications…' : runStatus ?? 'Idle — ready to run the next sweep.'}
+            <h2 className="font-display mt-4 text-[2.5rem] leading-[1.05] sm:text-5xl">Command center</h2>
+            <p className="mt-3 max-w-md text-[15px] leading-relaxed text-muted">
+              {running ? 'Sourcing jobs, scoring and drafting applications.' : runStatus ?? 'Idle — ready to run the next sweep.'}
             </p>
           </div>
 
-          <Button onClick={runAgent} disabled={running} size="lg" variant="success" className="shadow-[0_10px_40px_-12px_var(--color-accent)]">
+          <Button onClick={runAgent} disabled={running} size="lg" variant="success">
             {running ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Play className="h-4 w-4" aria-hidden="true" />}
             {running ? 'Running' : 'Run agent'}
           </Button>
         </div>
 
         {/* Headline metrics */}
-        <div className="relative mt-7 grid grid-cols-2 gap-x-4 gap-y-5 border-t border-border pt-6 sm:grid-cols-4">
+        <div className="mt-10 grid grid-cols-2 gap-x-6 gap-y-7 border-t border-border pt-8 sm:grid-cols-4">
           {metrics.map((m, i) => (
-            <div key={m.label} className={i > 0 ? 'sm:border-l sm:border-border sm:pl-4' : ''}>
-              <div className="text-3xl font-bold tabular-nums sm:text-4xl">{loading ? '—' : m.value}</div>
-              <div className="mt-1 text-xs font-medium uppercase tracking-wide text-faint">{m.label}</div>
+            <div key={m.label} className={i > 0 ? 'sm:border-l sm:border-border sm:pl-6' : ''}>
+              <div className="font-display text-4xl tabular-nums sm:text-5xl">{loading ? '—' : m.value}</div>
+              <div className="mt-2 text-[11px] font-medium uppercase tracking-[0.14em] text-faint">{m.label}</div>
             </div>
           ))}
         </div>
@@ -179,9 +176,9 @@ export default function Dashboard() {
             const items = jobs.filter((j) => column.match.includes(j.status));
             return (
               <section key={column.key} aria-label={column.label} className="flex flex-col gap-3">
-                <h2 className="flex items-center justify-between rounded-lg border border-border bg-surface/60 px-3 py-2 text-xs font-semibold uppercase tracking-wider text-muted">
+                <h2 className="flex items-center justify-between border-b border-border px-1 pb-2.5 text-[11px] font-medium uppercase tracking-[0.14em] text-faint">
                   {column.label}
-                  <Badge tone={column.tone}>{items.length}</Badge>
+                  <span className="tabular-nums text-muted">{items.length}</span>
                 </h2>
                 {items.length === 0 ? (
                   <EmptyState icon={Inbox} title="Empty" className="py-7" />
@@ -190,7 +187,7 @@ export default function Dashboard() {
                     <button
                       key={job.id}
                       onClick={() => setSelected(job)}
-                      className="glass animate-in group w-full cursor-pointer p-4 text-left transition-all duration-200 hover:border-primary/40 hover:shadow-[0_12px_40px_-20px_var(--color-primary)] focus-visible:border-primary"
+                      className="panel animate-in w-full cursor-pointer p-4 text-left transition-colors duration-200 hover:border-border-strong focus-visible:border-primary"
                     >
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
@@ -295,11 +292,11 @@ function JobModal({
         aria-modal="true"
         aria-label={job.title}
         onClick={(e) => e.stopPropagation()}
-        className="glass animate-in flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-b-none shadow-[var(--shadow-lg)] sm:max-h-[85vh] sm:rounded-xl"
+        className="panel animate-in flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-b-none shadow-[var(--shadow-lg)] sm:max-h-[85vh] sm:rounded-xl"
       >
         <div className="flex items-start justify-between gap-4 border-b border-border p-5 sm:p-6">
           <div className="min-w-0">
-            <h2 className="text-lg font-bold leading-tight sm:text-xl">{job.title}</h2>
+            <h2 className="font-display text-xl leading-tight sm:text-2xl">{job.title}</h2>
             <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted">
               <span className="flex items-center gap-1"><Briefcase className="h-4 w-4" aria-hidden="true" /> {job.company}</span>
               {job.location && <span className="flex items-center gap-1"><MapPin className="h-4 w-4" aria-hidden="true" /> {job.location}</span>}

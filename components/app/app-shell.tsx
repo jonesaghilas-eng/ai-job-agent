@@ -27,7 +27,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary/15">
               <Bot className="h-4 w-4 text-primary" aria-hidden="true" />
             </span>
-            <span className="text-sm font-semibold tracking-tight">Nexus</span>
+            <span className="font-display text-base">Nexus</span>
           </Link>
           <button
             type="button"
@@ -53,7 +53,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary/15">
                     <Bot className="h-5 w-5 text-primary" aria-hidden="true" />
                   </span>
-                  <span className="text-[15px] font-semibold tracking-tight">Nexus</span>
+                  <span className="font-display text-lg">Nexus</span>
                 </span>
                 <button
                   type="button"
