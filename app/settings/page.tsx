@@ -1,6 +1,9 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
+import { useForm, Controller } from 'react-hook-form';
+import { zodResolver } from '@hookform/resolvers/zod';
+import { z } from 'zod';
 import { toast } from 'sonner';
 import { Trash2, Plus, KeyRound, ExternalLink, CheckCircle2, Circle } from 'lucide-react';
 import { PROVIDERS, type ProviderId, isProviderId } from '@/lib/providers';
@@ -16,14 +19,24 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 type ApiKey = { id: string; provider: string; label: string | null; masked: string; is_active: boolean };
 type Profile = { default_provider: string | null; default_model: string | null; premium_model: string | null };
 
+const keySchema = z.object({
+  provider: z.enum(['anthropic', 'openai', 'xai', 'deepseek']),
+  label: z.string().max(60).optional(),
+  apiKey: z.string().min(8, 'That key looks too short.'),
+});
+type KeyValues = z.infer<typeof keySchema>;
+
 export default function SettingsPage() {
   const [keys, setKeys] = useState<ApiKey[]>([]);
   const [profile, setProfile] = useState<Profile | null>(null);
   const [loading, setLoading] = useState(true);
-  const [provider, setProvider] = useState<ProviderId>('deepseek');
-  const [apiKey, setApiKey] = useState('');
-  const [label, setLabel] = useState('');
-  const [saving, setSaving] = useState(false);
+
+  const { register, handleSubmit, control, watch, reset, formState: { errors, isSubmitting } } =
+    useForm<KeyValues>({
+      resolver: zodResolver(keySchema),
+      defaultValues: { provider: 'deepseek', label: '', apiKey: '' },
+    });
+  const provider = watch('provider');
 
   const load = async () => {
     try {
@@ -41,7 +54,6 @@ export default function SettingsPage() {
   };
 
   useEffect(() => {
-    // Mount fetch; load() only setStates after awaiting (async), not a cascade.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void load();
   }, []);
@@ -53,35 +65,24 @@ export default function SettingsPage() {
     return null;
   }, [keys, profile]);
 
-  const addKey = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSaving(true);
-    try {
-      const res = await fetch('/api/keys', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider, apiKey, label }),
-      });
-      const data = await res.json();
-      if (data.success) {
-        setApiKey('');
-        setLabel('');
-        toast.success('Key saved and encrypted.');
-        await load();
-      } else {
-        toast.error(data.error ?? 'Could not save key.');
-      }
-    } finally {
-      setSaving(false);
+  const addKey = async (values: KeyValues) => {
+    const res = await fetch('/api/keys', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(values),
+    });
+    const data = await res.json();
+    if (data.success) {
+      reset({ provider: values.provider, label: '', apiKey: '' });
+      toast.success('Key saved and encrypted.');
+      await load();
+    } else {
+      toast.error(data.error ?? 'Could not save key.');
     }
   };
 
   const toggleActive = async (id: string, is_active: boolean) => {
-    await fetch('/api/keys', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id, is_active }),
-    });
+    await fetch('/api/keys', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, is_active }) });
     await load();
   };
 
@@ -92,11 +93,7 @@ export default function SettingsPage() {
   };
 
   const saveModels = async (patch: Partial<Profile>) => {
-    const res = await fetch('/api/profile', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
+    const res = await fetch('/api/profile', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) });
     const data = await res.json();
     if (data.success) {
       setProfile(data.profile);
@@ -120,33 +117,38 @@ export default function SettingsPage() {
           <CardDescription>Paste a key from any supported provider — the engine adapts automatically.</CardDescription>
         </CardHeader>
         <CardContent>
-          <form onSubmit={addKey} className="grid gap-4">
+          <form onSubmit={handleSubmit(addKey)} className="grid gap-4">
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
                 <Label htmlFor="provider" className="mb-1.5 block">Provider</Label>
-                <Select value={provider} onValueChange={(v) => setProvider(v as ProviderId)}>
-                  <SelectTrigger id="provider" className="w-full"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    {Object.values(PROVIDERS).map((p) => (
-                      <SelectItem key={p.id} value={p.id}>{p.label}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <Controller
+                  control={control}
+                  name="provider"
+                  render={({ field }) => (
+                    <Select value={field.value} onValueChange={field.onChange}>
+                      <SelectTrigger id="provider" className="w-full"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        {Object.values(PROVIDERS).map((p) => <SelectItem key={p.id} value={p.id}>{p.label}</SelectItem>)}
+                      </SelectContent>
+                    </Select>
+                  )}
+                />
                 <a href={PROVIDERS[provider].consoleUrl} target="_blank" rel="noreferrer" className="mt-1.5 inline-flex items-center gap-1 text-xs text-brand hover:underline">
                   Get a key <ExternalLink className="size-3" aria-hidden="true" />
                 </a>
               </div>
               <div>
                 <Label htmlFor="label" className="mb-1.5 block">Label (optional)</Label>
-                <Input id="label" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="e.g. Personal DeepSeek" />
+                <Input id="label" {...register('label')} placeholder="e.g. Personal DeepSeek" />
               </div>
             </div>
             <div>
               <Label htmlFor="apiKey" className="mb-1.5 block">API key</Label>
-              <Input id="apiKey" type="password" autoComplete="off" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={PROVIDERS[provider].keyHint} required />
+              <Input id="apiKey" type="password" autoComplete="off" {...register('apiKey')} placeholder={PROVIDERS[provider].keyHint} aria-invalid={Boolean(errors.apiKey)} />
+              {errors.apiKey && <p className="mt-1 text-xs text-destructive">{errors.apiKey.message}</p>}
             </div>
             <div>
-              <Button type="submit" disabled={saving || apiKey.length < 8}><Plus aria-hidden="true" /> {saving ? 'Saving…' : 'Save key'}</Button>
+              <Button type="submit" disabled={isSubmitting}><Plus aria-hidden="true" /> {isSubmitting ? 'Saving…' : 'Save key'}</Button>
             </div>
           </form>
         </CardContent>
@@ -200,10 +202,7 @@ export default function SettingsPage() {
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
                 <Label className="mb-1.5 block">Scoring model</Label>
-                <Select
-                  value={profile?.default_model ?? 'auto'}
-                  onValueChange={(v) => saveModels({ default_provider: activeProvider, default_model: v === 'auto' ? null : v })}
-                >
+                <Select value={profile?.default_model ?? 'auto'} onValueChange={(v) => saveModels({ default_provider: activeProvider, default_model: v === 'auto' ? null : v })}>
                   <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="auto">Auto (cheapest)</SelectItem>
@@ -213,10 +212,7 @@ export default function SettingsPage() {
               </div>
               <div>
                 <Label className="mb-1.5 block">Cover-letter model</Label>
-                <Select
-                  value={profile?.premium_model ?? 'auto'}
-                  onValueChange={(v) => saveModels({ default_provider: activeProvider, premium_model: v === 'auto' ? null : v })}
-                >
+                <Select value={profile?.premium_model ?? 'auto'} onValueChange={(v) => saveModels({ default_provider: activeProvider, premium_model: v === 'auto' ? null : v })}>
                   <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="auto">Auto (strongest)</SelectItem>

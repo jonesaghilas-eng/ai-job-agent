@@ -1,6 +1,9 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
+import { useForm } from 'react-hook-form';
+import { zodResolver } from '@hookform/resolvers/zod';
+import { z } from 'zod';
 import { toast } from 'sonner';
 import { Save } from 'lucide-react';
 import { PageHeader } from '@/components/ui/page-header';
@@ -11,11 +14,23 @@ import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
 
-type ProfileForm = { name: string; cv_text: string; query: string; min_score: number; locations: string };
+const schema = z.object({
+  name: z.string().max(120),
+  cv_text: z.string(),
+  query: z.string().min(1, 'Add a target role or query.'),
+  min_score: z.number().min(0).max(1),
+  locations: z.string(),
+});
+type Values = z.infer<typeof schema>;
 
 export default function ProfilePage() {
-  const [form, setForm] = useState<ProfileForm | null>(null);
-  const [saving, setSaving] = useState(false);
+  const {
+    register, handleSubmit, reset, watch, setValue,
+    formState: { isSubmitting, isLoading, errors },
+  } = useForm<Values>({
+    resolver: zodResolver(schema),
+    defaultValues: { name: '', cv_text: '', query: '', min_score: 0.75, locations: '' },
+  });
 
   useEffect(() => {
     fetch('/api/profile')
@@ -23,7 +38,7 @@ export default function ProfilePage() {
       .then((data) => {
         if (data.success) {
           const p = data.profile;
-          setForm({
+          reset({
             name: p.name ?? '',
             cv_text: p.cv_text ?? '',
             query: p.preferences?.query ?? '',
@@ -31,44 +46,38 @@ export default function ProfilePage() {
             locations: (p.preferences?.locations ?? []).join(', '),
           });
         }
-      });
-  }, []);
+      })
+      .catch(() => toast.error('Could not load profile.'));
+  }, [reset]);
 
-  const update = (patch: Partial<ProfileForm>) => setForm((f) => (f ? { ...f, ...patch } : f));
+  const minScore = watch('min_score');
 
-  const save = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!form) return;
-    setSaving(true);
-    try {
-      const res = await fetch('/api/profile', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: form.name,
-          cv_text: form.cv_text,
-          preferences: {
-            query: form.query,
-            min_score: form.min_score,
-            locations: form.locations.split(',').map((s) => s.trim()).filter(Boolean),
-          },
-        }),
-      });
-      const data = await res.json();
-      toast[data.success ? 'success' : 'error'](data.success ? 'Profile saved.' : data.error ?? 'Could not save.');
-    } finally {
-      setSaving(false);
-    }
+  const onSubmit = async (values: Values) => {
+    const res = await fetch('/api/profile', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: values.name,
+        cv_text: values.cv_text,
+        preferences: {
+          query: values.query,
+          min_score: values.min_score,
+          locations: values.locations.split(',').map((s) => s.trim()).filter(Boolean),
+        },
+      }),
+    });
+    const data = await res.json();
+    toast[data.success ? 'success' : 'error'](data.success ? 'Profile saved.' : data.error ?? 'Could not save.');
   };
 
   return (
     <div className="mx-auto max-w-3xl px-5 py-10 sm:px-8">
       <PageHeader eyebrow="You" title="Profile" description="The agent uses this to score jobs and write cover letters in your voice." />
 
-      {!form ? (
+      {isLoading ? (
         <div className="space-y-4"><Skeleton className="h-11 w-full" /><Skeleton className="h-48 w-full" /></div>
       ) : (
-        <form onSubmit={save} className="space-y-6">
+        <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
           <Card>
             <CardHeader>
               <CardTitle>About you</CardTitle>
@@ -77,11 +86,11 @@ export default function ProfilePage() {
             <CardContent className="space-y-4">
               <div>
                 <Label htmlFor="name" className="mb-1.5 block">Name</Label>
-                <Input id="name" value={form.name} onChange={(e) => update({ name: e.target.value })} />
+                <Input id="name" {...register('name')} />
               </div>
               <div>
                 <Label htmlFor="cv" className="mb-1.5 block">CV / résumé</Label>
-                <Textarea id="cv" className="min-h-64" value={form.cv_text} onChange={(e) => update({ cv_text: e.target.value })} placeholder="Paste your full CV — experience, skills, achievements…" />
+                <Textarea id="cv" className="min-h-64" {...register('cv_text')} placeholder="Paste your full CV — experience, skills, achievements…" />
               </div>
             </CardContent>
           </Card>
@@ -94,15 +103,16 @@ export default function ProfilePage() {
             <CardContent className="space-y-4">
               <div>
                 <Label htmlFor="query" className="mb-1.5 block">Target role / query</Label>
-                <Input id="query" value={form.query} onChange={(e) => update({ query: e.target.value })} placeholder="e.g. frontend developer" />
+                <Input id="query" {...register('query')} placeholder="e.g. frontend developer" aria-invalid={Boolean(errors.query)} />
+                {errors.query && <p className="mt-1 text-xs text-destructive">{errors.query.message}</p>}
               </div>
               <div>
                 <Label htmlFor="locations" className="mb-1.5 block">Locations (comma-separated)</Label>
-                <Input id="locations" value={form.locations} onChange={(e) => update({ locations: e.target.value })} placeholder="e.g. Göteborg, Stockholm, Remote" />
+                <Input id="locations" {...register('locations')} placeholder="e.g. Göteborg, Stockholm, Remote" />
               </div>
               <div>
                 <Label htmlFor="min_score" className="mb-1.5 block">
-                  Minimum match score to draft a letter: {Math.round(form.min_score * 100)}%
+                  Minimum match score to draft a letter: {Math.round((minScore ?? 0) * 100)}%
                 </Label>
                 <input
                   id="min_score"
@@ -110,15 +120,14 @@ export default function ProfilePage() {
                   min={0}
                   max={1}
                   step={0.05}
-                  value={form.min_score}
-                  onChange={(e) => update({ min_score: Number(e.target.value) })}
+                  {...register('min_score', { valueAsNumber: true })}
                   className="w-full cursor-pointer accent-[var(--brand)]"
                 />
               </div>
             </CardContent>
           </Card>
 
-          <Button type="submit" disabled={saving}><Save aria-hidden="true" /> {saving ? 'Saving…' : 'Save profile'}</Button>
+          <Button type="submit" disabled={isSubmitting}><Save aria-hidden="true" /> {isSubmitting ? 'Saving…' : 'Save profile'}</Button>
         </form>
       )}
     </div>
