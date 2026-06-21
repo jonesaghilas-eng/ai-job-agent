@@ -55,7 +55,7 @@ functional, set these in **Vercel → Settings → Environment Variables**:
 
 | Variable | Required for | Notes |
 |---|---|---|
-| `DATABASE_URL` | everything | Supabase **Transaction pooler** URI (Connect → Transaction pooler). Standard `postgresql://…` |
+| `DATABASE_URL` | everything | Supabase **Session pooler** URI (Connect → Session pooler, port 5432). The app uses the Prisma pg adapter, so avoid the 6543 transaction pooler. Never a `localhost` URL. |
 | `APP_ENCRYPTION_KEY` | saving provider keys | `openssl rand -base64 32` |
 | `AI_GATEWAY_API_KEY` | running the agent | Vercel → AI Gateway → API Keys |
 | `CRON_SECRET` | scheduled runs | protects the cron/sweep routes |
@@ -65,6 +65,10 @@ functional, set these in **Vercel → Settings → Environment Variables**:
 Apply the schema to the database once: run `supabase/init.sql`, or
 `prisma db push` against `DATABASE_URL`. The TanStack Workflow store tables ship
 in `node_modules/@tanstack/workflow-store-drizzle-postgres/migrations/`.
+
+**Verify:** after setting `DATABASE_URL`, hit `/api/health`. `{"ok":true,"db":"connected"}`
+means production is wired and ready to test; `503 {"ok":false,…}` means the URL is
+wrong/unreachable.
 
 ### Scheduling
 
