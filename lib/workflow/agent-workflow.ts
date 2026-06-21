@@ -27,7 +27,12 @@ export const agentWorkflow = createWorkflow({
   const runId = ctx.runId;
 
   const user = await ctx.step('resolve-user', () => getCurrentUser());
-  const prefs = user.preferences_json ? JSON.parse(user.preferences_json) : {};
+  let prefs: { query?: string; min_score?: number } = {};
+  try {
+    prefs = user.preferences_json ? JSON.parse(user.preferences_json) : {};
+  } catch {
+    prefs = {};
+  }
   const query: string = prefs.query || 'utvecklare';
   const minScore: number =
     typeof prefs.min_score === 'number' ? Math.max(prefs.min_score, 0.5) : 0.75;
@@ -83,8 +88,9 @@ export const agentWorkflow = createWorkflow({
 
     // 3. Strategy → draft → critique for the top-ranked jobs.
     drafted = await ctx.step('draft', async () => {
+      // Include RANKED so a job left mid-draft by a crash is re-picked on resume.
       const ranked = await prisma.job.findMany({
-        where: { status: 'SCORED', score: { gte: minScore } },
+        where: { status: { in: ['SCORED', 'RANKED'] }, score: { gte: minScore } },
         orderBy: { score: 'desc' },
         take: ctx.input.maxDraft,
       });
@@ -99,9 +105,13 @@ export const agentWorkflow = createWorkflow({
           if (critique.score < CRITIQUE_REVISE_THRESHOLD && critique.revised_letter) {
             letter = critique.revised_letter;
           }
-          await prisma.application.create({
-            data: { job_id: job.id, cover_letter: letter, critique_json: JSON.stringify(critique), status: 'DRAFTED' },
-          });
+          // Don't create a duplicate application if a prior (crashed) attempt did.
+          const existing = await prisma.application.findFirst({ where: { job_id: job.id } });
+          if (!existing) {
+            await prisma.application.create({
+              data: { job_id: job.id, cover_letter: letter, critique_json: JSON.stringify(critique), status: 'DRAFTED' },
+            });
+          }
           await prisma.job.update({ where: { id: job.id }, data: { status: 'DRAFTED' } });
           n++;
         } catch {

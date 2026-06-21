@@ -1,65 +1,97 @@
-# Nexus AI Job Agent
+# Nexus — AI Job Agent
 
-An automated, premium AI Job Application System built with Next.js, Prisma, PostgreSQL (Supabase), and OpenAI.
+An autonomous, provider-agnostic job-application agent. It sources roles, scores
+them against your CV, forms a per-ad strategy, drafts a tailored cover letter,
+self-critiques it, and queues everything for your one-click approval — runnable
+on a daily schedule.
 
-## Features
-- **Automated Sourcing**: Fetches jobs from Platsbanken (Arbetsförmedlingen API).
-- **AI Scoring**: Uses OpenAI (`gpt-4o-mini`) to score jobs based on your CV profile.
-- **Cover Letter Generation**: Automatically writes tailored cover letters for selected jobs (score >= 0.75) using `gpt-4o`.
-- **Premium Dashboard**: A beautifully designed, interactive UI (dark mode, glassmorphism, Framer Motion animations) to review and approve applications.
-- **Playwright Automation**: Includes an experimental `lib/browser-apply.ts` for browser automation (disabled by default for cloud deployment).
+Built with Next.js 16 (App Router) · React 19 · TypeScript · Tailwind v4 ·
+Prisma · Postgres (Supabase) · shadcn/ui (Base UI) · TanStack Query/Table ·
+Recharts · Framer Motion · the Vercel AI Gateway.
 
-## Setup Instructions
+## How it works
 
-1. **Clone & Install**
-   ```bash
-   npm install
-   ```
+```
+Sourcing → Scoring → Strategy → Draft → Self-critique → Review queue → Apply
+```
 
-2. **Environment Variables**
-   Create a `.env.local` file (or just `.env`) with the following variables:
-   ```env
-   # Database connection (e.g., Supabase Postgres connection string)
-   DATABASE_URL="postgresql://postgres:[YOUR-PASSWORD]@db.[YOUR-SUPABASE-REF].supabase.co:5432/postgres"
+- **Universal AI engine** — bring a key from any provider (Anthropic, OpenAI,
+  xAI/Grok, DeepSeek). Keys are encrypted at rest (AES-256-GCM) and used via the
+  Vercel AI Gateway as request-scoped BYOK; the rest of the app is provider-
+  agnostic (`lib/ai.ts`, `lib/providers.ts`, `lib/ai-tasks.ts`).
+- **Sourcing** — pluggable `JobSource` adapters (Platsbanken/JobTech, optional
+  Adzuna) with parallel fetch + content-hash dedupe (`lib/sources/`).
+- **Intelligence** — score → strategy → draft → critique, each idempotent and
+  fully audited in `AiLog` (`lib/ai-tasks.ts`).
+- **Submission** — tiered: email apply (Resend, or a one-click `mailto:`) and a
+  link/handoff for on-site forms (`lib/apply/`). Human confirms before anything
+  is sent — no CAPTCHA/anti-bot evasion.
+- **Durable orchestration** — the run is also a TanStack Workflow: each phase is
+  a `ctx.step`, so a crash resumes where it left off (`lib/workflow/`). The legacy
+  `/api/run-agent` route stays as the manual trigger.
 
-   # OpenAI API Key
-   OPENAI_API_KEY="sk-..."
-   ```
+## UI
 
-3. **Initialize Database**
-   Push the Prisma schema to your PostgreSQL database:
-   ```bash
-   npx prisma db push
-   ```
-   *(Note: The `run-agent` API automatically seeds a dummy user profile the first time it runs if the users table is empty).*
+Light, editorial, typography-led (Fraunces display + Geist). Pages: **Overview**
+(KPIs, trend, review queue, recent runs), **Applications** (sortable/searchable
+table + detail drawer), **Runs** (history), **Insights** (AI audit: calls,
+latency, score distribution), **Profile**, **Settings**. Command palette (⌘K),
+toasts, accessible components throughout.
 
-4. **Run the Development Server**
-   ```bash
-   npm run dev
-   ```
-   Open [http://localhost:3000](http://localhost:3000) to view the dashboard.
+## Local development
 
-## Usage
+```bash
+npm install
+# DATABASE_URL must be a standard Postgres URL (the app uses Prisma + node-postgres).
+# e.g. a Supabase pooler URI, or `npx prisma dev` + its postgres:// URL.
+npx prisma db push          # apply the schema
+npm run dev
+```
 
-- **Run Agent**: Click "Run Agent Sequence" in the dashboard to trigger the scraper and AI scorer.
-- **Review**: Jobs scoring >= 0.75 will appear in the "SELECTED" column along with a generated cover letter.
-- **Approve**: Review the cover letter and click "Approve & Apply" to move the job to the "APPLIED" column.
+## Deploy (Vercel)
 
-## Deployment to Vercel
+The app is on GitHub + Vercel and auto-deploys from `main`. To make a deployment
+functional, set these in **Vercel → Settings → Environment Variables**:
 
-1. Push this repository to GitHub.
-2. Import the project in Vercel.
-3. Add `DATABASE_URL` and `OPENAI_API_KEY` to your Vercel Environment Variables.
-4. Set the Build Command to `npm run build` and Install Command to `npm install`. Prisma will automatically generate the client via `postinstall` script (ensure you have it, or Vercel handles it natively).
-5. Add a Vercel Cron Job by placing a `vercel.json` in the root:
-   ```json
-   {
-     "crons": [
-       {
-         "path": "/api/run-agent",
-         "schedule": "0 8 * * *" 
-       }
-     ]
-   }
-   ```
-   *(This runs the agent every day at 8:00 AM).*
+| Variable | Required for | Notes |
+|---|---|---|
+| `DATABASE_URL` | everything | Supabase **Transaction pooler** URI (Connect → Transaction pooler). Standard `postgresql://…` |
+| `APP_ENCRYPTION_KEY` | saving provider keys | `openssl rand -base64 32` |
+| `AI_GATEWAY_API_KEY` | running the agent | Vercel → AI Gateway → API Keys |
+| `CRON_SECRET` | scheduled runs | protects the cron/sweep routes |
+| `ADZUNA_APP_ID` / `_KEY` / `_COUNTRY` | extra sourcing (optional) | developer.adzuna.com |
+| `RESEND_API_KEY` / `APPLY_FROM_EMAIL` | auto-send email apps (optional) | otherwise a `mailto:` draft is used |
+
+Apply the schema to the database once: run `supabase/init.sql`, or
+`prisma db push` against `DATABASE_URL`. The TanStack Workflow store tables ship
+in `node_modules/@tanstack/workflow-store-drizzle-postgres/migrations/`.
+
+### Scheduling
+
+`vercel.json` runs `/api/run-agent` daily. To use the **durable** workflow
+instead, point the cron at `/api/workflow/sweep` (protected by `CRON_SECRET`).
+
+## Demo data
+
+Sample jobs/applications/runs/AI-logs (ids prefixed `demo-`) can be seeded to
+preview the UI. Remove them anytime:
+
+```sql
+DELETE FROM "AiLog" WHERE id LIKE 'demo-%';
+DELETE FROM "Application" WHERE id LIKE 'demo-%';
+DELETE FROM "Job" WHERE id LIKE 'demo-%';
+DELETE FROM "AgentRun" WHERE id LIKE 'demo-%';
+```
+
+## Project layout
+
+```
+app/                routes + pages (Overview, Applications, Runs, Insights, Profile, Settings)
+app/api/            jobs, keys, profile, apply, run-agent, runs, insights, workflow/sweep
+components/         app shell, command palette, charts, shadcn/ui primitives
+lib/ai*.ts          universal AI engine + provider-agnostic tasks
+lib/sources/        pluggable job sources
+lib/apply/          submission adapters
+lib/workflow/       durable TanStack Workflow orchestration
+prisma/             schema  ·  supabase/init.sql  schema SQL
+```

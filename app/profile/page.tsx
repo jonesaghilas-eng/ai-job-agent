@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
@@ -24,9 +24,10 @@ const schema = z.object({
 type Values = z.infer<typeof schema>;
 
 export default function ProfilePage() {
+  const [loading, setLoading] = useState(true);
   const {
-    register, handleSubmit, reset, watch, setValue,
-    formState: { isSubmitting, isLoading, errors },
+    register, handleSubmit, reset, watch,
+    formState: { isSubmitting, errors },
   } = useForm<Values>({
     resolver: zodResolver(schema),
     defaultValues: { name: '', cv_text: '', query: '', min_score: 0.75, locations: '' },
@@ -47,7 +48,9 @@ export default function ProfilePage() {
           });
         }
       })
-      .catch(() => toast.error('Could not load profile.'));
+      .catch(() => toast.error('Could not load profile.'))
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      .finally(() => setLoading(false));
   }, [reset]);
 
   const minScore = watch('min_score');
@@ -74,7 +77,7 @@ export default function ProfilePage() {
     <div className="mx-auto max-w-3xl px-5 py-10 sm:px-8">
       <PageHeader eyebrow="You" title="Profile" description="The agent uses this to score jobs and write cover letters in your voice." />
 
-      {isLoading ? (
+      {loading ? (
         <div className="space-y-4"><Skeleton className="h-11 w-full" /><Skeleton className="h-48 w-full" /></div>
       ) : (
         <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
