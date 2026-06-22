@@ -1,0 +1,138 @@
+import type { Prisma, Waitpoint } from '@prisma/client';
+import { prisma } from './db';
+import { recordEvent, JobEventType } from './events';
+import { notifyWaitpointOpened } from './notify';
+
+/**
+ * Human-in-the-loop waitpoint primitive.
+ *
+ * The `Waitpoint` row is the source of truth. Notifications are a *subscriber*
+ * (lib/notify.ts) reacting to the open event — they never drive run state, so a
+ * lost or duplicated notification can't corrupt anything.
+ *
+ * Resolve is state-guarded (`OPEN -> RESOLVED` only) via an atomic `updateMany`
+ * with a status condition, so the classic serverless races are closed:
+ *   - resolving an already-expired waitpoint is rejected (no double-resume);
+ *   - two concurrent resolves: exactly one wins, the other is rejected.
+ */
+
+export const WaitpointKind = {
+  APPROVE_DRAFT: 'APPROVE_DRAFT',
+  ANSWER_QUESTION: 'ANSWER_QUESTION',
+  SOLVE_CAPTCHA: 'SOLVE_CAPTCHA',
+  CONFIRM_SUBMIT: 'CONFIRM_SUBMIT',
+} as const;
+
+export type WaitpointKind = (typeof WaitpointKind)[keyof typeof WaitpointKind];
+
+export class WaitpointNotOpenError extends Error {
+  constructor(
+    public readonly id: string,
+    public readonly currentStatus: string | null,
+  ) {
+    super(`Waitpoint ${id} is not OPEN (status: ${currentStatus ?? 'not found'})`);
+    this.name = 'WaitpointNotOpenError';
+  }
+}
+
+/** Open a waitpoint, record the event, and fire the (best-effort) notification. */
+export async function openWaitpoint(args: {
+  jobKey: string;
+  kind: WaitpointKind;
+  prompt: Prisma.InputJsonValue;
+  expiresInMs?: number;
+}): Promise<Waitpoint> {
+  const wp = await prisma.waitpoint.create({
+    data: {
+      job_key: args.jobKey,
+      kind: args.kind,
+      prompt: args.prompt,
+      status: 'OPEN',
+      expires_at: args.expiresInMs ? new Date(Date.now() + args.expiresInMs) : null,
+    },
+  });
+
+  await recordEvent({
+    jobKey: args.jobKey,
+    type: JobEventType.WAITPOINT_CREATED,
+    payload: { waitpoint_id: wp.id, kind: wp.kind },
+    source: 'system',
+  });
+
+  // Subscriber: notification is best-effort and never throws into the caller.
+  void notifyWaitpointOpened(wp);
+
+  return wp;
+}
+
+/**
+ * Resolve a waitpoint. Returns the resolved row, or throws WaitpointNotOpenError
+ * if it was already resolved/expired (the expiry race is rejected, not silently
+ * applied). Idempotency-safe: a duplicate resolve of the same id just fails the
+ * guard rather than re-running the downstream effect.
+ */
+export async function resolveWaitpoint(args: {
+  id: string;
+  resolution: Prisma.InputJsonValue;
+}): Promise<Waitpoint> {
+  const result = await prisma.waitpoint.updateMany({
+    where: { id: args.id, status: 'OPEN' },
+    data: { status: 'RESOLVED', resolution: args.resolution, resolved_at: new Date() },
+  });
+
+  if (result.count === 0) {
+    const current = await prisma.waitpoint.findUnique({ where: { id: args.id } });
+    throw new WaitpointNotOpenError(args.id, current?.status ?? null);
+  }
+
+  const wp = await prisma.waitpoint.findUniqueOrThrow({ where: { id: args.id } });
+  await recordEvent({
+    jobKey: wp.job_key,
+    type: JobEventType.WAITPOINT_RESOLVED,
+    payload: { waitpoint_id: wp.id, kind: wp.kind },
+    source: 'human',
+  });
+  return wp;
+}
+
+/** Sweep overdue waitpoints to EXPIRED. Safe to call repeatedly (cron). */
+export async function expireDueWaitpoints(now: Date = new Date()): Promise<number> {
+  const due = await prisma.waitpoint.findMany({
+    where: { status: 'OPEN', expires_at: { not: null, lt: now } },
+    select: { id: true, job_key: true, kind: true },
+  });
+  if (due.length === 0) return 0;
+
+  const result = await prisma.waitpoint.updateMany({
+    where: { id: { in: due.map((w) => w.id) }, status: 'OPEN' },
+    data: { status: 'EXPIRED' },
+  });
+
+  await Promise.all(
+    due.map((w) =>
+      recordEvent({
+        jobKey: w.job_key,
+        type: JobEventType.WAITPOINT_EXPIRED,
+        payload: { waitpoint_id: w.id, kind: w.kind },
+        source: 'system',
+      }),
+    ),
+  );
+  return result.count;
+}
+
+/** Is there a resolved waitpoint of this kind for the job? (Used by §A.2 gate.) */
+export async function hasResolvedWaitpoint(jobKey: string, kind: WaitpointKind): Promise<boolean> {
+  const count = await prisma.waitpoint.count({
+    where: { job_key: jobKey, kind, status: 'RESOLVED' },
+  });
+  return count > 0;
+}
+
+/** Open waitpoints, newest first — for the review-queue UI. */
+export function listOpenWaitpoints() {
+  return prisma.waitpoint.findMany({
+    where: { status: 'OPEN' },
+    orderBy: { created_at: 'desc' },
+  });
+}

@@ -1,0 +1,72 @@
+import type { Prisma } from '@prisma/client';
+import { prisma } from './db';
+
+/**
+ * No-discard event store.
+ *
+ * Every meaningful state change appends an immutable row to `JobEvent`. The
+ * domain tables (`Job`, `Application`) are projections — we keep writing them as
+ * before, and additionally record the fact here so nothing is ever lost and the
+ * timeline is fully auditable / replayable.
+ *
+ * `job_key` is the stable identity of a posting. Today that is the `Job.id`;
+ * content-hash dedup across sources is a later slice. It is deliberately not a
+ * foreign key so the history survives row churn.
+ */
+
+export const JobEventType = {
+  OBSERVED: 'OBSERVED',
+  SCORED: 'SCORED',
+  RANKED: 'RANKED',
+  STRATEGY_SET: 'STRATEGY_SET',
+  DRAFTED: 'DRAFTED',
+  CRITIQUED: 'CRITIQUED',
+  QUEUED: 'QUEUED',
+  SUBMITTED: 'SUBMITTED',
+  REJECTED: 'REJECTED',
+  OUTCOME_RECORDED: 'OUTCOME_RECORDED',
+  ERROR: 'ERROR',
+  WAITPOINT_CREATED: 'WAITPOINT_CREATED',
+  WAITPOINT_RESOLVED: 'WAITPOINT_RESOLVED',
+  WAITPOINT_EXPIRED: 'WAITPOINT_EXPIRED',
+} as const;
+
+export type JobEventType = (typeof JobEventType)[keyof typeof JobEventType];
+
+/**
+ * Append one event. Best-effort by default: recording history must never break
+ * the operation it describes, so failures are logged and swallowed unless the
+ * caller opts into `{ strict: true }` (used where the event IS the side effect,
+ * e.g. an outcome record).
+ */
+export async function recordEvent(
+  args: {
+    jobKey: string;
+    type: JobEventType;
+    payload?: Prisma.InputJsonValue;
+    source?: string;
+  },
+  opts: { strict?: boolean } = {},
+): Promise<void> {
+  try {
+    await prisma.jobEvent.create({
+      data: {
+        job_key: args.jobKey,
+        type: args.type,
+        payload: args.payload ?? {},
+        source: args.source ?? null,
+      },
+    });
+  } catch (error) {
+    if (opts.strict) throw error;
+    console.error(`recordEvent(${args.type}) failed for ${args.jobKey}:`, error);
+  }
+}
+
+/** Full append-only timeline for one job, oldest first. */
+export function getJobTimeline(jobKey: string) {
+  return prisma.jobEvent.findMany({
+    where: { job_key: jobKey },
+    orderBy: { occurred_at: 'asc' },
+  });
+}
