@@ -1,0 +1,53 @@
+import { NextResponse } from 'next/server';
+import { classifyOutcome, recordOutcome } from '@/lib/outcome';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+/**
+ * Inbound reply webhook seam. An email-reply provider (Resend inbound, Postmark,
+ * etc.) or an ATS-status poller POSTs `{ jobKey, text }`; we classify the text
+ * into interview | rejection and record it. Unknown text records nothing.
+ *
+ * Protected by a shared secret when `INBOUND_SECRET` is set (Bearer or
+ * `?secret=`), so the public endpoint can't be used to forge outcomes.
+ */
+export async function POST(req: Request) {
+  const secret = process.env.INBOUND_SECRET;
+  if (secret) {
+    const auth = req.headers.get('authorization');
+    const qs = new URL(req.url).searchParams.get('secret');
+    const provided = auth?.replace(/^Bearer\s+/i, '') ?? qs;
+    if (provided !== secret) {
+      return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
+    }
+  }
+
+  let body: { jobKey?: string; text?: string };
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ success: false, error: 'Invalid JSON body' }, { status: 400 });
+  }
+  if (!body.jobKey || typeof body.text !== 'string') {
+    return NextResponse.json({ success: false, error: 'Require jobKey and text' }, { status: 400 });
+  }
+
+  const outcome = classifyOutcome(body.text);
+  if (outcome === 'unknown') {
+    return NextResponse.json({ success: true, classified: 'unknown', recorded: false });
+  }
+
+  try {
+    const result = await recordOutcome({
+      jobKey: body.jobKey,
+      outcome,
+      source: 'inbound',
+      detail: body.text.slice(0, 500),
+    });
+    return NextResponse.json({ success: true, classified: outcome, ...result });
+  } catch (error) {
+    console.error('Inbound outcome failed:', error);
+    return NextResponse.json({ success: false, error: 'Failed to record outcome' }, { status: 500 });
+  }
+}

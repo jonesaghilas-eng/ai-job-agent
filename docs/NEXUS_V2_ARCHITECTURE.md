@@ -165,7 +165,10 @@ jobs forward and fail safe*; everything else waits until the loop is real.
   `app/api/profile/nodes`), budget guard with a runtime cost accumulator +
   kill-switch (`lib/budget.ts`, wired into `lib/ai-tasks.ts` + `run-agent`).
   Migration: `supabase/v2_profile_budget.sql`.
-- *Remaining CORE:* the outcome feedback loop (Slice 3).
+- *Slice 3* — outcome feedback loop: classify inbound replies into
+  `interview | rejection` → `OUTCOME_RECORDED` (`lib/outcome.ts`,
+  `app/api/outcomes` + `/api/outcomes/inbound`).
+- **CORE complete** (all five kernel gaps). What remains is v2.5 refinement.
 
 ---
 
