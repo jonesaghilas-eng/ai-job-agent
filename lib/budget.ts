@@ -1,0 +1,119 @@
+import { prisma } from './db';
+
+/**
+ * Runtime cost guard.
+ *
+ * Cost is non-deterministic — tool calls, retries, and looping connectors make a
+ * static per-step estimate worthless. So we tally *actual* spend: one `RunCost`
+ * row per real model call (`recordCost`), and a live sum checked at each node
+ * (`budgetOk`) that trips a kill-switch before a run can quietly run away.
+ *
+ * Caps are env-tunable; set to 0 to disable a given cap:
+ *   NEXUS_RUN_USD_CAP  (default 2.00)   per single run
+ *   NEXUS_DAY_USD_CAP  (default 10.00)  rolling calendar day
+ */
+
+type Price = { in: number; out: number }; // USD per 1M tokens
+
+// List prices (approximate for third parties; verify before relying on them).
+const PRICES: { match: RegExp; price: Price }[] = [
+  { match: /opus/i, price: { in: 5, out: 25 } },
+  { match: /sonnet/i, price: { in: 3, out: 15 } },
+  { match: /haiku/i, price: { in: 1, out: 5 } },
+  { match: /deepseek/i, price: { in: 0.28, out: 0.42 } },
+  { match: /gemini[-_. ]*(2\.?5[-_. ]*)?flash/i, price: { in: 0.1, out: 0.4 } },
+  { match: /gemini/i, price: { in: 1.25, out: 5 } },
+  { match: /grok/i, price: { in: 3, out: 15 } },
+  { match: /gpt|o\d|openai/i, price: { in: 2.5, out: 10 } },
+];
+const DEFAULT_PRICE: Price = { in: 3, out: 15 };
+
+function priceFor(model: string): Price {
+  return PRICES.find((p) => p.match.test(model))?.price ?? DEFAULT_PRICE;
+}
+
+/** Tolerant token reader — handles AI SDK v6 (`inputTokens`) and older shapes. */
+function tokens(usage: unknown): { input: number; output: number } {
+  const u = (usage ?? {}) as Record<string, unknown>;
+  const num = (...keys: string[]) => {
+    for (const k of keys) {
+      const v = u[k];
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+    }
+    return 0;
+  };
+  return {
+    input: num('inputTokens', 'promptTokens', 'input_tokens'),
+    output: num('outputTokens', 'completionTokens', 'output_tokens'),
+  };
+}
+
+export function costOf(model: string, usage: unknown): { usd: number; input: number; output: number } {
+  const { input, output } = tokens(usage);
+  const p = priceFor(model);
+  return { usd: (input / 1e6) * p.in + (output / 1e6) * p.out, input, output };
+}
+
+const runCap = () => Number(process.env.NEXUS_RUN_USD_CAP ?? '2');
+const dayCap = () => Number(process.env.NEXUS_DAY_USD_CAP ?? '10');
+
+/** Record the real cost of one model call. Best-effort: never breaks the run. */
+export async function recordCost(args: {
+  runId: string;
+  node: string;
+  model: string;
+  usage: unknown;
+}): Promise<number> {
+  const { usd, input, output } = costOf(args.model, args.usage);
+  try {
+    await prisma.runCost.create({
+      data: {
+        run_id: args.runId,
+        node: args.node,
+        model: args.model,
+        input_tokens: input,
+        output_tokens: output,
+        usd,
+      },
+    });
+  } catch (error) {
+    console.error('recordCost failed:', error);
+  }
+  return usd;
+}
+
+export async function spentOnRun(runId: string): Promise<number> {
+  const agg = await prisma.runCost.aggregate({ where: { run_id: runId }, _sum: { usd: true } });
+  return agg._sum.usd ?? 0;
+}
+
+export async function spentToday(): Promise<number> {
+  const start = new Date();
+  start.setHours(0, 0, 0, 0);
+  const agg = await prisma.runCost.aggregate({
+    where: { occurred_at: { gte: start } },
+    _sum: { usd: true },
+  });
+  return agg._sum.usd ?? 0;
+}
+
+export interface BudgetStatus {
+  runUsd: number;
+  dayUsd: number;
+  runCap: number;
+  dayCap: number;
+  withinBudget: boolean;
+}
+
+export async function budgetStatus(runId: string): Promise<BudgetStatus> {
+  const [runUsd, dayUsd] = await Promise.all([spentOnRun(runId), spentToday()]);
+  const rc = runCap();
+  const dc = dayCap();
+  const withinBudget = (rc <= 0 || runUsd < rc) && (dc <= 0 || dayUsd < dc);
+  return { runUsd, dayUsd, runCap: rc, dayCap: dc, withinBudget };
+}
+
+/** Kill-switch check: true while there is headroom on both the run and day caps. */
+export async function budgetOk(runId: string): Promise<boolean> {
+  return (await budgetStatus(runId)).withinBudget;
+}

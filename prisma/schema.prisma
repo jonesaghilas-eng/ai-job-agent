@@ -163,3 +163,39 @@ model SubmissionIntent {
   @@index([job_key])
   @@index([status])
 }
+
+// ── v2 core spine (Slice 2) ──────────────────────────────────────────────
+// Personal profile graph: ONE store, five node kinds. CV variants and answer
+// templates are derived views over this, not separate tables. `relevance` is a
+// cached weighting recomputed against the job at selection time (lexical now,
+// embedding-upgradeable) so the right experience activates per job-type.
+model ProfileNode {
+  id         String   @id @default(uuid())
+  user_id    String
+  kind       String   // fact | preference | constraint | experience | answer
+  key        String?  // optional label (e.g. the question text for an `answer`)
+  value      Json     // { text: string, ... } — the claim/experience/answer
+  relevance  Float    @default(0)
+  source     String?  // 'cv_import' | 'manual' | run id
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  @@index([user_id, kind])
+}
+
+// Runtime cost accumulator. One row per real model call (the "DAG node"), so the
+// budget guard sums actual spend — including retries — rather than trusting a
+// static per-step estimate. Drives the per-run / per-day kill-switch.
+model RunCost {
+  id            String   @id @default(uuid())
+  run_id        String
+  node          String   // the task/action, e.g. SCORE_JOB
+  model         String
+  input_tokens  Int      @default(0)
+  output_tokens Int      @default(0)
+  usd           Float    @default(0)
+  occurred_at   DateTime @default(now())
+
+  @@index([run_id])
+  @@index([occurred_at])
+}

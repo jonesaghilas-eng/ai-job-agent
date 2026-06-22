@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { User } from '@prisma/client';
 import { prisma } from './db';
 import { decryptSecret } from './crypto';
+import { recordCost } from './budget';
 import {
   PROVIDERS,
   providerFromModel,
@@ -143,13 +144,14 @@ export async function scoreJob(
     }
   }
 
-  const { object } = await runObject(cfg, {
+  const { object, usage } = await runObject(cfg, {
     schema: scoreSchema,
     system:
       'You are a recruitment analyst. Score how well this job fits the candidate from 0 to 1, considering skills, seniority and domain. Be discerning.',
     prompt: promptSnapshot,
     tags: ['score', promptVersion],
   });
+  await recordCost({ runId, node: action, model: cfg.model, usage });
 
   await persistLog({
     aiCallId,
@@ -193,13 +195,14 @@ export async function buildStrategy(
     }
   }
 
-  const { object } = await runObject(cfg, {
+  const { object, usage } = await runObject(cfg, {
     schema: strategySchema,
     system:
       'You are a senior career strategist. Read the job ad and the candidate CV, then produce a concrete application strategy: what this employer actually values, the candidate\'s strongest honest angle, the specific points to hit, and the right tone. Ground everything in the real CV — never invent experience.',
     prompt: promptSnapshot,
     tags: ['strategy', promptVersion],
   });
+  await recordCost({ runId, node: action, model: cfg.model, usage });
 
   await persistLog({
     aiCallId,
@@ -237,12 +240,13 @@ export async function generateCoverLetter(
     return existingLog.raw_response;
   }
 
-  const { text } = await runText(cfg, {
+  const { text, usage } = await runText(cfg, {
     system:
       'Write a specific, non-generic cover letter that executes the provided STRATEGY: hit its key points, adopt its tone, and map the candidate\'s real experience to this job. Open with a concrete hook, avoid clichés, keep it under 300 words. Return only the letter text.',
     prompt: promptSnapshot,
     tags: ['cover_letter', promptVersion],
   });
+  await recordCost({ runId, node: action, model: cfg.model, usage });
 
   await persistLog({
     aiCallId,
@@ -289,13 +293,14 @@ export async function critiqueCoverLetter(
     }
   }
 
-  const { object } = await runObject(cfg, {
+  const { object, usage } = await runObject(cfg, {
     schema: critiqueSchema,
     system:
       'You are a demanding hiring manager. Score how well the cover letter fits the ad and executes the strategy (0–1), list concrete weaknesses, and if the letter is weak provide a fully revised letter (else null). Never invent experience the CV does not support.',
     prompt: promptSnapshot,
     tags: ['critique', promptVersion],
   });
+  await recordCost({ runId, node: action, model: cfg.model, usage });
 
   await persistLog({
     aiCallId,
