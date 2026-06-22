@@ -157,6 +157,16 @@ jobs forward and fail safe*; everything else waits until the loop is real.
 > rate-limiting is an implementation requirement, not a module; the browser
 > session-lease is lightweight and not needed until contention is real.
 
+**Implemented so far:**
+- *Slice 1* — event store (`lib/events.ts`), waitpoint + notification subscriber
+  (`lib/waitpoint.ts`, `lib/notify.ts`, `app/waitpoints`), two-phase submission
+  boundary (`lib/apply/submission.ts`). Migration: `supabase/v2_core_spine.sql`.
+- *Slice 2* — profile graph with per-job relevance weighting (`lib/profile.ts`,
+  `app/api/profile/nodes`), budget guard with a runtime cost accumulator +
+  kill-switch (`lib/budget.ts`, wired into `lib/ai-tasks.ts` + `run-agent`).
+  Migration: `supabase/v2_profile_budget.sql`.
+- *Remaining CORE:* the outcome feedback loop (Slice 3).
+
 ---
 
 ## 1. System diagram
