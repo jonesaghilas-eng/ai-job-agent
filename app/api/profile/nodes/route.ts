@@ -1,6 +1,8 @@
 import { NextResponse } from 'next/server';
 import { getCurrentUser } from '@/lib/auth';
-import { getProfileNodes, selectRelevant, seedNodesFromCvText, type ProfileKind } from '@/lib/profile';
+import { getProfileNodes, selectRelevant, seedNodesFromCvText, ProfileKind } from '@/lib/profile';
+
+const VALID_KINDS = new Set<string>(Object.values(ProfileKind));
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -20,7 +22,11 @@ export async function GET(req: Request) {
 
     const url = new URL(req.url);
     const jobText = url.searchParams.get('jobText');
-    const kind = (url.searchParams.get('kind') as ProfileKind | null) ?? undefined;
+    const kindParam = url.searchParams.get('kind');
+    if (kindParam && !VALID_KINDS.has(kindParam)) {
+      return NextResponse.json({ success: false, error: 'Invalid kind' }, { status: 400 });
+    }
+    const kind = (kindParam as ProfileKind | null) ?? undefined;
 
     if (jobText) {
       const ranked = await selectRelevant({ userId: user.id, jobText, kind, limit: 10 });

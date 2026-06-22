@@ -153,7 +153,7 @@ model SubmissionIntent {
   job_key         String
   idempotency_key String    @unique
   mode            String    // API_AUTO | BROWSER_ASSISTED | HUMAN_ONLY
-  status          String    @default("PREPARED") // PREPARED | IN_FLIGHT | VERIFIED | FAILED
+  status          String    @default("PREPARED") // PREPARED | IN_FLIGHT | RECOVERING | VERIFIED | FAILED
   external_ref    String?   // provider message id / submission reference
   last_error      String?   @db.Text
   created_at      DateTime  @default(now())

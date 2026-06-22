@@ -94,12 +94,10 @@ export async function POST(req: Request) {
     );
   }
 
-  if (outcome.status === 'ALREADY_VERIFIED') {
-    return NextResponse.json({ success: true, sent: false, already: true });
-  }
-
-  // VERIFIED → mark applied atomically (guard the job transition and update both
-  // rows in one transaction so statuses never drift apart).
+  // VERIFIED or ALREADY_VERIFIED → mark applied atomically. We run this for the
+  // ALREADY_VERIFIED case too: if a prior call sent the email (intent VERIFIED)
+  // but crashed before marking the job, a retry must still finish the projection.
+  // The transaction is idempotent (status-guarded updateMany), so it's safe.
   await prisma.$transaction(async (tx) => {
     await tx.job.updateMany({
       where: { id: job.id, status: { notIn: ['APPLIED', 'REJECTED'] } },
@@ -110,5 +108,5 @@ export async function POST(req: Request) {
     }
   });
 
-  return NextResponse.json({ success: true, sent: true });
+  return NextResponse.json({ success: true, sent: outcome.status === 'VERIFIED', already: outcome.status === 'ALREADY_VERIFIED' });
 }

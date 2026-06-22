@@ -58,7 +58,7 @@ export default function WaitpointsPage() {
       } else {
         toast.success('Resolved — the run can continue.', { id });
       }
-      await queryClient.invalidateQueries();
+      await queryClient.invalidateQueries({ queryKey: ['waitpoints'] });
     } catch {
       toast.error('Failed to resolve.', { id });
     } finally {

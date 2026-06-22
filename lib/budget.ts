@@ -54,8 +54,14 @@ export function costOf(model: string, usage: unknown): { usd: number; input: num
   return { usd: (input / 1e6) * p.in + (output / 1e6) * p.out, input, output };
 }
 
-const runCap = () => Number(process.env.NEXUS_RUN_USD_CAP ?? '2');
-const dayCap = () => Number(process.env.NEXUS_DAY_USD_CAP ?? '10');
+// Tolerate malformed env values: fall back to the default rather than NaN
+// (a NaN cap would make every comparison false and silently halt every run).
+const capFromEnv = (raw: string | undefined, fallback: number): number => {
+  const v = Number(raw ?? String(fallback));
+  return Number.isFinite(v) ? v : fallback;
+};
+const runCap = () => capFromEnv(process.env.NEXUS_RUN_USD_CAP, 2);
+const dayCap = () => capFromEnv(process.env.NEXUS_DAY_USD_CAP, 10);
 
 /** Record the real cost of one model call. Best-effort: never breaks the run. */
 export async function recordCost(args: {
@@ -88,8 +94,9 @@ export async function spentOnRun(runId: string): Promise<number> {
 }
 
 export async function spentToday(): Promise<number> {
+  // UTC day boundary so the cap is deterministic regardless of server timezone.
   const start = new Date();
-  start.setHours(0, 0, 0, 0);
+  start.setUTCHours(0, 0, 0, 0);
   const agg = await prisma.runCost.aggregate({
     where: { occurred_at: { gte: start } },
     _sum: { usd: true },

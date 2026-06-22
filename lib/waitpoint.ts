@@ -103,13 +103,21 @@ export async function expireDueWaitpoints(now: Date = new Date()): Promise<numbe
   });
   if (due.length === 0) return 0;
 
-  const result = await prisma.waitpoint.updateMany({
+  await prisma.waitpoint.updateMany({
     where: { id: { in: due.map((w) => w.id) }, status: 'OPEN' },
     data: { status: 'EXPIRED' },
   });
 
+  // Record events only for the ones WE actually expired — some `due` rows may
+  // have been RESOLVED between the findMany and the updateMany (the status guard
+  // skipped them). Re-query the now-EXPIRED rows from this batch.
+  const expired = await prisma.waitpoint.findMany({
+    where: { id: { in: due.map((w) => w.id) }, status: 'EXPIRED' },
+    select: { id: true, job_key: true, kind: true },
+  });
+
   await Promise.all(
-    due.map((w) =>
+    expired.map((w) =>
       recordEvent({
         jobKey: w.job_key,
         type: JobEventType.WAITPOINT_EXPIRED,
@@ -118,7 +126,7 @@ export async function expireDueWaitpoints(now: Date = new Date()): Promise<numbe
       }),
     ),
   );
-  return result.count;
+  return expired.length;
 }
 
 /** Is there a resolved waitpoint of this kind for the job? (Used by §A.2 gate.) */

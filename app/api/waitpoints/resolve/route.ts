@@ -20,6 +20,13 @@ export async function POST(req: Request) {
     return NextResponse.json({ success: false, error: 'Missing waitpoint id' }, { status: 400 });
   }
 
+  // resolution must be a plain JSON object (reject primitives/arrays); default it.
+  const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+    typeof v === 'object' && v !== null && !Array.isArray(v);
+  if (body.resolution !== undefined && !isPlainObject(body.resolution)) {
+    return NextResponse.json({ success: false, error: 'resolution must be an object' }, { status: 400 });
+  }
+
   try {
     const waitpoint = await resolveWaitpoint({
       id: body.id,

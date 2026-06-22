@@ -1,8 +1,17 @@
 import { NextResponse } from 'next/server';
+import { timingSafeEqual } from 'crypto';
 import { classifyOutcome, recordOutcome } from '@/lib/outcome';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+
+/** Constant-time secret comparison (avoids timing side-channels on the token). */
+function safeEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  if (ab.length !== bb.length) return false;
+  return timingSafeEqual(ab, bb);
+}
 
 /**
  * Inbound reply webhook seam. An email-reply provider (Resend inbound, Postmark,
@@ -18,7 +27,7 @@ export async function POST(req: Request) {
     const auth = req.headers.get('authorization');
     const qs = new URL(req.url).searchParams.get('secret');
     const provided = auth?.replace(/^Bearer\s+/i, '') ?? qs;
-    if (provided !== secret) {
+    if (!provided || !safeEqual(provided, secret)) {
       return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
     }
   }

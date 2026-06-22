@@ -92,7 +92,19 @@ export async function submitWithBoundary(args: {
       const done = await finalizeVerified(intent, check.externalRef);
       return { status: 'VERIFIED', intent: done, externalRef: done.external_ref ?? undefined };
     }
-    // Confirmed it didn't land → fall through and perform once (still IN_FLIGHT).
+    // Confirmed it didn't land → atomically claim recovery so two concurrent
+    // recoveries can't both perform(). Exactly one wins IN_FLIGHT -> RECOVERING;
+    // the loser (or a later arrival seeing RECOVERING) gets NEEDS_VERIFICATION.
+    const reclaim = await prisma.submissionIntent.updateMany({
+      where: { id: intent.id, status: 'IN_FLIGHT' },
+      data: { status: 'RECOVERING' },
+    });
+    if (reclaim.count === 0) {
+      const fresh = await prisma.submissionIntent.findUniqueOrThrow({ where: { id: intent.id } });
+      if (fresh.status === 'VERIFIED') return { status: 'ALREADY_VERIFIED', intent: fresh };
+      return { status: 'NEEDS_VERIFICATION', intent: fresh };
+    }
+    // We hold the recovery claim (status RECOVERING) — fall through to perform once.
   }
 
   // §A.2 hard boundary: browser submissions require an explicit human commit.
