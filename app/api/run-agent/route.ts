@@ -12,6 +12,7 @@ import {
 import { transitionJobState, handleJobError } from '@/lib/state-machine';
 import { getCurrentUser } from '@/lib/auth';
 import { budgetOk } from '@/lib/budget';
+import { parsePreferences, searchQueries, preferenceSummary } from '@/lib/preferences';
 
 export const maxDuration = 60; // Allow Vercel to run up to 60s
 
@@ -76,13 +77,14 @@ export async function POST() {
 
     const user = await getCurrentUser();
 
-    const preferences = user.preferences_json ? JSON.parse(user.preferences_json) : {};
-    const query = preferences.query || "utvecklare";
-    // Respect the user's configured minimum match score (Profile page), with a
-    // hard floor so we never draft for clearly-irrelevant jobs.
-    const minScore = typeof preferences.min_score === 'number'
-      ? Math.max(preferences.min_score, MIN_SCORE_CAP)
-      : 0.75;
+    // Per-user advanced preferences drive sourcing (which role searches to run),
+    // scoring (wants/dealbreakers) and tailoring (tone/guidance).
+    const prefs = parsePreferences(user.preferences_json);
+    const queries = searchQueries(prefs);
+    const prefSummary = preferenceSummary(prefs);
+    // Respect the user's configured minimum match score, with a hard floor so we
+    // never draft for clearly-irrelevant jobs.
+    const minScore = Math.max(prefs.min_score, MIN_SCORE_CAP);
 
     // Resolve the user's LLM config (decrypted BYOK + chosen models). If absent,
     // we still fetch jobs but skip the AI phases rather than crashing.
@@ -109,8 +111,20 @@ export async function POST() {
     // ==========================================
     if (canProceed()) {
       await updateCursor("FETCH");
-      const rawJobs = await fetchAllSources(query, MAX_FETCH);
-      
+      // Source across every configured role search, de-duped by URL, capped at MAX_FETCH.
+      const rawJobs: Awaited<ReturnType<typeof fetchAllSources>> = [];
+      const seenUrls = new Set<string>();
+      for (const q of queries) {
+        if (rawJobs.length >= MAX_FETCH) break;
+        const batch = await fetchAllSources(q, MAX_FETCH);
+        for (const jd of batch) {
+          if (rawJobs.length >= MAX_FETCH) break;
+          if (seenUrls.has(jd.url)) continue;
+          seenUrls.add(jd.url);
+          rawJobs.push(jd);
+        }
+      }
+
       for (const jobData of rawJobs) {
         if (!canProceed()) break;
         const job = await prisma.job.upsert({
@@ -158,7 +172,7 @@ export async function POST() {
         if (!(await budgetOk(run.id))) { haltedForBudget = true; break; }
         try {
           await transitionJobState(job.id, "FETCHED", "SCORING");
-          const { score } = await scoreJob(llm.score, job.id, job.description, user.cv_text, run.id);
+          const { score } = await scoreJob(llm.score, job.id, job.description, user.cv_text, run.id, prefSummary);
           
           await prisma.job.update({
             where: { id: job.id },
@@ -226,14 +240,14 @@ export async function POST() {
           await transitionJobState(job.id, "RANKED", "DRAFTING");
 
           // 1. Strategy: what the employer wants + the candidate's angle.
-          const strategy = await buildStrategy(llm.cover, job.id, job, user.cv_text, run.id);
+          const strategy = await buildStrategy(llm.cover, job.id, job, user.cv_text, run.id, prefSummary);
           await prisma.job.update({
             where: { id: job.id },
             data: { strategy_json: JSON.stringify(strategy) }
           });
 
           // 2. Draft the letter executing that strategy.
-          let coverLetter = await generateCoverLetter(llm.cover, job.id, job, user.cv_text, strategy, run.id);
+          let coverLetter = await generateCoverLetter(llm.cover, job.id, job, user.cv_text, strategy, run.id, prefSummary);
 
           // 3. Self-critique; adopt the revised letter if the draft is weak.
           const critique = await critiqueCoverLetter(llm.cover, job.id, job, coverLetter, strategy, run.id);

@@ -2,27 +2,7 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
 import { isProviderId, providerFromModel } from '@/lib/ai';
-
-interface Preferences {
-  query: string;
-  min_score: number;
-  locations: string[];
-}
-
-function parsePreferences(json: string | null): Preferences {
-  const base: Preferences = { query: 'utvecklare', min_score: 0.75, locations: [] };
-  if (!json) return base;
-  try {
-    const parsed = JSON.parse(json);
-    return {
-      query: typeof parsed.query === 'string' ? parsed.query : base.query,
-      min_score: typeof parsed.min_score === 'number' ? parsed.min_score : base.min_score,
-      locations: Array.isArray(parsed.locations) ? parsed.locations : base.locations,
-    };
-  } catch {
-    return base;
-  }
-}
+import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
 
 export async function GET() {
   const user = await getCurrentUser();
@@ -49,17 +29,7 @@ export async function PUT(req: Request) {
   }
 
   const current = parsePreferences(user.preferences_json);
-  const incoming = (body.preferences ?? {}) as Partial<Preferences>;
-  const preferences: Preferences = {
-    query: typeof incoming.query === 'string' ? incoming.query : current.query,
-    min_score:
-      typeof incoming.min_score === 'number'
-        ? Math.min(1, Math.max(0, incoming.min_score))
-        : current.min_score,
-    locations: Array.isArray(incoming.locations)
-      ? incoming.locations.filter((l): l is string => typeof l === 'string')
-      : current.locations,
-  };
+  const preferences = sanitizePreferences(body.preferences, current);
 
   // Model fields are optional; only persist valid gateway ids / provider slugs.
   const defaultProvider =
