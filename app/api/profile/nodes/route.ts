@@ -1,6 +1,8 @@
 import { NextResponse } from 'next/server';
 import { getCurrentUser } from '@/lib/auth';
-import { getProfileNodes, selectRelevant, seedNodesFromCvText, ProfileKind } from '@/lib/profile';
+import {
+  getProfileNodes, selectRelevant, seedNodesFromCvText, createNode, deleteNode, ProfileKind,
+} from '@/lib/profile';
 
 const VALID_KINDS = new Set<string>(Object.values(ProfileKind));
 
@@ -39,4 +41,35 @@ export async function GET(req: Request) {
     console.error('Profile nodes failed:', error);
     return NextResponse.json({ success: false, error: 'Failed to load profile graph' }, { status: 500 });
   }
+}
+
+/** Create a profile node. */
+export async function POST(req: Request) {
+  let body: { kind?: string; text?: string; key?: string };
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ success: false, error: 'Invalid JSON body' }, { status: 400 });
+  }
+  if (!body.kind || !VALID_KINDS.has(body.kind) || !body.text?.trim()) {
+    return NextResponse.json({ success: false, error: 'Require a valid kind and text' }, { status: 400 });
+  }
+  const user = await getCurrentUser();
+  const node = await createNode({
+    userId: user.id,
+    kind: body.kind as ProfileKind,
+    text: body.text.trim(),
+    key: body.key?.trim() || undefined,
+  });
+  return NextResponse.json({ success: true, node });
+}
+
+/** Delete a profile node by id (?id=). */
+export async function DELETE(req: Request) {
+  const id = new URL(req.url).searchParams.get('id');
+  if (!id) return NextResponse.json({ success: false, error: 'Missing id' }, { status: 400 });
+  const user = await getCurrentUser();
+  const ok = await deleteNode(user.id, id);
+  if (!ok) return NextResponse.json({ success: false, error: 'Not found' }, { status: 404 });
+  return NextResponse.json({ success: true });
 }

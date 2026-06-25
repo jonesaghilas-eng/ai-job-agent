@@ -93,6 +93,49 @@ export async function selectRelevant(args: {
     .slice(0, args.limit ?? 5);
 }
 
+// ── Writes ───────────────────────────────────────────────────────────────
+export function createNode(args: {
+  userId: string;
+  kind: ProfileKind;
+  text: string;
+  key?: string;
+  source?: string;
+}) {
+  return prisma.profileNode.create({
+    data: {
+      user_id: args.userId,
+      kind: args.kind,
+      key: args.key ?? null,
+      value: { text: args.text },
+      source: args.source ?? 'manual',
+    },
+  });
+}
+
+/** Delete a node, scoped to the owner so one user can't delete another's. */
+export async function deleteNode(userId: string, id: string): Promise<boolean> {
+  const res = await prisma.profileNode.deleteMany({ where: { id, user_id: userId } });
+  return res.count > 0;
+}
+
+/** Import pasted text (e.g. a LinkedIn profile) into experience nodes. */
+export async function importText(userId: string, text: string, source = 'import'): Promise<number> {
+  const chunks = text
+    .split(/\n\s*\n/)
+    .map((c) => c.trim())
+    .filter((c) => c.length > 10);
+  if (chunks.length === 0) return 0;
+  await prisma.profileNode.createMany({
+    data: chunks.map((t) => ({
+      user_id: userId,
+      kind: ProfileKind.EXPERIENCE,
+      value: { text: t },
+      source,
+    })),
+  });
+  return chunks.length;
+}
+
 // ── Seeding ──────────────────────────────────────────────────────────────
 /**
  * Bootstrap the graph from the legacy single `cv_text` field. Idempotent: only

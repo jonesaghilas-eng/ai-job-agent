@@ -13,6 +13,7 @@ import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
+import { ProfileGraph } from '@/components/app/profile-graph';
 
 const schema = z.object({
   name: z.string().max(120),
@@ -133,6 +134,8 @@ export default function ProfilePage() {
           <Button type="submit" disabled={isSubmitting}><Save aria-hidden="true" /> {isSubmitting ? 'Saving…' : 'Save profile'}</Button>
         </form>
       )}
+
+      {!loading && <div className="mt-6"><ProfileGraph /></div>}
     </div>
   );
 }

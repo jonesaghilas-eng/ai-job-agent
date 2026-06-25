@@ -124,3 +124,8 @@ export async function budgetStatus(runId: string): Promise<BudgetStatus> {
 export async function budgetOk(runId: string): Promise<boolean> {
   return (await budgetStatus(runId)).withinBudget;
 }
+
+/** Today's spend + the configured caps — for the UI budget panel. */
+export async function dayBudget(): Promise<{ dayUsd: number; dayCap: number; runCap: number }> {
+  return { dayUsd: await spentToday(), dayCap: dayCap(), runCap: runCap() };
+}
