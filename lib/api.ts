@@ -76,6 +76,11 @@ export const useWaitpoints = () =>
     queryFn: () => getJSON<{ waitpoints: Waitpoint[] }>('/api/waitpoints'),
   });
 
+export type Budget = { dayUsd: number; dayCap: number; runCap: number };
+
+export const useBudget = () =>
+  useQuery({ queryKey: ['budget'], queryFn: () => getJSON<{ budget: Budget }>('/api/budget') });
+
 export type Strategy = {
   employer_wants?: string[];
   candidate_angle?: string;

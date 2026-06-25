@@ -223,6 +223,28 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
     }
   };
 
+  const recordOutcome = async (outcome: 'interview' | 'rejection') => {
+    if (!job) return;
+    setBusy(true);
+    try {
+      const res = await fetch('/api/outcomes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jobKey: job.id, outcome }),
+      });
+      const json = await res.json().catch(() => ({ success: false }));
+      if (json.success) {
+        toast.success(outcome === 'interview' ? 'Logged: interview 🎉' : 'Logged: rejection.');
+        await queryClient.invalidateQueries();
+        onClose();
+      } else {
+        toast.error(json.error ?? 'Could not record outcome.');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <Sheet open={Boolean(job)} onOpenChange={(o) => !o && onClose()}>
       <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 sm:max-w-xl">
@@ -298,6 +320,17 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
                     <Mail aria-hidden="true" /> Open
                   </Button>
                   <Button disabled={busy} onClick={() => act('APPROVE')}><Check aria-hidden="true" /> Mark applied</Button>
+                </>
+              )}
+              {job.status === 'APPLIED' && (
+                <>
+                  <span className="mr-auto text-xs text-muted-foreground">Heard back?</span>
+                  <Button variant="outline" disabled={busy} onClick={() => recordOutcome('rejection')}>
+                    <X aria-hidden="true" /> Rejection
+                  </Button>
+                  <Button disabled={busy} onClick={() => recordOutcome('interview')}>
+                    <Check aria-hidden="true" /> Interview
+                  </Button>
                 </>
               )}
             </div>
