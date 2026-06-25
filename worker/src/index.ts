@@ -44,6 +44,14 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return json;
 }
 
+async function reportFailed(jobKey: string, reason: string): Promise<void> {
+  try {
+    await api('/api/worker/failed', { method: 'POST', body: JSON.stringify({ jobKey, reason }) });
+  } catch (e) {
+    console.error('reportFailed error:', e instanceof Error ? e.message : e);
+  }
+}
+
 interface QueueItem { jobKey: string; applyUrl: string; title: string; company: string }
 interface RawField { name: string; label?: string; type?: string; options?: string[] }
 
@@ -129,11 +137,18 @@ async function processJob(item: QueueItem): Promise<void> {
   const browser = await chromium.launch({ headless: HEADLESS });
   try {
     const page = await browser.newPage();
-    await page.goto(item.applyUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    try {
+      await page.goto(item.applyUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    } catch (e) {
+      console.log(`[job ${item.jobKey}] page load failed — skipping.`);
+      await reportFailed(item.jobKey, `page load: ${e instanceof Error ? e.message : 'error'}`);
+      return;
+    }
 
     const { fields, handles } = await extractFields(page);
     if (fields.length === 0) {
       console.log(`[job ${item.jobKey}] no form fields found — leaving for manual apply.`);
+      await reportFailed(item.jobKey, 'no form fields');
       return;
     }
 
@@ -190,6 +205,7 @@ async function processJob(item: QueueItem): Promise<void> {
     console.log(`[job ${item.jobKey}] submitted ✓`);
   } catch (err) {
     console.error(`[job ${item.jobKey}] error:`, err instanceof Error ? err.message : err);
+    await reportFailed(item.jobKey, err instanceof Error ? err.message : 'error');
   } finally {
     await browser.close().catch(() => {});
   }

@@ -25,12 +25,20 @@ export async function GET(req: Request) {
     select: { id: true, title: true, company: true, apply_target: true, url: true },
   });
 
-  // Exclude jobs already being handled (any CONFIRM_SUBMIT waitpoint exists).
-  const inProgress = await prisma.waitpoint.findMany({
-    where: { kind: 'CONFIRM_SUBMIT', job_key: { in: candidates.map((c) => c.id) } },
-    select: { job_key: true },
-  });
-  const skip = new Set(inProgress.map((w) => w.job_key));
+  const ids = candidates.map((c) => c.id);
+  // Exclude jobs already being handled (any CONFIRM_SUBMIT waitpoint exists)
+  // and jobs the worker already failed on (so it doesn't re-loop the same one).
+  const [inProgress, failed] = await Promise.all([
+    prisma.waitpoint.findMany({
+      where: { kind: 'CONFIRM_SUBMIT', job_key: { in: ids } },
+      select: { job_key: true },
+    }),
+    prisma.jobEvent.findMany({
+      where: { type: 'ERROR', source: 'worker', job_key: { in: ids } },
+      select: { job_key: true },
+    }),
+  ]);
+  const skip = new Set([...inProgress, ...failed].map((w) => w.job_key));
 
   const queue = candidates
     .filter((c) => !skip.has(c.id))
