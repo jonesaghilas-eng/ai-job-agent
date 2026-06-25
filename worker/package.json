@@ -1,0 +1,14 @@
+{
+  "name": "nexus-apply-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Nexus off-Vercel browser worker (Railway). Fills on-site application forms to the gate; the human commits the submit.",
+  "scripts": {
+    "start": "tsx src/index.ts"
+  },
+  "dependencies": {
+    "playwright": "^1.49.0",
+    "tsx": "^4.19.2"
+  }
+}

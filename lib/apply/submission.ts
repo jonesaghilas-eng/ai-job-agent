@@ -151,3 +151,50 @@ export async function submitWithBoundary(args: {
     throw error;
   }
 }
+
+/**
+ * Split two-phase boundary for the browser worker, where the external action
+ * (clicking submit) happens in the worker, not here.
+ *
+ * `claimSubmit` writes the IN_FLIGHT marker BEFORE the worker clicks — and only
+ * if the human has resolved the CONFIRM_SUBMIT waitpoint (§A.2). If a prior
+ * attempt is already IN_FLIGHT (worker crashed mid-submit), it returns
+ * `in_flight` so the worker verifies/asks rather than blind-clicking again.
+ */
+export type ClaimResult =
+  | { ok: true; intent: SubmissionIntent }
+  | { ok: false; reason: 'already_verified' | 'no_commit' | 'in_flight' };
+
+export async function claimSubmit(jobKey: string, mode: SubmissionMode): Promise<ClaimResult> {
+  const intent = await ensureIntent(jobKey, mode);
+  if (intent.status === 'VERIFIED') return { ok: false, reason: 'already_verified' };
+
+  if (mode === 'BROWSER_ASSISTED') {
+    const committed = await hasResolvedWaitpoint(jobKey, WaitpointKind.CONFIRM_SUBMIT);
+    if (!committed) return { ok: false, reason: 'no_commit' };
+  }
+  if (intent.status === 'IN_FLIGHT' || intent.status === 'RECOVERING') {
+    return { ok: false, reason: 'in_flight' };
+  }
+
+  const claim = await prisma.submissionIntent.updateMany({
+    where: { id: intent.id, status: { in: ['PREPARED', 'FAILED'] } },
+    data: { status: 'IN_FLIGHT', in_flight_at: new Date() },
+  });
+  if (claim.count === 0) {
+    const fresh = await prisma.submissionIntent.findUniqueOrThrow({ where: { id: intent.id } });
+    return { ok: false, reason: fresh.status === 'VERIFIED' ? 'already_verified' : 'in_flight' };
+  }
+  const claimed = await prisma.submissionIntent.findUniqueOrThrow({ where: { id: intent.id } });
+  return { ok: true, intent: claimed };
+}
+
+/** Finalize after the worker clicked submit: mark VERIFIED + record SUBMITTED. */
+export async function confirmSubmitted(jobKey: string, externalRef?: string): Promise<SubmissionIntent> {
+  const intent = await prisma.submissionIntent.findUnique({
+    where: { idempotency_key: submissionKey(jobKey) },
+  });
+  if (!intent) throw new Error('No submission intent to confirm');
+  if (intent.status === 'VERIFIED') return intent;
+  return finalizeVerified(intent, externalRef);
+}
