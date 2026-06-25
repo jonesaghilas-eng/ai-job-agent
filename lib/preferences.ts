@@ -1,0 +1,145 @@
+/**
+ * Per-user search & tailoring preferences.
+ *
+ * Stored as JSON on `User.preferences_json`. This is the single source of truth
+ * for HOW the agent searches and tailors for each user. It drives three places:
+ *   - sourcing  → `searchQueries()` (which role searches to run)
+ *   - scoring   → `preferenceSummary()` injected into the scoring prompt so a
+ *                 job is judged against THIS user's wants/dealbreakers
+ *   - tailoring → `preferenceSummary()` (tone + notes) in strategy/cover letter
+ *
+ * Backward compatible with the old `{ query, min_score, locations }` shape.
+ */
+
+export type RemoteMode = 'any' | 'remote' | 'hybrid' | 'onsite';
+
+export interface Preferences {
+  queries: string[]; // one or more role searches
+  locations: string[];
+  remote: RemoteMode;
+  employment_types: string[]; // e.g. full-time, part-time, contract, internship
+  seniority: string[]; // e.g. junior, mid, senior, lead
+  min_salary: number | null;
+  currency: string;
+  industries: string[]; // target sectors
+  exclude_companies: string[]; // never apply here
+  must_have: string[]; // keywords that should be present
+  exclude_keywords: string[]; // dealbreakers
+  languages: string[];
+  min_score: number; // 0..1 threshold to draft
+  tone: string; // preferred cover-letter voice
+  notes: string; // freeform extra guidance for the AI
+}
+
+export const DEFAULT_PREFERENCES: Preferences = {
+  queries: ['utvecklare'],
+  locations: [],
+  remote: 'any',
+  employment_types: [],
+  seniority: [],
+  min_salary: null,
+  currency: 'SEK',
+  industries: [],
+  exclude_companies: [],
+  must_have: [],
+  exclude_keywords: [],
+  languages: [],
+  min_score: 0.75,
+  tone: '',
+  notes: '',
+};
+
+const strArray = (v: unknown): string[] =>
+  Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((s) => s.trim()) : [];
+
+const REMOTE: RemoteMode[] = ['any', 'remote', 'hybrid', 'onsite'];
+
+/** Parse stored preferences JSON into the full shape (back-compatible). */
+export function parsePreferences(json: string | null | undefined): Preferences {
+  if (!json) return { ...DEFAULT_PREFERENCES };
+  let p: Record<string, unknown>;
+  try {
+    p = JSON.parse(json) as Record<string, unknown>;
+  } catch {
+    return { ...DEFAULT_PREFERENCES };
+  }
+
+  // Back-compat: single `query` -> queries[].
+  const queries = strArray(p.queries);
+  const legacyQuery = typeof p.query === 'string' && p.query.trim() ? [p.query.trim()] : [];
+  const resolvedQueries = queries.length ? queries : legacyQuery.length ? legacyQuery : DEFAULT_PREFERENCES.queries;
+
+  return {
+    queries: resolvedQueries,
+    locations: strArray(p.locations),
+    remote: REMOTE.includes(p.remote as RemoteMode) ? (p.remote as RemoteMode) : 'any',
+    employment_types: strArray(p.employment_types),
+    seniority: strArray(p.seniority),
+    min_salary: typeof p.min_salary === 'number' && Number.isFinite(p.min_salary) ? p.min_salary : null,
+    currency: typeof p.currency === 'string' && p.currency.trim() ? p.currency.trim() : 'SEK',
+    industries: strArray(p.industries),
+    exclude_companies: strArray(p.exclude_companies),
+    must_have: strArray(p.must_have),
+    exclude_keywords: strArray(p.exclude_keywords),
+    languages: strArray(p.languages),
+    min_score: typeof p.min_score === 'number' ? Math.min(1, Math.max(0, p.min_score)) : DEFAULT_PREFERENCES.min_score,
+    tone: typeof p.tone === 'string' ? p.tone.trim() : '',
+    notes: typeof p.notes === 'string' ? p.notes.trim() : '',
+  };
+}
+
+/** Sanitize an incoming partial update, falling back to the current values. */
+export function sanitizePreferences(incoming: unknown, current: Preferences): Preferences {
+  const p = (incoming ?? {}) as Record<string, unknown>;
+  const pick = <T>(v: unknown, fallback: T, ok: (x: unknown) => boolean): T => (ok(v) ? (v as T) : fallback);
+  return {
+    queries: Array.isArray(p.queries) ? strArray(p.queries) : current.queries,
+    locations: Array.isArray(p.locations) ? strArray(p.locations) : current.locations,
+    remote: REMOTE.includes(p.remote as RemoteMode) ? (p.remote as RemoteMode) : current.remote,
+    employment_types: Array.isArray(p.employment_types) ? strArray(p.employment_types) : current.employment_types,
+    seniority: Array.isArray(p.seniority) ? strArray(p.seniority) : current.seniority,
+    min_salary:
+      p.min_salary === null
+        ? null
+        : typeof p.min_salary === 'number' && Number.isFinite(p.min_salary)
+          ? p.min_salary
+          : current.min_salary,
+    currency: pick(p.currency, current.currency, (x) => typeof x === 'string' && x.trim() !== ''),
+    industries: Array.isArray(p.industries) ? strArray(p.industries) : current.industries,
+    exclude_companies: Array.isArray(p.exclude_companies) ? strArray(p.exclude_companies) : current.exclude_companies,
+    must_have: Array.isArray(p.must_have) ? strArray(p.must_have) : current.must_have,
+    exclude_keywords: Array.isArray(p.exclude_keywords) ? strArray(p.exclude_keywords) : current.exclude_keywords,
+    languages: Array.isArray(p.languages) ? strArray(p.languages) : current.languages,
+    min_score: typeof p.min_score === 'number' ? Math.min(1, Math.max(0, p.min_score)) : current.min_score,
+    tone: pick(p.tone, current.tone, (x) => typeof x === 'string'),
+    notes: pick(p.notes, current.notes, (x) => typeof x === 'string'),
+  };
+}
+
+/** The role searches to run during sourcing (never empty). */
+export function searchQueries(p: Preferences): string[] {
+  return p.queries.length ? p.queries : DEFAULT_PREFERENCES.queries;
+}
+
+/**
+ * A compact natural-language summary of the user's preferences, injected into
+ * scoring and tailoring prompts so the AI judges/writes for THIS user. Only
+ * non-empty fields are included.
+ */
+export function preferenceSummary(p: Preferences): string {
+  const lines: string[] = [];
+  if (p.queries.length) lines.push(`Roles of interest: ${p.queries.join(', ')}`);
+  if (p.locations.length) lines.push(`Locations: ${p.locations.join(', ')}`);
+  if (p.remote !== 'any') lines.push(`Work mode: ${p.remote}`);
+  if (p.employment_types.length) lines.push(`Employment types: ${p.employment_types.join(', ')}`);
+  if (p.seniority.length) lines.push(`Seniority: ${p.seniority.join(', ')}`);
+  if (p.min_salary) lines.push(`Minimum salary: ${p.min_salary} ${p.currency}`);
+  if (p.industries.length) lines.push(`Preferred industries: ${p.industries.join(', ')}`);
+  if (p.must_have.length) lines.push(`Must-have (strongly prefer present): ${p.must_have.join(', ')}`);
+  if (p.exclude_keywords.length) lines.push(`Dealbreakers (avoid): ${p.exclude_keywords.join(', ')}`);
+  if (p.exclude_companies.length) lines.push(`Avoid these companies: ${p.exclude_companies.join(', ')}`);
+  if (p.languages.length) lines.push(`Working languages: ${p.languages.join(', ')}`);
+  if (p.tone) lines.push(`Preferred cover-letter tone: ${p.tone}`);
+  if (p.notes) lines.push(`Extra guidance: ${p.notes}`);
+  return lines.length ? lines.join('\n') : 'No specific preferences provided.';
+}
