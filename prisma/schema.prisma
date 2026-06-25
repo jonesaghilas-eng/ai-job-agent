@@ -107,3 +107,95 @@ model AiLog {
   @@index([run_id])
   @@index([job_id])
 }
+
+// ── v2 core spine (Slice 1) ──────────────────────────────────────────────
+// No-discard event log: the system of record. Domain rows (Job/Application)
+// are projections of these. `job_key` is a stable identity (currently the
+// Job.id; content-hash dedup is a later slice) and is intentionally NOT a
+// foreign key so history survives row churn.
+model JobEvent {
+  id          String   @id @default(uuid())
+  job_key     String
+  type        String   // OBSERVED|SCORED|RANKED|STRATEGY_SET|DRAFTED|CRITIQUED|QUEUED|
+                       // SUBMITTED|REJECTED|OUTCOME_RECORDED|ERROR|
+                       // WAITPOINT_CREATED|WAITPOINT_RESOLVED|WAITPOINT_EXPIRED
+  payload     Json
+  source      String?  // connector id, run id, or 'human'
+  occurred_at DateTime @default(now())
+
+  @@index([job_key, occurred_at])
+  @@index([type, occurred_at])
+}
+
+// Human-in-the-loop pause point. The row is the source of truth; notifications
+// are a subscriber (lib/notify.ts), never a driver. Resolve is state-guarded:
+// OPEN -> RESOLVED only, so a resolve after expiry can't double-resume a run.
+model Waitpoint {
+  id          String    @id @default(uuid())
+  job_key     String
+  kind        String    // APPROVE_DRAFT | ANSWER_QUESTION | SOLVE_CAPTCHA | CONFIRM_SUBMIT
+  prompt      Json
+  status      String    @default("OPEN") // OPEN | RESOLVED | EXPIRED
+  resolution  Json?
+  created_at  DateTime  @default(now())
+  resolved_at DateTime?
+  expires_at  DateTime?
+
+  @@index([status, created_at])
+  @@index([job_key])
+}
+
+// External side-effect boundary. At-most-once IN our system; the outside world
+// (email, ATS) can't be exactly-once, so a crash-resumed IN_FLIGHT intent runs
+// a verify step instead of blind-retrying. idempotency_key is unique per job.
+model SubmissionIntent {
+  id              String    @id @default(uuid())
+  job_key         String
+  idempotency_key String    @unique
+  mode            String    // API_AUTO | BROWSER_ASSISTED | HUMAN_ONLY
+  status          String    @default("PREPARED") // PREPARED | IN_FLIGHT | RECOVERING | VERIFIED | FAILED
+  external_ref    String?   // provider message id / submission reference
+  last_error      String?   @db.Text
+  created_at      DateTime  @default(now())
+  in_flight_at    DateTime?
+  verified_at     DateTime?
+
+  @@index([job_key])
+  @@index([status])
+}
+
+// ── v2 core spine (Slice 2) ──────────────────────────────────────────────
+// Personal profile graph: ONE store, five node kinds. CV variants and answer
+// templates are derived views over this, not separate tables. `relevance` is a
+// cached weighting recomputed against the job at selection time (lexical now,
+// embedding-upgradeable) so the right experience activates per job-type.
+model ProfileNode {
+  id         String   @id @default(uuid())
+  user_id    String
+  kind       String   // fact | preference | constraint | experience | answer
+  key        String?  // optional label (e.g. the question text for an `answer`)
+  value      Json     // { text: string, ... } — the claim/experience/answer
+  relevance  Float    @default(0)
+  source     String?  // 'cv_import' | 'manual' | run id
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  @@index([user_id, kind])
+}
+
+// Runtime cost accumulator. One row per real model call (the "DAG node"), so the
+// budget guard sums actual spend — including retries — rather than trusting a
+// static per-step estimate. Drives the per-run / per-day kill-switch.
+model RunCost {
+  id            String   @id @default(uuid())
+  run_id        String
+  node          String   // the task/action, e.g. SCORE_JOB
+  model         String
+  input_tokens  Int      @default(0)
+  output_tokens Int      @default(0)
+  usd           Float    @default(0)
+  occurred_at   DateTime @default(now())
+
+  @@index([run_id])
+  @@index([occurred_at])
+}

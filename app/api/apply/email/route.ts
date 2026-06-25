@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
 import { buildApplyPlan } from '@/lib/apply';
 import { sendViaResend } from '@/lib/apply/email';
+import { submitWithBoundary } from '@/lib/apply/submission';
 
 async function loadJob(jobId: string) {
   return prisma.job.findUnique({
@@ -65,15 +66,38 @@ export async function POST(req: Request) {
     );
   }
 
+  // Send through the two-phase boundary so a crash between the external send and
+  // our DB write can't produce a duplicate application. Email has no cheap
+  // idempotent check, so we pass no verifier: a crashed IN_FLIGHT becomes
+  // NEEDS_VERIFICATION (human confirms) rather than a blind re-send.
+  let outcome;
   try {
-    await sendViaResend(plan.email);
+    outcome = await submitWithBoundary({
+      jobKey: job.id,
+      mode: 'API_AUTO',
+      perform: async () => ({ externalRef: (await sendViaResend(plan.email)).id }),
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return NextResponse.json({ success: false, error: message }, { status: 502 });
   }
 
-  // Mark applied atomically: guard the job transition and update both rows in one
-  // transaction so we never leave the job/application statuses inconsistent.
+  if (outcome.status === 'NEEDS_VERIFICATION') {
+    return NextResponse.json(
+      {
+        success: false,
+        status: outcome.status,
+        error:
+          'A previous send for this job is unconfirmed. Verify whether it already went out before resending — Nexus will not auto-resend and risk a duplicate application.',
+      },
+      { status: 409 },
+    );
+  }
+
+  // VERIFIED or ALREADY_VERIFIED → mark applied atomically. We run this for the
+  // ALREADY_VERIFIED case too: if a prior call sent the email (intent VERIFIED)
+  // but crashed before marking the job, a retry must still finish the projection.
+  // The transaction is idempotent (status-guarded updateMany), so it's safe.
   await prisma.$transaction(async (tx) => {
     await tx.job.updateMany({
       where: { id: job.id, status: { notIn: ['APPLIED', 'REJECTED'] } },
@@ -84,5 +108,5 @@ export async function POST(req: Request) {
     }
   });
 
-  return NextResponse.json({ success: true, sent: true });
+  return NextResponse.json({ success: true, sent: outcome.status === 'VERIFIED', already: outcome.status === 'ALREADY_VERIFIED' });
 }

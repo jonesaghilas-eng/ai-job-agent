@@ -60,6 +60,22 @@ export const useKeys = () =>
 export const useInsights = () =>
   useQuery({ queryKey: ['insights'], queryFn: () => getJSON<{ insights: Insights }>('/api/insights') });
 
+export type Waitpoint = {
+  id: string;
+  job_key: string;
+  kind: 'APPROVE_DRAFT' | 'ANSWER_QUESTION' | 'SOLVE_CAPTCHA' | 'CONFIRM_SUBMIT' | string;
+  prompt: unknown;
+  status: string;
+  created_at: string;
+  expires_at: string | null;
+};
+
+export const useWaitpoints = () =>
+  useQuery({
+    queryKey: ['waitpoints'],
+    queryFn: () => getJSON<{ waitpoints: Waitpoint[] }>('/api/waitpoints'),
+  });
+
 export type Strategy = {
   employer_wants?: string[];
   candidate_angle?: string;

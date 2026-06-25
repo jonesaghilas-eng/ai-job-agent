@@ -11,6 +11,7 @@ import {
 } from '@/lib/ai-tasks';
 import { transitionJobState, handleJobError } from '@/lib/state-machine';
 import { getCurrentUser } from '@/lib/auth';
+import { budgetOk } from '@/lib/budget';
 
 export const maxDuration = 60; // Allow Vercel to run up to 60s
 
@@ -92,6 +93,9 @@ export async function POST() {
     let fetchedCount = run.jobs_fetched;
     let scoredCount = run.jobs_scored;
     let generatedCount = run.jobs_ranked;
+    // Budget kill-switch: set when the run/day cost cap is hit mid-run so we end
+    // gracefully as PARTIAL instead of silently spending past the ceiling.
+    let haltedForBudget = false;
 
     const updateCursor = async (phase: string) => {
       await prisma.agentRun.update({
@@ -151,6 +155,7 @@ export async function POST() {
 
       for (const job of jobsToScore) {
         if (!canProceed()) break;
+        if (!(await budgetOk(run.id))) { haltedForBudget = true; break; }
         try {
           await transitionJobState(job.id, "FETCHED", "SCORING");
           const { score } = await scoreJob(llm.score, job.id, job.description, user.cv_text, run.id);
@@ -216,6 +221,7 @@ export async function POST() {
 
       for (const job of jobsToDraft) {
         if (!canProceed()) break;
+        if (!(await budgetOk(run.id))) { haltedForBudget = true; break; }
         try {
           await transitionJobState(job.id, "RANKED", "DRAFTING");
 
@@ -255,8 +261,9 @@ export async function POST() {
       }
     }
 
-    // Determine if we finished the entire workflow or if we had to pause due to time budget
-    const finalStatus = canProceed() ? "COMPLETED" : "PARTIAL";
+    // Finished the whole workflow, or paused (time budget exhausted or the cost
+    // kill-switch tripped). Either pause resumes on the next run.
+    const finalStatus = (canProceed() && !haltedForBudget) ? "COMPLETED" : "PARTIAL";
 
     await prisma.agentRun.update({
       where: { id: run.id },
@@ -274,6 +281,7 @@ export async function POST() {
       run_id: run.id,
       status: finalStatus,
       llm_configured: Boolean(llm),
+      halted: haltedForBudget ? 'budget' : undefined,
       elapsed_ms: Date.now() - startTime,
       stats: { fetched: fetchedCount, scored: scoredCount, generated: generatedCount }
     });
