@@ -2,7 +2,8 @@ import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
 /**
- * App auth gate (single-user).
+ * App auth gate (single-user). Next 16 renamed Middleware → Proxy; this file
+ * must be named `proxy.ts` with a `proxy` export to run.
  *
  * The app is single-user and otherwise open to anyone with the URL. This gates
  * every page + API behind HTTP Basic Auth against APP_PASSWORD, so the deployed
@@ -25,7 +26,7 @@ function constantEq(a: string, b: string): boolean {
   return r === 0;
 }
 
-export function middleware(req: NextRequest) {
+export function proxy(req: NextRequest) {
   const { pathname } = req.nextUrl;
   if (PUBLIC_PREFIXES.some((p) => pathname.startsWith(p))) return NextResponse.next();
 
