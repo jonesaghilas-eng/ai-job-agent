@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
 import { buildApplyPlan } from '@/lib/apply';
 import { sendViaResend } from '@/lib/apply/email';
+import { cvAttachment } from '@/lib/cv';
 import { submitWithBoundary } from '@/lib/apply/submission';
 
 async function loadJob(jobId: string) {
@@ -27,6 +28,7 @@ export async function GET(req: Request) {
     job,
     applicantName: user.name,
     coverLetter: job.applications[0]?.cover_letter ?? '',
+    cvAttachment: cvAttachment(user),
   });
   return NextResponse.json({ success: true, plan });
 }
@@ -54,6 +56,7 @@ export async function POST(req: Request) {
     job,
     applicantName: user.name,
     coverLetter: application?.cover_letter ?? '',
+    cvAttachment: cvAttachment(user),
   });
 
   if (plan.method !== 'EMAIL') {

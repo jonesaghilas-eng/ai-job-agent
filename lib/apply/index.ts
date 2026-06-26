@@ -1,5 +1,5 @@
 import type { Job } from '@prisma/client';
-import { buildMailto, canAutoSendEmail, composeApplicationEmail, type EmailPackage } from './email';
+import { buildMailto, canAutoSendEmail, composeApplicationEmail, type EmailAttachment, type EmailPackage } from './email';
 
 /**
  * Submission router. Picks an adapter from the job's classified apply method.
@@ -22,6 +22,7 @@ export function buildApplyPlan(args: {
   job: Pick<Job, 'title' | 'company' | 'url' | 'apply_method' | 'apply_target'>;
   applicantName: string;
   coverLetter: string;
+  cvAttachment?: EmailAttachment | null;
 }): ApplyPlan {
   const { job } = args;
 
@@ -31,6 +32,7 @@ export function buildApplyPlan(args: {
       jobTitle: job.title,
       applicantName: args.applicantName,
       coverLetter: args.coverLetter,
+      attachment: args.cvAttachment ?? null,
     });
     return { method: 'EMAIL', email, mailto: buildMailto(email), canAutoSend: canAutoSendEmail() };
   }

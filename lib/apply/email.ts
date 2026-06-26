@@ -9,10 +9,18 @@
  * Resend is called via its REST API (no SDK dependency).
  */
 
+export interface EmailAttachment {
+  filename: string;
+  /** base64-encoded file content (Resend's expected format). */
+  content: string;
+  contentType?: string;
+}
+
 export interface EmailPackage {
   to: string;
   subject: string;
   body: string;
+  attachments?: EmailAttachment[];
 }
 
 export function composeApplicationEmail(args: {
@@ -20,10 +28,16 @@ export function composeApplicationEmail(args: {
   jobTitle: string;
   applicantName: string;
   coverLetter: string;
+  attachment?: EmailAttachment | null;
 }): EmailPackage {
   const subject = `Ansökan: ${args.jobTitle} – ${args.applicantName}`;
   const body = `${args.coverLetter.trim()}\n\nMed vänliga hälsningar,\n${args.applicantName}`;
-  return { to: args.to, subject, body };
+  return {
+    to: args.to,
+    subject,
+    body,
+    ...(args.attachment ? { attachments: [args.attachment] } : {}),
+  };
 }
 
 /** A mailto: link that opens the user's mail client pre-filled. Always available. */
@@ -55,6 +69,15 @@ export async function sendViaResend(pkg: EmailPackage): Promise<{ id: string }> 
       to: [pkg.to],
       subject: pkg.subject,
       text: pkg.body,
+      ...(pkg.attachments?.length
+        ? {
+            attachments: pkg.attachments.map((a) => ({
+              filename: a.filename,
+              content: a.content,
+              ...(a.contentType ? { content_type: a.contentType } : {}),
+            })),
+          }
+        : {}),
     }),
   });
 
