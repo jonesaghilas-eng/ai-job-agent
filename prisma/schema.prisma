@@ -10,6 +10,11 @@ model User {
   id               String   @id @default(uuid())
   name             String
   cv_text          String   @db.Text
+  // The original uploaded CV, kept so the agent attaches the candidate's real
+  // file to applications ("skicka iväg just ditt cv"), not just extracted text.
+  cv_filename      String?
+  cv_mime          String?
+  cv_file          String?  @db.Text // base64 of the original file
   preferences_json String?  @db.Text
   // Provider-agnostic model selection (full gateway ids, e.g. "deepseek/deepseek-v4-flash").
   default_provider String?  // 'anthropic' | 'openai' | 'xai' | 'deepseek'
