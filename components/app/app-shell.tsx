@@ -20,6 +20,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const reduceMotion = useReducedMotion();
 
+  // Onboarding is a focused, full-screen flow — no sidebar/app chrome, so it
+  // reads as the dedicated first experience.
+  if (pathname.startsWith('/onboarding')) {
+    return (
+      <div className="min-h-screen bg-gradient-to-b from-accent/30 via-background to-background">
+        <header className="flex h-14 items-center px-6">
+          <Link href="/" className="flex items-center gap-2 font-display text-lg">
+            <span className="grid size-7 place-items-center rounded-md bg-foreground text-background">N</span>
+            Nexus
+          </Link>
+        </header>
+        <main className="px-4 pb-20 pt-2">{children}</main>
+      </div>
+    );
+  }
+
   return (
     <div className="flex min-h-screen">
       <Sidebar />
