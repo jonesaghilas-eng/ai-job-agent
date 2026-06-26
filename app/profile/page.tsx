@@ -5,7 +5,8 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { toast } from 'sonner';
-import { Save } from 'lucide-react';
+import { Save, ArrowLeft } from 'lucide-react';
+import Link from 'next/link';
 import { PageHeader } from '@/components/ui/page-header';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -17,8 +18,6 @@ import { ProfileGraph } from '@/components/app/profile-graph';
 
 const schema = z.object({
   name: z.string().max(120),
-  cv_text: z.string(),
-  queries: z.string().min(1, 'Add at least one role to search for.'),
   locations: z.string(),
   remote: z.enum(['any', 'remote', 'hybrid', 'onsite']),
   employment_types: z.string(),
@@ -41,13 +40,14 @@ const split = (s: string): string[] => s.split(',').map((x) => x.trim()).filter(
 
 export default function ProfilePage() {
   const [loading, setLoading] = useState(true);
+  const [activeQueries, setActiveQueries] = useState<string[]>([]);
   const {
     register, handleSubmit, reset, watch,
     formState: { isSubmitting },
   } = useForm<Values>({
     resolver: zodResolver(schema),
     defaultValues: {
-      name: '', cv_text: '', queries: '', locations: '', remote: 'any', employment_types: '',
+      name: '', locations: '', remote: 'any', employment_types: '',
       seniority: '', min_salary: '', currency: 'SEK', industries: '', must_have: '',
       exclude_keywords: '', exclude_companies: '', languages: '', min_score: 0.75, tone: '', notes: '',
     },
@@ -60,10 +60,9 @@ export default function ProfilePage() {
         if (data.success) {
           const p = data.profile;
           const pref = p.preferences ?? {};
+          setActiveQueries(pref.queries ?? []);
           reset({
             name: p.name ?? '',
-            cv_text: p.cv_text ?? '',
-            queries: csv(pref.queries),
             locations: csv(pref.locations),
             remote: pref.remote ?? 'any',
             employment_types: csv(pref.employment_types),
@@ -82,7 +81,6 @@ export default function ProfilePage() {
         }
       })
       .catch(() => toast.error('Could not load profile.'))
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       .finally(() => setLoading(false));
   }, [reset]);
 
@@ -95,7 +93,6 @@ export default function ProfilePage() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         name: v.name,
-        // cv_text and queries are omitted here because they are managed via Onboarding
         preferences: {
           locations: split(v.locations),
           remote: v.remote,
@@ -127,7 +124,25 @@ export default function ProfilePage() {
 
   return (
     <div className="mx-auto max-w-3xl px-5 py-10 sm:px-8">
-      <PageHeader eyebrow="You" title="Profile" description="Tell the agent who you are and exactly what to look for — it tailors search, scoring and letters to this." />
+      <PageHeader
+        eyebrow="Inställningar"
+        title="Avancerade Inställningar"
+        description="Finjustera hur AI:n filtrerar, poängsätter och skriver. Grundläggande strategi (CV, yrke, styrkor) sätts i Onboarding."
+        actions={
+          <Button variant="outline" render={<Link href="/onboarding" />}>
+            <ArrowLeft className="h-4 w-4" /> Tillbaka till Onboarding
+          </Button>
+        }
+      />
+
+      {/* Show active search strategy from onboarding */}
+      {activeQueries.length > 0 && (
+        <div className="mb-6 rounded-lg border border-brand/20 bg-brand/5 px-4 py-3">
+          <p className="text-sm font-medium text-brand">Aktiva söktermer (satta via Onboarding)</p>
+          <p className="mt-1 text-sm text-muted-foreground">{activeQueries.join(', ')}</p>
+          <p className="mt-1 text-xs text-muted-foreground">Vill du ändra dessa? Gör om din Onboarding.</p>
+        </div>
+      )}
 
       {loading ? (
         <div className="space-y-4"><Skeleton className="h-11 w-full" /><Skeleton className="h-48 w-full" /></div>
@@ -135,12 +150,11 @@ export default function ProfilePage() {
         <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
           <Card>
             <CardHeader>
-              <CardTitle>About you</CardTitle>
-              <CardDescription>Your CV is the source of truth for tailoring.</CardDescription>
+              <CardTitle>Ditt namn</CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
               <div>
-                <Label htmlFor="name" className="mb-1.5 block">Name</Label>
+                <Label htmlFor="name" className="mb-1.5 block">Namn</Label>
                 <Input id="name" {...register('name')} />
               </div>
             </CardContent>
@@ -148,52 +162,52 @@ export default function ProfilePage() {
 
           <Card>
             <CardHeader>
-              <CardTitle>Advanced targeting</CardTitle>
-              <CardDescription>Comma-separate multiple values. Everything here shapes which jobs are sourced, how they&apos;re scored, and how letters are written.</CardDescription>
+              <CardTitle>Filtrering & Poängsättning</CardTitle>
+              <CardDescription>Komma-separera flera värden. Allt här påverkar vilka jobb som rankas högt och hur personliga brev skrivs.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
               <div className="grid gap-4 sm:grid-cols-2">
-                {field('locations', 'Locations', 'Göteborg, Stockholm, Remote')}
+                {field('locations', 'Platser', 'Göteborg, Stockholm, Remote')}
                 <div>
-                  <Label htmlFor="remote" className="mb-1.5 block">Work mode</Label>
+                  <Label htmlFor="remote" className="mb-1.5 block">Arbetsläge</Label>
                   <select id="remote" {...register('remote')} className="h-9 w-full rounded-md border border-border bg-card px-3 text-sm">
-                    <option value="any">Any</option>
+                    <option value="any">Alla</option>
                     <option value="remote">Remote</option>
                     <option value="hybrid">Hybrid</option>
-                    <option value="onsite">On-site</option>
+                    <option value="onsite">På plats</option>
                   </select>
                 </div>
-                {field('employment_types', 'Employment types', 'full-time, contract')}
-                {field('seniority', 'Seniority', 'senior, lead')}
-                {field('min_salary', 'Minimum salary', 'e.g. 600000')}
-                {field('currency', 'Currency', 'SEK')}
-                {field('industries', 'Preferred industries', 'fintech, health, gaming')}
-                {field('languages', 'Working languages', 'Swedish, English')}
+                {field('employment_types', 'Anställningstyper', 'heltid, konsult')}
+                {field('seniority', 'Erfarenhetsnivå', 'senior, lead')}
+                {field('min_salary', 'Minimilön', 'T.ex. 600000')}
+                {field('currency', 'Valuta', 'SEK')}
+                {field('industries', 'Önskade branscher', 'fintech, hälsa, gaming')}
+                {field('languages', 'Arbetsspråk', 'Svenska, Engelska')}
               </div>
 
-              {field('must_have', 'Must-have keywords', 'React, TypeScript')}
-              {field('exclude_keywords', 'Dealbreakers (avoid)', 'on-call, relocation, PHP')}
-              {field('exclude_companies', 'Avoid these companies', 'Acme, Foo AB')}
+              {field('must_have', 'Måste finnas (nyckelord)', 'React, TypeScript')}
+              {field('exclude_keywords', 'Dealbreakers (undvik)', 'beredskap, omlokalisering, PHP')}
+              {field('exclude_companies', 'Undvik dessa företag', 'Acme, Foo AB')}
 
               <div>
-                <Label htmlFor="tone" className="mb-1.5 block">Cover-letter tone</Label>
-                <Input id="tone" {...register('tone')} placeholder="e.g. confident and warm, concise, technical" />
+                <Label htmlFor="tone" className="mb-1.5 block">Ton i personliga brev</Label>
+                <Input id="tone" {...register('tone')} placeholder="T.ex. självsäker och varm, koncis, teknisk" />
               </div>
               <div>
-                <Label htmlFor="notes" className="mb-1.5 block">Extra guidance for the agent</Label>
-                <Textarea id="notes" {...register('notes')} placeholder="Anything else: career goals, what you value, things to emphasize or avoid…" />
+                <Label htmlFor="notes" className="mb-1.5 block">Extra vägledning till AI:n</Label>
+                <Textarea id="notes" {...register('notes')} placeholder="Allt annat: karriärmål, vad du värdesätter, saker att betona eller undvika…" />
               </div>
 
               <div>
                 <Label htmlFor="min_score" className="mb-1.5 block">
-                  Minimum match score to draft a letter: {Math.round((minScore ?? 0) * 100)}%
+                  Minsta matchpoäng för att skriva brev: {Math.round((minScore ?? 0) * 100)}%
                 </Label>
                 <input id="min_score" type="range" min={0} max={1} step={0.05} {...register('min_score', { valueAsNumber: true })} className="w-full cursor-pointer accent-[var(--brand)]" />
               </div>
             </CardContent>
           </Card>
 
-          <Button type="submit" disabled={isSubmitting}><Save aria-hidden="true" /> {isSubmitting ? 'Saving…' : 'Save profile'}</Button>
+          <Button type="submit" disabled={isSubmitting}><Save aria-hidden="true" /> {isSubmitting ? 'Sparar…' : 'Spara inställningar'}</Button>
         </form>
       )}
 
