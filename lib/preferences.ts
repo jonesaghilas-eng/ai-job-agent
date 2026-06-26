@@ -31,6 +31,8 @@ export interface Preferences {
   notes: string; // freeform extra guidance for the AI
   current_role: string; // what the candidate does today (grounding)
   strategy: string; // AI-synthesized positioning: how to present this candidate truthfully
+  work_authorization: string; // eligibility — a HARD constraint, always injected
+  must_not_claim: string; // anti-hallucination guardrail — a HARD constraint, always injected
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
@@ -51,6 +53,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
   notes: '',
   current_role: '',
   strategy: '',
+  work_authorization: '',
+  must_not_claim: '',
 };
 
 const strArray = (v: unknown): string[] =>
@@ -91,6 +95,8 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     notes: typeof p.notes === 'string' ? p.notes.trim() : '',
     current_role: typeof p.current_role === 'string' ? p.current_role.trim() : '',
     strategy: typeof p.strategy === 'string' ? p.strategy.trim() : '',
+    work_authorization: typeof p.work_authorization === 'string' ? p.work_authorization.trim() : '',
+    must_not_claim: typeof p.must_not_claim === 'string' ? p.must_not_claim.trim() : '',
   };
 }
 
@@ -121,6 +127,8 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
     notes: pick(p.notes, current.notes, (x) => typeof x === 'string'),
     current_role: pick(p.current_role, current.current_role, (x) => typeof x === 'string'),
     strategy: pick(p.strategy, current.strategy, (x) => typeof x === 'string'),
+    work_authorization: pick(p.work_authorization, current.work_authorization, (x) => typeof x === 'string'),
+    must_not_claim: pick(p.must_not_claim, current.must_not_claim, (x) => typeof x === 'string'),
   };
 }
 
@@ -151,5 +159,9 @@ export function preferenceSummary(p: Preferences): string {
   if (p.tone) lines.push(`Preferred cover-letter tone: ${p.tone}`);
   if (p.notes) lines.push(`Extra guidance: ${p.notes}`);
   if (p.strategy) lines.push(`POSITIONING STRATEGY (honor this; never fabricate beyond the candidate's real CV/answers):\n${p.strategy}`);
+  // Hard guardrails — always present, never dropped, so eligibility and the
+  // "never claim" rule reliably reach scoring and every cover letter.
+  if (p.work_authorization) lines.push(`HARD CONSTRAINT — work authorization: ${p.work_authorization}. Treat roles the candidate is ineligible for as poor matches.`);
+  if (p.must_not_claim) lines.push(`HARD CONSTRAINT — never claim the following about the candidate (it is untrue or off-limits): ${p.must_not_claim}`);
   return lines.length ? lines.join('\n') : 'No specific preferences provided.';
 }

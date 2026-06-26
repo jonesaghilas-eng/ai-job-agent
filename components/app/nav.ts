@@ -1,5 +1,5 @@
 import {
-  LayoutDashboard, Briefcase, ListChecks, BellRing, History, BarChart3, MessagesSquare, User, Settings, Rocket, type LucideIcon,
+  LayoutDashboard, Briefcase, ListChecks, BellRing, History, BarChart3, MessagesSquare, User, Settings, Rocket, Play, type LucideIcon,
 } from 'lucide-react';
 
 export interface NavItem {
@@ -12,6 +12,7 @@ export interface NavItem {
 export const NAV_ITEMS: NavItem[] = [
   { href: '/', label: 'Overview', icon: LayoutDashboard, group: 'main' },
   { href: '/onboarding', label: 'Get started', icon: Rocket, group: 'main' },
+  { href: '/session', label: 'Kör agenten', icon: Play, group: 'main' },
   { href: '/jobs', label: 'Job board', icon: Briefcase, group: 'main' },
   { href: '/applications', label: 'Applications', icon: ListChecks, group: 'main' },
   { href: '/waitpoints', label: 'Waitpoints', icon: BellRing, group: 'main' },
