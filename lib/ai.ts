@@ -1,18 +1,21 @@
-import { generateText, generateObject } from 'ai';
+import { generateText, generateObject, type LanguageModel } from 'ai';
+import { createDeepSeek } from '@ai-sdk/deepseek';
+import { createOpenAI } from '@ai-sdk/openai';
+import { createAnthropic } from '@ai-sdk/anthropic';
+import { createXai } from '@ai-sdk/xai';
 import type { z } from 'zod';
 import { type ProviderId } from './providers';
 
 /**
  * The universal LLM engine.
  *
- * Every model call in the app goes through here. We route through the Vercel
- * AI Gateway (the default global provider when `model` is a `"provider/model"`
- * string), and we attach the *user's own* provider key as request-scoped BYOK.
- * That means a user can paste a key from any supported provider and the engine
- * adapts automatically — no provider-specific code paths.
+ * Every model call in the app goes through here. We call each provider's API
+ * DIRECTLY with the user's own key (no Vercel AI Gateway): the gateway gates
+ * BYOK behind paid credits on the Hobby plan, which broke every AI call. Direct
+ * calls use the key the user already pays for, with no extra Vercel billing.
  *
- * Gateway BYOK shape (verified against @ai-sdk/gateway docs):
- *   providerOptions.gateway.byok = { '<provider>': [{ apiKey: '...' }] }
+ * The model id is stored as `"provider/model"` (e.g. "deepseek/deepseek-chat");
+ * we strip the provider prefix before handing the bare model id to the SDK.
  *
  * The provider/model registry is the pure (SDK-free) module `./providers`,
  * re-exported here so server code can import everything from `@/lib/ai`.
@@ -47,23 +50,34 @@ interface CallOptions {
   tags?: string[];
 }
 
-function gatewayOptions(cfg: LlmConfig, tags: string[]) {
-  return {
-    gateway: {
-      byok: { [cfg.provider]: [{ apiKey: cfg.apiKey }] },
-      ...(cfg.fallbackModels?.length ? { models: cfg.fallbackModels } : {}),
-      ...(cfg.userId ? { user: cfg.userId } : {}),
-      ...(tags.length ? { tags } : {}),
-    },
-  };
+/** Strip the "provider/" prefix to get the bare model id the SDK expects. */
+function bareModelId(model: string): string {
+  const slash = model.indexOf('/');
+  return slash === -1 ? model : model.slice(slash + 1);
+}
+
+/** Build a LanguageModel that talks directly to the provider with the user's key. */
+function resolveModel(cfg: LlmConfig): LanguageModel {
+  const id = bareModelId(cfg.model);
+  switch (cfg.provider) {
+    case 'deepseek':
+      return createDeepSeek({ apiKey: cfg.apiKey })(id);
+    case 'openai':
+      return createOpenAI({ apiKey: cfg.apiKey })(id);
+    case 'anthropic':
+      return createAnthropic({ apiKey: cfg.apiKey })(id);
+    case 'xai':
+      return createXai({ apiKey: cfg.apiKey })(id);
+    default:
+      throw new Error(`Unsupported provider: ${cfg.provider}`);
+  }
 }
 
 export async function runText(cfg: LlmConfig, opts: CallOptions) {
   const result = await generateText({
-    model: cfg.model,
+    model: resolveModel(cfg),
     system: opts.system,
     prompt: opts.prompt,
-    providerOptions: gatewayOptions(cfg, opts.tags ?? []),
   });
   return { text: result.text, usage: result.usage };
 }
@@ -73,11 +87,10 @@ export async function runObject<T>(
   opts: CallOptions & { schema: z.ZodType<T> },
 ) {
   const result = await generateObject({
-    model: cfg.model,
+    model: resolveModel(cfg),
     schema: opts.schema,
     system: opts.system,
     prompt: opts.prompt,
-    providerOptions: gatewayOptions(cfg, opts.tags ?? []),
   });
   return { object: result.object, usage: result.usage };
 }
