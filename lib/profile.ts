@@ -93,6 +93,18 @@ export async function selectRelevant(args: {
     .slice(0, args.limit ?? 5);
 }
 
+/**
+ * The most job-relevant profile nodes, formatted for injection into the core
+ * scoring/strategy/letter prompts — so matching and letters use the RIGHT
+ * experience per role, not a flat CV dump. Empty string when nothing relevant.
+ */
+export async function profileHighlights(userId: string, jobText: string, limit = 6): Promise<string> {
+  const ranked = await selectRelevant({ userId, jobText, limit });
+  const top = ranked.filter((r) => r.relevance > 0);
+  if (top.length === 0) return '';
+  return 'RELEVANT EXPERIENCE (most applicable to this role):\n' + top.map((r) => `- ${nodeText(r.node)}`).join('\n');
+}
+
 // ── Writes ───────────────────────────────────────────────────────────────
 export function createNode(args: {
   userId: string;

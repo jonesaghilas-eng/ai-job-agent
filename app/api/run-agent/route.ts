@@ -13,6 +13,8 @@ import { transitionJobState, handleJobError } from '@/lib/state-machine';
 import { getCurrentUser } from '@/lib/auth';
 import { budgetOk } from '@/lib/budget';
 import { parsePreferences, searchQueries, preferenceSummary } from '@/lib/preferences';
+import { profileHighlights } from '@/lib/profile';
+import { buildOutcomeSummary } from '@/lib/learning';
 
 export const maxDuration = 60; // Allow Vercel to run up to 60s
 
@@ -82,6 +84,9 @@ export async function POST() {
     const prefs = parsePreferences(user.preferences_json);
     const queries = searchQueries(prefs);
     const prefSummary = preferenceSummary(prefs);
+    // Feedback half of the loop: past interview/rejection outcomes as a signal
+    // the scorer/strategist learns from (computed once per run).
+    const learning = await buildOutcomeSummary();
     // Respect the user's configured minimum match score, with a hard floor so we
     // never draft for clearly-irrelevant jobs.
     const minScore = Math.max(prefs.min_score, MIN_SCORE_CAP);
@@ -172,7 +177,10 @@ export async function POST() {
         if (!(await budgetOk(run.id))) { haltedForBudget = true; break; }
         try {
           await transitionJobState(job.id, "FETCHED", "SCORING");
-          const { score } = await scoreJob(llm.score, job.id, job.description, user.cv_text, run.id, prefSummary);
+          // Per-job: most relevant profile nodes + preferences + learning signal.
+          const highlights = await profileHighlights(user.id, `${job.title} ${job.description}`);
+          const ctx = [prefSummary, highlights, learning].filter(Boolean).join('\n\n');
+          const { score } = await scoreJob(llm.score, job.id, job.description, user.cv_text, run.id, ctx);
           
           await prisma.job.update({
             where: { id: job.id },
@@ -239,15 +247,20 @@ export async function POST() {
         try {
           await transitionJobState(job.id, "RANKED", "DRAFTING");
 
+          // Per-job context: relevant profile nodes + preferences (+ learning).
+          const highlights = await profileHighlights(user.id, `${job.title} ${job.description}`);
+          const ctx = [prefSummary, highlights, learning].filter(Boolean).join('\n\n');
+          const letterCtx = [prefSummary, highlights].filter(Boolean).join('\n\n');
+
           // 1. Strategy: what the employer wants + the candidate's angle.
-          const strategy = await buildStrategy(llm.cover, job.id, job, user.cv_text, run.id, prefSummary);
+          const strategy = await buildStrategy(llm.cover, job.id, job, user.cv_text, run.id, ctx);
           await prisma.job.update({
             where: { id: job.id },
             data: { strategy_json: JSON.stringify(strategy) }
           });
 
           // 2. Draft the letter executing that strategy.
-          let coverLetter = await generateCoverLetter(llm.cover, job.id, job, user.cv_text, strategy, run.id, prefSummary);
+          let coverLetter = await generateCoverLetter(llm.cover, job.id, job, user.cv_text, strategy, run.id, letterCtx);
 
           // 3. Self-critique; adopt the revised letter if the draft is weak.
           const critique = await critiqueCoverLetter(llm.cover, job.id, job, coverLetter, strategy, run.id);

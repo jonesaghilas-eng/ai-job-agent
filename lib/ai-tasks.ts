@@ -129,7 +129,7 @@ export async function scoreJob(
   const promptVersion = PROMPTS.SCORE_V1;
   const promptSnapshot =
     `CV:\n${cvText}\n\nJob:\n${jobDescription}` +
-    (prefs ? `\n\nCANDIDATE PREFERENCES:\n${prefs}` : '');
+    (prefs ? `\n\nCANDIDATE CONTEXT:\n${prefs}` : '');
   const aiCallId = generateAiCallId(jobId, action, promptVersion, runId);
 
   const existingLog = await prisma.aiLog.findUnique({ where: { ai_call_id: aiCallId } });
@@ -150,7 +150,7 @@ export async function scoreJob(
   const { object, usage } = await runObject(cfg, {
     schema: scoreSchema,
     system:
-      'You are a recruitment analyst. Score how well this job fits the candidate from 0 to 1, considering skills, seniority and domain. When CANDIDATE PREFERENCES are given, weigh them heavily: reward matches to their target roles, seniority, locations, industries, languages and must-haves; strongly penalize stated dealbreakers and excluded companies. Be discerning.',
+      'You are a recruitment analyst. Score how well this job fits the candidate from 0 to 1, considering skills, seniority and domain. When CANDIDATE CONTEXT is given, weigh it heavily: reward matches to their preferences (target roles, seniority, locations, industries, languages, must-haves) and to their most relevant experience; strongly penalize stated dealbreakers and excluded companies; and lean toward the kinds of roles that led to past interviews and away from those that led to rejections. Be discerning.',
     prompt: promptSnapshot,
     tags: ['score', promptVersion],
   });
@@ -188,7 +188,7 @@ export async function buildStrategy(
   const promptVersion = PROMPTS.STRATEGY_V1;
   const promptSnapshot =
     `CV:\n${cvText}\n\nJob: ${job.title}\nCompany: ${job.company}\nDesc:\n${job.description}` +
-    (prefs ? `\n\nCANDIDATE PREFERENCES:\n${prefs}` : '');
+    (prefs ? `\n\nCANDIDATE CONTEXT:\n${prefs}` : '');
   const aiCallId = generateAiCallId(jobId, action, promptVersion, runId);
 
   const existingLog = await prisma.aiLog.findUnique({ where: { ai_call_id: aiCallId } });
@@ -240,7 +240,7 @@ export async function generateCoverLetter(
   const promptSnapshot =
     `CV:\n${cvText}\n\nJob: ${job.title}\nCompany: ${job.company}\nDesc:\n${job.description}\n\n` +
     `STRATEGY:\n${JSON.stringify(strategy, null, 2)}` +
-    (prefs ? `\n\nCANDIDATE PREFERENCES (honor tone + guidance):\n${prefs}` : '');
+    (prefs ? `\n\nCANDIDATE CONTEXT (honor tone + guidance; use the relevant experience):\n${prefs}` : '');
   const aiCallId = generateAiCallId(jobId, action, promptVersion, runId);
 
   const existingLog = await prisma.aiLog.findUnique({ where: { ai_call_id: aiCallId } });
