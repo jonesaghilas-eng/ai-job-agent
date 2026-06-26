@@ -2,22 +2,24 @@ import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
 /**
- * App auth gate (single-user). Next 16 renamed Middleware → Proxy; this file
- * must be named `proxy.ts` with a `proxy` export to run.
+ * Auth gate (Next 16 renamed Middleware → Proxy; this file must be `proxy.ts`
+ * with a `proxy` export to run).
  *
- * The app is single-user and otherwise open to anyone with the URL. This gates
- * every page + API behind HTTP Basic Auth against APP_PASSWORD, so the deployed
- * site doesn't expose the CV, runs, or provider budget. Two carve-outs:
- *   - `/api/health` and `/api/worker/*` are public at this layer
- *     (worker routes carry their own WORKER_SECRET auth).
- *   - Vercel Cron is allowed through via `Authorization: Bearer <CRON_SECRET>`
- *     so the scheduled run still fires without a browser login.
+ * This is a *cheap UX gate*: it checks only for the presence of an Auth.js
+ * session cookie and redirects unauthenticated page visits to /signin. It does
+ * NOT validate the session here — that would need Prisma, which can't run at the
+ * edge. Real authorization is enforced per-request by `getCurrentUser()` (Node
+ * runtime, validates the DB session). API routes without a session are left to
+ * that check, except a fast 401 for app APIs.
  *
- * If APP_PASSWORD is unset, the gate is disabled (fail-open) so the app is never
- * bricked before the env var is configured.
+ * Carve-outs: Auth.js routes, the sign-in page, /api/health, and /api/worker/*
+ * (own WORKER_SECRET). Vercel Cron is allowed via Bearer CRON_SECRET.
  */
 
-const PUBLIC_PREFIXES = ['/api/health', '/api/worker'];
+const PUBLIC_PREFIXES = ['/api/auth', '/signin', '/api/health', '/api/worker'];
+
+// Auth.js v5 session cookie names (prod uses the __Secure- prefix on https).
+const SESSION_COOKIES = ['authjs.session-token', '__Secure-authjs.session-token'];
 
 function constantEq(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
@@ -30,29 +32,21 @@ export function proxy(req: NextRequest) {
   const { pathname } = req.nextUrl;
   if (PUBLIC_PREFIXES.some((p) => pathname.startsWith(p))) return NextResponse.next();
 
-  const auth = req.headers.get('authorization') ?? '';
-
-  // Vercel Cron bypass (it sends Bearer CRON_SECRET to the scheduled route).
+  // Vercel Cron bypass (sends Bearer CRON_SECRET to the scheduled route).
   const cronSecret = process.env.CRON_SECRET;
-  if (cronSecret && constantEq(auth, `Bearer ${cronSecret}`)) return NextResponse.next();
+  const authHeader = req.headers.get('authorization') ?? '';
+  if (cronSecret && constantEq(authHeader, `Bearer ${cronSecret}`)) return NextResponse.next();
 
-  const appPassword = process.env.APP_PASSWORD;
-  if (!appPassword) return NextResponse.next(); // gate disabled until configured
+  const hasSession = SESSION_COOKIES.some((c) => req.cookies.has(c));
+  if (hasSession) return NextResponse.next();
 
-  if (auth.startsWith('Basic ')) {
-    try {
-      const decoded = atob(auth.slice(6));
-      const pass = decoded.slice(decoded.indexOf(':') + 1);
-      if (constantEq(pass, appPassword)) return NextResponse.next();
-    } catch {
-      // fall through to 401
-    }
+  // API calls get a fast 401; page navigations are redirected to sign-in.
+  if (pathname.startsWith('/api/')) {
+    return NextResponse.json({ success: false, error: 'UNAUTHENTICATED' }, { status: 401 });
   }
-
-  return new NextResponse('Authentication required', {
-    status: 401,
-    headers: { 'WWW-Authenticate': 'Basic realm="Nexus", charset="UTF-8"' },
-  });
+  const signin = new URL('/signin', req.url);
+  signin.searchParams.set('callbackUrl', pathname);
+  return NextResponse.redirect(signin);
 }
 
 export const config = {

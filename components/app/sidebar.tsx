@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { cn } from '@/lib/utils';
 import { NAV_ITEMS, isActive } from './nav';
+import { UserMenu } from './user-menu';
 
 function NavLink({ href, label, icon: Icon, pathname }: typeof NAV_ITEMS[number] & { pathname: string }) {
   const active = isActive(pathname, href);
@@ -51,10 +52,7 @@ export function Sidebar() {
         ))}
       </nav>
 
-      <div className="mt-auto flex items-center gap-2 px-3 pt-4 text-xs text-muted-foreground">
-        <span className="size-1.5 rounded-full bg-brand" aria-hidden="true" />
-        Autonomous job agent
-      </div>
+      <UserMenu />
     </aside>
   );
 }

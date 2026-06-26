@@ -9,8 +9,10 @@ datasource db {
 
 model User {
   id               String   @id @default(uuid())
-  name             String
-  cv_text          String   @db.Text
+  // Defaults matter: Auth.js's adapter creates a user with only name/email/image,
+  // so these app fields must have defaults or first Google sign-in would fail.
+  name             String   @default("")
+  cv_text          String   @default("") @db.Text
   // The original uploaded CV, kept so the agent attaches the candidate's real
   // file to applications ("skicka iväg just ditt cv"), not just extracted text.
   cv_filename      String?
@@ -21,9 +23,54 @@ model User {
   default_provider String?  // 'anthropic' | 'openai' | 'xai' | 'deepseek'
   default_model    String?  // cheap, high-volume model used for scoring
   premium_model    String?  // stronger model used for cover letters
+  // Auth.js identity fields.
+  email            String?   @unique
+  emailVerified    DateTime?
+  image            String?
   created_at       DateTime @default(now())
   updated_at       DateTime @updatedAt
   apiKeys          ApiKey[]
+  accounts         Account[]
+  sessions         Session[]
+}
+
+// ---- Auth.js (NextAuth) models. Field names (userId, etc.) are fixed by the
+// adapter and intentionally differ from the app's snake_case convention. ----
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+  user              User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model VerificationToken {
+  identifier String
+  token      String
+  expires    DateTime
+
+  @@id([identifier, token])
 }
 
 model ApiKey {
