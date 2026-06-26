@@ -1,8 +1,9 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { signOut } from 'next-auth/react';
+import { useRouter } from 'next/navigation';
 import { LogOut } from 'lucide-react';
+import { createClient } from '@/lib/supabase/client';
 
 interface SessionUser {
   name?: string | null;
@@ -10,20 +11,35 @@ interface SessionUser {
   image?: string | null;
 }
 
-/** Sidebar footer: the signed-in Google user + a sign-out action. */
+/** Sidebar footer: the signed-in Google user + a sign-out action (Supabase). */
 export function UserMenu() {
+  const router = useRouter();
   const [user, setUser] = useState<SessionUser | null>(null);
 
   useEffect(() => {
-    fetch('/api/auth/session')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((s) => s?.user && setUser(s.user))
-      .catch(() => {});
+    const supabase = createClient();
+    supabase.auth.getUser().then(({ data }) => {
+      const u = data.user;
+      if (u) {
+        setUser({
+          name: (u.user_metadata?.full_name as string) ?? null,
+          email: u.email ?? null,
+          image: (u.user_metadata?.avatar_url as string) ?? null,
+        });
+      }
+    });
   }, []);
 
   if (!user) return null;
 
   const label = user.name || user.email || 'Inloggad';
+
+  async function signOut() {
+    const supabase = createClient();
+    await supabase.auth.signOut();
+    router.push('/signin');
+    router.refresh();
+  }
 
   return (
     <div className="mt-auto flex items-center gap-2 px-2 pt-4">
@@ -41,7 +57,7 @@ export function UserMenu() {
       </div>
       <button
         type="button"
-        onClick={() => signOut({ callbackUrl: '/signin' })}
+        onClick={() => void signOut()}
         className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
         aria-label="Logga ut"
         title="Logga ut"

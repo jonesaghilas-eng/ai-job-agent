@@ -1,25 +1,16 @@
-import { NextResponse } from 'next/server';
-import type { NextRequest } from 'next/server';
+import { createServerClient } from '@supabase/ssr';
+import { NextResponse, type NextRequest } from 'next/server';
 
 /**
  * Auth gate (Next 16 renamed Middleware → Proxy; this file must be `proxy.ts`
- * with a `proxy` export to run).
+ * with a `proxy` export to run). Refreshes the Supabase session on every request
+ * and redirects unauthenticated page visits to /signin (APIs get a 401).
  *
- * This is a *cheap UX gate*: it checks only for the presence of an Auth.js
- * session cookie and redirects unauthenticated page visits to /signin. It does
- * NOT validate the session here — that would need Prisma, which can't run at the
- * edge. Real authorization is enforced per-request by `getCurrentUser()` (Node
- * runtime, validates the DB session). API routes without a session are left to
- * that check, except a fast 401 for app APIs.
- *
- * Carve-outs: Auth.js routes, the sign-in page, /api/health, and /api/worker/*
- * (own WORKER_SECRET). Vercel Cron is allowed via Bearer CRON_SECRET.
+ * Carve-outs: Supabase auth callback, the sign-in page, /api/health and
+ * /api/worker/* (own WORKER_SECRET). Vercel Cron is allowed via Bearer CRON_SECRET.
  */
 
-const PUBLIC_PREFIXES = ['/api/auth', '/signin', '/api/health', '/api/worker'];
-
-// Auth.js v5 session cookie names (prod uses the __Secure- prefix on https).
-const SESSION_COOKIES = ['authjs.session-token', '__Secure-authjs.session-token'];
+const PUBLIC_PREFIXES = ['/auth/callback', '/signin', '/api/health', '/api/worker'];
 
 function constantEq(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
@@ -28,7 +19,7 @@ function constantEq(a: string, b: string): boolean {
   return r === 0;
 }
 
-export function proxy(req: NextRequest) {
+export async function proxy(req: NextRequest) {
   const { pathname } = req.nextUrl;
   if (PUBLIC_PREFIXES.some((p) => pathname.startsWith(p))) return NextResponse.next();
 
@@ -37,19 +28,39 @@ export function proxy(req: NextRequest) {
   const authHeader = req.headers.get('authorization') ?? '';
   if (cronSecret && constantEq(authHeader, `Bearer ${cronSecret}`)) return NextResponse.next();
 
-  const hasSession = SESSION_COOKIES.some((c) => req.cookies.has(c));
-  if (hasSession) return NextResponse.next();
+  // Refresh the Supabase session and read the user. Cookie writes are mirrored
+  // onto the response so the refreshed session persists.
+  let res = NextResponse.next({ request: req });
+  const supabase = createServerClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+    {
+      cookies: {
+        getAll() {
+          return req.cookies.getAll();
+        },
+        setAll(cookiesToSet) {
+          cookiesToSet.forEach(({ name, value }) => req.cookies.set(name, value));
+          res = NextResponse.next({ request: req });
+          cookiesToSet.forEach(({ name, value, options }) => res.cookies.set(name, value, options));
+        },
+      },
+    },
+  );
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
 
-  // API calls get a fast 401; page navigations are redirected to sign-in.
+  if (user) return res;
+
   if (pathname.startsWith('/api/')) {
     return NextResponse.json({ success: false, error: 'UNAUTHENTICATED' }, { status: 401 });
   }
   const signin = new URL('/signin', req.url);
-  signin.searchParams.set('callbackUrl', pathname);
+  signin.searchParams.set('next', pathname);
   return NextResponse.redirect(signin);
 }
 
 export const config = {
-  // Everything except Next static assets + favicon.
   matcher: ['/((?!_next/static|_next/image|favicon.ico).*)'],
 };

@@ -2,10 +2,10 @@
 
 import { Suspense, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
-import { signIn } from 'next-auth/react';
 import { Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
+import { createClient } from '@/lib/supabase/client';
 
 function GoogleMark() {
   return (
@@ -20,8 +20,18 @@ function GoogleMark() {
 
 function SignInInner() {
   const params = useSearchParams();
-  const callbackUrl = params.get('callbackUrl') || '/';
+  const next = params.get('next') || '/';
   const [loading, setLoading] = useState(false);
+
+  async function signInWithGoogle() {
+    setLoading(true);
+    const supabase = createClient();
+    const { error } = await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: { redirectTo: `${location.origin}/auth/callback?next=${encodeURIComponent(next)}` },
+    });
+    if (error) setLoading(false);
+  }
 
   return (
     <div className="mx-auto flex min-h-[70vh] max-w-md flex-col items-center justify-center gap-6 px-4 text-center">
@@ -36,10 +46,7 @@ function SignInInner() {
             variant="outline"
             className="w-full"
             disabled={loading}
-            onClick={() => {
-              setLoading(true);
-              void signIn('google', { callbackUrl });
-            }}
+            onClick={() => void signInWithGoogle()}
           >
             {loading ? <Loader2 className="size-4 animate-spin" /> : <GoogleMark />}
             Logga in med Google
