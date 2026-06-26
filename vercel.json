@@ -1,7 +1,7 @@
 {
   "crons": [
     {
-      "path": "/api/run-agent",
+      "path": "/api/workflow/sweep",
       "schedule": "0 7 * * *"
     }
   ]
