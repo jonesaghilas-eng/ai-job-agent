@@ -29,6 +29,8 @@ export interface Preferences {
   min_score: number; // 0..1 threshold to draft
   tone: string; // preferred cover-letter voice
   notes: string; // freeform extra guidance for the AI
+  current_role: string; // what the candidate does today (grounding)
+  strategy: string; // AI-synthesized positioning: how to present this candidate truthfully
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
@@ -47,6 +49,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
   min_score: 0.75,
   tone: '',
   notes: '',
+  current_role: '',
+  strategy: '',
 };
 
 const strArray = (v: unknown): string[] =>
@@ -85,6 +89,8 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     min_score: typeof p.min_score === 'number' ? Math.min(1, Math.max(0, p.min_score)) : DEFAULT_PREFERENCES.min_score,
     tone: typeof p.tone === 'string' ? p.tone.trim() : '',
     notes: typeof p.notes === 'string' ? p.notes.trim() : '',
+    current_role: typeof p.current_role === 'string' ? p.current_role.trim() : '',
+    strategy: typeof p.strategy === 'string' ? p.strategy.trim() : '',
   };
 }
 
@@ -113,6 +119,8 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
     min_score: typeof p.min_score === 'number' ? Math.min(1, Math.max(0, p.min_score)) : current.min_score,
     tone: pick(p.tone, current.tone, (x) => typeof x === 'string'),
     notes: pick(p.notes, current.notes, (x) => typeof x === 'string'),
+    current_role: pick(p.current_role, current.current_role, (x) => typeof x === 'string'),
+    strategy: pick(p.strategy, current.strategy, (x) => typeof x === 'string'),
   };
 }
 
@@ -128,6 +136,7 @@ export function searchQueries(p: Preferences): string[] {
  */
 export function preferenceSummary(p: Preferences): string {
   const lines: string[] = [];
+  if (p.current_role) lines.push(`Currently works as: ${p.current_role}`);
   if (p.queries.length) lines.push(`Roles of interest: ${p.queries.join(', ')}`);
   if (p.locations.length) lines.push(`Locations: ${p.locations.join(', ')}`);
   if (p.remote !== 'any') lines.push(`Work mode: ${p.remote}`);
@@ -141,5 +150,6 @@ export function preferenceSummary(p: Preferences): string {
   if (p.languages.length) lines.push(`Working languages: ${p.languages.join(', ')}`);
   if (p.tone) lines.push(`Preferred cover-letter tone: ${p.tone}`);
   if (p.notes) lines.push(`Extra guidance: ${p.notes}`);
+  if (p.strategy) lines.push(`POSITIONING STRATEGY (honor this; never fabricate beyond the candidate's real CV/answers):\n${p.strategy}`);
   return lines.length ? lines.join('\n') : 'No specific preferences provided.';
 }
