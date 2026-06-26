@@ -199,3 +199,33 @@ model RunCost {
   @@index([run_id])
   @@index([occurred_at])
 }
+
+// ── v2 resilience (Slice c) ──────────────────────────────────────────────
+// Dead-letter queue: tasks that exhausted retries land here instead of being
+// silently lost, so a human can see and re-drive them.
+model DeadLetter {
+  id          String    @id @default(uuid())
+  task_type   String    // e.g. SCORING, DRAFTING
+  payload     Json      // { jobId, ... } — enough to retry
+  attempts    Int       @default(0)
+  last_error  String?   @db.Text
+  created_at  DateTime  @default(now())
+  resolved_at DateTime?
+
+  @@index([created_at])
+  @@index([resolved_at])
+}
+
+// Per-source fetch health — drives the circuit breaker (skip a source that has
+// been failing) and surfaces source status in the UI.
+model SourceRun {
+  id          String    @id @default(uuid())
+  source      String
+  status      String    // OK | FAILED
+  fetched     Int       @default(0)
+  error       String?   @db.Text
+  started_at  DateTime  @default(now())
+  finished_at DateTime?
+
+  @@index([source, started_at])
+}

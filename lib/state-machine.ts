@@ -62,6 +62,15 @@ export async function handleJobError(jobId: string, currentState: string, errorM
       where: { id: jobId, status: currentState },
       data: { status: "FAILED", last_error: errorMsg }
     });
+    // Dead-letter it: surfaced for a human instead of silently lost.
+    await prisma.deadLetter.create({
+      data: {
+        task_type: currentState,
+        payload: { jobId, state: currentState },
+        attempts: newRetryCount,
+        last_error: errorMsg,
+      },
+    }).catch((e) => console.error('DeadLetter write failed:', e));
   } else {
     // Exponential backoff: base 5 mins
     const delayMinutes = Math.min(Math.pow(2, newRetryCount) * 5, 60); 
