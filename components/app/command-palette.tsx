@@ -7,12 +7,10 @@ import {
   CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList,
 } from '@/components/ui/command';
 import { NAV_ITEMS } from './nav';
-import { useRunAgent } from '@/lib/use-run-agent';
 
 export function CommandPalette() {
   const [open, setOpen] = useState(false);
   const router = useRouter();
-  const { run } = useRunAgent();
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -41,12 +39,7 @@ export function CommandPalette() {
       <CommandList>
         <CommandEmpty>No results found.</CommandEmpty>
         <CommandGroup heading="Actions">
-          <CommandItem
-            onSelect={() => {
-              setOpen(false);
-              void run();
-            }}
-          >
+          <CommandItem onSelect={() => go('/session')}>
             <Play aria-hidden="true" />
             Run agent
           </CommandItem>

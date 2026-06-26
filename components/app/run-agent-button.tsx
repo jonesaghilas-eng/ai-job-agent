@@ -1,10 +1,14 @@
 'use client';
 
-import { Play, Loader2 } from 'lucide-react';
+import Link from 'next/link';
+import { Play } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { useRunAgent } from '@/lib/use-run-agent';
 import { cn } from '@/lib/utils';
 
+/**
+ * Sends the user to the transparent session screen instead of firing a run
+ * blindly — so "Run agent" always shows what it will do and live progress.
+ */
 export function RunAgentButton({
   size = 'default',
   className,
@@ -12,11 +16,10 @@ export function RunAgentButton({
   size?: 'sm' | 'default' | 'lg';
   className?: string;
 }) {
-  const { run, running } = useRunAgent();
   return (
-    <Button onClick={run} disabled={running} size={size} className={cn('gap-2', className)}>
-      {running ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Play aria-hidden="true" />}
-      {running ? 'Running' : 'Run agent'}
+    <Button size={size} className={cn('gap-2', className)} render={<Link href="/session" />}>
+      <Play aria-hidden="true" />
+      Run agent
     </Button>
   );
 }

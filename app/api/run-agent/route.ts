@@ -18,14 +18,26 @@ import { buildOutcomeSummary } from '@/lib/learning';
 
 export const maxDuration = 60; // Allow Vercel to run up to 60s
 
-const MAX_FETCH = 10;
-const MAX_SCORE = 10;
-const MAX_GENERATE = 3;
+const MAX_FETCH = 10; // default per-session fetch cap when none is supplied
 const MIN_SCORE_CAP = 0.50;
 
-export async function POST() {
+export async function POST(req: Request) {
   const startTime = Date.now();
   let run: Awaited<ReturnType<typeof prisma.agentRun.findFirst>> = null;
+
+  // Optional per-session controls: how many jobs to pull this run and an
+  // optional query override. Body is optional (cron/top-bar send none).
+  let body: { limit?: number; queries?: string[] } = {};
+  try {
+    body = await req.json();
+  } catch {
+    body = {};
+  }
+  const fetchCap = Math.min(30, Math.max(1, Number(body.limit) || MAX_FETCH));
+  const genCap = Math.min(8, Math.max(1, Math.round(fetchCap / 5)));
+  const overrideQueries = Array.isArray(body.queries)
+    ? body.queries.filter((q): q is string => typeof q === 'string' && q.trim() !== '').map((q) => q.trim())
+    : [];
 
   try {
     // Self-heal: expire RUNNING runs that crashed (started > 2 min ago) so the
@@ -82,7 +94,7 @@ export async function POST() {
     // Per-user advanced preferences drive sourcing (which role searches to run),
     // scoring (wants/dealbreakers) and tailoring (tone/guidance).
     const prefs = parsePreferences(user.preferences_json);
-    const queries = searchQueries(prefs);
+    const queries = overrideQueries.length ? overrideQueries : searchQueries(prefs);
     const prefSummary = preferenceSummary(prefs);
     // Feedback half of the loop: past interview/rejection outcomes as a signal
     // the scorer/strategist learns from (computed once per run).
@@ -104,12 +116,20 @@ export async function POST() {
     // gracefully as PARTIAL instead of silently spending past the ceiling.
     let haltedForBudget = false;
 
-    const updateCursor = async (phase: string) => {
+    // Persist phase + current counts so the UI can show live progress while the
+    // run is still executing (polled via /api/runs/active).
+    const persist = async (phase: string) => {
       await prisma.agentRun.update({
         where: { id: run!.id },
-        data: { cursor_state: JSON.stringify({ phase }) }
+        data: {
+          cursor_state: JSON.stringify({ phase }),
+          jobs_fetched: fetchedCount,
+          jobs_scored: scoredCount,
+          jobs_ranked: generatedCount,
+        },
       });
     };
+    const updateCursor = persist;
 
     // ==========================================
     // PHASE 1: FETCH
@@ -120,10 +140,10 @@ export async function POST() {
       const rawJobs: Awaited<ReturnType<typeof fetchAllSources>> = [];
       const seenUrls = new Set<string>();
       for (const q of queries) {
-        if (rawJobs.length >= MAX_FETCH) break;
-        const batch = await fetchAllSources(q, MAX_FETCH);
+        if (rawJobs.length >= fetchCap) break;
+        const batch = await fetchAllSources(q, fetchCap);
         for (const jd of batch) {
-          if (rawJobs.length >= MAX_FETCH) break;
+          if (rawJobs.length >= fetchCap) break;
           if (seenUrls.has(jd.url)) continue;
           seenUrls.add(jd.url);
           rawJobs.push(jd);
@@ -169,7 +189,7 @@ export async function POST() {
       await updateCursor("SCORE");
       const jobsToScore = await prisma.job.findMany({
         where: { status: "FETCHED" },
-        take: MAX_SCORE
+        take: fetchCap
       });
 
       for (const job of jobsToScore) {
@@ -187,6 +207,7 @@ export async function POST() {
             data: { score, status: "SCORED" }
           });
           scoredCount++;
+          await persist("SCORE");
         } catch (err) {
           await handleJobError(job.id, "SCORING", err instanceof Error ? err.message : String(err));
         }
@@ -206,7 +227,7 @@ export async function POST() {
           score: { gte: minScore }
         },
         orderBy: { score: 'desc' },
-        take: MAX_GENERATE
+        take: genCap
       });
 
       const rankedJobIds = rankedJobs.map(j => j.id);
@@ -238,7 +259,7 @@ export async function POST() {
       await updateCursor("GENERATE");
       const jobsToDraft = await prisma.job.findMany({
         where: { status: "RANKED" },
-        take: MAX_GENERATE
+        take: genCap
       });
 
       for (const job of jobsToDraft) {
@@ -282,6 +303,7 @@ export async function POST() {
             data: { status: "DRAFTED" }
           });
           generatedCount++;
+          await persist("GENERATE");
         } catch (err) {
           await handleJobError(job.id, "DRAFTING", err instanceof Error ? err.message : String(err));
         }

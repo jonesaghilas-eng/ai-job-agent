@@ -53,6 +53,8 @@ export async function saveIntake(user: User, answers: IntakeAnswers): Promise<vo
       languages: splitList(answers.languages),
       exclude_keywords: splitList(answers.dealbreakers),
       min_salary: parseSalary(answers.salary) ?? current.min_salary,
+      work_authorization: clean(answers.work_authorization),
+      must_not_claim: clean(answers.must_not_claim),
     },
     current,
   );

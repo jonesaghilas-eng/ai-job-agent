@@ -8,6 +8,11 @@ export type { RawJob, JobSource } from './types';
 // Order = dedupe priority. Platsbanken first (richest: email applications).
 const SOURCES: JobSource[] = [platsbankenSource, adzunaSource];
 
+/** Ids of the sources currently usable (config present) — for the session plan UI. */
+export function listEnabledSources(): string[] {
+  return SOURCES.filter((s) => s.isEnabled()).map((s) => s.id);
+}
+
 // Circuit breaker: if a source's last N runs all FAILED, skip it this round.
 const BREAKER_THRESHOLD = 3;
 
