@@ -26,6 +26,6 @@ function getPrismaClient(): PrismaClient {
 
 export const prisma = new Proxy({} as PrismaClient, {
   get(_target, prop) {
-    return (getPrismaClient() as any)[prop]
+    return (getPrismaClient() as unknown as Record<string, unknown>)[prop as string]
   },
 })

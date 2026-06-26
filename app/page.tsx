@@ -1,8 +1,10 @@
 'use client';
 
+import { useRouter } from 'next/navigation';
+import { useEffect } from 'react';
 import Link from 'next/link';
 import { KeyRound, ArrowUpRight, Inbox, Briefcase, MapPin } from 'lucide-react';
-import { useJobs, useRuns, useKeys, type Job } from '@/lib/api';
+import { useJobs, useRuns, useKeys, useProfile, type Job } from '@/lib/api';
 import { PageHeader } from '@/components/ui/page-header';
 import { Counter } from '@/components/ui/counter';
 import { EmptyState } from '@/components/ui/empty-state';
@@ -39,14 +41,26 @@ const runTone: Record<string, string> = {
 };
 
 export default function Overview() {
+  const router = useRouter();
   const jobsQ = useJobs();
   const runsQ = useRuns();
   const keysQ = useKeys();
+  const profileQ = useProfile();
 
   const jobs = jobsQ.data?.jobs ?? [];
   const runs = runsQ.data?.runs ?? [];
   const hasActiveKey = keysQ.data?.keys.some((k) => k.is_active);
-  const loading = jobsQ.isLoading;
+  const loading = jobsQ.isLoading || profileQ.isLoading;
+
+  useEffect(() => {
+    if (profileQ.isSuccess) {
+      const prefs = (profileQ.data as any)?.profile?.preferences ?? {};
+      const queries = prefs.queries ?? [];
+      if (queries.length === 0) {
+        router.replace('/onboarding');
+      }
+    }
+  }, [profileQ.isSuccess, profileQ.data, router]);
 
   const metrics = [
     { label: 'Sourced', value: jobs.length },

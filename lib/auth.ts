@@ -14,7 +14,7 @@ export async function getCurrentUser(): Promise<User> {
     data: {
       name: 'You',
       cv_text: '',
-      preferences_json: JSON.stringify({ query: 'utvecklare', min_score: 0.75, locations: [] }),
+      preferences_json: JSON.stringify({ queries: [], min_score: 0.75, locations: [] }),
     },
   });
 }

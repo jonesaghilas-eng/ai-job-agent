@@ -43,6 +43,12 @@ export async function POST(req: Request) {
       source: 'onboarding',
     });
     saved += 1;
+    
+    // If this is the "Desired Job" question, extract search queries
+    if (a.question === 'Vilket yrke skulle du vilja jobba med?') {
+      const { extractSearchStrategy } = await import('@/lib/onboarding');
+      await extractSearchStrategy(user, a.answer.trim()).catch(e => console.error('Strategy extraction failed:', e));
+    }
   }
 
   return NextResponse.json({ success: true, saved });

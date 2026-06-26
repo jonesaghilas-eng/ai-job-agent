@@ -32,7 +32,7 @@ export interface Preferences {
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
-  queries: ['utvecklare'],
+  queries: [],
   locations: [],
   remote: 'any',
   employment_types: [],

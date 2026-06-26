@@ -44,3 +44,31 @@ export async function generateIntakeQuestions(user: User): Promise<IntakeQuestio
   await recordCost({ runId: 'adhoc-onboarding', node: 'INTAKE_QUESTIONS', model: llm.cover.model, usage });
   return object;
 }
+
+export async function extractSearchStrategy(user: User, desiredJobAnswer: string) {
+  const llm = await resolveLlmForUser(user);
+  if (!llm) return;
+
+  const schema = z.object({
+    queries: z.array(z.string()).describe('The best search terms to find this type of job on Platsbanken/LinkedIn (e.g. "Frontend", "Snickare", "Projektledare"). Max 3 terms.'),
+  });
+
+  const { object } = await runObject(llm.cover, {
+    schema,
+    system: 'You are an expert recruiter. Read the candidate\'s desired job description and extract 1-3 crisp, generic job titles (in Swedish) that would be perfect search queries for a job board.',
+    prompt: `Candidate's desired job: "${desiredJobAnswer}"`,
+    tags: ['strategy'],
+  });
+
+  if (object.queries.length > 0) {
+    const prefs = user.preferences_json ? JSON.parse(user.preferences_json) : { queries: [] };
+    prefs.queries = object.queries;
+    
+    // We import prisma here to avoid circular dependencies if any
+    const { prisma } = await import('./db');
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { preferences_json: JSON.stringify(prefs) }
+    });
+  }
+}

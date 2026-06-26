@@ -60,6 +60,9 @@ export const useKeys = () =>
 export const useInsights = () =>
   useQuery({ queryKey: ['insights'], queryFn: () => getJSON<{ insights: Insights }>('/api/insights') });
 
+export const useProfile = () =>
+  useQuery({ queryKey: ['profile'], queryFn: () => getJSON<Record<string, unknown>>('/api/profile') });
+
 export type Waitpoint = {
   id: string;
   job_key: string;

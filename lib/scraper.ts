@@ -42,7 +42,7 @@ function classifyApply(
  * Scrapes job listings from Arbetsförmedlingen (Platsbanken) JobTech API.
  * This is a public API provided by the Swedish Public Employment Service.
  */
-export async function scrapePlatsbankenJobs(query: string = "utvecklare", limit: number = 10): Promise<ScrapedJob[]> {
+export async function scrapePlatsbankenJobs(query: string = "", limit: number = 10): Promise<ScrapedJob[]> {
   try {
     const response = await fetch(`https://jobsearch.api.jobtechdev.se/search?q=${encodeURIComponent(query)}&limit=${limit}`, {
       headers: {

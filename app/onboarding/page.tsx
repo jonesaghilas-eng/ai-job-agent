@@ -3,11 +3,12 @@
 import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { toast } from 'sonner';
-import { Upload, FileText, Sparkles, CheckCircle2, Loader2, ArrowRight } from 'lucide-react';
+import { Upload, FileText, Sparkles, CheckCircle2, Loader2, ArrowRight, Lightbulb, Briefcase, Target } from 'lucide-react';
 import { PageHeader } from '@/components/ui/page-header';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
+import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 
 interface IntakeQuestion {
@@ -29,6 +30,13 @@ export default function OnboardingPage() {
   const [pasted, setPasted] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
 
+  // Foundational Strategy
+  const [strengths, setStrengths] = useState('');
+  const [currentJob, setCurrentJob] = useState('');
+  const [desiredJob, setDesiredJob] = useState('');
+  const [strategySaved, setStrategySaved] = useState(false);
+
+  // AI Interview
   const [questions, setQuestions] = useState<IntakeQuestion[]>([]);
   const [answers, setAnswers] = useState<Record<number, string>>({});
   const [generating, setGenerating] = useState(false);
@@ -86,6 +94,38 @@ export default function OnboardingPage() {
     }
   }
 
+  async function saveFoundationalStrategy() {
+    if (!strengths || !currentJob || !desiredJob) {
+      toast.error('Vänligen svara på alla tre strategiska frågorna.');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const payload = [
+        { question: 'Vad är du bra på?', answer: strengths, category: 'fact' },
+        { question: 'Vilket yrke jobbar du inom nu?', answer: currentJob, category: 'fact' },
+        { question: 'Vilket yrke skulle du vilja jobba med?', answer: desiredJob, category: 'preference' }
+      ];
+
+      const res = await fetch('/api/onboarding/answers', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ answers: payload }),
+      });
+      
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Strategin kunde inte sparas');
+      
+      setStrategySaved(true);
+      toast.success('Strategisk grund sparad! AI:n bygger nu dina söktermer.');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Ett fel uppstod');
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function generateQuestions() {
     setGenerating(true);
     setDone(false);
@@ -102,14 +142,16 @@ export default function OnboardingPage() {
     }
   }
 
-  async function saveAnswers() {
+  async function saveAiAnswers() {
     const payload = questions
       .map((q, i) => ({ question: q.question, answer: (answers[i] || '').trim(), category: q.category }))
       .filter((a) => a.answer.length > 0);
+      
     if (payload.length === 0) {
       toast.error('Answer at least one question.');
       return;
     }
+    
     setSaving(true);
     try {
       const res = await fetch('/api/onboarding/answers', {
@@ -131,23 +173,22 @@ export default function OnboardingPage() {
   const hasCv = (cvLength ?? 0) > 0;
 
   return (
-    <div className="mx-auto max-w-3xl space-y-6">
+    <div className="mx-auto max-w-3xl space-y-6 px-4 py-8">
       <PageHeader
-        title="Get started"
-        description="Two steps: load your real CV, then answer a short AI-led interview so the agent searches and applies as you — without making things up."
+        title="Strategisk Onboarding"
+        description="Tre steg för att bygga AI:ns förståelse för vem du är, så att den söker rätt jobb och skriver sylvassa, sanningsenliga personliga brev."
       />
 
       {/* Step 1 — CV intake */}
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            <FileText className="h-4 w-4" />
-            1. Your real CV
+            <FileText className="h-4 w-4 text-brand" />
+            Steg 1: Grunden (Ditt CV)
             {hasCv && <CheckCircle2 className="h-4 w-4 text-emerald-600" />}
           </CardTitle>
           <CardDescription>
-            Upload a PDF, DOCX, or text file. This is the actual CV the agent sends with applications and grounds every
-            answer in.
+            Ladda upp ett CV (PDF, DOCX) eller klistra in text. Detta är sanningen som AI:n utgår ifrån och aldrig frångår.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -164,59 +205,90 @@ export default function OnboardingPage() {
             />
             <Button type="button" onClick={() => fileRef.current?.click()} disabled={uploading}>
               {uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
-              Upload CV file
+              Ladda upp CV
             </Button>
             {hasCv && (
               <span className="text-sm text-muted-foreground">
-                {cvLength?.toLocaleString()} characters on file
+                {cvLength?.toLocaleString()} tecken inlästa
               </span>
             )}
           </div>
 
-          <div className="space-y-2">
-            <Label htmlFor="paste">…or paste it</Label>
+          <div className="space-y-2 pt-2">
+            <Label htmlFor="paste">…eller klistra in det manuellt</Label>
             <Textarea
               id="paste"
-              rows={5}
-              placeholder="Paste your CV text here if you don't have a file handy"
+              rows={4}
+              placeholder="Klistra in din profil här..."
               value={pasted}
               onChange={(e) => setPasted(e.target.value)}
             />
             <Button type="button" variant="outline" onClick={savePasted} disabled={uploading || pasted.trim().length < 30}>
-              Save pasted CV
+              Spara inklistrat CV
             </Button>
           </div>
         </CardContent>
       </Card>
 
-      {/* Step 2 — AI interview */}
-      <Card>
+      {/* Step 2 — Foundational Strategy */}
+      <Card className={hasCv ? "opacity-100 transition-opacity" : "opacity-50 pointer-events-none"}>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            <Sparkles className="h-4 w-4" />
-            2. The interview
+            <Target className="h-4 w-4 text-brand" />
+            Steg 2: Strategin
+            {strategySaved && <CheckCircle2 className="h-4 w-4 text-emerald-600" />}
           </CardTitle>
           <CardDescription>
-            The agent reads your CV and asks only the critical things it can&apos;t safely infer — work authorization,
-            salary, dealbreakers, your strongest achievements. Your answers become grounded facts it never invents.
+            Beskriv tydligt vad du vill. AI:n kommer använda detta för att automatiskt lista ut vilka jobb den ska söka efter.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-5">
+          <div className="space-y-2">
+            <Label className="flex items-center gap-2"><Lightbulb className="h-4 w-4 text-amber-500" /> Vad är du bra på?</Label>
+            <Input placeholder="T.ex: Jag är duktig på att strukturera upp projekt och lösa tekniska problem." value={strengths} onChange={e => setStrengths(e.target.value)} />
+          </div>
+          
+          <div className="space-y-2">
+            <Label className="flex items-center gap-2"><Briefcase className="h-4 w-4 text-slate-500" /> Vilket yrke jobbar du inom nu?</Label>
+            <Input placeholder="T.ex: Backend-utvecklare, Snickare, Projektledare" value={currentJob} onChange={e => setCurrentJob(e.target.value)} />
+          </div>
+          
+          <div className="space-y-2">
+            <Label className="flex items-center gap-2"><Target className="h-4 w-4 text-brand" /> Vilket yrke skulle du vilja jobba med?</Label>
+            <Input placeholder="T.ex: Jag vill jobba som Tech Lead eller CTO" value={desiredJob} onChange={e => setDesiredJob(e.target.value)} />
+            <p className="text-xs text-muted-foreground pt-1">Denna fråga styr exakt vilka sökord AI:n kommer att använda på jobbplattformar.</p>
+          </div>
+
+          <Button type="button" onClick={saveFoundationalStrategy} disabled={saving || strategySaved}>
+            {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
+            {strategySaved ? 'Strategi Sparad' : 'Spara Strategi'}
+          </Button>
+        </CardContent>
+      </Card>
+
+      {/* Step 3 — AI interview */}
+      <Card className={strategySaved ? "opacity-100 transition-opacity" : "opacity-50 pointer-events-none"}>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-brand" />
+            Steg 3: Djupdykning (AI Intervju)
+          </CardTitle>
+          <CardDescription>
+            AI:n har läst ditt CV och din strategi, och ställer nu några avgörande följdfrågor (t.ex. kring lön, dealbreakers, location) för att garantera att den agerar helt i ditt intresse.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          {!hasCv && (
-            <p className="text-sm text-muted-foreground">Add your CV above first — the questions are built from it.</p>
-          )}
-
-          <Button type="button" onClick={generateQuestions} disabled={!hasCv || generating}>
+          <Button type="button" variant={questions.length > 0 ? "outline" : "default"} onClick={generateQuestions} disabled={generating}>
             {generating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-            {questions.length ? 'Regenerate questions' : 'Start the interview'}
+            {questions.length ? 'Generera nya frågor' : 'Starta AI-intervjun'}
           </Button>
 
           {questions.length > 0 && (
-            <div className="space-y-5 pt-2">
+            <div className="space-y-6 pt-4">
               {questions.map((q, i) => (
-                <div key={i} className="space-y-2 border-l-2 border-muted pl-4">
+                <div key={i} className="space-y-2 border-l-2 border-brand/40 pl-4">
                   <div className="flex items-start justify-between gap-3">
-                    <Label htmlFor={`q-${i}`} className="text-sm font-medium">
+                    <Label htmlFor={`q-${i}`} className="text-sm font-medium leading-relaxed">
                       {q.question}
                     </Label>
                     <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">
@@ -233,14 +305,14 @@ export default function OnboardingPage() {
                 </div>
               ))}
 
-              <div className="flex flex-wrap items-center gap-3">
-                <Button type="button" onClick={saveAnswers} disabled={saving}>
+              <div className="flex flex-wrap items-center gap-3 pt-2">
+                <Button type="button" onClick={saveAiAnswers} disabled={saving}>
                   {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
-                  Save answers
+                  Spara svar
                 </Button>
                 {done && (
-                  <Button variant="outline" render={<Link href="/jobs" />}>
-                    Find jobs <ArrowRight className="h-4 w-4" />
+                  <Button variant="default" className="bg-emerald-600 hover:bg-emerald-700 text-white" render={<Link href="/" />}>
+                    Slutför Onboarding & Gå till Dashboard <ArrowRight className="ml-2 h-4 w-4" />
                   </Button>
                 )}
               </div>

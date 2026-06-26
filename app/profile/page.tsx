@@ -43,7 +43,7 @@ export default function ProfilePage() {
   const [loading, setLoading] = useState(true);
   const {
     register, handleSubmit, reset, watch,
-    formState: { isSubmitting, errors },
+    formState: { isSubmitting },
   } = useForm<Values>({
     resolver: zodResolver(schema),
     defaultValues: {
@@ -95,9 +95,8 @@ export default function ProfilePage() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         name: v.name,
-        cv_text: v.cv_text,
+        // cv_text and queries are omitted here because they are managed via Onboarding
         preferences: {
-          queries: split(v.queries),
           locations: split(v.locations),
           remote: v.remote,
           employment_types: split(v.employment_types),
@@ -144,10 +143,6 @@ export default function ProfilePage() {
                 <Label htmlFor="name" className="mb-1.5 block">Name</Label>
                 <Input id="name" {...register('name')} />
               </div>
-              <div>
-                <Label htmlFor="cv" className="mb-1.5 block">CV / résumé</Label>
-                <Textarea id="cv" className="min-h-64" {...register('cv_text')} placeholder="Paste your full CV — experience, skills, achievements…" />
-              </div>
             </CardContent>
           </Card>
 
@@ -157,12 +152,6 @@ export default function ProfilePage() {
               <CardDescription>Comma-separate multiple values. Everything here shapes which jobs are sourced, how they&apos;re scored, and how letters are written.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              <div>
-                <Label htmlFor="queries" className="mb-1.5 block">Roles to search for</Label>
-                <Input id="queries" {...register('queries')} placeholder="e.g. frontend developer, react engineer, UX engineer" aria-invalid={Boolean(errors.queries)} />
-                {errors.queries && <p className="mt-1 text-xs text-destructive">{errors.queries.message}</p>}
-              </div>
-
               <div className="grid gap-4 sm:grid-cols-2">
                 {field('locations', 'Locations', 'Göteborg, Stockholm, Remote')}
                 <div>
