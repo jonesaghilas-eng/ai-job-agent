@@ -99,15 +99,13 @@ export async function resolveLlmForUser(user: User): Promise<ResolvedLlm | null>
     info.models[0]?.id ??
     modelsForProvider[0];
 
-  // Honor the user's explicit picks only if they belong to the active provider.
-  const scoreModel =
-    user.default_model && providerFromModel(user.default_model) === provider
-      ? user.default_model
-      : cheapest;
-  const coverModel =
-    user.premium_model && providerFromModel(user.premium_model) === provider
-      ? user.premium_model
-      : strongest;
+  // Honor the user's explicit picks only if they're a REAL model for the active
+  // provider (in the registry). This rejects stale/invalid saved ids (e.g. an
+  // old "deepseek-v4-flash") that would otherwise 404 at the provider.
+  const isValid = (m: string | null): m is string =>
+    !!m && providerFromModel(m) === provider && modelsForProvider.includes(m);
+  const scoreModel = isValid(user.default_model) ? user.default_model : cheapest;
+  const coverModel = isValid(user.premium_model) ? user.premium_model : strongest;
 
   const base = { provider, apiKey, userId: user.id };
   return {
