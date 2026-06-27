@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
-import { setOperator } from '@/lib/tenant';
 import { checkWorkerAuth } from '@/lib/worker-auth';
+import { withJobOwner } from '@/lib/worker-scope';
 import { openWaitpoint, WaitpointKind } from '@/lib/waitpoint';
 
 export const runtime = 'nodejs';
@@ -14,7 +14,6 @@ export const dynamic = 'force-dynamic';
 export async function POST(req: Request) {
   const unauthorized = checkWorkerAuth(req);
   if (unauthorized) return unauthorized;
-  setOperator(); // trusted worker: operate across users (unscoped)
 
   let body: { jobKey?: string; applyUrl?: string; summary?: string; filled?: { label: string; value: string }[] };
   try {
@@ -26,16 +25,20 @@ export async function POST(req: Request) {
     return NextResponse.json({ success: false, error: 'Missing jobKey' }, { status: 400 });
   }
 
-  const wp = await openWaitpoint({
-    jobKey: body.jobKey,
-    kind: WaitpointKind.CONFIRM_SUBMIT,
-    prompt: {
-      summary: body.summary ?? 'An application is filled and ready to submit. Review and confirm.',
-      applyUrl: body.applyUrl ?? null,
-      filled: body.filled ?? [],
-    },
-    expiresInMs: 24 * 60 * 60 * 1000,
-  });
+  // Scope the waitpoint to the job's owner so it isn't orphaned (user_id='').
+  const wp = await withJobOwner(body.jobKey, () =>
+    openWaitpoint({
+      jobKey: body.jobKey!,
+      kind: WaitpointKind.CONFIRM_SUBMIT,
+      prompt: {
+        summary: body.summary ?? 'An application is filled and ready to submit. Review and confirm.',
+        applyUrl: body.applyUrl ?? null,
+        filled: body.filled ?? [],
+      },
+      expiresInMs: 24 * 60 * 60 * 1000,
+    }),
+  );
+  if (wp === null) return NextResponse.json({ success: false, error: 'Unknown jobKey' }, { status: 404 });
 
   return NextResponse.json({ success: true, waitpointId: wp.id });
 }

@@ -1,7 +1,6 @@
 import { NextResponse } from 'next/server';
-import { setOperator } from '@/lib/tenant';
+import { runAsOperator, runWithTenant } from '@/lib/tenant';
 import { prisma } from '@/lib/db';
-import { getCurrentUser } from '@/lib/auth';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { mapFormFields, type FormField } from '@/lib/forms';
 
@@ -13,7 +12,6 @@ export const maxDuration = 60;
 export async function POST(req: Request) {
   const unauthorized = checkWorkerAuth(req);
   if (unauthorized) return unauthorized;
-  setOperator(); // trusted worker: operate across users (unscoped)
 
   let body: { jobKey?: string; fields?: FormField[] };
   try {
@@ -25,12 +23,15 @@ export async function POST(req: Request) {
     return NextResponse.json({ success: false, error: 'Require jobKey and fields[]' }, { status: 400 });
   }
 
-  const job = await prisma.job.findUnique({ where: { id: body.jobKey } });
+  // The worker has no user session; resolve the job's owner (cross-user) and run
+  // the mapping scoped to that user so their CV/key/profile load correctly.
+  const job = await runAsOperator(() => prisma.job.findUnique({ where: { id: body.jobKey } }));
   if (!job) return NextResponse.json({ success: false, error: 'Job not found' }, { status: 404 });
+  const user = await runAsOperator(() => prisma.user.findUnique({ where: { id: job.user_id } }));
+  if (!user) return NextResponse.json({ success: false, error: 'Job owner not found' }, { status: 404 });
 
-  const user = await getCurrentUser();
   try {
-    const result = await mapFormFields(user, job, body.fields);
+    const result = await runWithTenant(job.user_id, () => mapFormFields(user, job, body.fields!));
     return NextResponse.json({ success: true, ...result });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to map fields';
