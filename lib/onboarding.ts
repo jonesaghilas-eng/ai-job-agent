@@ -44,6 +44,11 @@ function parseSalary(s?: string): number | null {
  */
 export async function saveIntake(user: User, answers: IntakeAnswers): Promise<void> {
   const current = parsePreferences(user.preferences_json);
+  const remote = /distans|remote/i.test(answers.remote_pref || '')
+    ? true
+    : /på plats|on.?site|kontor/i.test(answers.remote_pref || '')
+      ? false
+      : current.remote;
   const prefs = sanitizePreferences(
     {
       current_role: clean(answers.current_role),
@@ -51,10 +56,13 @@ export async function saveIntake(user: User, answers: IntakeAnswers): Promise<vo
       locations: splitList(answers.location),
       seniority: clean(answers.seniority) ? [clean(answers.seniority)] : current.seniority,
       languages: splitList(answers.languages),
+      industries: splitList(answers.industries_target),
       exclude_keywords: splitList(answers.dealbreakers),
       min_salary: parseSalary(answers.salary) ?? current.min_salary,
       work_authorization: clean(answers.work_authorization),
       must_not_claim: clean(answers.must_not_claim),
+      remote,
+      tone: clean(answers.tone) || current.tone,
     },
     current,
   );
@@ -67,10 +75,17 @@ export async function saveIntake(user: User, answers: IntakeAnswers): Promise<vo
 
   const specs: Array<{ kind: ProfileKind; key: string; text?: string }> = [
     { kind: ProfileKind.FACT, key: 'Current role', text: answers.current_role },
+    { kind: ProfileKind.FACT, key: 'Industries background', text: answers.industries_background },
+    { kind: ProfileKind.FACT, key: 'Education', text: answers.education },
     { kind: ProfileKind.PREFERENCE, key: 'Desired roles', text: answers.desired_roles },
+    { kind: ProfileKind.PREFERENCE, key: 'Target level', text: answers.desired_level },
+    { kind: ProfileKind.PREFERENCE, key: 'Career motivation', text: answers.career_motivation },
     { kind: ProfileKind.EXPERIENCE, key: 'Strengths', text: answers.strengths },
     { kind: ProfileKind.EXPERIENCE, key: 'Key achievements', text: answers.achievements },
+    { kind: ProfileKind.EXPERIENCE, key: 'Skills & tools', text: answers.skills },
+    { kind: ProfileKind.EXPERIENCE, key: 'Personal qualities', text: answers.soft_skills },
     { kind: ProfileKind.CONSTRAINT, key: 'Work authorization', text: answers.work_authorization },
+    { kind: ProfileKind.CONSTRAINT, key: 'Availability', text: answers.availability },
     { kind: ProfileKind.CONSTRAINT, key: 'Dealbreakers', text: answers.dealbreakers },
     { kind: ProfileKind.CONSTRAINT, key: 'Must NOT claim', text: answers.must_not_claim },
     { kind: ProfileKind.ANSWER, key: 'Other context', text: answers.elaboration },

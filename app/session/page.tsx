@@ -31,6 +31,26 @@ const LENGTHS = [
   { id: 'deep', label: 'Djup', limit: 30, hint: '~30 jobb' },
 ] as const;
 
+const DURATIONS = [
+  { id: 'once', label: 'En körning', minutes: 0, hint: '~1 min' },
+  { id: 'ten', label: '10 minuter', minutes: 10, hint: 'fler utkast' },
+  { id: 'fifteen', label: '15 minuter', minutes: 15, hint: 'mest täckning' },
+] as const;
+
+const nowMs = () => Date.now();
+
+/** Rough up-front estimate so the user knows what they'll get and what it costs. */
+function estimate(limit: number, minutes: number) {
+  const cycles = minutes === 0 ? 1 : Math.max(1, Math.round((minutes * 60) / 45));
+  const fetched = Math.min(limit * (minutes === 0 ? 1 : 2), 60); // sourcing saturates
+  const matches = Math.round(fetched * 0.5); // ~half clear the match threshold
+  const draftsPerCycle = Math.max(1, Math.round(limit / 5));
+  const drafts = Math.min(draftsPerCycle * cycles, matches);
+  // DeepSeek pricing is tiny: ~score $0.0003/job, ~strategy+letter+critique $0.0015/draft.
+  const usd = fetched * 0.0003 + drafts * 0.0015;
+  return { fetched, matches, drafts, usd };
+}
+
 const PHASES = [
   { key: 'FETCH', label: 'Hämtar jobb', icon: Search },
   { key: 'SCORE', label: 'Poängsätter', icon: FileSearch },
@@ -42,6 +62,7 @@ export default function SessionPage() {
   const queryClient = useQueryClient();
   const [plan, setPlan] = useState<Plan | null>(null);
   const [length, setLength] = useState<(typeof LENGTHS)[number]['id']>('normal');
+  const [duration, setDuration] = useState<(typeof DURATIONS)[number]['id']>('once');
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<RunState | null>(null);
   const [result, setResult] = useState<{ fetched: number; scored: number; generated: number; status: string } | null>(null);
@@ -63,6 +84,8 @@ export default function SessionPage() {
   }, [loadPlan]);
 
   const limit = LENGTHS.find((l) => l.id === length)!.limit;
+  const minutes = DURATIONS.find((d) => d.id === duration)!.minutes;
+  const est = estimate(limit, minutes);
   const ready = plan && plan.hasCv && plan.hasKey && plan.queries.length > 0;
 
   async function start() {
@@ -80,23 +103,32 @@ export default function SessionPage() {
       }
     }, 1500);
 
+    const deadline = nowMs() + minutes * 60_000;
+    let last: { fetched: number; scored: number; generated: number; status: string } | null = null;
     try {
-      const res = await fetch('/api/run-agent', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ limit }),
-      });
-      const data = await res.json().catch(() => ({ success: false }));
-      if (data.success === false) {
-        toast.error(data.error?.includes('running') ? 'En körning pågår redan.' : 'Körningen misslyckades.');
-      } else {
-        const s = data.stats ?? { fetched: 0, scored: 0, generated: 0 };
-        setResult({ ...s, status: data.status });
-        if (s.fetched === 0) {
-          toast.warning('Hittade inga jobb den här gången — källan kan vara trög, försök igen.');
-        } else {
-          toast.success(`Klart · ${s.generated} utkast skrivna`);
+      // Timed run: repeat cycles (each resumes the agent) until the duration
+      // elapses or a cycle does no useful work. "En körning" runs exactly once.
+      do {
+        const res = await fetch('/api/run-agent', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ limit }),
+        });
+        const data = await res.json().catch(() => ({ success: false }));
+        if (data.success === false) {
+          if (!last) toast.error(data.error?.includes('running') ? 'En körning pågår redan.' : 'Körningen misslyckades.');
+          break;
         }
+        const s = data.stats ?? { fetched: 0, scored: 0, generated: 0 };
+        last = { ...s, status: data.status };
+        setResult(last);
+        // Stop early if a completed cycle produced nothing new to do.
+        if (data.status === 'COMPLETED' && s.generated === 0 && s.scored === 0) break;
+      } while (nowMs() < deadline);
+
+      if (last) {
+        if (last.fetched === 0) toast.warning('Hittade inga jobb — källan kan vara trög, försök igen.');
+        else toast.success(`Klart · ${last.generated} utkast skrivna`);
       }
       await queryClient.invalidateQueries();
     } catch {
@@ -180,7 +212,7 @@ export default function SessionPage() {
             </div>
 
             <div>
-              <p className="mb-2 text-sm font-medium">Hur länge?</p>
+              <p className="mb-2 text-sm font-medium">Hur djupt?</p>
               <div className="grid grid-cols-3 gap-2">
                 {LENGTHS.map((l) => (
                   <button
@@ -200,9 +232,52 @@ export default function SessionPage() {
               </div>
             </div>
 
+            <div>
+              <p className="mb-2 text-sm font-medium">Hur länge ska den jobba?</p>
+              <div className="grid grid-cols-3 gap-2">
+                {DURATIONS.map((d) => (
+                  <button
+                    key={d.id}
+                    type="button"
+                    onClick={() => setDuration(d.id)}
+                    disabled={running}
+                    className={cn(
+                      'rounded-lg border px-3 py-2.5 text-center transition-colors',
+                      duration === d.id ? 'border-foreground bg-accent' : 'border-border hover:bg-accent/50',
+                    )}
+                  >
+                    <div className="text-sm font-medium">{d.label}</div>
+                    <div className="text-xs text-muted-foreground">{d.hint}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Up-front estimate */}
+            <div className="rounded-lg border border-border bg-accent/30 p-4">
+              <p className="text-sm font-medium">Uppskattat resultat</p>
+              <div className="mt-2 grid grid-cols-3 gap-2 text-center">
+                <div>
+                  <div className="font-display text-xl">~{est.fetched}</div>
+                  <div className="text-xs text-muted-foreground">jobb hittade</div>
+                </div>
+                <div>
+                  <div className="font-display text-xl">~{est.matches}</div>
+                  <div className="text-xs text-muted-foreground">troliga matchningar</div>
+                </div>
+                <div>
+                  <div className="font-display text-xl">~{est.drafts}</div>
+                  <div className="text-xs text-muted-foreground">brev skrivna</div>
+                </div>
+              </div>
+              <p className="mt-3 text-center text-xs text-muted-foreground">
+                Uppskattad kostnad: <span className="font-medium text-foreground">~${est.usd.toFixed(3)}</span> med din API-nyckel
+              </p>
+            </div>
+
             <Button onClick={start} disabled={running} size="lg" className="w-full">
               {running ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}
-              {running ? 'Kör…' : 'Starta körning'}
+              {running ? 'Kör…' : minutes === 0 ? 'Starta körning' : `Starta · ${minutes} min`}
             </Button>
           </CardContent>
         </Card>
