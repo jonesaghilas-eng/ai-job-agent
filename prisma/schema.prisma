@@ -62,6 +62,10 @@ model AgentRun {
   jobs_fetched   Int      @default(0)
   jobs_scored    Int      @default(0)
   jobs_ranked    Int      @default(0)
+  // Per-session controls, archived with the run so every session is auditable.
+  instructions   String?  @db.Text // optional free-text steer the user gave this run
+  letter_model   String?  // the model chosen to write cover letters this run
+  params_json    String?  @db.Text // JSON: { limit, queries } used for the run
   logs           AiLog[]
   jobs           Job[]
 

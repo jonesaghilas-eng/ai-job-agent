@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
-import { setOperator } from '@/lib/tenant';
 import { checkWorkerAuth } from '@/lib/worker-auth';
+import { withJobOwner } from '@/lib/worker-scope';
 import { recordEvent, JobEventType } from '@/lib/events';
 
 export const runtime = 'nodejs';
@@ -14,7 +14,6 @@ export const dynamic = 'force-dynamic';
 export async function POST(req: Request) {
   const unauthorized = checkWorkerAuth(req);
   if (unauthorized) return unauthorized;
-  setOperator(); // trusted worker: operate across users (unscoped)
 
   let body: { jobKey?: string; reason?: string };
   try {
@@ -26,12 +25,16 @@ export async function POST(req: Request) {
     return NextResponse.json({ success: false, error: 'Missing jobKey' }, { status: 400 });
   }
 
-  await recordEvent({
-    jobKey: body.jobKey,
-    type: JobEventType.ERROR,
-    payload: { stage: 'worker', reason: body.reason ?? 'unknown' },
-    source: 'worker',
-  });
+  // Scope the event to the job's owner so it isn't orphaned (user_id='').
+  const out = await withJobOwner(body.jobKey, () =>
+    recordEvent({
+      jobKey: body.jobKey!,
+      type: JobEventType.ERROR,
+      payload: { stage: 'worker', reason: body.reason ?? 'unknown' },
+      source: 'worker',
+    }),
+  );
+  if (out === null) return NextResponse.json({ success: false, error: 'Unknown jobKey' }, { status: 404 });
 
   return NextResponse.json({ success: true });
 }

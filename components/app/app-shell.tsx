@@ -6,7 +6,6 @@ import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { Menu, Search } from 'lucide-react';
 import { Sidebar } from './sidebar';
 import { CommandPalette } from './command-palette';
-import { RunAgentButton } from './run-agent-button';
 import { NAV_ITEMS, isActive } from './nav';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet';
 import { Button } from '@/components/ui/button';
@@ -93,10 +92,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               ⌘K
             </kbd>
           </button>
-
-          <div className="ml-auto">
-            <RunAgentButton size="sm" />
-          </div>
         </header>
 
         <main className="min-w-0 flex-1">

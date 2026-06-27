@@ -28,7 +28,7 @@ export async function POST(req: Request) {
 
   // Optional per-session controls: how many jobs to pull this run and an
   // optional query override. Body is optional (cron/top-bar send none).
-  let body: { limit?: number; queries?: string[] } = {};
+  let body: { limit?: number; queries?: string[]; letterModel?: string; instructions?: string } = {};
   try {
     body = await req.json();
   } catch {
@@ -36,6 +36,16 @@ export async function POST(req: Request) {
   }
   const fetchCap = Math.min(30, Math.max(1, Number(body.limit) || MAX_FETCH));
   const genCap = Math.min(8, Math.max(1, Math.round(fetchCap / 5)));
+  // Optional per-session model for the cover letter only (e.g. deepseek-reasoner
+  // for deeper letters). Scoring/strategy/critique stay on the JSON-safe model.
+  const letterModel =
+    typeof body.letterModel === 'string' && body.letterModel.trim() ? body.letterModel.trim() : null;
+  // Optional per-session free-text steer. Capped, archived on the run, and
+  // injected (high priority) into scoring + letter context for this run only.
+  const instructions =
+    typeof body.instructions === 'string' && body.instructions.trim()
+      ? body.instructions.trim().slice(0, 2000)
+      : null;
   const overrideQueries = Array.isArray(body.queries)
     ? body.queries.filter((q): q is string => typeof q === 'string' && q.trim() !== '').map((q) => q.trim())
     : [];
@@ -99,6 +109,20 @@ export async function POST(req: Request) {
     const prefs = parsePreferences(user.preferences_json);
     const queries = overrideQueries.length ? overrideQueries : searchQueries(prefs);
     const prefSummary = preferenceSummary(prefs);
+    // The user's optional steer for this run, threaded into scoring + letters.
+    const sessionSteer = instructions
+      ? `SESSION INSTRUCTIONS (apply with high priority for THIS run; never invent facts not in the CV/profile): ${instructions}`
+      : '';
+
+    // Archive the per-session controls on the run so it's fully auditable later.
+    await prisma.agentRun.update({
+      where: { id: run.id },
+      data: {
+        instructions: instructions ?? undefined,
+        letter_model: letterModel ?? undefined,
+        params_json: JSON.stringify({ limit: fetchCap, queries }),
+      },
+    });
     // Feedback half of the loop: past interview/rejection outcomes as a signal
     // the scorer/strategist learns from (computed once per run).
     const learning = await buildOutcomeSummary();
@@ -203,7 +227,7 @@ export async function POST(req: Request) {
           await transitionJobState(job.id, "FETCHED", "SCORING");
           // Per-job: most relevant profile nodes + preferences + learning signal.
           const highlights = await profileHighlights(user.id, `${job.title} ${job.description}`);
-          const ctx = [prefSummary, highlights, learning].filter(Boolean).join('\n\n');
+          const ctx = [prefSummary, sessionSteer, highlights, learning].filter(Boolean).join('\n\n');
           const { score } = await scoreJob(llm.score, job.id, job.description, user.cv_text, run.id, ctx);
           
           await prisma.job.update({
@@ -274,8 +298,8 @@ export async function POST(req: Request) {
 
           // Per-job context: relevant profile nodes + preferences (+ learning).
           const highlights = await profileHighlights(user.id, `${job.title} ${job.description}`);
-          const ctx = [prefSummary, highlights, learning].filter(Boolean).join('\n\n');
-          const letterCtx = [prefSummary, highlights].filter(Boolean).join('\n\n');
+          const ctx = [prefSummary, sessionSteer, highlights, learning].filter(Boolean).join('\n\n');
+          const letterCtx = [prefSummary, sessionSteer, highlights].filter(Boolean).join('\n\n');
 
           // 1. Strategy: what the employer wants + the candidate's angle.
           const strategy = await buildStrategy(llm.cover, job.id, job, user.cv_text, run.id, ctx);
@@ -284,8 +308,9 @@ export async function POST(req: Request) {
             data: { strategy_json: JSON.stringify(strategy) }
           });
 
-          // 2. Draft the letter executing that strategy.
-          let coverLetter = await generateCoverLetter(llm.cover, job.id, job, user.cv_text, strategy, run.id, letterCtx);
+          // 2. Draft the letter executing that strategy (optional stronger model).
+          const letterCfg = letterModel ? { ...llm.cover, model: letterModel } : llm.cover;
+          let coverLetter = await generateCoverLetter(letterCfg, job.id, job, user.cv_text, strategy, run.id, letterCtx);
 
           // 3. Self-critique; adopt the revised letter if the draft is weak.
           const critique = await critiqueCoverLetter(llm.cover, job.id, job, coverLetter, strategy, run.id);

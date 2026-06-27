@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
-import { setOperator } from '@/lib/tenant';
 import { checkWorkerAuth } from '@/lib/worker-auth';
+import { withJobOwner } from '@/lib/worker-scope';
 import { claimSubmit } from '@/lib/apply/submission';
 
 export const runtime = 'nodejs';
@@ -14,7 +14,6 @@ export const dynamic = 'force-dynamic';
 export async function POST(req: Request) {
   const unauthorized = checkWorkerAuth(req);
   if (unauthorized) return unauthorized;
-  setOperator(); // trusted worker: operate across users (unscoped)
 
   let body: { jobKey?: string };
   try {
@@ -26,6 +25,9 @@ export async function POST(req: Request) {
     return NextResponse.json({ success: false, error: 'Missing jobKey' }, { status: 400 });
   }
 
-  const result = await claimSubmit(body.jobKey, 'BROWSER_ASSISTED');
+  // Scope the IN_FLIGHT marker to the job's owner so it isn't orphaned.
+  const result = await withJobOwner(body.jobKey, () => claimSubmit(body.jobKey!, 'BROWSER_ASSISTED'));
+  if (result === null) return NextResponse.json({ success: false, error: 'Unknown jobKey' }, { status: 404 });
+
   return NextResponse.json({ success: true, ...result });
 }

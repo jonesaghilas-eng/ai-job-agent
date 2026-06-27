@@ -17,6 +17,8 @@ export async function GET() {
         jobs_fetched: true,
         jobs_scored: true,
         jobs_ranked: true,
+        instructions: true,
+        letter_model: true,
       },
     });
     return NextResponse.json({ success: true, runs });

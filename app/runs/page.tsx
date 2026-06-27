@@ -19,6 +19,8 @@ function duration(run: Run) {
 const variant = (s: string): 'default' | 'secondary' | 'destructive' | 'outline' =>
   s === 'COMPLETED' || s === 'RUNNING' ? 'default' : s === 'FAILED' ? 'destructive' : 'secondary';
 
+const shortModel = (m?: string | null) => (m ? m.split('/').pop()! : '—');
+
 export default function RunsPage() {
   const { data, isLoading, isError } = useRuns();
   const runs = data?.runs ?? [];
@@ -43,6 +45,8 @@ export default function RunsPage() {
                 <TableHead>Status</TableHead>
                 <TableHead>Started</TableHead>
                 <TableHead>Duration</TableHead>
+                <TableHead>Model</TableHead>
+                <TableHead>Instruction</TableHead>
                 <TableHead className="text-right">Sourced</TableHead>
                 <TableHead className="text-right">Scored</TableHead>
                 <TableHead className="text-right">Drafted</TableHead>
@@ -56,6 +60,10 @@ export default function RunsPage() {
                     {new Date(run.started_at).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' })}
                   </TableCell>
                   <TableCell className="text-sm tabular-nums text-muted-foreground">{duration(run)}</TableCell>
+                  <TableCell className="text-xs text-muted-foreground">{shortModel(run.letter_model)}</TableCell>
+                  <TableCell className="max-w-[16rem] truncate text-sm text-muted-foreground" title={run.instructions ?? undefined}>
+                    {run.instructions || '—'}
+                  </TableCell>
                   <TableCell className="text-right tabular-nums">{run.jobs_fetched}</TableCell>
                   <TableCell className="text-right tabular-nums">{run.jobs_scored}</TableCell>
                   <TableCell className="text-right tabular-nums">{run.jobs_ranked}</TableCell>

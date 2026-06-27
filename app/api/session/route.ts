@@ -3,6 +3,7 @@ import { getCurrentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { parsePreferences, sanitizePreferences, searchQueries } from '@/lib/preferences';
 import { listEnabledSources } from '@/lib/sources';
+import { PROVIDERS, isProviderId } from '@/lib/providers';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -18,11 +19,29 @@ export async function GET() {
 
   const key = await prisma.apiKey.findFirst({ where: { user_id: user.id, is_active: true } });
 
+  // Models the user can pick from for THIS run (cover-letter model). Derived from
+  // their active key's provider, de-duped by id. Scoring stays on a JSON-safe
+  // model regardless, so any pick here is safe. `expensive` drives the estimate.
+  const providerId = key && isProviderId(key.provider) ? key.provider : null;
+  const seen = new Set<string>();
+  const models = providerId
+    ? PROVIDERS[providerId].models
+        .filter((m) => (seen.has(m.id) ? false : (seen.add(m.id), true)))
+        .map((m) => ({ id: m.id, label: m.label, expensive: m.id.includes('reasoner') || m.tier === 'premium' }))
+    : [];
+  // Prefer the user's saved cover-letter model if it's available for this provider.
+  const defaultModel =
+    user.premium_model && models.some((m) => m.id === user.premium_model)
+      ? user.premium_model
+      : models[0]?.id ?? null;
+
   return NextResponse.json({
     queries,
     sources: listEnabledSources(),
     hasCv: Boolean(user.cv_text && user.cv_text.trim()),
     hasKey: Boolean(key),
+    models,
+    defaultModel,
     minScore: prefs.min_score,
     strategy: prefs.strategy || '',
     autoApply: prefs.auto_apply,

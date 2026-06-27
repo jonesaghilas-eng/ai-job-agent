@@ -8,7 +8,8 @@ import {
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
-  ArrowUpDown, Briefcase, MapPin, FileText, Target, Mail, Send, Check, X, ArrowUpRight, ListChecks,
+  ArrowUpDown, Briefcase, MapPin, FileText, Target, Send, Check, X, ArrowUpRight, ListChecks,
+  Copy, ExternalLink,
 } from 'lucide-react';
 import { useJobs, parseStrategy, type Job } from '@/lib/api';
 import { PageHeader } from '@/components/ui/page-header';
@@ -168,8 +169,20 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
   const [busy, setBusy] = useState(false);
   const strategy = job ? parseStrategy(job.strategy_json) : null;
   const app = job?.applications?.[0];
+  const letter = app?.cover_letter?.trim() || '';
   const isEmail = job?.apply_method === 'EMAIL' && Boolean(job.apply_target);
+  const applyHref = job?.apply_target || job?.url || '';
   const canReject = job ? !['REJECTED', 'DISCARDED', 'APPLIED'].includes(job.status) : false;
+
+  const copyLetter = async () => {
+    if (!letter) return;
+    try {
+      await navigator.clipboard.writeText(letter);
+      toast.success('Brevet kopierat — klistra in i ansökan.');
+    } catch {
+      toast.error('Kunde inte kopiera.');
+    }
+  };
 
   const act = async (action: 'APPROVE' | 'REJECT') => {
     if (!job) return;
@@ -293,46 +306,64 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
                 </div>
               </section>
 
-              {app && (
-                <section>
-                  <h3 className="mb-2 flex items-center gap-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+              <section>
+                <div className="mb-2 flex items-center justify-between">
+                  <h3 className="flex items-center gap-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
                     <FileText className="size-4" aria-hidden="true" /> Cover letter
                   </h3>
+                  {letter && (
+                    <Button variant="outline" size="sm" onClick={copyLetter} className="h-7 gap-1.5 px-2 text-xs">
+                      <Copy className="size-3.5" aria-hidden="true" /> Copy
+                    </Button>
+                  )}
+                </div>
+                {letter ? (
                   <div className="whitespace-pre-wrap rounded-lg border border-border bg-card p-5 text-sm leading-relaxed text-foreground/90">
-                    {app.cover_letter}
+                    {letter}
                   </div>
-                </section>
-              )}
+                ) : (
+                  <div className="rounded-lg border border-dashed border-border bg-muted/30 p-5 text-sm text-muted-foreground">
+                    No draft has been written for this role yet. Run the agent to generate a tailored letter, or open the
+                    posting below to apply directly.
+                  </div>
+                )}
+              </section>
             </div>
 
-            <div className="flex items-center justify-end gap-3 border-t border-border px-6 py-4">
-              {canReject && (
-                <Button variant="destructive" disabled={busy} onClick={() => act('REJECT')}>
-                  <X aria-hidden="true" /> Reject
+            <div className="flex flex-wrap items-center gap-3 border-t border-border px-6 py-4">
+              {/* Always-available manual path so a draft is never a dead-end. */}
+              {applyHref && job.status !== 'APPLIED' && (
+                <Button variant="outline" disabled={busy} render={<a href={applyHref} target="_blank" rel="noreferrer" />}>
+                  <ExternalLink aria-hidden="true" /> Open posting
                 </Button>
               )}
-              {job.status === 'DRAFTED' && isEmail && (
-                <Button disabled={busy} onClick={sendEmail}><Send aria-hidden="true" /> Send application</Button>
-              )}
-              {job.status === 'DRAFTED' && !isEmail && (
-                <>
-                  <Button variant="outline" disabled={busy} render={<a href={job.apply_target || job.url} target="_blank" rel="noreferrer" />}>
-                    <Mail aria-hidden="true" /> Open
+              <div className="ml-auto flex flex-wrap items-center gap-3">
+                {canReject && (
+                  <Button variant="destructive" disabled={busy} onClick={() => act('REJECT')}>
+                    <X aria-hidden="true" /> Reject
                   </Button>
+                )}
+                {job.status === 'DRAFTED' && isEmail && (
+                  <Button disabled={busy} onClick={sendEmail}><Send aria-hidden="true" /> Send application</Button>
+                )}
+                {job.status === 'DRAFTED' && !isEmail && (
                   <Button disabled={busy} onClick={() => act('APPROVE')}><Check aria-hidden="true" /> Mark applied</Button>
-                </>
-              )}
-              {job.status === 'APPLIED' && (
-                <>
-                  <span className="mr-auto text-xs text-muted-foreground">Heard back?</span>
-                  <Button variant="outline" disabled={busy} onClick={() => recordOutcome('rejection')}>
-                    <X aria-hidden="true" /> Rejection
-                  </Button>
-                  <Button disabled={busy} onClick={() => recordOutcome('interview')}>
-                    <Check aria-hidden="true" /> Interview
-                  </Button>
-                </>
-              )}
+                )}
+                {!['DRAFTED', 'APPLIED'].includes(job.status) && (
+                  <Button disabled={busy} onClick={() => act('APPROVE')}><Check aria-hidden="true" /> Mark applied</Button>
+                )}
+                {job.status === 'APPLIED' && (
+                  <>
+                    <span className="text-xs text-muted-foreground">Heard back?</span>
+                    <Button variant="outline" disabled={busy} onClick={() => recordOutcome('rejection')}>
+                      <X aria-hidden="true" /> Rejection
+                    </Button>
+                    <Button disabled={busy} onClick={() => recordOutcome('interview')}>
+                      <Check aria-hidden="true" /> Interview
+                    </Button>
+                  </>
+                )}
+              </div>
             </div>
           </>
         )}
