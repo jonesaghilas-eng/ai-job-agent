@@ -1,9 +1,11 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
+import { getCurrentUser } from '@/lib/auth';
 
 /** AI transparency: aggregates over the AiLog audit trail + score distribution. */
 export async function GET() {
   try {
+    const user = await getCurrentUser(); // sets tenant context; aggregates auto-scoped
     const [byAction, byModel, totals, bucketRows] = await Promise.all([
       prisma.aiLog.groupBy({
         by: ['action'],
@@ -12,10 +14,11 @@ export async function GET() {
       }),
       prisma.aiLog.groupBy({ by: ['model_version'], _count: { _all: true } }),
       prisma.aiLog.aggregate({ _count: { _all: true }, _avg: { latency_ms: true } }),
-      // Bucket scores into deciles in the database (no full-table scan into memory).
+      // Bucket scores into deciles in the DB. Raw SQL bypasses the tenant
+      // extension, so scope by user_id explicitly.
       prisma.$queryRaw<{ bucket: number; count: number }[]>`
         SELECT LEAST(width_bucket(score, 0, 1, 10), 10) AS bucket, COUNT(*)::int AS count
-        FROM "Job" WHERE score IS NOT NULL GROUP BY 1`,
+        FROM "Job" WHERE score IS NOT NULL AND user_id = ${user.id} GROUP BY 1`,
     ]);
 
     const scoreDistribution = Array.from({ length: 10 }, (_, i) => ({

@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { setOperator } from '@/lib/tenant';
 import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { confirmSubmitted } from '@/lib/apply/submission';
@@ -10,6 +11,7 @@ export const dynamic = 'force-dynamic';
 export async function POST(req: Request) {
   const unauthorized = checkWorkerAuth(req);
   if (unauthorized) return unauthorized;
+  setOperator(); // trusted worker: operate across users (unscoped)
 
   let body: { jobKey?: string; externalRef?: string };
   try {

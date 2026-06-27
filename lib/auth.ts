@@ -1,6 +1,7 @@
 import type { User } from '@prisma/client';
 import { prisma } from './db';
 import { createClient } from './supabase/server';
+import { setTenant } from './tenant';
 
 /**
  * Auth seam. Backed by Supabase Auth (Google). Resolves the signed-in Supabase
@@ -17,11 +18,15 @@ export async function getCurrentUser(): Promise<User> {
 
   const name = (user.user_metadata?.full_name as string | undefined) ?? user.email;
   const image = (user.user_metadata?.avatar_url as string | undefined) ?? null;
-  return prisma.user.upsert({
+  const appUser = await prisma.user.upsert({
     where: { email: user.email },
     update: { image },
     create: { email: user.email, name, image },
   });
+  // Establish tenant context for the rest of this request so every tenant-model
+  // query is auto-scoped to this user (see lib/db.ts + lib/tenant.ts).
+  setTenant(appUser.id);
+  return appUser;
 }
 
 /** Like getCurrentUser but returns null instead of throwing — for soft checks. */

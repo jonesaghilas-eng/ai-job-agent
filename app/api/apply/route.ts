@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
+import { getCurrentUser } from '@/lib/auth';
 
 /**
  * Approve/reject a drafted application. Transitions are guarded atomically
@@ -8,6 +9,7 @@ import { prisma } from '@/lib/db';
  */
 export async function POST(req: Request) {
   try {
+    await getCurrentUser(); // sets tenant context; all writes auto-scoped per user
     const { jobId, applicationId, action } = await req.json();
 
     if (!jobId || !action) {

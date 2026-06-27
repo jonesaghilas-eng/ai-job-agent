@@ -1,11 +1,13 @@
 import { NextResponse } from 'next/server';
 import { recordOutcome, type OutcomeSignal } from '@/lib/outcome';
+import { getCurrentUser } from '@/lib/auth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 /** Manually mark an outcome (interview | rejection) for a job. */
 export async function POST(req: Request) {
+  await getCurrentUser(); // sets tenant context; outcome writes auto-scoped per user
   let body: { jobKey?: string; outcome?: string; detail?: string };
   try {
     body = await req.json();

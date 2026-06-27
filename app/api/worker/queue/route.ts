@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { setOperator } from '@/lib/tenant';
 import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 
@@ -13,6 +14,7 @@ export const dynamic = 'force-dynamic';
 export async function GET(req: Request) {
   const unauthorized = checkWorkerAuth(req);
   if (unauthorized) return unauthorized;
+  setOperator(); // trusted worker: operate across users (unscoped)
 
   const candidates = await prisma.job.findMany({
     where: {

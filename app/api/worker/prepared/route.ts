@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { setOperator } from '@/lib/tenant';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { openWaitpoint, WaitpointKind } from '@/lib/waitpoint';
 
@@ -13,6 +14,7 @@ export const dynamic = 'force-dynamic';
 export async function POST(req: Request) {
   const unauthorized = checkWorkerAuth(req);
   if (unauthorized) return unauthorized;
+  setOperator(); // trusted worker: operate across users (unscoped)
 
   let body: { jobKey?: string; applyUrl?: string; summary?: string; filled?: { label: string; value: string }[] };
   try {
