@@ -40,8 +40,12 @@ export async function POST(req: Request) {
     : [];
 
   try {
-    // Self-heal: expire RUNNING runs that crashed (started > 2 min ago) so the
-    // lock never wedges permanently.
+    // Resolve the user FIRST so tenant context is set before any tenant query
+    // (all AgentRun/Job/etc. queries below are auto-scoped to this user).
+    const user = await getCurrentUser();
+
+    // Self-heal: expire this user's RUNNING runs that crashed (started > 2 min
+    // ago) so the per-user lock never wedges permanently.
     const twoMinutesAgo = new Date(Date.now() - 120000);
     await prisma.agentRun.updateMany({
       where: { status: "RUNNING", started_at: { lt: twoMinutesAgo } },
@@ -88,8 +92,6 @@ export async function POST(req: Request) {
       // Time Budget: 80% of 60s = 48s
       return (Date.now() - startTime) < (run!.time_budget_ms * 0.8);
     };
-
-    const user = await getCurrentUser();
 
     // Per-user advanced preferences drive sourcing (which role searches to run),
     // scoring (wants/dealbreakers) and tailoring (tone/guidance).
@@ -153,7 +155,8 @@ export async function POST(req: Request) {
       for (const jobData of rawJobs) {
         if (!canProceed()) break;
         const job = await prisma.job.upsert({
-          where: { url: jobData.url },
+          // Jobs are unique per user (url can recur across users).
+          where: { user_id_url: { user_id: user.id, url: jobData.url } },
           update: {},
           create: {
             run_id: run.id,

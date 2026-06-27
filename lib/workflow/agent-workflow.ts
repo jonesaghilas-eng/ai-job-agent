@@ -62,7 +62,7 @@ export const agentWorkflow = createWorkflow({
     let n = 0;
     for (const j of raw) {
       const job = await prisma.job.upsert({
-        where: { url: j.url },
+        where: { user_id_url: { user_id: user.id, url: j.url } },
         update: {},
         create: {
           title: j.title, company: j.company, description: j.description, url: j.url,

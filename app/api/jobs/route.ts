@@ -1,9 +1,12 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
+import { getCurrentUser } from '@/lib/auth';
 
 export async function GET() {
   try {
+    const user = await getCurrentUser();
     const jobs = await prisma.job.findMany({
+      where: { user_id: user.id },
       include: {
         applications: true,
       },

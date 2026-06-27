@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
+import { getCurrentUser } from '@/lib/auth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -7,6 +8,7 @@ export const dynamic = 'force-dynamic';
 /** Operational health: unresolved dead-letters + latest status per source. */
 export async function GET() {
   try {
+    await getCurrentUser(); // sets tenant context; ops health auto-scoped per user
     const [deadLetters, recent] = await Promise.all([
       prisma.deadLetter.findMany({
         where: { resolved_at: null },

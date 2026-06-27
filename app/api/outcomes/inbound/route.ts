@@ -1,6 +1,8 @@
 import { NextResponse } from 'next/server';
 import { timingSafeEqual } from 'crypto';
 import { classifyOutcome, recordOutcome } from '@/lib/outcome';
+import { prisma } from '@/lib/db';
+import { runAsOperator, runWithTenant } from '@/lib/tenant';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -48,12 +50,22 @@ export async function POST(req: Request) {
   }
 
   try {
-    const result = await recordOutcome({
-      jobKey: body.jobKey,
-      outcome,
-      source: 'inbound',
-      detail: body.text.slice(0, 500),
-    });
+    // Webhook has no user session: resolve the job's owner, then record the
+    // outcome scoped to that user so the event is correctly attributed.
+    const owner = await runAsOperator(() =>
+      prisma.job.findUnique({ where: { id: body.jobKey! }, select: { user_id: true } }),
+    );
+    if (!owner) {
+      return NextResponse.json({ success: false, error: 'Unknown jobKey' }, { status: 404 });
+    }
+    const result = await runWithTenant(owner.user_id, () =>
+      recordOutcome({
+        jobKey: body.jobKey!,
+        outcome,
+        source: 'inbound',
+        detail: body.text!.slice(0, 500),
+      }),
+    );
     return NextResponse.json({ success: true, classified: outcome, ...result });
   } catch (error) {
     console.error('Inbound outcome failed:', error);

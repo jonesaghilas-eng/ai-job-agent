@@ -48,6 +48,7 @@ model ApiKey {
 
 model AgentRun {
   id             String   @id @default(uuid())
+  user_id        String   @default("") // tenant owner; scoped per user (no FK by design)
   status         String   @default("RUNNING") // RUNNING, COMPLETED, PARTIAL, FAILED
   cursor_state   String?  @db.Text // JSON string representing execution state
   time_budget_ms Int      @default(50000)
@@ -58,16 +59,19 @@ model AgentRun {
   jobs_ranked    Int      @default(0)
   logs           AiLog[]
   jobs           Job[]
+
+  @@index([user_id])
 }
 
 model Job {
   id             String        @id @default(uuid())
+  user_id        String        @default("") // tenant owner
   run_id         String?
   run            AgentRun?     @relation(fields: [run_id], references: [id])
   title          String
   company        String
   description    String        @db.Text
-  url            String        @unique
+  url            String        // unique per user, not globally — see @@unique below
   location       String?
   score          Float?
   strategy_json  String?       @db.Text // AI strategy: what the employer wants + the candidate's angle
@@ -82,13 +86,16 @@ model Job {
   applications   Application[]
   logs           AiLog[]
 
+  @@unique([user_id, url])
   @@index([run_id])
   @@index([status])
   @@index([next_retry_at])
+  @@index([user_id])
 }
 
 model Application {
   id           String   @id @default(uuid())
+  user_id      String   @default("") // tenant owner
   job_id       String
   job          Job      @relation(fields: [job_id], references: [id])
   cover_letter String   @db.Text
@@ -98,10 +105,12 @@ model Application {
   updated_at   DateTime @updatedAt
 
   @@index([job_id])
+  @@index([user_id])
 }
 
 model AiLog {
   id               String   @id @default(uuid())
+  user_id          String   @default("") // tenant owner
   ai_call_id       String   @unique // Idempotency key: hash(job_id + action + prompt_version + run_id)
   run_id           String
   run              AgentRun @relation(fields: [run_id], references: [id])
@@ -117,6 +126,7 @@ model AiLog {
 
   @@index([run_id])
   @@index([job_id])
+  @@index([user_id])
 }
 
 // ── v2 core spine (Slice 1) ──────────────────────────────────────────────
@@ -126,6 +136,7 @@ model AiLog {
 // foreign key so history survives row churn.
 model JobEvent {
   id          String   @id @default(uuid())
+  user_id     String   @default("") // tenant owner
   job_key     String
   type        String   // OBSERVED|SCORED|RANKED|STRATEGY_SET|DRAFTED|CRITIQUED|QUEUED|
                        // SUBMITTED|REJECTED|OUTCOME_RECORDED|ERROR|
@@ -136,6 +147,7 @@ model JobEvent {
 
   @@index([job_key, occurred_at])
   @@index([type, occurred_at])
+  @@index([user_id])
 }
 
 // Human-in-the-loop pause point. The row is the source of truth; notifications
@@ -143,6 +155,7 @@ model JobEvent {
 // OPEN -> RESOLVED only, so a resolve after expiry can't double-resume a run.
 model Waitpoint {
   id          String    @id @default(uuid())
+  user_id     String    @default("") // tenant owner
   job_key     String
   kind        String    // APPROVE_DRAFT | ANSWER_QUESTION | SOLVE_CAPTCHA | CONFIRM_SUBMIT
   prompt      Json
@@ -154,6 +167,7 @@ model Waitpoint {
 
   @@index([status, created_at])
   @@index([job_key])
+  @@index([user_id])
 }
 
 // External side-effect boundary. At-most-once IN our system; the outside world
@@ -161,6 +175,7 @@ model Waitpoint {
 // a verify step instead of blind-retrying. idempotency_key is unique per job.
 model SubmissionIntent {
   id              String    @id @default(uuid())
+  user_id         String    @default("") // tenant owner
   job_key         String
   idempotency_key String    @unique
   mode            String    // API_AUTO | BROWSER_ASSISTED | HUMAN_ONLY
@@ -173,6 +188,7 @@ model SubmissionIntent {
 
   @@index([job_key])
   @@index([status])
+  @@index([user_id])
 }
 
 // ── v2 core spine (Slice 2) ──────────────────────────────────────────────
@@ -199,6 +215,7 @@ model ProfileNode {
 // static per-step estimate. Drives the per-run / per-day kill-switch.
 model RunCost {
   id            String   @id @default(uuid())
+  user_id       String   @default("") // tenant owner
   run_id        String
   node          String   // the task/action, e.g. SCORE_JOB
   model         String
@@ -209,6 +226,7 @@ model RunCost {
 
   @@index([run_id])
   @@index([occurred_at])
+  @@index([user_id])
 }
 
 // ── v2 resilience (Slice c) ──────────────────────────────────────────────
@@ -216,6 +234,7 @@ model RunCost {
 // silently lost, so a human can see and re-drive them.
 model DeadLetter {
   id          String    @id @default(uuid())
+  user_id     String    @default("") // tenant owner
   task_type   String    // e.g. SCORING, DRAFTING
   payload     Json      // { jobId, ... } — enough to retry
   attempts    Int       @default(0)
@@ -225,12 +244,14 @@ model DeadLetter {
 
   @@index([created_at])
   @@index([resolved_at])
+  @@index([user_id])
 }
 
 // Per-source fetch health — drives the circuit breaker (skip a source that has
 // been failing) and surfaces source status in the UI.
 model SourceRun {
   id          String    @id @default(uuid())
+  user_id     String    @default("") // tenant owner
   source      String
   status      String    // OK | FAILED
   fetched     Int       @default(0)
@@ -239,4 +260,5 @@ model SourceRun {
   finished_at DateTime?
 
   @@index([source, started_at])
+  @@index([user_id])
 }

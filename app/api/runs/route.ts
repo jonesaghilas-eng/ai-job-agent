@@ -1,9 +1,11 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
+import { getCurrentUser } from '@/lib/auth';
 
 /** Agent run history — surfaces the AgentRun table (previously invisible). */
 export async function GET() {
   try {
+    await getCurrentUser(); // sets tenant context; runs are auto-scoped per user
     const runs = await prisma.agentRun.findMany({
       orderBy: { started_at: 'desc' },
       take: 50,
