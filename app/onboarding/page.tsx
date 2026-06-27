@@ -15,33 +15,37 @@ import {
   Award,
   MapPin,
   ShieldCheck,
+  User,
+  Compass,
 } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { INTAKE_FIELDS, type IntakeField } from '@/lib/intake-fields';
+import { INTAKE_FIELDS, INTAKE_STEPS, type IntakeField } from '@/lib/intake-fields';
 
 interface Strategy {
   queries: string[];
   positioning: string;
 }
 
-type StepDef = {
-  id: string;
-  title: string;
-  subtitle: string;
-  icon: typeof Target;
-  fieldIds: string[];
+const STEP_ICONS: Record<string, typeof Target> = {
+  background: User,
+  direction: Compass,
+  strengths: Award,
+  practical: MapPin,
+  voice: ShieldCheck,
 };
 
-const QUESTION_STEPS: StepDef[] = [
-  { id: 'role', title: 'Din roll', subtitle: 'Vad du gör idag och vart du vill.', icon: Target, fieldIds: ['current_role', 'desired_roles', 'seniority'] },
-  { id: 'strengths', title: 'Dina styrkor', subtitle: 'Det AI:n ska lyfta fram i varje ansökan.', icon: Award, fieldIds: ['strengths', 'achievements'] },
-  { id: 'practical', title: 'Praktiskt', subtitle: 'Var, hur och på vilka villkor du vill jobba.', icon: MapPin, fieldIds: ['location', 'work_authorization', 'salary', 'languages'] },
-  { id: 'limits', title: 'Ramar', subtitle: 'Vad AI:n ska undvika och aldrig påstå om dig.', icon: ShieldCheck, fieldIds: ['dealbreakers', 'must_not_claim', 'elaboration'] },
-];
+// Question steps are derived from the shared intake definition (grouped by step).
+const QUESTION_STEPS = INTAKE_STEPS.map((s) => ({
+  id: s.id,
+  title: s.title,
+  subtitle: s.subtitle,
+  icon: STEP_ICONS[s.id] ?? Target,
+  fieldIds: INTAKE_FIELDS.filter((f) => f.step === s.id).map((f) => f.id),
+}));
 
 const TOTAL_STEPS = 1 + QUESTION_STEPS.length; // CV + question groups
 
