@@ -33,6 +33,7 @@ export interface Preferences {
   strategy: string; // AI-synthesized positioning: how to present this candidate truthfully
   work_authorization: string; // eligibility — a HARD constraint, always injected
   must_not_claim: string; // anti-hallucination guardrail — a HARD constraint, always injected
+  auto_apply: boolean; // true → auto-send email applications during a run (else draft for review)
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
@@ -55,6 +56,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   strategy: '',
   work_authorization: '',
   must_not_claim: '',
+  auto_apply: false,
 };
 
 const strArray = (v: unknown): string[] =>
@@ -97,6 +99,7 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     strategy: typeof p.strategy === 'string' ? p.strategy.trim() : '',
     work_authorization: typeof p.work_authorization === 'string' ? p.work_authorization.trim() : '',
     must_not_claim: typeof p.must_not_claim === 'string' ? p.must_not_claim.trim() : '',
+    auto_apply: p.auto_apply === true,
   };
 }
 
@@ -129,6 +132,7 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
     strategy: pick(p.strategy, current.strategy, (x) => typeof x === 'string'),
     work_authorization: pick(p.work_authorization, current.work_authorization, (x) => typeof x === 'string'),
     must_not_claim: pick(p.must_not_claim, current.must_not_claim, (x) => typeof x === 'string'),
+    auto_apply: typeof p.auto_apply === 'boolean' ? p.auto_apply : current.auto_apply,
   };
 }
 
