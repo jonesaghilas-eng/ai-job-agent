@@ -8,17 +8,25 @@ import { Play, Loader2, Search, FileSearch, PenLine, CheckCircle2, RotateCcw, Ar
 import { PageHeader } from '@/components/ui/page-header';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
+import { Textarea } from '@/components/ui/textarea';
 import { cn } from '@/lib/utils';
 import { createClient } from '@/lib/supabase/client';
 
 const GMAIL_SCOPES = 'email profile https://www.googleapis.com/auth/gmail.send';
 
+interface ModelOption {
+  id: string;
+  label: string;
+  expensive: boolean;
+}
 interface Plan {
   queries: string[];
   sources: string[];
   hasCv: boolean;
   hasKey: boolean;
   minScore: number;
+  models?: ModelOption[];
+  defaultModel?: string | null;
   autoApply?: boolean;
   canAutoSend?: boolean;
   gmailConnected?: boolean;
@@ -42,13 +50,6 @@ const DURATIONS = [
   { id: 'once', label: 'En körning', minutes: 0, hint: '~1 min' },
   { id: 'ten', label: '10 minuter', minutes: 10, hint: 'fler utkast' },
   { id: 'fifteen', label: '15 minuter', minutes: 15, hint: 'mest täckning' },
-] as const;
-
-// Which model writes the cover letters. Scoring/strategy stay on the fast,
-// JSON-safe model; only the letter can use the deeper (pricier) reasoner.
-const QUALITIES = [
-  { id: 'standard', label: 'Standard', model: '', hint: 'DeepSeek V3 · snabb', mul: 1 },
-  { id: 'deep', label: 'Djupa brev', model: 'deepseek/deepseek-reasoner', hint: 'DeepSeek R1 · bättre, dyrare', mul: 4 },
 ] as const;
 
 const nowMs = () => Date.now();
@@ -84,7 +85,8 @@ export default function SessionPage() {
   const [plan, setPlan] = useState<Plan | null>(null);
   const [length, setLength] = useState<(typeof LENGTHS)[number]['id']>('normal');
   const [duration, setDuration] = useState<(typeof DURATIONS)[number]['id']>('once');
-  const [quality, setQuality] = useState<(typeof QUALITIES)[number]['id']>('standard');
+  const [model, setModel] = useState('');
+  const [instructions, setInstructions] = useState('');
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<RunState | null>(null);
   const [recent, setRecent] = useState<{ id: string; title: string; company: string; score: number | null; status: string }[]>([]);
@@ -100,6 +102,7 @@ export default function SessionPage() {
         if (!d) return;
         setPlan(d);
         setAutoApply(Boolean(d.autoApply));
+        if (d.defaultModel) setModel((m) => m || d.defaultModel);
       })
       .catch(() => {});
   }, []);
@@ -139,8 +142,9 @@ export default function SessionPage() {
 
   const limit = LENGTHS.find((l) => l.id === length)!.limit;
   const minutes = DURATIONS.find((d) => d.id === duration)!.minutes;
-  const qual = QUALITIES.find((x) => x.id === quality)!;
-  const est = estimate(limit, minutes, qual.mul);
+  const selectedModel = plan?.models?.find((m) => m.id === model);
+  const letterMul = selectedModel?.expensive ? 4 : 1;
+  const est = estimate(limit, minutes, letterMul);
   const ready = plan && plan.hasCv && plan.hasKey && plan.queries.length > 0;
 
   async function start() {
@@ -168,7 +172,11 @@ export default function SessionPage() {
         const res = await fetch('/api/run-agent', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ limit, ...(qual.model ? { letterModel: qual.model } : {}) }),
+          body: JSON.stringify({
+            limit,
+            ...(model ? { letterModel: model } : {}),
+            ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
+          }),
         });
         const data = await res.json().catch(() => ({ success: false }));
         if (data.success === false) {
@@ -321,24 +329,40 @@ export default function SessionPage() {
             </div>
 
             <div>
-              <p className="mb-2 text-sm font-medium">Brevkvalitet (modell)</p>
-              <div className="grid grid-cols-2 gap-2">
-                {QUALITIES.map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => setQuality(m.id)}
-                    disabled={running}
-                    className={cn(
-                      'rounded-lg border px-3 py-2.5 text-center transition-colors',
-                      quality === m.id ? 'border-foreground bg-accent' : 'border-border hover:bg-accent/50',
-                    )}
-                  >
-                    <div className="text-sm font-medium">{m.label}</div>
-                    <div className="text-xs text-muted-foreground">{m.hint}</div>
-                  </button>
+              <p className="mb-2 text-sm font-medium">Modell för breven</p>
+              <select
+                value={model}
+                disabled={running}
+                onChange={(e) => setModel(e.target.value)}
+                className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm disabled:opacity-60"
+              >
+                {(plan!.models ?? []).map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}{m.expensive ? ' — djupare, dyrare' : ''}
+                  </option>
                 ))}
-              </div>
+              </select>
+              <p className="mt-1.5 text-xs text-muted-foreground">
+                Den här modellen skriver dina personliga brev. Poängsättningen körs alltid på en snabb modell, så valet
+                är alltid säkert.
+              </p>
+            </div>
+
+            <div>
+              <p className="mb-2 text-sm font-medium">
+                Egen instruktion för den här körningen <span className="font-normal text-muted-foreground">(frivilligt)</span>
+              </p>
+              <Textarea
+                rows={3}
+                disabled={running}
+                value={instructions}
+                onChange={(e) => setInstructions(e.target.value)}
+                placeholder="T.ex. ”Fokusera på startups inom hälsa”, ”Betona min ledarerfarenhet”, ”Skriv kortare, mer rakt på sak”."
+                maxLength={2000}
+              />
+              <p className="mt-1.5 text-xs text-muted-foreground">
+                Styr den här sessionen utan att ändra din profil. Sparas med körningen så du ser vad du bad om.
+              </p>
             </div>
 
             {/* How applications get sent. Default: you review every draft and apply

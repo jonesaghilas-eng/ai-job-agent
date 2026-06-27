@@ -26,6 +26,8 @@ export type Run = {
   jobs_fetched: number;
   jobs_scored: number;
   jobs_ranked: number;
+  instructions?: string | null;
+  letter_model?: string | null;
 };
 
 export type ApiKeyInfo = { id: string; provider: string; label: string | null; masked: string; is_active: boolean };
