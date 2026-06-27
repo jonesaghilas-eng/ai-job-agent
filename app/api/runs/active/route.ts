@@ -9,7 +9,16 @@ export const dynamic = 'force-dynamic';
 export async function GET() {
   await getCurrentUser(); // sets tenant context; the run is auto-scoped per user
   const run = await prisma.agentRun.findFirst({ orderBy: { started_at: 'desc' } });
-  if (!run) return NextResponse.json({ run: null });
+
+  // Live activity feed: the most recently touched jobs (auto-scoped to the user)
+  // so the UI can show exactly what the agent is doing/did, with scores.
+  const recent = await prisma.job.findMany({
+    orderBy: { updated_at: 'desc' },
+    take: 8,
+    select: { id: true, title: true, company: true, score: true, status: true, updated_at: true },
+  });
+
+  if (!run) return NextResponse.json({ run: null, recent });
 
   let phase = 'FETCH';
   try {
@@ -29,5 +38,6 @@ export async function GET() {
       started_at: run.started_at,
       ended_at: run.ended_at,
     },
+    recent,
   });
 }

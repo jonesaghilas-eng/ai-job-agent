@@ -22,6 +22,7 @@ interface Plan {
   autoApply?: boolean;
   canAutoSend?: boolean;
   gmailConnected?: boolean;
+  strategy?: string;
 }
 interface RunState {
   status: string;
@@ -43,17 +44,24 @@ const DURATIONS = [
   { id: 'fifteen', label: '15 minuter', minutes: 15, hint: 'mest täckning' },
 ] as const;
 
+// Which model writes the cover letters. Scoring/strategy stay on the fast,
+// JSON-safe model; only the letter can use the deeper (pricier) reasoner.
+const QUALITIES = [
+  { id: 'standard', label: 'Standard', model: '', hint: 'DeepSeek V3 · snabb', mul: 1 },
+  { id: 'deep', label: 'Djupa brev', model: 'deepseek/deepseek-reasoner', hint: 'DeepSeek R1 · bättre, dyrare', mul: 4 },
+] as const;
+
 const nowMs = () => Date.now();
 
 /** Rough up-front estimate so the user knows what they'll get and what it costs. */
-function estimate(limit: number, minutes: number) {
+function estimate(limit: number, minutes: number, letterMul: number) {
   const cycles = minutes === 0 ? 1 : Math.max(1, Math.round((minutes * 60) / 45));
   const fetched = Math.min(limit * (minutes === 0 ? 1 : 2), 60); // sourcing saturates
   const matches = Math.round(fetched * 0.5); // ~half clear the match threshold
   const draftsPerCycle = Math.max(1, Math.round(limit / 5));
   const drafts = Math.min(draftsPerCycle * cycles, matches);
   // DeepSeek pricing is tiny: ~score $0.0003/job, ~strategy+letter+critique $0.0015/draft.
-  const usd = fetched * 0.0003 + drafts * 0.0015;
+  const usd = fetched * 0.0003 + drafts * 0.0015 * letterMul;
   return { fetched, matches, drafts, usd };
 }
 
@@ -64,13 +72,22 @@ const PHASES = [
 ];
 const PHASE_ORDER = ['FETCH', 'SCORE', 'RANK', 'GENERATE'];
 
+const STATUS_LABELS: Record<string, string> = {
+  FETCHED: 'Hämtad', SCORING: 'Poängsätts', SCORED: 'Poängsatt', SCORED_OLD: 'Poängsatt',
+  RANKED: 'Vald', DRAFTING: 'Skriver…', DRAFTED: 'Utkast', APPROVED: 'Godkänd',
+  APPLIED: 'Skickad', REJECTED: 'Avböjd', FAILED: 'Fel',
+};
+const statusLabel = (s: string) => STATUS_LABELS[s] ?? s;
+
 export default function SessionPage() {
   const queryClient = useQueryClient();
   const [plan, setPlan] = useState<Plan | null>(null);
   const [length, setLength] = useState<(typeof LENGTHS)[number]['id']>('normal');
   const [duration, setDuration] = useState<(typeof DURATIONS)[number]['id']>('once');
+  const [quality, setQuality] = useState<(typeof QUALITIES)[number]['id']>('standard');
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<RunState | null>(null);
+  const [recent, setRecent] = useState<{ id: string; title: string; company: string; score: number | null; status: string }[]>([]);
   const [result, setResult] = useState<{ fetched: number; scored: number; generated: number; status: string } | null>(null);
   const [resetting, setResetting] = useState(false);
   const [autoApply, setAutoApply] = useState(false);
@@ -122,7 +139,8 @@ export default function SessionPage() {
 
   const limit = LENGTHS.find((l) => l.id === length)!.limit;
   const minutes = DURATIONS.find((d) => d.id === duration)!.minutes;
-  const est = estimate(limit, minutes);
+  const qual = QUALITIES.find((x) => x.id === quality)!;
+  const est = estimate(limit, minutes, qual.mul);
   const ready = plan && plan.hasCv && plan.hasKey && plan.queries.length > 0;
 
   async function start() {
@@ -135,6 +153,7 @@ export default function SessionPage() {
       try {
         const r = await fetch('/api/runs/active').then((x) => x.json());
         if (r.run) setProgress(r.run);
+        if (Array.isArray(r.recent)) setRecent(r.recent);
       } catch {
         // ignore transient poll errors
       }
@@ -149,7 +168,7 @@ export default function SessionPage() {
         const res = await fetch('/api/run-agent', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ limit }),
+          body: JSON.stringify({ limit, ...(qual.model ? { letterModel: qual.model } : {}) }),
         });
         const data = await res.json().catch(() => ({ success: false }));
         if (data.success === false) {
@@ -248,6 +267,17 @@ export default function SessionPage() {
               </p>
             </div>
 
+            {/* Anchor: everything below is driven by the onboarding strategy. */}
+            {plan!.strategy && (
+              <div className="rounded-lg border border-border bg-accent/30 p-4">
+                <p className="text-sm font-medium">Din strategi (från onboarding)</p>
+                <p className="mt-1 whitespace-pre-line text-xs leading-relaxed text-muted-foreground">{plan!.strategy}</p>
+                <Link href="/onboarding" className="mt-2 inline-block text-xs font-medium text-foreground underline-offset-4 hover:underline">
+                  Uppdatera i onboarding →
+                </Link>
+              </div>
+            )}
+
             <div>
               <p className="mb-2 text-sm font-medium">Hur djupt?</p>
               <div className="grid grid-cols-3 gap-2">
@@ -290,49 +320,86 @@ export default function SessionPage() {
               </div>
             </div>
 
-            {/* Auto-apply mode */}
-            <div className="rounded-lg border border-border p-4">
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <p className="text-sm font-medium">Skicka ansökningar automatiskt</p>
-                  <p className="text-xs text-muted-foreground">
-                    {autoApply
-                      ? 'Mejl-ansökningar skickas direkt (svar går till din e-post). Formulär kräver fortfarande ditt godkännande.'
-                      : 'AI:n skriver utkast som du granskar och skickar med ett klick.'}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={autoApply}
-                  disabled={running}
-                  onClick={() => void toggleAutoApply(!autoApply)}
-                  className={cn(
-                    'relative h-6 w-11 shrink-0 rounded-full transition-colors',
-                    autoApply ? 'bg-foreground' : 'bg-muted',
-                  )}
-                >
-                  <span className={cn('absolute top-0.5 size-5 rounded-full bg-background transition-all', autoApply ? 'left-[22px]' : 'left-0.5')} />
-                </button>
-              </div>
-              {/* Gmail connection — required for the agent to send from your inbox. */}
-              <div className="mt-3 flex items-center justify-between gap-3 border-t border-border pt-3">
-                {plan?.gmailConnected ? (
-                  <p className="flex items-center gap-1.5 text-xs text-emerald-700">
-                    <CheckCircle2 className="size-3.5" /> Gmail anslutet — ansökningar skickas från din e-post.
-                  </p>
-                ) : (
-                  <>
-                    <p className="text-xs text-muted-foreground">
-                      Anslut din Gmail så skickas mejl-ansökningar från din egen adress (svar går till dig).
-                    </p>
-                    <Button size="sm" variant="outline" onClick={() => void connectGmail()} className="shrink-0">
-                      Anslut Gmail
-                    </Button>
-                  </>
-                )}
+            <div>
+              <p className="mb-2 text-sm font-medium">Brevkvalitet (modell)</p>
+              <div className="grid grid-cols-2 gap-2">
+                {QUALITIES.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setQuality(m.id)}
+                    disabled={running}
+                    className={cn(
+                      'rounded-lg border px-3 py-2.5 text-center transition-colors',
+                      quality === m.id ? 'border-foreground bg-accent' : 'border-border hover:bg-accent/50',
+                    )}
+                  >
+                    <div className="text-sm font-medium">{m.label}</div>
+                    <div className="text-xs text-muted-foreground">{m.hint}</div>
+                  </button>
+                ))}
               </div>
             </div>
+
+            {/* How applications get sent. Default: you review every draft and apply
+                from the platform. Auto-send is opt-in and tucked away so the normal
+                flow stays calm — no scary OAuth prompt unless you ask for it. */}
+            <div className="rounded-lg border border-border bg-accent/20 px-4 py-3 text-xs text-muted-foreground">
+              <span className="font-medium text-foreground">Så ansöker du:</span> AI:n skriver färdiga utkast.
+              Du granskar varje brev och ansöker med ett klick direkt från Applications-sidan — inget skickas utan dig.
+            </div>
+
+            <details className="rounded-lg border border-border">
+              <summary className="cursor-pointer select-none px-4 py-3 text-sm font-medium">
+                Avancerat — skicka automatiskt (valfritt)
+              </summary>
+              <div className="space-y-3 border-t border-border px-4 py-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <p className="text-sm font-medium">Skicka mejl-ansökningar automatiskt</p>
+                    <p className="text-xs text-muted-foreground">
+                      {autoApply
+                        ? 'Mejl-ansökningar skickas direkt (svar går till din e-post). Formulär kräver fortfarande ditt godkännande.'
+                        : 'Av — du granskar och skickar varje ansökan själv.'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoApply}
+                    aria-label="Skicka mejl-ansökningar automatiskt"
+                    disabled={running}
+                    onClick={() => void toggleAutoApply(!autoApply)}
+                    className={cn(
+                      'relative h-6 w-11 shrink-0 rounded-full transition-colors',
+                      autoApply ? 'bg-foreground' : 'bg-muted',
+                    )}
+                  >
+                    <span className={cn('absolute top-0.5 size-5 rounded-full bg-background transition-all', autoApply ? 'left-[22px]' : 'left-0.5')} />
+                  </button>
+                </div>
+                {/* Gmail is only relevant once auto-send is on. */}
+                {autoApply && (
+                  <div className="flex items-center justify-between gap-3 border-t border-border pt-3">
+                    {plan?.gmailConnected ? (
+                      <p className="flex items-center gap-1.5 text-xs text-emerald-700">
+                        <CheckCircle2 className="size-3.5" /> Gmail anslutet — mejl skickas från din e-post.
+                      </p>
+                    ) : (
+                      <>
+                        <p className="text-xs text-muted-foreground">
+                          Anslut din Gmail så skickas mejl från din egen adress (svar går till dig). Annars skickas de
+                          från plattformens adress.
+                        </p>
+                        <Button size="sm" variant="outline" onClick={() => void connectGmail()} className="shrink-0">
+                          Anslut Gmail
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            </details>
 
             {/* Up-front estimate */}
             <div className="rounded-lg border border-border bg-accent/30 p-4">
@@ -397,6 +464,26 @@ export default function SessionPage() {
                 );
               })}
             </div>
+
+            {/* Live activity — what the agent is actually doing, job by job. */}
+            {recent.length > 0 && (
+              <div className="border-t border-border pt-4">
+                <p className="mb-2 text-xs font-medium text-muted-foreground">Aktivitet</p>
+                <div className="max-h-64 space-y-1.5 overflow-auto">
+                  {recent.map((j) => (
+                    <div key={j.id} className="flex items-center gap-2 text-sm">
+                      <span className="min-w-0 flex-1 truncate">
+                        {j.title} <span className="text-muted-foreground">· {j.company}</span>
+                      </span>
+                      {typeof j.score === 'number' && (
+                        <span className="shrink-0 tabular-nums text-xs text-muted-foreground">{Math.round(j.score * 100)}%</span>
+                      )}
+                      <span className="shrink-0 rounded-full bg-accent px-2 py-0.5 text-[11px]">{statusLabel(j.status)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {result && (
               <div className="flex flex-wrap gap-2 border-t border-border pt-4">

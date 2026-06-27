@@ -41,7 +41,7 @@ export function CommandPalette() {
         <CommandGroup heading="Actions">
           <CommandItem onSelect={() => go('/session')}>
             <Play aria-hidden="true" />
-            Run agent
+            Kör agenten
           </CommandItem>
         </CommandGroup>
         <CommandGroup heading="Navigate">

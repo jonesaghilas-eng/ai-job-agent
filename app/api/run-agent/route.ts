@@ -28,7 +28,7 @@ export async function POST(req: Request) {
 
   // Optional per-session controls: how many jobs to pull this run and an
   // optional query override. Body is optional (cron/top-bar send none).
-  let body: { limit?: number; queries?: string[] } = {};
+  let body: { limit?: number; queries?: string[]; letterModel?: string } = {};
   try {
     body = await req.json();
   } catch {
@@ -36,6 +36,10 @@ export async function POST(req: Request) {
   }
   const fetchCap = Math.min(30, Math.max(1, Number(body.limit) || MAX_FETCH));
   const genCap = Math.min(8, Math.max(1, Math.round(fetchCap / 5)));
+  // Optional per-session model for the cover letter only (e.g. deepseek-reasoner
+  // for deeper letters). Scoring/strategy/critique stay on the JSON-safe model.
+  const letterModel =
+    typeof body.letterModel === 'string' && body.letterModel.trim() ? body.letterModel.trim() : null;
   const overrideQueries = Array.isArray(body.queries)
     ? body.queries.filter((q): q is string => typeof q === 'string' && q.trim() !== '').map((q) => q.trim())
     : [];
@@ -284,8 +288,9 @@ export async function POST(req: Request) {
             data: { strategy_json: JSON.stringify(strategy) }
           });
 
-          // 2. Draft the letter executing that strategy.
-          let coverLetter = await generateCoverLetter(llm.cover, job.id, job, user.cv_text, strategy, run.id, letterCtx);
+          // 2. Draft the letter executing that strategy (optional stronger model).
+          const letterCfg = letterModel ? { ...llm.cover, model: letterModel } : llm.cover;
+          let coverLetter = await generateCoverLetter(letterCfg, job.id, job, user.cv_text, strategy, run.id, letterCtx);
 
           // 3. Self-critique; adopt the revised letter if the draft is weak.
           const critique = await critiqueCoverLetter(llm.cover, job.id, job, coverLetter, strategy, run.id);

@@ -17,6 +17,9 @@ import {
   ShieldCheck,
   User,
   Compass,
+  KeyRound,
+  Lock,
+  ExternalLink,
 } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -24,6 +27,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { INTAKE_FIELDS, INTAKE_STEPS, type IntakeField } from '@/lib/intake-fields';
+import { PROVIDERS, type ProviderId } from '@/lib/providers';
 
 interface Strategy {
   queries: string[];
@@ -47,7 +51,13 @@ const QUESTION_STEPS = INTAKE_STEPS.map((s) => ({
   fieldIds: INTAKE_FIELDS.filter((f) => f.step === s.id).map((f) => f.id),
 }));
 
-const TOTAL_STEPS = 1 + QUESTION_STEPS.length; // CV + question groups
+// Flow: CV → question groups → AI key (the key MUST exist before we ask the AI to
+// build a strategy, otherwise synthesis silently fails). Key is the final step.
+const KEY_STEP = 1 + QUESTION_STEPS.length;
+const TOTAL_STEPS = KEY_STEP + 1; // CV + question groups + AI key
+
+// Ordered so the recommended (cheapest, JSON-safe) provider is first.
+const PROVIDER_ORDER: ProviderId[] = ['deepseek', 'openai', 'anthropic', 'xai'];
 
 export default function OnboardingPage() {
   const router = useRouter();
@@ -63,6 +73,28 @@ export default function OnboardingPage() {
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
   const [strategy, setStrategy] = useState<Strategy | null>(null);
+
+  // AI key step
+  const [provider, setProvider] = useState<ProviderId>('deepseek');
+  const [apiKey, setApiKey] = useState('');
+  const [savingKey, setSavingKey] = useState(false);
+  const [keySaved, setKeySaved] = useState(false);
+  const [keyMask, setKeyMask] = useState<string | null>(null);
+
+  // Detect an existing key so returning users don't have to paste it again.
+  useEffect(() => {
+    fetch('/api/keys')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        const active = (d?.keys || []).find((k: { is_active?: boolean }) => k?.is_active);
+        if (active) {
+          setKeySaved(true);
+          setKeyMask(active.masked || null);
+          if (active.provider) setProvider(active.provider);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     fetch('/api/profile')
@@ -129,6 +161,32 @@ export default function OnboardingPage() {
 
   const hasCv = (cvLength ?? 0) > 0;
 
+  async function saveKey() {
+    const key = apiKey.trim();
+    if (key.length < 8) {
+      toast.error('Nyckeln ser för kort ut — kontrollera att du kopierade hela.');
+      return;
+    }
+    setSavingKey(true);
+    try {
+      const res = await fetch('/api/keys', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ provider, apiKey: key }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Kunde inte spara nyckeln');
+      setKeySaved(true);
+      setKeyMask(data.key?.masked || null);
+      setApiKey('');
+      toast.success('Nyckeln är sparad och krypterad.');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Kunde inte spara nyckeln');
+    } finally {
+      setSavingKey(false);
+    }
+  }
+
   function next() {
     if (step === 0) {
       if (!hasCv) {
@@ -136,6 +194,15 @@ export default function OnboardingPage() {
         return;
       }
       setStep(1);
+      return;
+    }
+    // Final step: the AI key. Strategy synthesis needs it, so it's required here.
+    if (step === KEY_STEP) {
+      if (!keySaved) {
+        toast.error('Lägg till en API-nyckel så att AI:n kan bygga din strategi.');
+        return;
+      }
+      void submitIntake();
       return;
     }
     const group = QUESTION_STEPS[step - 1];
@@ -146,8 +213,7 @@ export default function OnboardingPage() {
       toast.error(`Fyll i: ${missing.map((f) => f.label).join(', ')}`);
       return;
     }
-    if (step < TOTAL_STEPS - 1) setStep(step + 1);
-    else void submitIntake();
+    setStep(step + 1);
   }
 
   async function submitIntake() {
@@ -285,6 +351,94 @@ export default function OnboardingPage() {
                 </Button>
               </div>
             </>
+          ) : step === KEY_STEP ? (
+            <>
+              <StepHeading
+                icon={KeyRound}
+                title="Koppla din AI"
+                subtitle="AI:n driver allt — sökning, matchning och dina personliga brev. Lägg till en egen nyckel så bygger den din strategi i nästa steg."
+                done={keySaved}
+              />
+
+              <div className="space-y-1.5">
+                <Label htmlFor="provider">AI-leverantör</Label>
+                <select
+                  id="provider"
+                  value={provider}
+                  onChange={(e) => {
+                    setProvider(e.target.value as ProviderId);
+                    setKeySaved(false);
+                    setKeyMask(null);
+                  }}
+                  className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm"
+                >
+                  {PROVIDER_ORDER.map((id) => (
+                    <option key={id} value={id}>
+                      {PROVIDERS[id].label}
+                      {id === 'deepseek' ? ' — rekommenderas (billigast)' : ''}
+                    </option>
+                  ))}
+                </select>
+                <a
+                  href={PROVIDERS[provider].consoleUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-xs text-muted-foreground underline-offset-2 hover:underline"
+                >
+                  Hämta en nyckel hos {PROVIDERS[provider].label} <ExternalLink className="size-3" />
+                </a>
+              </div>
+
+              {keySaved ? (
+                <div className="flex items-center justify-between rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-sm text-emerald-800">
+                  <span className="inline-flex items-center gap-1.5">
+                    <CheckCircle2 className="size-4" />
+                    Nyckel kopplad{keyMask ? ` · ${keyMask}` : ''}
+                  </span>
+                  <button
+                    type="button"
+                    className="text-xs underline underline-offset-2"
+                    onClick={() => {
+                      setKeySaved(false);
+                      setKeyMask(null);
+                    }}
+                  >
+                    Byt nyckel
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <Label htmlFor="apiKey">API-nyckel</Label>
+                  <div className="flex gap-2">
+                    <Input
+                      id="apiKey"
+                      type="password"
+                      autoComplete="off"
+                      placeholder="sk-…"
+                      value={apiKey}
+                      onChange={(e) => setApiKey(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void saveKey();
+                        }
+                      }}
+                    />
+                    <Button type="button" onClick={() => void saveKey()} disabled={savingKey || apiKey.trim().length < 8}>
+                      {savingKey ? <Loader2 className="size-4 animate-spin" /> : 'Spara'}
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-start gap-2 rounded-md bg-accent/60 px-3 py-2.5 text-xs text-muted-foreground">
+                <Lock className="mt-0.5 size-3.5 shrink-0" />
+                <span>
+                  Nyckeln krypteras (AES-256) innan den sparas och används bara för dina egna körningar. Vi visar den
+                  aldrig igen i klartext. Du kan byta eller ta bort den när som helst under Inställningar.
+                </span>
+              </div>
+            </>
           ) : (
             <>
               {(() => {
@@ -332,7 +486,11 @@ export default function OnboardingPage() {
             <Button type="button" variant="ghost" onClick={() => setStep((s) => Math.max(0, s - 1))} disabled={step === 0 || submitting}>
               <ArrowLeft className="size-4" /> Tillbaka
             </Button>
-            <Button type="button" onClick={next} disabled={submitting || (step === 0 && !hasCv)}>
+            <Button
+              type="button"
+              onClick={next}
+              disabled={submitting || (step === 0 && !hasCv) || (step === KEY_STEP && !keySaved)}
+            >
               {submitting ? (
                 <>
                   <Loader2 className="size-4 animate-spin" /> Bygger strategi…
