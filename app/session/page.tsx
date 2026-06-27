@@ -9,6 +9,9 @@ import { PageHeader } from '@/components/ui/page-header';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
+import { createClient } from '@/lib/supabase/client';
+
+const GMAIL_SCOPES = 'email profile https://www.googleapis.com/auth/gmail.send';
 
 interface Plan {
   queries: string[];
@@ -18,6 +21,7 @@ interface Plan {
   minScore: number;
   autoApply?: boolean;
   canAutoSend?: boolean;
+  gmailConnected?: boolean;
 }
 interface RunState {
   status: string;
@@ -82,6 +86,18 @@ export default function SessionPage() {
       })
       .catch(() => {});
   }, []);
+
+  async function connectGmail() {
+    const supabase = createClient();
+    await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: {
+        scopes: GMAIL_SCOPES,
+        queryParams: { access_type: 'offline', prompt: 'consent' },
+        redirectTo: `${location.origin}/auth/callback?next=${encodeURIComponent('/session')}`,
+      },
+    });
+  }
 
   async function toggleAutoApply(next: boolean) {
     setAutoApply(next); // optimistic
@@ -299,11 +315,23 @@ export default function SessionPage() {
                   <span className={cn('absolute top-0.5 size-5 rounded-full bg-background transition-all', autoApply ? 'left-[22px]' : 'left-0.5')} />
                 </button>
               </div>
-              {autoApply && plan && plan.canAutoSend === false && (
-                <p className="mt-2 text-xs text-amber-600">
-                  Obs: automatisk e-postutskick kräver att RESEND_API_KEY + APPLY_FROM_EMAIL är satta. Tills dess sparas mejl-ansökningar som utkast.
-                </p>
-              )}
+              {/* Gmail connection — required for the agent to send from your inbox. */}
+              <div className="mt-3 flex items-center justify-between gap-3 border-t border-border pt-3">
+                {plan?.gmailConnected ? (
+                  <p className="flex items-center gap-1.5 text-xs text-emerald-700">
+                    <CheckCircle2 className="size-3.5" /> Gmail anslutet — ansökningar skickas från din e-post.
+                  </p>
+                ) : (
+                  <>
+                    <p className="text-xs text-muted-foreground">
+                      Anslut din Gmail så skickas mejl-ansökningar från din egen adress (svar går till dig).
+                    </p>
+                    <Button size="sm" variant="outline" onClick={() => void connectGmail()} className="shrink-0">
+                      Anslut Gmail
+                    </Button>
+                  </>
+                )}
+              </div>
             </div>
 
             {/* Up-front estimate */}
