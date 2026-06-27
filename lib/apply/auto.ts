@@ -3,6 +3,7 @@ import { prisma } from '../db';
 import { cvAttachment } from '../cv';
 import { buildApplyPlan } from './index';
 import { sendViaResend } from './email';
+import { sendViaGmail, gmailConfigured, userHasGmail } from './gmail';
 import { submitWithBoundary } from './submission';
 
 export type AutoApplyResult =
@@ -33,12 +34,19 @@ export async function autoApplyEmail(user: User, jobId: string): Promise<AutoApp
     cvAttachment: cvAttachment(user),
   });
   if (plan.method !== 'EMAIL') return { applied: false, reason: 'not_email' };
-  if (!plan.canAutoSend) return { applied: false, reason: 'not_configured' };
+
+  // Prefer the user's own Gmail; fall back to a shared Resend domain if set.
+  const useGmail = gmailConfigured() && userHasGmail(user);
+  if (!useGmail && !plan.canAutoSend) return { applied: false, reason: 'not_configured' };
 
   const outcome = await submitWithBoundary({
     jobKey: job.id,
     mode: 'API_AUTO',
-    perform: async () => ({ externalRef: (await sendViaResend(plan.email)).id }),
+    perform: async () => ({
+      externalRef: useGmail
+        ? (await sendViaGmail(user, plan.email)).id
+        : (await sendViaResend(plan.email)).id,
+    }),
   });
   if (outcome.status === 'NEEDS_VERIFICATION') return { applied: false, reason: 'needs_verification' };
 

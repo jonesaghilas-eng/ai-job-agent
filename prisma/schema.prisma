@@ -26,6 +26,11 @@ model User {
   // Identity from Supabase Auth (mapped by email on each request).
   email            String?  @unique
   image            String?
+  // Gmail send-as-user: the connected address + an AES-256-GCM-encrypted Google
+  // refresh token (captured at "Connect Gmail" consent) so the agent can send
+  // applications from the user's own Gmail. Never stored in plaintext.
+  gmail_email          String?
+  gmail_refresh_token  String?  @db.Text
   created_at       DateTime @default(now())
   updated_at       DateTime @updatedAt
   apiKeys          ApiKey[]

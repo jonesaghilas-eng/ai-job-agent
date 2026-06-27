@@ -26,7 +26,10 @@ export async function GET() {
     minScore: prefs.min_score,
     strategy: prefs.strategy || '',
     autoApply: prefs.auto_apply,
-    canAutoSend: Boolean(process.env.RESEND_API_KEY && process.env.APPLY_FROM_EMAIL),
+    gmailConnected: Boolean(user.gmail_refresh_token),
+    canAutoSend:
+      Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET && user.gmail_refresh_token) ||
+      Boolean(process.env.RESEND_API_KEY && process.env.APPLY_FROM_EMAIL),
   });
 }
 
