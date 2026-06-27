@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getCurrentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
-import { parsePreferences, searchQueries } from '@/lib/preferences';
+import { parsePreferences, sanitizePreferences, searchQueries } from '@/lib/preferences';
 import { listEnabledSources } from '@/lib/sources';
 
 export const runtime = 'nodejs';
@@ -25,5 +25,22 @@ export async function GET() {
     hasKey: Boolean(key),
     minScore: prefs.min_score,
     strategy: prefs.strategy || '',
+    autoApply: prefs.auto_apply,
+    canAutoSend: Boolean(process.env.RESEND_API_KEY && process.env.APPLY_FROM_EMAIL),
   });
+}
+
+/** Toggle auto-apply mode (auto-send email applications during a run). */
+export async function POST(req: Request) {
+  const user = await getCurrentUser();
+  let body: { autoApply?: boolean };
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ success: false, error: 'Invalid body' }, { status: 400 });
+  }
+  const current = parsePreferences(user.preferences_json);
+  const updated = sanitizePreferences({ auto_apply: Boolean(body.autoApply) }, current);
+  await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(updated) } });
+  return NextResponse.json({ success: true, autoApply: updated.auto_apply });
 }

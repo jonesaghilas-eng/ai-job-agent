@@ -10,6 +10,7 @@ import {
   CRITIQUE_REVISE_THRESHOLD,
 } from '@/lib/ai-tasks';
 import { transitionJobState, handleJobError } from '@/lib/state-machine';
+import { autoApplyEmail } from '@/lib/apply/auto';
 import { getCurrentUser } from '@/lib/auth';
 import { budgetOk } from '@/lib/budget';
 import { parsePreferences, searchQueries, preferenceSummary } from '@/lib/preferences';
@@ -307,6 +308,17 @@ export async function POST(req: Request) {
           });
           generatedCount++;
           await persist("GENERATE");
+
+          // Auto-apply: in auto mode, send email applications immediately (drafts
+          // for FORM/EXTERNAL still wait for the worker/human). Best-effort — a
+          // failure leaves the job DRAFTED for one-tap manual send.
+          if (prefs.auto_apply) {
+            try {
+              await autoApplyEmail(user, job.id);
+            } catch (sendErr) {
+              console.error('auto-apply failed for', job.id, sendErr);
+            }
+          }
         } catch (err) {
           await handleJobError(job.id, "DRAFTING", err instanceof Error ? err.message : String(err));
         }

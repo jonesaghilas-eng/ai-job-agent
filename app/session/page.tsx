@@ -16,6 +16,8 @@ interface Plan {
   hasCv: boolean;
   hasKey: boolean;
   minScore: number;
+  autoApply?: boolean;
+  canAutoSend?: boolean;
 }
 interface RunState {
   status: string;
@@ -67,14 +69,33 @@ export default function SessionPage() {
   const [progress, setProgress] = useState<RunState | null>(null);
   const [result, setResult] = useState<{ fetched: number; scored: number; generated: number; status: string } | null>(null);
   const [resetting, setResetting] = useState(false);
+  const [autoApply, setAutoApply] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const loadPlan = useCallback(() => {
     fetch('/api/session')
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => d && setPlan(d))
+      .then((d) => {
+        if (!d) return;
+        setPlan(d);
+        setAutoApply(Boolean(d.autoApply));
+      })
       .catch(() => {});
   }, []);
+
+  async function toggleAutoApply(next: boolean) {
+    setAutoApply(next); // optimistic
+    try {
+      await fetch('/api/session', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ autoApply: next }),
+      });
+    } catch {
+      setAutoApply(!next);
+      toast.error('Kunde inte spara läget.');
+    }
+  }
 
   useEffect(() => {
     loadPlan();
@@ -251,6 +272,38 @@ export default function SessionPage() {
                   </button>
                 ))}
               </div>
+            </div>
+
+            {/* Auto-apply mode */}
+            <div className="rounded-lg border border-border p-4">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-sm font-medium">Skicka ansökningar automatiskt</p>
+                  <p className="text-xs text-muted-foreground">
+                    {autoApply
+                      ? 'Mejl-ansökningar skickas direkt (svar går till din e-post). Formulär kräver fortfarande ditt godkännande.'
+                      : 'AI:n skriver utkast som du granskar och skickar med ett klick.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={autoApply}
+                  disabled={running}
+                  onClick={() => void toggleAutoApply(!autoApply)}
+                  className={cn(
+                    'relative h-6 w-11 shrink-0 rounded-full transition-colors',
+                    autoApply ? 'bg-foreground' : 'bg-muted',
+                  )}
+                >
+                  <span className={cn('absolute top-0.5 size-5 rounded-full bg-background transition-all', autoApply ? 'left-[22px]' : 'left-0.5')} />
+                </button>
+              </div>
+              {autoApply && plan && plan.canAutoSend === false && (
+                <p className="mt-2 text-xs text-amber-600">
+                  Obs: automatisk e-postutskick kräver att RESEND_API_KEY + APPLY_FROM_EMAIL är satta. Tills dess sparas mejl-ansökningar som utkast.
+                </p>
+              )}
             </div>
 
             {/* Up-front estimate */}
