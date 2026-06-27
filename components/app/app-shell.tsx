@@ -20,6 +20,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const reduceMotion = useReducedMotion();
 
+  // Sign-in is fully chrome-less (no nav at all).
+  if (pathname.startsWith('/signin')) {
+    return <div className="min-h-screen bg-gradient-to-b from-accent/30 via-background to-background">{children}</div>;
+  }
+
   // Onboarding is a focused, full-screen flow — no sidebar/app chrome, so it
   // reads as the dedicated first experience.
   if (pathname.startsWith('/onboarding')) {

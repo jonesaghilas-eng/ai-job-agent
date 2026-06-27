@@ -9,8 +9,10 @@ datasource db {
 
 model User {
   id               String   @id @default(uuid())
-  name             String
-  cv_text          String   @db.Text
+  // Defaults: a user row is created on first Supabase (Google) sign-in keyed by
+  // email, so the app fields must default rather than be required.
+  name             String   @default("")
+  cv_text          String   @default("") @db.Text
   // The original uploaded CV, kept so the agent attaches the candidate's real
   // file to applications ("skicka iväg just ditt cv"), not just extracted text.
   cv_filename      String?
@@ -21,6 +23,9 @@ model User {
   default_provider String?  // 'anthropic' | 'openai' | 'xai' | 'deepseek'
   default_model    String?  // cheap, high-volume model used for scoring
   premium_model    String?  // stronger model used for cover letters
+  // Identity from Supabase Auth (mapped by email on each request).
+  email            String?  @unique
+  image            String?
   created_at       DateTime @default(now())
   updated_at       DateTime @updatedAt
   apiKeys          ApiKey[]
