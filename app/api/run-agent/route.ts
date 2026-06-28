@@ -23,6 +23,40 @@ export const maxDuration = 60; // Allow Vercel to run up to 60s
 const MAX_FETCH = 10; // default per-session fetch cap when none is supplied
 const MIN_SCORE_CAP = 0.50;
 
+// Common Swedish-city spelling variants so location matching is robust.
+const CITY_ALIASES: Record<string, string[]> = {
+  'göteborg': ['göteborg', 'goteborg', 'gothenburg'],
+  'malmö': ['malmö', 'malmo', 'malmoe'],
+  'stockholm': ['stockholm'],
+};
+
+/**
+ * Honor the user's location preference at the SOURCE so we never surface jobs in
+ * cities they didn't ask for (e.g. Uddevalla when they chose Göteborg/Stockholm).
+ * Keeps: remote roles (when remote is acceptable) and jobs with no stated location
+ * (ambiguous — don't over-filter). Drops jobs whose KNOWN location matches none of
+ * the preferred cities.
+ */
+function locationAllowed(
+  locations: string[],
+  remote: string,
+  loc: string | null,
+  text: string,
+): boolean {
+  if (!locations.length) return true; // no constraint set
+  const hay = `${loc ?? ''} ${text}`.toLowerCase();
+  if (['any', 'remote', 'hybrid'].includes(remote) && /\b(distans|remote|hybrid|på distans)\b/.test(hay)) {
+    return true;
+  }
+  if (!loc || !loc.trim()) return true; // unknown location — keep (ambiguous)
+  const l = loc.toLowerCase();
+  return locations.some((pl) => {
+    const base = pl.toLowerCase().trim();
+    if (!base) return false;
+    return (CITY_ALIASES[base] ?? [base]).some((a) => l.includes(a));
+  });
+}
+
 export async function POST(req: Request) {
   const startTime = Date.now();
 
@@ -182,6 +216,8 @@ export async function POST(req: Request) {
         for (const jd of batch) {
           if (rawJobs.length >= fetchCap) break;
           if (seenUrls.has(jd.url)) continue;
+          // Hard location filter — respect the user's chosen cities at the source.
+          if (!locationAllowed(prefs.locations, prefs.remote, jd.location, jd.description)) continue;
           seenUrls.add(jd.url);
           rawJobs.push(jd);
         }
