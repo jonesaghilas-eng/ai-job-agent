@@ -87,6 +87,7 @@ export default function SessionPage() {
   const [duration, setDuration] = useState<(typeof DURATIONS)[number]['id']>('once');
   const [model, setModel] = useState('');
   const [instructions, setInstructions] = useState('');
+  const [quality, setQuality] = useState(false);
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<RunState | null>(null);
   const [recent, setRecent] = useState<{ id: string; title: string; company: string; score: number | null; status: string }[]>([]);
@@ -176,6 +177,7 @@ export default function SessionPage() {
             limit,
             ...(model ? { letterModel: model } : {}),
             ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
+            ...(quality ? { quality: true } : {}),
           }),
         });
         const data = await res.json().catch(() => ({ success: false }));
@@ -363,6 +365,30 @@ export default function SessionPage() {
               <p className="mt-1.5 text-xs text-muted-foreground">
                 Styr den här sessionen utan att ändra din profil. Sparas med körningen så du ser vad du bad om.
               </p>
+            </div>
+
+            {/* Deliberate quality mode */}
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-border p-4">
+              <div>
+                <p className="text-sm font-medium">Kvalitetsläge</p>
+                <p className="text-xs text-muted-foreground">
+                  Högre tröskel (≥80% match) och färre men mer genomarbetade utkast. Långsammare — kvalitet före kvantitet.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={quality}
+                aria-label="Kvalitetsläge"
+                disabled={running}
+                onClick={() => setQuality((q) => !q)}
+                className={cn(
+                  'relative h-6 w-11 shrink-0 rounded-full transition-colors',
+                  quality ? 'bg-foreground' : 'bg-muted',
+                )}
+              >
+                <span className={cn('absolute top-0.5 size-5 rounded-full bg-background transition-all', quality ? 'left-[22px]' : 'left-0.5')} />
+              </button>
             </div>
 
             {/* How applications get sent. Default: you review every draft and apply
