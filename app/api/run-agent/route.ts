@@ -7,6 +7,8 @@ import {
   generateCoverLetter,
   critiqueCoverLetter,
   resolveLlmForUser,
+  reasonerModelFor,
+  deepRerank,
   CRITIQUE_REVISE_THRESHOLD,
 } from '@/lib/ai-tasks';
 import { transitionJobState, handleJobError } from '@/lib/state-machine';
@@ -75,6 +77,8 @@ export async function POST(req: Request) {
   // Deliberate quality mode: raise the match bar and draft fewer-but-better.
   const quality = body.quality === true;
   const effGenCap = quality ? Math.min(genCap, 3) : genCap;
+  // In quality mode, shortlist MORE candidates so R1 can deep-rank down to the best.
+  const rankCap = quality ? Math.min(8, genCap * 2) : effGenCap;
   // Optional per-session model for the cover letter only (e.g. deepseek-reasoner
   // for deeper letters). Scoring/strategy/critique stay on the JSON-safe model.
   const letterModel =
@@ -182,6 +186,10 @@ export async function POST(req: Request) {
     // Resolve the user's LLM config (decrypted BYOK + chosen models). If absent,
     // we still fetch jobs but skip the AI phases rather than crashing.
     const llm = await resolveLlmForUser(user);
+    // Quality mode: a deep-reasoning (R1) config for the final shortlist re-rank,
+    // if the user's provider has a reasoner. Null otherwise → keep the V3 order.
+    const reasonerModel = quality && llm ? reasonerModelFor(llm.score.provider) : null;
+    const reasonerCfg = reasonerModel && llm ? { ...llm.cover, model: reasonerModel } : null;
     // The AI phases need a CV to score/tailor against — skip them if it's empty.
     const hasCv = Boolean(user.cv_text && user.cv_text.trim());
 
@@ -301,12 +309,12 @@ export async function POST(req: Request) {
       
       // Pull SCORED and SCORED_OLD
       const rankedJobs = await prisma.job.findMany({
-        where: { 
+        where: {
           status: { in: ["SCORED", "SCORED_OLD"] },
           score: { gte: minScore }
         },
         orderBy: { score: 'desc' },
-        take: effGenCap
+        take: rankCap
       });
 
       const rankedJobIds = rankedJobs.map(j => j.id);
@@ -336,10 +344,24 @@ export async function POST(req: Request) {
     // ==========================================
     if (llm && hasCv && canProceed()) {
       await updateCursor("GENERATE");
-      const jobsToDraft = await prisma.job.findMany({
+      let jobsToDraft = await prisma.job.findMany({
         where: { status: "RANKED" },
-        take: effGenCap
+        take: rankCap
       });
+
+      // Quality mode: let R1 deep-rank the shortlist and draft only its top picks.
+      if (reasonerCfg && jobsToDraft.length > 1) {
+        try {
+          const order = await deepRerank(reasonerCfg, jobsToDraft, user.cv_text, run.id, prefSummary);
+          const byId = new Map(jobsToDraft.map((j) => [j.id, j]));
+          jobsToDraft = order.map((id) => byId.get(id)).filter((j): j is typeof jobsToDraft[number] => Boolean(j)).slice(0, effGenCap);
+        } catch (e) {
+          console.error('deepRerank failed, keeping score order:', e instanceof Error ? e.message : e);
+          jobsToDraft = jobsToDraft.slice(0, effGenCap);
+        }
+      } else {
+        jobsToDraft = jobsToDraft.slice(0, effGenCap);
+      }
 
       for (const job of jobsToDraft) {
         if (!canProceed()) break;
