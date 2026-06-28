@@ -31,7 +31,15 @@ function createPrismaClient() {
   const connectionString = process.env.DATABASE_URL
   if (!connectionString) throw new Error('DATABASE_URL is not set')
 
-  const pool = new Pool({ connectionString })
+  // Cap connections per serverless instance and release idle ones fast, so we
+  // don't exhaust Supabase's pooler (EMAXCONNSESSION, max 15 in session mode)
+  // across many short-lived Fluid Compute instances.
+  const pool = new Pool({
+    connectionString,
+    max: Number(process.env.PG_POOL_MAX ?? '3'),
+    idleTimeoutMillis: 10_000,
+    connectionTimeoutMillis: 10_000,
+  })
   const adapter = new PrismaPg(pool)
 
   const base = new PrismaClient({ adapter })
