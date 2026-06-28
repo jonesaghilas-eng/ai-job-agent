@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { getCurrentUser } from '@/lib/auth';
+import { withUser } from '@/lib/with-tenant';
 import { buildApplyPlan } from '@/lib/apply';
 import { autoApplyEmail } from '@/lib/apply/auto';
 import { cvAttachment } from '@/lib/cv';
@@ -14,22 +14,23 @@ async function loadJob(jobId: string) {
 
 /** Returns the application plan (email package + mailto, or a URL) for a job. */
 export async function GET(req: Request) {
-  const user = await getCurrentUser();
   const jobId = new URL(req.url).searchParams.get('jobId');
   if (!jobId) {
     return NextResponse.json({ success: false, error: 'Missing jobId' }, { status: 400 });
   }
-  const job = await loadJob(jobId);
-  if (!job) {
-    return NextResponse.json({ success: false, error: 'Job not found' }, { status: 404 });
-  }
-  const plan = buildApplyPlan({
-    job,
-    applicantName: user.name,
-    coverLetter: job.applications[0]?.cover_letter ?? '',
-    cvAttachment: cvAttachment(user),
+  return withUser(async (user) => {
+    const job = await loadJob(jobId);
+    if (!job) {
+      return NextResponse.json({ success: false, error: 'Job not found' }, { status: 404 });
+    }
+    const plan = buildApplyPlan({
+      job,
+      applicantName: user.name,
+      coverLetter: job.applications[0]?.cover_letter ?? '',
+      cvAttachment: cvAttachment(user),
+    });
+    return NextResponse.json({ success: true, plan });
   });
-  return NextResponse.json({ success: true, plan });
 }
 
 /**
@@ -38,7 +39,6 @@ export async function GET(req: Request) {
  * to Resend, via the two-phase boundary (no duplicate sends), then marks applied.
  */
 export async function POST(req: Request) {
-  const user = await getCurrentUser();
   let body: { jobId?: string };
   try {
     body = await req.json();
@@ -50,17 +50,19 @@ export async function POST(req: Request) {
   }
 
   try {
-    const result = await autoApplyEmail(user, body.jobId);
-    if (result.applied) return NextResponse.json({ success: true, sent: true });
+    return await withUser(async (user) => {
+      const result = await autoApplyEmail(user, body.jobId!);
+      if (result.applied) return NextResponse.json({ success: true, sent: true });
 
-    const map: Record<string, [string, number]> = {
-      not_found: ['Job not found', 404],
-      not_email: ['This job is not an email application', 400],
-      not_configured: ['Connect your Gmail (on Kör agenten) to send from the platform, or use the email draft.', 400],
-      needs_verification: ['A previous send for this job is unconfirmed — verify it before resending to avoid a duplicate.', 409],
-    };
-    const [msg, status] = map[result.reason] ?? ['Send failed', 500];
-    return NextResponse.json({ success: false, error: msg, reason: result.reason }, { status });
+      const map: Record<string, [string, number]> = {
+        not_found: ['Job not found', 404],
+        not_email: ['This job is not an email application', 400],
+        not_configured: ['Connect your Gmail (on Kör agenten) to send from the platform, or use the email draft.', 400],
+        needs_verification: ['A previous send for this job is unconfirmed — verify it before resending to avoid a duplicate.', 409],
+      };
+      const [msg, status] = map[result.reason] ?? ['Send failed', 500];
+      return NextResponse.json({ success: false, error: msg, reason: result.reason }, { status });
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return NextResponse.json({ success: false, error: message }, { status: 502 });

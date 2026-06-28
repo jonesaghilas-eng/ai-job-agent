@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getCurrentUser } from '@/lib/auth';
+import { withUser } from '@/lib/with-tenant';
 import { translateResume } from '@/lib/resume';
 
 export const runtime = 'nodejs';
@@ -18,10 +18,9 @@ export async function POST(req: Request) {
     return NextResponse.json({ success: false, error: 'Require text and language' }, { status: 400 });
   }
 
-  const user = await getCurrentUser();
   try {
-    const translated = await translateResume(user, body.text, body.language);
-    return NextResponse.json({ success: true, translated });
+    return await withUser((user) => translateResume(user, body.text!, body.language!)
+      .then((translated) => NextResponse.json({ success: true, translated })));
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to translate';
     const status = message.includes('API key') ? 400 : 500;

@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { getCurrentUser } from '@/lib/auth';
+import { withUser } from '@/lib/with-tenant';
 
 /**
  * Approve/reject a drafted application. Transitions are guarded atomically
@@ -9,7 +9,7 @@ import { getCurrentUser } from '@/lib/auth';
  */
 export async function POST(req: Request) {
   try {
-    await getCurrentUser(); // sets tenant context; all writes auto-scoped per user
+    return await withUser(async () => {
     const { jobId, applicationId, action } = await req.json();
 
     if (!jobId || !action) {
@@ -59,6 +59,7 @@ export async function POST(req: Request) {
     }
 
     return NextResponse.json({ success: false, error: 'Invalid action' }, { status: 400 });
+    });
   } catch (error) {
     console.error('Apply Error:', error);
     const message = error instanceof Error ? error.message : String(error);

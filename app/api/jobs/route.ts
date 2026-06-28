@@ -1,10 +1,10 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { getCurrentUser } from '@/lib/auth';
+import { withUser } from '@/lib/with-tenant';
 
 export async function GET() {
   try {
-    const user = await getCurrentUser();
+    return await withUser(async (user) => {
     const jobs = await prisma.job.findMany({
       where: { user_id: user.id },
       include: {
@@ -16,6 +16,7 @@ export async function GET() {
     });
 
     return NextResponse.json({ success: true, jobs });
+    });
   } catch (error) {
     console.error("Error fetching jobs:", error);
     const message = error instanceof Error ? error.message : String(error);
