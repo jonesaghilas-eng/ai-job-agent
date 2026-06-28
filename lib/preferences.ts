@@ -34,6 +34,7 @@ export interface Preferences {
   work_authorization: string; // eligibility — a HARD constraint, always injected
   must_not_claim: string; // anti-hallucination guardrail — a HARD constraint, always injected
   auto_apply: boolean; // true → auto-send email applications during a run (else draft for review)
+  intake_answers: Record<string, string>; // raw onboarding answers, so the wizard reloads exactly
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
@@ -57,6 +58,17 @@ export const DEFAULT_PREFERENCES: Preferences = {
   work_authorization: '',
   must_not_claim: '',
   auto_apply: false,
+  intake_answers: {},
+};
+
+/** Parse a stored string→string map (e.g. raw intake answers), ignoring junk. */
+const strMap = (v: unknown): Record<string, string> => {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+    if (typeof val === 'string') out[k] = val;
+  }
+  return out;
 };
 
 const strArray = (v: unknown): string[] =>
@@ -100,6 +112,7 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     work_authorization: typeof p.work_authorization === 'string' ? p.work_authorization.trim() : '',
     must_not_claim: typeof p.must_not_claim === 'string' ? p.must_not_claim.trim() : '',
     auto_apply: p.auto_apply === true,
+    intake_answers: strMap(p.intake_answers),
   };
 }
 
@@ -133,6 +146,10 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
     work_authorization: pick(p.work_authorization, current.work_authorization, (x) => typeof x === 'string'),
     must_not_claim: pick(p.must_not_claim, current.must_not_claim, (x) => typeof x === 'string'),
     auto_apply: typeof p.auto_apply === 'boolean' ? p.auto_apply : current.auto_apply,
+    intake_answers:
+      p.intake_answers && typeof p.intake_answers === 'object' && !Array.isArray(p.intake_answers)
+        ? strMap(p.intake_answers)
+        : current.intake_answers,
   };
 }
 

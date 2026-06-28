@@ -102,17 +102,29 @@ export default function OnboardingPage() {
       .then((d) => {
         const p = d?.profile;
         if (p?.cv_text) setCvLength(p.cv_text.length);
-        if (p?.preferences) {
-          const pref = p.preferences;
-          setAnswers((prev) => ({
-            ...prev,
-            current_role: pref.current_role || '',
-            desired_roles: (pref.queries || []).join(', '),
-            seniority: (pref.seniority || []).join(', '),
-            location: (pref.locations || []).join(', '),
-            languages: (pref.languages || []).join(', '),
-            dealbreakers: (pref.exclude_keywords || []).join(', '),
-          }));
+        const pref = p?.preferences;
+        if (pref) {
+          const saved = pref.intake_answers as Record<string, string> | undefined;
+          if (saved && Object.keys(saved).length) {
+            // Reload exactly what was entered last time.
+            setAnswers((prev) => ({ ...prev, ...saved }));
+          } else {
+            // Older profiles (saved before raw answers were kept): rebuild what we can.
+            setAnswers((prev) => ({
+              ...prev,
+              current_role: pref.current_role || '',
+              desired_roles: (pref.queries || []).join(', '),
+              seniority: (pref.seniority || []).join(', '),
+              location: (pref.locations || []).join(', '),
+              languages: (pref.languages || []).join(', '),
+              dealbreakers: (pref.exclude_keywords || []).join(', '),
+            }));
+          }
+          // Already set up? Show the finished strategy so returning here reads as
+          // "done" instead of a blank form. They can still tweak via "Justera svar".
+          if (p?.cv_text && (pref.queries?.length ?? 0) > 0 && pref.strategy) {
+            setStrategy({ queries: pref.queries, positioning: pref.strategy });
+          }
         }
       })
       .catch(() => {});
