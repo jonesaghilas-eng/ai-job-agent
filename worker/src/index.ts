@@ -111,8 +111,8 @@ async function reportFailed(jobKey: string, reason: string): Promise<void> {
   }
 }
 
-interface QueueItem { jobKey: string; applyUrl: string; title: string; company: string; contextId?: string | null }
-interface RawField { name: string; label?: string; type?: string; options?: string[] }
+interface QueueItem { jobKey: string; applyUrl: string; title: string; company: string; contextId?: string | null; autoSubmit?: boolean }
+interface RawField { name: string; label?: string; type?: string; options?: string[]; required?: boolean }
 
 async function extractFields(
   page: Page,
@@ -138,11 +138,12 @@ async function extractFields(
         e.tagName.toLowerCase() === 'select'
           ? Array.from((e as unknown as HTMLSelectElement).options).map((o) => o.text)
           : undefined;
-      return { type, label, options };
+      const required = e.required || e.getAttribute('aria-required') === 'true' || /\*/.test(label);
+      return { type, label, options, required };
     });
     if (!meta) continue;
     if (meta.type === 'file') { fileHandles.push(h); continue; } // CV upload, handled separately
-    fields.push({ name: `field_${kept.length}`, label: meta.label, type: meta.type, options: meta.options });
+    fields.push({ name: `field_${kept.length}`, label: meta.label, type: meta.type, options: meta.options, required: meta.required });
     kept.push(h);
   }
   return { fields, handles: kept, fileHandles };
@@ -305,21 +306,63 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
     const cvUploaded = await uploadCv(item.jobKey, fileHandles).catch(() => 0);
     if (cvUploaded) filled.push({ label: 'CV', value: 'uppladdat' });
 
-    const cvNote = fileHandles.length
-      ? ` CV: ${cvUploaded}/${fileHandles.length} uppladdat.`
-      : '';
+    const cvNote = fileHandles.length ? ` CV: ${cvUploaded}/${fileHandles.length} uppladdat.` : '';
+
+    // Guardrails for autonomous submit: every REQUIRED field answered, CV attached
+    // if the form needs one, and no CAPTCHA. Otherwise fall back to human review.
+    const answeredNames = new Set(answers.filter((a) => a.value).map((a) => a.name));
+    const missingRequired = fields.filter((f) => f.required && !answeredNames.has(f.name));
+    const cvOk = fileHandles.length === 0 || cvUploaded > 0;
+    const hasCaptcha = (await page
+      .locator('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], .g-recaptcha, [data-sitekey]')
+      .count()
+      .catch(() => 0)) > 0;
+    const canAuto = Boolean(item.autoSubmit) && missingRequired.length === 0 && cvOk && !hasCaptcha;
+
+    // AUTONOMOUS: complete + opted-in → authorize without a waitpoint and submit.
+    if (canAuto) {
+      const claim = await api<{ ok: boolean; reason?: string }>('/api/worker/claim-submit', {
+        method: 'POST',
+        body: JSON.stringify({ jobKey: item.jobKey, auto: true }),
+      });
+      if (claim.ok) {
+        const clicked = await clickSubmit(page);
+        if (clicked) {
+          await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
+          await api('/api/worker/submitted', {
+            method: 'POST',
+            body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
+          });
+          console.log(`[job ${item.jobKey}] AUTO-submitted ✓`);
+          return;
+        }
+        console.log(`[job ${item.jobKey}] auto: submit button not found — falling back to review.`);
+      } else {
+        console.log(`[job ${item.jobKey}] auto not authorized (${claim.reason}) — falling back to review.`);
+      }
+    }
+
+    // HUMAN REVIEW (default, or autonomous wasn't safe): park for one-tap commit.
+    const gap = !item.autoSubmit
+      ? ''
+      : missingRequired.length
+        ? ` Behöver dig: ${missingRequired.length} obligatoriska fält.`
+        : !cvOk
+          ? ' CV-uppladdning misslyckades.'
+          : hasCaptcha
+            ? ' CAPTCHA på sidan.'
+            : '';
     await api('/api/worker/prepared', {
       method: 'POST',
       body: JSON.stringify({
         jobKey: item.jobKey,
         applyUrl: item.applyUrl,
-        summary: `Filled ${filled.length} field(s).${cvNote} Review and confirm to submit.`,
+        summary: `Filled ${filled.length} field(s).${cvNote}${gap} Review and confirm to submit.`,
         filled,
       }),
     });
     console.log(`[job ${item.jobKey}] filled ${filled.length} fields, CV ${cvUploaded}/${fileHandles.length}; waiting for human commit…`);
 
-    // Wait for the human to resolve the CONFIRM_SUBMIT waitpoint.
     const deadline = Date.now() + COMMIT_TIMEOUT_MS;
     let committed = false;
     while (Date.now() < deadline) {

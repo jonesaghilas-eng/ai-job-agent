@@ -34,6 +34,7 @@ export interface Preferences {
   work_authorization: string; // eligibility — a HARD constraint, always injected
   must_not_claim: string; // anti-hallucination guardrail — a HARD constraint, always injected
   auto_apply: boolean; // true → auto-send email applications during a run (else draft for review)
+  auto_submit: boolean; // true → the browser agent submits complete form applications itself (no review)
   intake_answers: Record<string, string>; // raw onboarding answers, so the wizard reloads exactly
   browserbase_context_id: string; // the user's persistent cloud-browser context (apply-browser login)
 }
@@ -59,6 +60,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   work_authorization: '',
   must_not_claim: '',
   auto_apply: false,
+  auto_submit: false,
   intake_answers: {},
   browserbase_context_id: '',
 };
@@ -114,6 +116,7 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     work_authorization: typeof p.work_authorization === 'string' ? p.work_authorization.trim() : '',
     must_not_claim: typeof p.must_not_claim === 'string' ? p.must_not_claim.trim() : '',
     auto_apply: p.auto_apply === true,
+    auto_submit: p.auto_submit === true,
     intake_answers: strMap(p.intake_answers),
     browserbase_context_id: typeof p.browserbase_context_id === 'string' ? p.browserbase_context_id : '',
   };
@@ -149,6 +152,7 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
     work_authorization: pick(p.work_authorization, current.work_authorization, (x) => typeof x === 'string'),
     must_not_claim: pick(p.must_not_claim, current.must_not_claim, (x) => typeof x === 'string'),
     auto_apply: typeof p.auto_apply === 'boolean' ? p.auto_apply : current.auto_apply,
+    auto_submit: typeof p.auto_submit === 'boolean' ? p.auto_submit : current.auto_submit,
     intake_answers:
       p.intake_answers && typeof p.intake_answers === 'object' && !Array.isArray(p.intake_answers)
         ? strMap(p.intake_answers)

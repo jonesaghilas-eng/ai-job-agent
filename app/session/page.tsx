@@ -28,6 +28,7 @@ interface Plan {
   models?: ModelOption[];
   defaultModel?: string | null;
   autoApply?: boolean;
+  autoSubmit?: boolean;
   canAutoSend?: boolean;
   gmailConnected?: boolean;
   strategy?: string;
@@ -94,6 +95,7 @@ export default function SessionPage() {
   const [result, setResult] = useState<{ fetched: number; scored: number; generated: number; status: string } | null>(null);
   const [resetting, setResetting] = useState(false);
   const [autoApply, setAutoApply] = useState(false);
+  const [autoSubmit, setAutoSubmit] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const loadPlan = useCallback(() => {
@@ -103,6 +105,7 @@ export default function SessionPage() {
         if (!d) return;
         setPlan(d);
         setAutoApply(Boolean(d.autoApply));
+        setAutoSubmit(Boolean(d.autoSubmit));
         if (d.defaultModel) setModel((m) => m || d.defaultModel);
       })
       .catch(() => {});
@@ -130,6 +133,20 @@ export default function SessionPage() {
       });
     } catch {
       setAutoApply(!next);
+      toast.error('Kunde inte spara läget.');
+    }
+  }
+
+  async function toggleAutoSubmit(next: boolean) {
+    setAutoSubmit(next); // optimistic
+    try {
+      await fetch('/api/session', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ autoSubmit: next }),
+      });
+    } catch {
+      setAutoSubmit(!next);
       toast.error('Kunde inte spara läget.');
     }
   }
@@ -447,6 +464,38 @@ export default function SessionPage() {
                       </>
                     )}
                   </div>
+                )}
+
+                {/* Fully autonomous form submission (browser agent) */}
+                <div className="flex items-center justify-between gap-3 border-t border-border pt-3">
+                  <div>
+                    <p className="text-sm font-medium">Skicka in formulärsansökningar helt automatiskt</p>
+                    <p className="text-xs text-muted-foreground">
+                      {autoSubmit
+                        ? 'Agenten skickar in själv när ansökan är komplett (alla obligatoriska fält + CV). Är något oklart, eller finns CAPTCHA/inloggning, pausar den för din granskning.'
+                        : 'Av — agenten fyller i och låter dig granska + godkänna innan något skickas.'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoSubmit}
+                    aria-label="Skicka in formulärsansökningar helt automatiskt"
+                    disabled={running}
+                    onClick={() => void toggleAutoSubmit(!autoSubmit)}
+                    className={cn(
+                      'relative h-6 w-11 shrink-0 rounded-full transition-colors',
+                      autoSubmit ? 'bg-foreground' : 'bg-muted',
+                    )}
+                  >
+                    <span className={cn('absolute top-0.5 size-5 rounded-full bg-background transition-all', autoSubmit ? 'left-[22px]' : 'left-0.5')} />
+                  </button>
+                </div>
+                {autoSubmit && (
+                  <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                    ⚠️ Helt autonomt: kompletta ansökningar skickas i ditt namn utan granskning och kan inte ångras.
+                    Endast jobb du redan godkänt köras, och allt loggas i Runs/Applications.
+                  </p>
                 )}
               </div>
             </details>
