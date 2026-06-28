@@ -12,7 +12,7 @@
  * nothing is submitted without a human commit, so an imperfect fill just means
  * the human edits before confirming.
  */
-import { chromium, type ElementHandle, type Page } from 'playwright';
+import { chromium, type BrowserContext, type ElementHandle, type Page } from 'playwright';
 
 const APP_URL = (process.env.APP_URL ?? '').replace(/\/$/, '');
 const WORKER_SECRET = process.env.WORKER_SECRET ?? '';
@@ -20,10 +20,33 @@ const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS ?? '60000');
 const COMMIT_TIMEOUT_MS = Number(process.env.COMMIT_TIMEOUT_MS ?? String(60 * 60 * 1000));
 const COMMIT_POLL_MS = Number(process.env.COMMIT_POLL_MS ?? '15000');
 const HEADLESS = process.env.HEADLESS !== 'false';
+// A PERSISTENT browser profile so logins (LinkedIn, Indeed, company portals) stick
+// across runs and the agent presents as a real, signed-in human — not a fresh bot.
+const USER_DATA_DIR = process.env.USER_DATA_DIR ?? './nexus-profile';
+const USER_AGENT =
+  process.env.USER_AGENT ??
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
+// `npm start -- --login` (or LOGIN_MODE=true): open a visible browser so you can
+// sign in once; the session is saved into USER_DATA_DIR and reused headless after.
+const LOGIN_MODE = process.argv.includes('--login') || process.env.LOGIN_MODE === 'true';
+const LOGIN_URLS = (process.env.LOGIN_URLS ?? 'https://www.linkedin.com/login')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+const MAX_RETRIES = Number(process.env.MAX_RETRIES ?? '2'); // fail-safe retries for transient errors
 
-if (!APP_URL || !WORKER_SECRET) {
+// Login mode doesn't need the app; the normal worker does.
+if (!LOGIN_MODE && (!APP_URL || !WORKER_SECRET)) {
   console.error('APP_URL and WORKER_SECRET are required.');
   process.exit(1);
+}
+
+function newContext(headless: boolean): Promise<BrowserContext> {
+  return chromium.launchPersistentContext(USER_DATA_DIR, {
+    headless,
+    userAgent: USER_AGENT,
+    viewport: { width: 1280, height: 900 },
+  });
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -132,17 +155,24 @@ async function clickSubmit(page: Page): Promise<boolean> {
   return false;
 }
 
-async function processJob(item: QueueItem): Promise<void> {
+async function processJob(context: BrowserContext, item: QueueItem): Promise<void> {
   console.log(`[job ${item.jobKey}] ${item.title} @ ${item.company} → ${item.applyUrl}`);
-  const browser = await chromium.launch({ headless: HEADLESS });
+  const page = await context.newPage();
   try {
-    const page = await browser.newPage();
-    try {
-      await page.goto(item.applyUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    } catch (e) {
-      console.log(`[job ${item.jobKey}] page load failed — skipping.`);
-      await reportFailed(item.jobKey, `page load: ${e instanceof Error ? e.message : 'error'}`);
-      return;
+    // Fail-safe: retry transient page loads with backoff before giving up.
+    let loaded = false;
+    for (let attempt = 0; attempt <= MAX_RETRIES && !loaded; attempt++) {
+      try {
+        await page.goto(item.applyUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        loaded = true;
+      } catch (e) {
+        if (attempt === MAX_RETRIES) {
+          console.log(`[job ${item.jobKey}] page load failed after ${MAX_RETRIES + 1} tries — skipping.`);
+          await reportFailed(item.jobKey, `page load: ${e instanceof Error ? e.message : 'error'}`);
+          return;
+        }
+        await sleep(2000 * (attempt + 1));
+      }
     }
 
     const { fields, handles } = await extractFields(page);
@@ -207,25 +237,46 @@ async function processJob(item: QueueItem): Promise<void> {
     console.error(`[job ${item.jobKey}] error:`, err instanceof Error ? err.message : err);
     await reportFailed(item.jobKey, err instanceof Error ? err.message : 'error');
   } finally {
-    await browser.close().catch(() => {});
+    await page.close().catch(() => {});
   }
 }
 
-async function tick(): Promise<void> {
+async function tick(context: BrowserContext): Promise<void> {
   try {
     const { queue } = await api<{ queue: QueueItem[] }>('/api/worker/queue');
     if (queue.length === 0) return;
     console.log(`Picked up ${queue.length} job(s).`);
-    for (const item of queue) await processJob(item);
+    for (const item of queue) await processJob(context, item);
   } catch (err) {
     console.error('tick error:', err instanceof Error ? err.message : err);
   }
 }
 
+/** One-time interactive sign-in: opens a visible browser; you log in to the sites
+ *  you'll apply through. The session is saved into USER_DATA_DIR and reused. */
+async function runLogin(): Promise<void> {
+  console.log('Login mode — a browser will open. Sign in to the sites you apply through, then close it.');
+  const context = await newContext(false);
+  for (const url of LOGIN_URLS) {
+    const page = await context.newPage();
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+  }
+  // Keep the browser open until the operator closes the last window.
+  await new Promise<void>((resolve) => context.on('close', () => resolve()));
+  console.log('Login session saved.');
+}
+
 async function main() {
-  console.log(`Nexus apply worker started. App: ${APP_URL}. Poll: ${POLL_INTERVAL_MS}ms.`);
+  if (LOGIN_MODE) {
+    await runLogin();
+    return;
+  }
+  console.log(`Nexus apply worker started. App: ${APP_URL}. Poll: ${POLL_INTERVAL_MS}ms. Profile: ${USER_DATA_DIR}.`);
+  const context = await newContext(HEADLESS);
+  process.on('SIGTERM', () => context.close().then(() => process.exit(0)));
+  process.on('SIGINT', () => context.close().then(() => process.exit(0)));
   while (true) {
-    await tick();
+    await tick(context);
     await sleep(POLL_INTERVAL_MS);
   }
 }
