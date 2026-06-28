@@ -257,8 +257,9 @@ function ApplyBrowserCard() {
       <CardHeader>
         <CardTitle className="flex items-center gap-2"><Globe className="size-5" /> Autonom ansökan (webbläsare)</CardTitle>
         <CardDescription>
-          Ge agenten en egen inloggad webbläsare så den kan fylla i och ansöka på företagens sidor åt dig — den stannar
-          alltid för ditt godkännande innan något skickas.
+          Agenten fyller i och skickar <strong>öppna ansökningsformulär automatiskt</strong> — ingen inloggning behövs,
+          och den stannar alltid för ditt godkännande innan något skickas. Att koppla en inloggad webbläsare nedan är
+          <strong> valfritt</strong> och behövs bara för sajter som kräver inloggning.
         </CardDescription>
       </CardHeader>
       <CardContent>
@@ -266,8 +267,8 @@ function ApplyBrowserCard() {
           <Skeleton className="h-10 w-full" />
         ) : !status.configured ? (
           <p className="text-sm text-muted-foreground">
-            Den här funktionen aktiveras av administratören (central nyckel saknas än). Mejlansökningar fungerar redan
-            utan detta.
+            Öppna formulär fylls i automatiskt utan något extra. Inloggningssajter (valfritt) kan aktiveras av
+            administratören.
           </p>
         ) : status.connected ? (
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -281,12 +282,12 @@ function ApplyBrowserCard() {
         ) : (
           <div className="space-y-3">
             <p className="text-sm text-muted-foreground">
-              Klicka för att öppna en webbläsare där du loggar in en gång (LinkedIn m.m.). Inloggningen sparas så
-              agenten kan ansöka åt dig i fortsättningen.
+              Öppna formulär sköts redan automatiskt. <strong>Valfritt:</strong> vill du även låta agenten ansöka på
+              sajter som kräver inloggning, koppla en webbläsare här och logga in en gång.
             </p>
-            <Button disabled={busy} onClick={connect}>
+            <Button variant="outline" disabled={busy} onClick={connect}>
               {busy ? <Loader2 className="size-4 animate-spin" /> : <Globe className="size-4" />}
-              Anslut ansöknings-webbläsare
+              Koppla inloggad webbläsare (valfritt)
             </Button>
           </div>
         )}
