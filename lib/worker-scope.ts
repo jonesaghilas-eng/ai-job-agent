@@ -14,8 +14,8 @@ export async function withJobOwner<T>(
   jobKey: string,
   fn: (userId: string) => Promise<T>,
 ): Promise<T | null> {
-  const job = await runAsOperator(() =>
-    prisma.job.findUnique({ where: { id: jobKey }, select: { user_id: true } }),
+  const job = await runAsOperator(
+    async () => await prisma.job.findUnique({ where: { id: jobKey }, select: { user_id: true } }),
   );
   if (!job) return null;
   return runWithTenant(job.user_id, () => fn(job.user_id));

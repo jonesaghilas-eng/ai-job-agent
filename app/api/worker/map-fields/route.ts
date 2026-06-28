@@ -25,9 +25,9 @@ export async function POST(req: Request) {
 
   // The worker has no user session; resolve the job's owner (cross-user) and run
   // the mapping scoped to that user so their CV/key/profile load correctly.
-  const job = await runAsOperator(() => prisma.job.findUnique({ where: { id: body.jobKey } }));
+  const job = await runAsOperator(async () => await prisma.job.findUnique({ where: { id: body.jobKey } }));
   if (!job) return NextResponse.json({ success: false, error: 'Job not found' }, { status: 404 });
-  const user = await runAsOperator(() => prisma.user.findUnique({ where: { id: job.user_id } }));
+  const user = await runAsOperator(async () => await prisma.user.findUnique({ where: { id: job.user_id } }));
   if (!user) return NextResponse.json({ success: false, error: 'Job owner not found' }, { status: 404 });
 
   try {
