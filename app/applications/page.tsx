@@ -39,28 +39,46 @@ export default function ApplicationsPage() {
   const [globalFilter, setGlobalFilter] = useState('');
   const [selected, setSelected] = useState<Job | null>(null);
   const [applying, setApplying] = useState(false);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
 
-  const draftedCount = useMemo(() => jobs.filter((j) => j.status === 'DRAFTED').length, [jobs]);
+  // Only drafted jobs are appliable.
+  const draftableIds = useMemo(() => jobs.filter((j) => j.status === 'DRAFTED').map((j) => j.id), [jobs]);
+  const pickedDraftable = useMemo(() => [...picked].filter((id) => draftableIds.includes(id)), [picked, draftableIds]);
 
-  // Tiered batch apply: emails go out now via Gmail; form/external are reported as
-  // needing the browser agent. (Human-in-the-loop: you approve drafts, then this.)
-  async function applyAll() {
-    if (applying || draftedCount === 0) return;
+  const togglePick = (id: string) =>
+    setPicked((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+
+  // Select jobs → one button → apply: emails sent now via Gmail; form/external are
+  // queued for the browser agent (which fills + submits per your autonomous/review
+  // setting). No selection = apply to all drafts.
+  async function applyJobs(ids: string[]) {
+    if (applying) return;
+    const targets = ids.length ? ids : draftableIds;
+    if (targets.length === 0) return;
     setApplying(true);
-    const id = toast.loading(`Ansöker till ${draftedCount} utkast…`);
+    const id = toast.loading(`Ansöker till ${targets.length} jobb…`);
     try {
-      const res = await fetch('/api/apply/batch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const res = await fetch('/api/apply/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(ids.length ? { jobIds: ids } : {}),
+      });
       const json = await res.json().catch(() => ({ success: false }));
       if (!res.ok || !json.success) {
         toast.error(json.error ?? 'Kunde inte ansöka.', { id });
         return;
       }
       const s = json.summary as { sent: number; queued_browser: number; needs_email_setup: number; failed: number };
-      const parts = [`${s.sent} skickade`];
-      if (s.queued_browser) parts.push(`${s.queued_browser} kräver webbläsare`);
+      const parts = [`${s.sent} mejl skickade`];
+      if (s.queued_browser) parts.push(`${s.queued_browser} hanteras av webb-agenten`);
       if (s.needs_email_setup) parts.push(`${s.needs_email_setup} saknar e-postuppkoppling`);
       if (s.failed) parts.push(`${s.failed} misslyckades`);
       toast.success(parts.join(' · '), { id });
+      setPicked(new Set());
       await queryClient.invalidateQueries();
     } catch {
       toast.error('Kunde inte ansöka.', { id });
@@ -71,6 +89,25 @@ export default function ApplicationsPage() {
 
   const columns = useMemo<ColumnDef<Job>[]>(
     () => [
+      {
+        id: 'select',
+        header: '',
+        cell: ({ row }) => {
+          const j = row.original;
+          const appliable = j.status === 'DRAFTED';
+          return (
+            <input
+              type="checkbox"
+              aria-label="Välj jobb"
+              disabled={!appliable}
+              checked={picked.has(j.id)}
+              onClick={(e) => e.stopPropagation()}
+              onChange={() => togglePick(j.id)}
+              className="size-4 cursor-pointer accent-[var(--brand)] disabled:opacity-30"
+            />
+          );
+        },
+      },
       {
         accessorKey: 'title',
         header: 'Role',
@@ -109,7 +146,7 @@ export default function ApplicationsPage() {
         sortUndefined: 'last',
       },
     ],
-    [],
+    [picked],
   );
 
   const table = useReactTable({
@@ -138,9 +175,15 @@ export default function ApplicationsPage() {
               onChange={(e) => setGlobalFilter(e.target.value)}
               className="h-9 w-56"
             />
-            <Button size="sm" disabled={applying || draftedCount === 0} onClick={applyAll}>
+            <Button
+              size="sm"
+              disabled={applying || draftableIds.length === 0}
+              onClick={() => applyJobs(pickedDraftable)}
+            >
               {applying ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <Send className="size-4" aria-hidden="true" />}
-              Ansök till alla{draftedCount ? ` (${draftedCount})` : ''}
+              {pickedDraftable.length > 0
+                ? `Ansök till valda (${pickedDraftable.length})`
+                : `Ansök till alla (${draftableIds.length})`}
             </Button>
           </div>
         }
@@ -206,6 +249,9 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
   const [busy, setBusy] = useState(false);
   const [drafting, setDrafting] = useState(false);
   const [localLetter, setLocalLetter] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [draftText, setDraftText] = useState('');
+  const [savingLetter, setSavingLetter] = useState(false);
   const strategy = job ? parseStrategy(job.strategy_json) : null;
   const app = job?.applications?.[0];
   const letter = localLetter ?? (app?.cover_letter?.trim() || '');
@@ -213,8 +259,29 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
   const applyHref = job?.apply_target || job?.url || '';
   const canReject = job ? !['REJECTED', 'DISCARDED', 'APPLIED'].includes(job.status) : false;
 
-  // Clear any locally-drafted letter when switching jobs.
-  useEffect(() => setLocalLetter(null), [job?.id]);
+  // Reset local state when switching jobs.
+  useEffect(() => { setLocalLetter(null); setEditing(false); }, [job?.id]);
+
+  const saveLetter = async () => {
+    if (!app) return;
+    setSavingLetter(true);
+    try {
+      const res = await fetch('/api/apply/letter', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ applicationId: app.id, coverLetter: draftText }),
+      });
+      if (!res.ok) throw new Error();
+      setLocalLetter(draftText);
+      setEditing(false);
+      toast.success('Brevet sparat.');
+      await queryClient.invalidateQueries();
+    } catch {
+      toast.error('Kunde inte spara brevet.');
+    } finally {
+      setSavingLetter(false);
+    }
+  };
 
   const copyLetter = async () => {
     if (!letter) return;
@@ -375,13 +442,33 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
                   <h3 className="flex items-center gap-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
                     <FileText className="size-4" aria-hidden="true" /> Cover letter
                   </h3>
-                  {letter && (
-                    <Button variant="outline" size="sm" onClick={copyLetter} className="h-7 gap-1.5 px-2 text-xs">
-                      <Copy className="size-3.5" aria-hidden="true" /> Copy
-                    </Button>
+                  {letter && !editing && (
+                    <div className="flex gap-1.5">
+                      <Button variant="outline" size="sm" onClick={() => { setDraftText(letter); setEditing(true); }} className="h-7 gap-1.5 px-2 text-xs">
+                        <PenLine className="size-3.5" aria-hidden="true" /> Ändra
+                      </Button>
+                      <Button variant="outline" size="sm" onClick={copyLetter} className="h-7 gap-1.5 px-2 text-xs">
+                        <Copy className="size-3.5" aria-hidden="true" /> Copy
+                      </Button>
+                    </div>
                   )}
                 </div>
-                {letter ? (
+                {editing ? (
+                  <div className="space-y-2">
+                    <textarea
+                      value={draftText}
+                      onChange={(e) => setDraftText(e.target.value)}
+                      rows={14}
+                      className="w-full resize-y rounded-lg border border-border bg-card p-4 text-sm leading-relaxed"
+                    />
+                    <div className="flex gap-2">
+                      <Button size="sm" disabled={savingLetter} onClick={saveLetter}>
+                        {savingLetter ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <Check className="size-4" aria-hidden="true" />} Spara brev
+                      </Button>
+                      <Button variant="outline" size="sm" disabled={savingLetter} onClick={() => setEditing(false)}>Avbryt</Button>
+                    </div>
+                  </div>
+                ) : letter ? (
                   <div className="whitespace-pre-wrap rounded-lg border border-border bg-card p-5 text-sm leading-relaxed text-foreground/90">
                     {letter}
                   </div>
