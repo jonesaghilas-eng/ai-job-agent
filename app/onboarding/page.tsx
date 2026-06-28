@@ -130,6 +130,20 @@ export default function OnboardingPage() {
       .catch(() => {});
   }, []);
 
+  // Autosave everything typed (debounced) so nothing is lost — adjusting answers
+  // and coming back restores them exactly as left.
+  useEffect(() => {
+    if (Object.keys(answers).length === 0) return;
+    const t = setTimeout(() => {
+      fetch('/api/onboarding/answers', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ answers }),
+      }).catch(() => {});
+    }, 800);
+    return () => clearTimeout(t);
+  }, [answers]);
+
   async function uploadFile(file: File) {
     setUploading(true);
     try {

@@ -259,6 +259,16 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
       }
     }
 
+    // Let SPA application forms (Teamtailor, Workday, etc.) finish rendering, and
+    // clear cookie/consent banners that otherwise sit on top of the form.
+    await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
+    await page.waitForTimeout(2500);
+    for (const t of ['Godkänn alla', 'Acceptera alla', 'Godkänn', 'Acceptera', 'Accept all', 'Allow all', 'Tillåt alla']) {
+      const b = page.locator(`button:has-text("${t}")`).first();
+      if (await b.count().catch(() => 0)) { await b.click().catch(() => {}); break; }
+    }
+    await page.waitForTimeout(800);
+
     const { fields, handles, fileHandles } = await extractFields(page);
     if (fields.length === 0 && fileHandles.length === 0) {
       console.log(`[job ${item.jobKey}] no form fields found — leaving for manual apply.`);

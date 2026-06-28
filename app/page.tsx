@@ -3,13 +3,12 @@
 import { useRouter } from 'next/navigation';
 import { useEffect } from 'react';
 import Link from 'next/link';
-import { KeyRound, ArrowUpRight, Inbox, Briefcase, MapPin, Play } from 'lucide-react';
+import { KeyRound, ArrowUpRight, Inbox, Briefcase, MapPin } from 'lucide-react';
 import { useJobs, useRuns, useKeys, useProfile, type Job } from '@/lib/api';
 import { PageHeader } from '@/components/ui/page-header';
 import { Counter } from '@/components/ui/counter';
 import { EmptyState } from '@/components/ui/empty-state';
 import { ScoreRing } from '@/components/ui/score-ring';
-import { Button } from '@/components/ui/button';
 import { TrendArea } from '@/components/charts';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -86,15 +85,10 @@ export default function Overview() {
         title="Overview"
         description="Everything the agent prepared, at a glance."
         actions={
-          <div className="flex items-center gap-3">
-            <span className="hidden items-center gap-2 text-xs font-medium uppercase tracking-[0.14em] text-muted-foreground sm:flex">
-              <span className="pulse-dot size-1.5 rounded-full bg-brand" aria-hidden="true" />
-              Online
-            </span>
-            <Button render={<Link href="/session" />}>
-              <Play className="size-4" aria-hidden="true" /> Kör agenten
-            </Button>
-          </div>
+          <span className="hidden items-center gap-2 text-xs font-medium uppercase tracking-[0.14em] text-muted-foreground sm:flex">
+            <span className="pulse-dot size-1.5 rounded-full bg-brand" aria-hidden="true" />
+            Online
+          </span>
         }
       />
 
