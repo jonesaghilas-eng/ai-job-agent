@@ -388,15 +388,19 @@ async function persistLog(entry: {
       },
     });
   } catch (dbError: unknown) {
+    const code =
+      typeof dbError === 'object' && dbError !== null && 'code' in dbError
+        ? (dbError as { code?: string }).code
+        : undefined;
     // Idempotency race: another worker logged the same call first. Safe to ignore.
-    if (
-      typeof dbError === 'object' &&
-      dbError !== null &&
-      'code' in dbError &&
-      (dbError as { code?: string }).code === 'P2002'
-    ) {
+    if (code === 'P2002') return;
+    // Best-effort observability must NEVER break a real apply/draft. A missing
+    // parent run (P2003 FK) or any other log-write failure is logged and swallowed
+    // — the AI result the caller needs has already been produced.
+    if (code === 'P2003') {
+      console.warn(`persistLog: skipped AI log (no parent run for ${entry.runId}).`);
       return;
     }
-    throw dbError;
+    console.error('persistLog: failed to write AI log:', dbError instanceof Error ? dbError.message : dbError);
   }
 }
