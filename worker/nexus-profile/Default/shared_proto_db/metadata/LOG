@@ -1,2 +1,3 @@
-2026/06/28-20:11:11.315 33a7b1 Creating DB /Users/zina/OpenClaw-Controlled/ai-job-agent/worker/nexus-profile/Default/shared_proto_db/metadata since it was missing.
-2026/06/28-20:11:11.317 33a7b1 Reusing MANIFEST /Users/zina/OpenClaw-Controlled/ai-job-agent/worker/nexus-profile/Default/shared_proto_db/metadata/MANIFEST-000001
+2026/06/28-23:27:03.979 358c6a Reusing MANIFEST /Users/zina/OpenClaw-Controlled/ai-job-agent/worker/nexus-profile/Default/shared_proto_db/metadata/MANIFEST-000001
+2026/06/28-23:27:03.980 358c6a Recovering log #3
+2026/06/28-23:27:03.980 358c6a Reusing old log /Users/zina/OpenClaw-Controlled/ai-job-agent/worker/nexus-profile/Default/shared_proto_db/metadata/000003.log 

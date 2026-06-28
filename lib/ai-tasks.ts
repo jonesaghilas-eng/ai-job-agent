@@ -114,6 +114,42 @@ export async function resolveLlmForUser(user: User): Promise<ResolvedLlm | null>
   };
 }
 
+/** The provider's deep-reasoning model (e.g. DeepSeek R1), if it has one — else null. */
+export function reasonerModelFor(provider: ProviderId): string | null {
+  const m = PROVIDERS[provider]?.models.find((x) => /reasoner|r1/i.test(x.id));
+  return m?.id ?? null;
+}
+
+/**
+ * Deep re-rank a shortlist with the reasoner (R1) using free text (no JSON, which
+ * R1 can't do). V3 scores broadly for speed; R1 then applies deeper judgment to
+ * the few finalists. Returns job ids best-first; grounded only in the CV/context.
+ * Best-effort: on any parse/error the caller keeps the V3 order.
+ */
+export async function deepRerank(
+  cfg: LlmConfig,
+  jobs: { id: string; title: string; company: string; description: string }[],
+  cvText: string,
+  runId: string,
+  ctx = '',
+): Promise<string[]> {
+  const list = jobs.map((j, i) => `[${i}] ${j.title} @ ${j.company}\n${j.description.slice(0, 400)}`).join('\n\n');
+  const { text, usage } = await runText(cfg, {
+    system:
+      'You are a meticulous career analyst. Rank these jobs for THIS candidate from best to worst fit, grounded ONLY in the CV and context — never invent. Exclude clearly different occupations. Reply with ONLY the [index] numbers in order, best first, comma-separated (e.g. "2,0,5"). No other text.',
+    prompt: `CV:\n${cvText}\n\n${ctx ? `Context:\n${ctx}\n\n` : ''}Jobs:\n${list}`,
+    tags: ['deep_rerank'],
+  });
+  await recordCost({ runId, node: 'DEEP_RERANK', model: cfg.model, usage });
+
+  const idx = (text.match(/\d+/g) ?? []).map(Number).filter((n) => n >= 0 && n < jobs.length);
+  const seen = new Set<number>();
+  const ordered: string[] = [];
+  for (const n of idx) if (!seen.has(n)) { seen.add(n); ordered.push(jobs[n].id); }
+  for (let i = 0; i < jobs.length; i++) if (!seen.has(i)) ordered.push(jobs[i].id); // append any the model omitted
+  return ordered;
+}
+
 export async function scoreJob(
   cfg: LlmConfig,
   jobId: string,

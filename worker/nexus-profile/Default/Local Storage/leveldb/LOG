@@ -1,2 +1,3 @@
-2026/06/28-20:11:11.144 33a7b1 Creating DB /Users/zina/OpenClaw-Controlled/ai-job-agent/worker/nexus-profile/Default/Local Storage/leveldb since it was missing.
-2026/06/28-20:11:11.174 33a7b1 Reusing MANIFEST /Users/zina/OpenClaw-Controlled/ai-job-agent/worker/nexus-profile/Default/Local Storage/leveldb/MANIFEST-000001
+2026/06/28-23:27:03.766 358c6a Reusing MANIFEST /Users/zina/OpenClaw-Controlled/ai-job-agent/worker/nexus-profile/Default/Local Storage/leveldb/MANIFEST-000001
+2026/06/28-23:27:03.796 358c6a Recovering log #3
+2026/06/28-23:27:03.797 358c6a Reusing old log /Users/zina/OpenClaw-Controlled/ai-job-agent/worker/nexus-profile/Default/Local Storage/leveldb/000003.log 
