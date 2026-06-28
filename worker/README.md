@@ -19,8 +19,31 @@ For each job the app marks ready (`apply_method` = FORM/EXTERNAL, drafted):
    worker click submit.
 
 Nothing is ever submitted without your one-tap commit. If the fill is imperfect,
-you edit before confirming. Login-gated sites (LinkedIn/Indeed) are **not** handled
-here — those stay human-only by design.
+you edit before confirming.
+
+Login-gated sites (LinkedIn/Indeed) **are** supported when you use a cloud browser
+with a persistent context (below) and sign in once; without that they stay
+human-only.
+
+## Cloud browser (Browserbase) — the agent's own logged-in browser
+
+Give the agent its own persistent, anti-bot browser so logins stick and it isn't a
+fresh bot each run. Set on the worker:
+- `BROWSERBASE_API_KEY`, `BROWSERBASE_PROJECT_ID` (from your Browserbase account)
+- `BROWSERBASE_CONTEXT_ID` (after the one-time login below)
+
+When `BROWSERBASE_API_KEY` + `BROWSERBASE_PROJECT_ID` are set, the worker drives a
+Browserbase cloud browser instead of a local one. Leave them unset to use a local
+persistent profile (`USER_DATA_DIR`).
+
+### One-time login (so the agent stays signed in)
+```bash
+cd worker && npm install
+BROWSERBASE_API_KEY=... BROWSERBASE_PROJECT_ID=... npm start -- --login
+```
+It prints a **live-view URL** — open it, sign in to LinkedIn etc., then Ctrl-C. It
+also prints a `BROWSERBASE_CONTEXT_ID`; set that env on the worker so the logins
+persist across runs.
 
 ## Deploy on Railway
 
