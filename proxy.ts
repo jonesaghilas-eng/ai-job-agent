@@ -19,8 +19,31 @@ function constantEq(a: string, b: string): boolean {
   return r === 0;
 }
 
+// The one stable production host. Auth cookies are per-domain, so we keep every
+// production visit on this host — otherwise per-deploy URLs each look "logged out"
+// and the user has to sign in again and again.
+const CANONICAL_HOST = process.env.CANONICAL_HOST || 'ai-job-agent-rouge.vercel.app';
+
 export async function proxy(req: NextRequest) {
   const { pathname } = req.nextUrl;
+
+  // Canonicalize the host in production only (never touch previews/localhost, and
+  // never server-to-server /api calls from the worker/cron). Keeps the session
+  // alive across visits by always landing on one domain.
+  const host = req.headers.get('host');
+  if (
+    process.env.VERCEL_ENV === 'production' &&
+    host &&
+    host !== CANONICAL_HOST &&
+    !host.includes('localhost') &&
+    !pathname.startsWith('/api/')
+  ) {
+    const url = new URL(req.url);
+    url.host = CANONICAL_HOST;
+    url.protocol = 'https:';
+    return NextResponse.redirect(url, 308);
+  }
+
   if (PUBLIC_PREFIXES.some((p) => pathname.startsWith(p))) return NextResponse.next();
 
   // Vercel Cron bypass (sends Bearer CRON_SECRET to the scheduled route).
