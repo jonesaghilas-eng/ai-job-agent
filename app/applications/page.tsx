@@ -41,8 +41,10 @@ export default function ApplicationsPage() {
   const [applying, setApplying] = useState(false);
   const [picked, setPicked] = useState<Set<string>>(new Set());
 
-  // Only drafted jobs are appliable.
-  const draftableIds = useMemo(() => jobs.filter((j) => j.status === 'DRAFTED').map((j) => j.id), [jobs]);
+  // Any job that isn't already applied/rejected can be applied to (a draft is
+  // written on the fly if it doesn't have one yet).
+  const TERMINAL = ['APPLIED', 'REJECTED', 'DISCARDED'];
+  const draftableIds = useMemo(() => jobs.filter((j) => !TERMINAL.includes(j.status)).map((j) => j.id), [jobs]);
   const pickedDraftable = useMemo(() => [...picked].filter((id) => draftableIds.includes(id)), [picked, draftableIds]);
 
   const togglePick = (id: string) =>
@@ -94,7 +96,7 @@ export default function ApplicationsPage() {
         header: '',
         cell: ({ row }) => {
           const j = row.original;
-          const appliable = j.status === 'DRAFTED';
+          const appliable = !['APPLIED', 'REJECTED', 'DISCARDED'].includes(j.status);
           return (
             <input
               type="checkbox"
@@ -315,6 +317,40 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
     }
   };
 
+  // Apply to THIS job: drafts a letter if missing, then sends (email) or queues
+  // it for the browser agent (form/external). One button, any job.
+  const applyOne = async () => {
+    if (!job) return;
+    setBusy(true);
+    const id = toast.loading('Ansöker…');
+    try {
+      const res = await fetch('/api/apply/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jobIds: [job.id] }),
+      });
+      const json = await res.json().catch(() => ({ success: false }));
+      const s = json.summary;
+      if (!res.ok || !json.success) {
+        toast.error(json.error ?? 'Kunde inte ansöka.', { id });
+      } else if (s.sent) {
+        toast.success('Ansökan skickad (mejl).', { id });
+        await queryClient.invalidateQueries();
+        onClose();
+      } else if (s.queued_browser) {
+        toast.success('Köad för webb-agenten (fyller i + skickar).', { id });
+        await queryClient.invalidateQueries();
+        onClose();
+      } else if (s.needs_email_setup) {
+        toast.error('Anslut Gmail för att skicka mejlansökningar.', { id });
+      } else {
+        toast.error('Kunde inte ansöka (inget utkast kunde skapas).', { id });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const act = async (action: 'APPROVE' | 'REJECT') => {
     if (!job) return;
     setBusy(true);
@@ -493,27 +529,30 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
               )}
               <div className="ml-auto flex flex-wrap items-center gap-3">
                 {canReject && (
-                  <Button variant="destructive" disabled={busy} onClick={() => act('REJECT')}>
-                    <X aria-hidden="true" /> Reject
+                  <Button variant="ghost" size="sm" disabled={busy} onClick={() => act('REJECT')}>
+                    <X aria-hidden="true" /> Avböj
                   </Button>
                 )}
-                {job.status === 'DRAFTED' && isEmail && (
-                  <Button disabled={busy} onClick={sendEmail}><Send aria-hidden="true" /> Send application</Button>
-                )}
-                {job.status === 'DRAFTED' && !isEmail && (
-                  <Button disabled={busy} onClick={() => act('APPROVE')}><Check aria-hidden="true" /> Mark applied</Button>
-                )}
-                {!['DRAFTED', 'APPLIED'].includes(job.status) && (
-                  <Button disabled={busy} onClick={() => act('APPROVE')}><Check aria-hidden="true" /> Mark applied</Button>
+                {/* Primary: actually apply — drafts if needed, then sends (email) or
+                    hands form/external to the browser agent. */}
+                {!['APPLIED', 'REJECTED', 'DISCARDED'].includes(job.status) && (
+                  <>
+                    <Button variant="ghost" size="sm" disabled={busy} onClick={() => act('APPROVE')} title="Markera som ansökt manuellt">
+                      Markera ansökt
+                    </Button>
+                    <Button disabled={busy} onClick={applyOne}>
+                      <Send aria-hidden="true" /> {isEmail ? 'Skicka ansökan' : 'Ansök'}
+                    </Button>
+                  </>
                 )}
                 {job.status === 'APPLIED' && (
                   <>
-                    <span className="text-xs text-muted-foreground">Heard back?</span>
+                    <span className="text-xs text-muted-foreground">Hörde du tillbaka?</span>
                     <Button variant="outline" disabled={busy} onClick={() => recordOutcome('rejection')}>
-                      <X aria-hidden="true" /> Rejection
+                      <X aria-hidden="true" /> Avslag
                     </Button>
                     <Button disabled={busy} onClick={() => recordOutcome('interview')}>
-                      <Check aria-hidden="true" /> Interview
+                      <Check aria-hidden="true" /> Intervju
                     </Button>
                   </>
                 )}

@@ -1,6 +1,7 @@
 import type { User } from '@prisma/client';
 import { prisma } from '../db';
 import { autoApplyEmail } from './auto';
+import { draftForJob } from './draft';
 
 /**
  * Tiered apply for ONE job — pick the best automatable channel:
@@ -27,7 +28,16 @@ export async function applyTiered(user: User, jobId: string): Promise<TierStatus
   });
   if (!job) return 'not_found';
   if (['APPLIED', 'REJECTED'].includes(job.status)) return 'skipped';
-  if (!job.applications[0]?.cover_letter?.trim()) return 'no_draft';
+
+  // No draft yet? Write one now (grounded in the CV/profile) so a selected job is
+  // immediately appliable — you no longer need a separate "generate" step first.
+  if (!job.applications[0]?.cover_letter?.trim()) {
+    try {
+      await draftForJob(user, jobId);
+    } catch {
+      return 'no_draft';
+    }
+  }
 
   if (job.apply_method === 'EMAIL' && job.apply_target) {
     const res = await autoApplyEmail(user, jobId);
@@ -57,10 +67,13 @@ export interface BatchSummary {
  * go out now; form/external are reported as needing the browser agent.
  */
 export async function applyBatch(user: User, jobIds?: string[]): Promise<BatchSummary> {
-  const jobs = await prisma.job.findMany({
-    where: { status: 'DRAFTED', ...(jobIds?.length ? { id: { in: jobIds } } : {}) },
-    select: { id: true },
-  });
+  // Explicit selection: take exactly those non-terminal jobs (draft-if-missing).
+  // No selection: only already-drafted jobs (don't mass-draft the whole board).
+  // Capped so inline drafting can't blow the request time budget.
+  const where = jobIds?.length
+    ? { id: { in: jobIds }, status: { notIn: ['APPLIED', 'REJECTED'] } }
+    : { status: 'DRAFTED' };
+  const jobs = await prisma.job.findMany({ where, select: { id: true }, take: 12 });
 
   const summary: BatchSummary = {
     total: jobs.length,

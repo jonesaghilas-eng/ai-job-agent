@@ -4,7 +4,7 @@ import { applyBatch } from '@/lib/apply/tiered';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
-export const maxDuration = 60;
+export const maxDuration = 300; // drafting missing letters inline takes longer
 
 /**
  * Apply to all drafted jobs (or a given subset) with the tiered router: emails go
