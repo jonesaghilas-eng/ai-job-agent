@@ -58,13 +58,14 @@ interface Session {
  * Acquire a browser context. Prefer the managed cloud browser (persistent login +
  * anti-bot) when configured; otherwise fall back to a local persistent profile.
  */
-async function acquire(headless: boolean): Promise<Session> {
+async function acquire(headless: boolean, contextId?: string): Promise<Session> {
   if (useBrowserbase) {
+    const ctxId = contextId || BB_CONTEXT_ID;
     const bb = new Browserbase({ apiKey: BB_API_KEY });
     const session = await bb.sessions.create({
       projectId: BB_PROJECT_ID,
       keepAlive: true,
-      ...(BB_CONTEXT_ID ? { browserSettings: { context: { id: BB_CONTEXT_ID, persist: true } } } : {}),
+      ...(ctxId ? { browserSettings: { context: { id: ctxId, persist: true } } } : {}),
     });
     const browser: Browser = await chromium.connectOverCDP(session.connectUrl);
     const context = browser.contexts()[0] ?? (await browser.newContext());
@@ -105,7 +106,7 @@ async function reportFailed(jobKey: string, reason: string): Promise<void> {
   }
 }
 
-interface QueueItem { jobKey: string; applyUrl: string; title: string; company: string }
+interface QueueItem { jobKey: string; applyUrl: string; title: string; company: string; contextId?: string | null }
 interface RawField { name: string; label?: string; type?: string; options?: string[] }
 
 async function extractFields(page: Page): Promise<{ fields: RawField[]; handles: ElementHandle[] }> {
@@ -185,8 +186,27 @@ async function clickSubmit(page: Page): Promise<boolean> {
   return false;
 }
 
-async function processJob(context: BrowserContext, item: QueueItem): Promise<void> {
+async function processJob(shared: BrowserContext | null, item: QueueItem): Promise<void> {
   console.log(`[job ${item.jobKey}] ${item.title} @ ${item.company} → ${item.applyUrl}`);
+
+  // In cloud mode, drive THIS user's own logged-in context (per-job session).
+  let perJob: Session | null = null;
+  let context: BrowserContext;
+  if (useBrowserbase) {
+    if (!item.contextId) {
+      console.log(`[job ${item.jobKey}] user hasn't connected an apply-browser — skipping.`);
+      await reportFailed(item.jobKey, 'no apply-browser connected for this user');
+      return;
+    }
+    perJob = await acquire(true, item.contextId);
+    context = perJob.context;
+  } else if (shared) {
+    context = shared;
+  } else {
+    await reportFailed(item.jobKey, 'no browser available');
+    return;
+  }
+
   const page = await context.newPage();
   try {
     // Fail-safe: retry transient page loads with backoff before giving up.
@@ -268,15 +288,16 @@ async function processJob(context: BrowserContext, item: QueueItem): Promise<voi
     await reportFailed(item.jobKey, err instanceof Error ? err.message : 'error');
   } finally {
     await page.close().catch(() => {});
+    if (perJob) await perJob.close().catch(() => {});
   }
 }
 
-async function tick(context: BrowserContext): Promise<void> {
+async function tick(shared: BrowserContext | null): Promise<void> {
   try {
     const { queue } = await api<{ queue: QueueItem[] }>('/api/worker/queue');
     if (queue.length === 0) return;
     console.log(`Picked up ${queue.length} job(s).`);
-    for (const item of queue) await processJob(context, item);
+    for (const item of queue) await processJob(shared, item);
   } catch (err) {
     console.error('tick error:', err instanceof Error ? err.message : err);
   }
@@ -326,22 +347,24 @@ async function main() {
   }
   console.log(
     `Nexus apply worker started. App: ${APP_URL}. Poll: ${POLL_INTERVAL_MS}ms. ` +
-    `Browser: ${useBrowserbase ? 'Browserbase (cloud)' : `local (${USER_DATA_DIR})`}.`,
+    `Browser: ${useBrowserbase ? 'Browserbase (cloud, per-user)' : `local (${USER_DATA_DIR})`}.`,
   );
-  let session = await acquire(HEADLESS);
+
+  if (useBrowserbase) {
+    // Cloud mode: each job opens its own session on that user's context — no shared
+    // browser to hold open.
+    while (true) {
+      await tick(null);
+      await sleep(POLL_INTERVAL_MS);
+    }
+  }
+
+  // Local mode: one persistent profile reused across jobs.
+  const session = await acquire(HEADLESS);
   process.on('SIGTERM', () => session.close().then(() => process.exit(0)));
   process.on('SIGINT', () => session.close().then(() => process.exit(0)));
   while (true) {
     await tick(session.context);
-    // A cloud session can drop; re-acquire if the Browserbase browser disconnected.
-    if (useBrowserbase && session.context.browser()?.isConnected() === false) {
-      await session.close().catch(() => {});
-      try {
-        session = await acquire(HEADLESS);
-      } catch (e) {
-        console.error('re-acquire failed:', e instanceof Error ? e.message : e);
-      }
-    }
     await sleep(POLL_INTERVAL_MS);
   }
 }
