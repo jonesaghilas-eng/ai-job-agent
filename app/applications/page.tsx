@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   type ColumnDef, flexRender, getCoreRowModel, getFilteredRowModel, getSortedRowModel,
   type SortingState, useReactTable,
@@ -9,7 +9,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
   ArrowUpDown, Briefcase, MapPin, FileText, Target, Send, Check, X, ArrowUpRight, ListChecks,
-  Copy, ExternalLink,
+  Copy, ExternalLink, PenLine, Loader2,
 } from 'lucide-react';
 import { useJobs, parseStrategy, type Job } from '@/lib/api';
 import { PageHeader } from '@/components/ui/page-header';
@@ -167,12 +167,17 @@ export default function ApplicationsPage() {
 function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState(false);
+  const [drafting, setDrafting] = useState(false);
+  const [localLetter, setLocalLetter] = useState<string | null>(null);
   const strategy = job ? parseStrategy(job.strategy_json) : null;
   const app = job?.applications?.[0];
-  const letter = app?.cover_letter?.trim() || '';
+  const letter = localLetter ?? (app?.cover_letter?.trim() || '');
   const isEmail = job?.apply_method === 'EMAIL' && Boolean(job.apply_target);
   const applyHref = job?.apply_target || job?.url || '';
   const canReject = job ? !['REJECTED', 'DISCARDED', 'APPLIED'].includes(job.status) : false;
+
+  // Clear any locally-drafted letter when switching jobs.
+  useEffect(() => setLocalLetter(null), [job?.id]);
 
   const copyLetter = async () => {
     if (!letter) return;
@@ -181,6 +186,28 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
       toast.success('Brevet kopierat — klistra in i ansökan.');
     } catch {
       toast.error('Kunde inte kopiera.');
+    }
+  };
+
+  const generateDraft = async () => {
+    if (!job) return;
+    setDrafting(true);
+    try {
+      const res = await fetch('/api/apply/draft', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jobId: job.id }),
+      });
+      const data = await res.json().catch(() => ({ success: false }));
+      if (res.ok && data.success) {
+        setLocalLetter(data.letter);
+        toast.success('Utkast skapat.');
+        await queryClient.invalidateQueries();
+      } else {
+        toast.error(data.error ?? 'Kunde inte skapa utkast.');
+      }
+    } finally {
+      setDrafting(false);
     }
   };
 
@@ -322,9 +349,12 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
                     {letter}
                   </div>
                 ) : (
-                  <div className="rounded-lg border border-dashed border-border bg-muted/30 p-5 text-sm text-muted-foreground">
-                    No draft has been written for this role yet. Run the agent to generate a tailored letter, or open the
-                    posting below to apply directly.
+                  <div className="space-y-3 rounded-lg border border-dashed border-border bg-muted/30 p-5 text-sm text-muted-foreground">
+                    <p>No draft yet for this role. Generate one — grounded in your CV and profile — then send or copy it.</p>
+                    <Button size="sm" disabled={drafting} onClick={generateDraft}>
+                      {drafting ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <PenLine className="size-4" aria-hidden="true" />}
+                      {drafting ? 'Genererar…' : 'Generera utkast'}
+                    </Button>
                   </div>
                 )}
               </section>
