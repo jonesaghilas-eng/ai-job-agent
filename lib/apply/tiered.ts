@@ -1,0 +1,85 @@
+import type { User } from '@prisma/client';
+import { prisma } from '../db';
+import { autoApplyEmail } from './auto';
+
+/**
+ * Tiered apply for ONE job — pick the best automatable channel:
+ *   1. EMAIL  → send via the user's Gmail (else Resend) through the two-phase
+ *               boundary, mark APPLIED. (Fully automatic.)
+ *   2. FORM / EXTERNAL → can't be submitted without a browser; left DRAFTED and
+ *               reported as queued for the browser agent (slice 3 / the worker
+ *               queue already serves these).
+ * Returns a typed status so the batch caller can summarize without throwing.
+ */
+export type TierStatus =
+  | 'sent'
+  | 'queued_browser'
+  | 'needs_email_setup'
+  | 'no_draft'
+  | 'skipped'
+  | 'not_found'
+  | 'failed';
+
+export async function applyTiered(user: User, jobId: string): Promise<TierStatus> {
+  const job = await prisma.job.findUnique({
+    where: { id: jobId },
+    include: { applications: { orderBy: { timestamp: 'desc' }, take: 1 } },
+  });
+  if (!job) return 'not_found';
+  if (['APPLIED', 'REJECTED'].includes(job.status)) return 'skipped';
+  if (!job.applications[0]?.cover_letter?.trim()) return 'no_draft';
+
+  if (job.apply_method === 'EMAIL' && job.apply_target) {
+    const res = await autoApplyEmail(user, jobId);
+    if (res.applied) return 'sent';
+    if (res.reason === 'not_configured') return 'needs_email_setup';
+    if (res.reason === 'not_email') return 'queued_browser'; // defensive — treat as non-email
+    return 'failed'; // needs_verification / not_found
+  }
+
+  // FORM / EXTERNAL — needs the browser agent. It stays DRAFTED; the worker queue
+  // (and slice 3) pick it up. Nothing to send from here.
+  return 'queued_browser';
+}
+
+export interface BatchSummary {
+  total: number;
+  sent: number;
+  queued_browser: number;
+  needs_email_setup: number;
+  no_draft: number;
+  skipped: number;
+  failed: number;
+}
+
+/**
+ * Apply to every drafted job (or a given subset) using the tiered router. Emails
+ * go out now; form/external are reported as needing the browser agent.
+ */
+export async function applyBatch(user: User, jobIds?: string[]): Promise<BatchSummary> {
+  const jobs = await prisma.job.findMany({
+    where: { status: 'DRAFTED', ...(jobIds?.length ? { id: { in: jobIds } } : {}) },
+    select: { id: true },
+  });
+
+  const summary: BatchSummary = {
+    total: jobs.length,
+    sent: 0,
+    queued_browser: 0,
+    needs_email_setup: 0,
+    no_draft: 0,
+    skipped: 0,
+    failed: 0,
+  };
+
+  for (const j of jobs) {
+    try {
+      const status = await applyTiered(user, j.id);
+      summary[status === 'not_found' ? 'failed' : status] += 1;
+    } catch (err) {
+      console.error('applyBatch failed for', j.id, err);
+      summary.failed += 1;
+    }
+  }
+  return summary;
+}

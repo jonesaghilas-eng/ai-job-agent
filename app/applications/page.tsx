@@ -33,10 +33,41 @@ const statusVariant = (status: string): 'default' | 'secondary' | 'destructive' 
 
 export default function ApplicationsPage() {
   const { data, isLoading, isError } = useJobs();
+  const queryClient = useQueryClient();
   const jobs = useMemo(() => data?.jobs ?? [], [data]);
   const [sorting, setSorting] = useState<SortingState>([{ id: 'score', desc: true }]);
   const [globalFilter, setGlobalFilter] = useState('');
   const [selected, setSelected] = useState<Job | null>(null);
+  const [applying, setApplying] = useState(false);
+
+  const draftedCount = useMemo(() => jobs.filter((j) => j.status === 'DRAFTED').length, [jobs]);
+
+  // Tiered batch apply: emails go out now via Gmail; form/external are reported as
+  // needing the browser agent. (Human-in-the-loop: you approve drafts, then this.)
+  async function applyAll() {
+    if (applying || draftedCount === 0) return;
+    setApplying(true);
+    const id = toast.loading(`Ansöker till ${draftedCount} utkast…`);
+    try {
+      const res = await fetch('/api/apply/batch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const json = await res.json().catch(() => ({ success: false }));
+      if (!res.ok || !json.success) {
+        toast.error(json.error ?? 'Kunde inte ansöka.', { id });
+        return;
+      }
+      const s = json.summary as { sent: number; queued_browser: number; needs_email_setup: number; failed: number };
+      const parts = [`${s.sent} skickade`];
+      if (s.queued_browser) parts.push(`${s.queued_browser} kräver webbläsare`);
+      if (s.needs_email_setup) parts.push(`${s.needs_email_setup} saknar e-postuppkoppling`);
+      if (s.failed) parts.push(`${s.failed} misslyckades`);
+      toast.success(parts.join(' · '), { id });
+      await queryClient.invalidateQueries();
+    } catch {
+      toast.error('Kunde inte ansöka.', { id });
+    } finally {
+      setApplying(false);
+    }
+  }
 
   const columns = useMemo<ColumnDef<Job>[]>(
     () => [
@@ -100,12 +131,18 @@ export default function ApplicationsPage() {
         title="Applications"
         description="Every role the agent sourced, scored and drafted for you."
         actions={
-          <Input
-            placeholder="Search roles or companies…"
-            value={globalFilter}
-            onChange={(e) => setGlobalFilter(e.target.value)}
-            className="h-9 w-56"
-          />
+          <div className="flex items-center gap-2">
+            <Input
+              placeholder="Search roles or companies…"
+              value={globalFilter}
+              onChange={(e) => setGlobalFilter(e.target.value)}
+              className="h-9 w-56"
+            />
+            <Button size="sm" disabled={applying || draftedCount === 0} onClick={applyAll}>
+              {applying ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <Send className="size-4" aria-hidden="true" />}
+              Ansök till alla{draftedCount ? ` (${draftedCount})` : ''}
+            </Button>
+          </div>
         }
       />
 
