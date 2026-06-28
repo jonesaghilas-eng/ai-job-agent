@@ -63,6 +63,9 @@ export async function saveIntake(user: User, answers: IntakeAnswers): Promise<vo
       must_not_claim: clean(answers.must_not_claim),
       remote,
       tone: clean(answers.tone) || current.tone,
+      // Keep the raw answers so the onboarding wizard reloads exactly what was
+      // entered (narrative answers aren't otherwise reconstructable from prefs).
+      intake_answers: answers,
     },
     current,
   );
