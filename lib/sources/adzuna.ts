@@ -17,12 +17,13 @@ interface AdzunaResult {
 export const adzunaSource: JobSource = {
   id: 'adzuna',
   isEnabled: () => Boolean(process.env.ADZUNA_APP_ID && process.env.ADZUNA_APP_KEY),
-  async fetch(query, limit) {
+  async fetch(query, limit, offset = 0) {
     const appId = process.env.ADZUNA_APP_ID;
     const appKey = process.env.ADZUNA_APP_KEY;
     if (!appId || !appKey) return [];
 
     const country = process.env.ADZUNA_COUNTRY || 'gb';
+    const page = Math.floor(offset / Math.max(1, limit)) + 1; // Adzuna paginates by page number
     const params = new URLSearchParams({
       app_id: appId,
       app_key: appKey,
@@ -30,7 +31,7 @@ export const adzunaSource: JobSource = {
       results_per_page: String(limit),
       'content-type': 'application/json',
     });
-    const url = `https://api.adzuna.com/v1/api/jobs/${country}/search/1?${params.toString()}`;
+    const url = `https://api.adzuna.com/v1/api/jobs/${country}/search/${page}?${params.toString()}`;
 
     try {
       const res = await fetch(url, { headers: { Accept: 'application/json' } });

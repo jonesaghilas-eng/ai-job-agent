@@ -5,8 +5,8 @@ import type { JobSource, RawJob } from './types';
 export const platsbankenSource: JobSource = {
   id: 'platsbanken',
   isEnabled: () => true,
-  async fetch(query, limit) {
-    const jobs = await scrapePlatsbankenJobs(query, limit);
+  async fetch(query, limit, offset = 0) {
+    const jobs = await scrapePlatsbankenJobs(query, limit, offset);
     return jobs.map((j): RawJob => ({ ...j, source: 'platsbanken' }));
   },
 };

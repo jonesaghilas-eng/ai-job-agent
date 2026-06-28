@@ -19,7 +19,7 @@ export interface JobSource {
   id: string;
   /** Skip the source when its credentials/config are missing. */
   isEnabled(): boolean;
-  fetch(query: string, limit: number): Promise<RawJob[]>;
+  fetch(query: string, limit: number, offset?: number): Promise<RawJob[]>;
 }
 
 /** Stable dedupe key across sources (same ad from Platsbanken + Adzuna collapses). */

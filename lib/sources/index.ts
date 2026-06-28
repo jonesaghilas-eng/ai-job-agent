@@ -27,14 +27,14 @@ async function isCircuitOpen(source: string): Promise<boolean> {
 }
 
 /** Fetch one source with health tracking + circuit breaker. Never throws. */
-async function fetchWithHealth(s: JobSource, query: string, limit: number): Promise<RawJob[]> {
+async function fetchWithHealth(s: JobSource, query: string, limit: number, offset: number): Promise<RawJob[]> {
   if (await isCircuitOpen(s.id)) {
     console.warn(`Circuit open for source "${s.id}" — skipping this round.`);
     return [];
   }
   const run = await prisma.sourceRun.create({ data: { source: s.id, status: 'OK' } }).catch(() => null);
   try {
-    const jobs = await s.fetch(query, limit);
+    const jobs = await s.fetch(query, limit, offset);
     if (run) {
       await prisma.sourceRun
         .update({ where: { id: run.id }, data: { status: 'OK', fetched: jobs.length, finished_at: new Date() } })
@@ -58,9 +58,9 @@ async function fetchWithHealth(s: JobSource, query: string, limit: number): Prom
  * A failing source is recorded (SourceRun) and never blocks the others; a
  * repeatedly-failing source is skipped by the circuit breaker.
  */
-export async function fetchAllSources(query: string, limitPerSource: number): Promise<RawJob[]> {
+export async function fetchAllSources(query: string, limitPerSource: number, offset = 0): Promise<RawJob[]> {
   const enabled = SOURCES.filter((s) => s.isEnabled());
-  const results = await Promise.all(enabled.map((s) => fetchWithHealth(s, query, limitPerSource)));
+  const results = await Promise.all(enabled.map((s) => fetchWithHealth(s, query, limitPerSource, offset)));
 
   const seen = new Set<string>();
   const merged: RawJob[] = [];

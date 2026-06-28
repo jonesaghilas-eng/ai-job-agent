@@ -183,15 +183,19 @@ export default function SessionPage() {
 
     const deadline = nowMs() + minutes * 60_000;
     let last: { fetched: number; scored: number; generated: number; status: string } | null = null;
+    const totals = { fetched: 0, scored: 0, generated: 0 };
+    let offset = 0; // page forward each cycle so we keep finding NEW postings
     try {
-      // Timed run: repeat cycles (each resumes the agent) until the duration
-      // elapses or a cycle does no useful work. "En körning" runs exactly once.
+      // Timed run: page through results for the whole duration. Stop only when the
+      // time runs out OR a page returns no new jobs (sources exhausted) — so it
+      // works the full time without giving up, but doesn't spin on nothing.
       do {
         const res = await fetch('/api/run-agent', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
             limit,
+            offset,
             ...(model ? { letterModel: model } : {}),
             ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
             ...(quality ? { quality: true } : {}),
@@ -203,15 +207,19 @@ export default function SessionPage() {
           break;
         }
         const s = data.stats ?? { fetched: 0, scored: 0, generated: 0 };
-        last = { ...s, status: data.status };
+        totals.fetched += s.fetched;
+        totals.scored += s.scored;
+        totals.generated += s.generated;
+        last = { ...totals, status: data.status };
         setResult(last);
-        // Stop early if a completed cycle produced nothing new to do.
-        if (data.status === 'COMPLETED' && s.generated === 0 && s.scored === 0) break;
+        if (minutes === 0) break; // "En körning" = one page
+        if (s.fetched === 0) break; // exhausted this page → stop (don't waste)
+        offset += limit;
       } while (nowMs() < deadline);
 
       if (last) {
-        if (last.fetched === 0) toast.warning('Hittade inga jobb — källan kan vara trög, försök igen.');
-        else toast.success(`Klart · ${last.generated} utkast skrivna`);
+        if (totals.fetched === 0) toast.warning('Hittade inga nya jobb just nu — prova andra söktermer eller plats.');
+        else toast.success(`Klart · ${totals.fetched} jobb hittade · ${totals.generated} utkast skrivna`);
       }
       await queryClient.invalidateQueries();
     } catch {
