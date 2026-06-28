@@ -27,6 +27,10 @@ export async function POST(req: Request) {
     return NextResponse.json({ success: false, error: 'File too large (max 8 MB)' }, { status: 413 });
   }
 
+  // Capture the file as base64 BEFORE parsing — extractCvText (unpdf) can detach
+  // the underlying ArrayBuffer, which would leave the stored file empty.
+  const cvBase64 = Buffer.from(bytes).toString('base64');
+
   let text: string;
   try {
     text = await extractCvText(bytes, file.type, file.name);
@@ -50,7 +54,7 @@ export async function POST(req: Request) {
     data: {
       cv_text: text,
       // Keep the original file so applications attach the candidate's real CV.
-      cv_file: Buffer.from(bytes).toString('base64'),
+      cv_file: cvBase64,
       cv_filename: file.name,
       cv_mime: file.type || 'application/octet-stream',
     },
