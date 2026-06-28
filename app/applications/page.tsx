@@ -11,7 +11,7 @@ import {
   ArrowUpDown, Briefcase, MapPin, FileText, Target, Send, Check, X, ArrowUpRight, ListChecks,
   Copy, ExternalLink, PenLine, Loader2,
 } from 'lucide-react';
-import { useJobs, parseStrategy, type Job } from '@/lib/api';
+import { useJobs, useWaitpoints, parseStrategy, type Job, type Waitpoint } from '@/lib/api';
 import { PageHeader } from '@/components/ui/page-header';
 import { ScoreRing } from '@/components/ui/score-ring';
 import { EmptyState } from '@/components/ui/empty-state';
@@ -33,8 +33,31 @@ const statusVariant = (status: string): 'default' | 'secondary' | 'destructive' 
 
 export default function ApplicationsPage() {
   const { data, isLoading, isError } = useJobs();
+  const { data: wpData } = useWaitpoints();
   const queryClient = useQueryClient();
   const jobs = useMemo(() => data?.jobs ?? [], [data]);
+  const waitpoints = wpData?.waitpoints ?? [];
+  const [confirming, setConfirming] = useState<string | null>(null);
+
+  async function confirmWaitpoint(wp: Waitpoint) {
+    setConfirming(wp.id);
+    const id = toast.loading('Godkänner…');
+    try {
+      const res = await fetch('/api/waitpoints/resolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: wp.id, resolution: { confirmed: true } }),
+      });
+      const json = await res.json().catch(() => ({ success: false }));
+      if (res.ok && json.success) toast.success('Godkänd — agenten skickar.', { id });
+      else toast.error(json.error ?? 'Kunde inte godkänna.', { id });
+      await queryClient.invalidateQueries();
+    } catch {
+      toast.error('Kunde inte godkänna.', { id });
+    } finally {
+      setConfirming(null);
+    }
+  }
   const [sorting, setSorting] = useState<SortingState>([{ id: 'score', desc: true }]);
   const [globalFilter, setGlobalFilter] = useState('');
   const [selected, setSelected] = useState<Job | null>(null);
@@ -167,8 +190,8 @@ export default function ApplicationsPage() {
     <div className="mx-auto max-w-6xl px-5 py-10 sm:px-8">
       <PageHeader
         eyebrow="Pipeline"
-        title="Applications"
-        description="Every role the agent sourced, scored and drafted for you."
+        title="Ansökningar"
+        description="Hitta, granska och ansök — allt på ett ställe."
         actions={
           <div className="flex items-center gap-2">
             <Input
@@ -190,6 +213,28 @@ export default function ApplicationsPage() {
           </div>
         }
       />
+
+      {/* Folded-in confirm queue (was the separate "Waitpoints" screen). */}
+      {waitpoints.length > 0 && (
+        <div className="mb-6 rounded-xl border border-amber-200 bg-amber-50/60 p-4">
+          <p className="mb-2 text-sm font-medium text-amber-900">Väntar på din bekräftelse ({waitpoints.length})</p>
+          <ul className="space-y-2">
+            {waitpoints.map((wp) => {
+              const j = jobs.find((x) => x.id === wp.job_key);
+              return (
+                <li key={wp.id} className="flex items-center justify-between gap-3 rounded-lg bg-card px-3 py-2 text-sm">
+                  <span className="min-w-0 truncate">
+                    {j ? `${j.title} · ${j.company}` : `Jobb ${wp.job_key}`} — agenten fyllde i, granska & godkänn
+                  </span>
+                  <Button size="sm" disabled={confirming === wp.id} onClick={() => confirmWaitpoint(wp)}>
+                    {confirming === wp.id ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />} Godkänn & skicka
+                  </Button>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
 
       {isError ? (
         <EmptyState icon={ListChecks} title="Couldn't load applications" description="Please try again in a moment." />
