@@ -52,8 +52,8 @@ export async function POST(req: Request) {
   try {
     // Webhook has no user session: resolve the job's owner, then record the
     // outcome scoped to that user so the event is correctly attributed.
-    const owner = await runAsOperator(() =>
-      prisma.job.findUnique({ where: { id: body.jobKey! }, select: { user_id: true } }),
+    const owner = await runAsOperator(
+      async () => await prisma.job.findUnique({ where: { id: body.jobKey! }, select: { user_id: true } }),
     );
     if (!owner) {
       return NextResponse.json({ success: false, error: 'Unknown jobKey' }, { status: 404 });
