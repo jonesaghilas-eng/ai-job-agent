@@ -86,8 +86,10 @@ async function acquire(headless: boolean, contextId?: string): Promise<Session> 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  // Always bound the call so a slow/hung server can never freeze the worker.
   const res = await fetch(`${APP_URL}${path}`, {
     ...init,
+    signal: AbortSignal.timeout(60_000),
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${WORKER_SECRET}`,
@@ -181,15 +183,21 @@ async function fill(handles: ElementHandle[], answers: { name: string; value: st
     const h = handles[idx];
     if (!h) continue;
     try {
+      // Bring it into view first — fixes "element not interactable / obscured".
+      await h.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
       const tag = await h.evaluate((el) => el.tagName.toLowerCase());
       if (tag === 'select') {
-        await h.selectOption({ label: a.value }).catch(() => h.selectOption(a.value));
+        await h.selectOption({ label: a.value }).catch(() => h.selectOption(a.value).catch(() => {}));
       } else {
         const type = await h.evaluate((el) => (el as HTMLInputElement).type);
         if (type === 'checkbox' || type === 'radio') {
-          if (a.value && a.value.toLowerCase() !== 'false' && a.value !== '0') await h.check().catch(() => {});
+          if (a.value && a.value.toLowerCase() !== 'false' && a.value !== '0') await h.check({ timeout: 4000 }).catch(() => {});
         } else {
-          await h.fill(a.value);
+          // fill() clears+types; fall back to click+type for custom inputs.
+          await h.fill(a.value, { timeout: 4000 }).catch(async () => {
+            await h.click({ timeout: 4000 }).catch(() => {});
+            await h.type(a.value, { delay: 10 }).catch(() => {});
+          });
         }
       }
       filled.push({ label: a.name, value: a.value });
@@ -271,8 +279,19 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
 
     const { fields, handles, fileHandles } = await extractFields(page);
     if (fields.length === 0 && fileHandles.length === 0) {
-      console.log(`[job ${item.jobKey}] no form fields found — leaving for manual apply.`);
-      await reportFailed(item.jobKey, 'no form fields');
+      // Work out WHY so the human gets a useful reason instead of a dead end.
+      const hasPassword = (await page.locator('input[type=password]').count().catch(() => 0)) > 0;
+      const hasCaptcha = (await page
+        .locator('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], .g-recaptcha, [data-sitekey]')
+        .count()
+        .catch(() => 0)) > 0;
+      const reason = hasPassword
+        ? 'login required (apply via the posting link)'
+        : hasCaptcha
+          ? 'CAPTCHA on page (apply via the posting link)'
+          : 'no fillable form found';
+      console.log(`[job ${item.jobKey}] ${reason} — leaving for manual apply.`);
+      await reportFailed(item.jobKey, reason);
       return;
     }
 
@@ -392,6 +411,10 @@ async function runLogin(): Promise<void> {
 }
 
 async function main() {
+  // Never let a stray async error take the whole worker down — log and keep going.
+  process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e instanceof Error ? e.message : e));
+  process.on('uncaughtException', (e) => console.error('uncaughtException:', e instanceof Error ? e.message : e));
+
   if (LOGIN_MODE) {
     await runLogin();
     return;
