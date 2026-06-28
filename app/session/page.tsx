@@ -48,7 +48,8 @@ const LENGTHS = [
 ] as const;
 
 const DURATIONS = [
-  { id: 'once', label: 'En körning', minutes: 0, hint: '~1 min' },
+  { id: 'once', label: 'En körning', minutes: 0, hint: '~30 sek' },
+  { id: 'one', label: '1 minut', minutes: 1, hint: 'snabbt' },
   { id: 'ten', label: '10 minuter', minutes: 10, hint: 'fler utkast' },
   { id: 'fifteen', label: '15 minuter', minutes: 15, hint: 'mest täckning' },
 ] as const;
@@ -206,19 +207,19 @@ export default function SessionPage() {
           if (!last) toast.error(data.error?.includes('running') ? 'En körning pågår redan.' : 'Körningen misslyckades.');
           break;
         }
-        const s = data.stats ?? { fetched: 0, scored: 0, generated: 0 };
+        const s = data.stats ?? { fetched: 0, scored: 0, generated: 0, found: 0 };
         totals.fetched += s.fetched;
         totals.scored += s.scored;
         totals.generated += s.generated;
         last = { ...totals, status: data.status };
         setResult(last);
-        if (minutes === 0) break; // "En körning" = one page
-        if (s.fetched === 0) break; // exhausted this page → stop (don't waste)
-        offset += limit;
+        if (minutes === 0) break; // "En körning" = one batch
+        if ((s.found ?? 0) === 0) break; // the SOURCE returned nothing → truly exhausted
+        offset += limit * 8; // run-agent paged 8 deep this cycle; jump past it
       } while (nowMs() < deadline);
 
       if (last) {
-        if (totals.fetched === 0) toast.warning('Hittade inga nya jobb just nu — prova andra söktermer eller plats.');
+        if (totals.fetched === 0) toast.warning('Hittade inga nya jobb just nu — du kanske redan har dem alla, eller prova andra söktermer/plats.');
         else toast.success(`Klart · ${totals.fetched} jobb hittade · ${totals.generated} utkast skrivna`);
       }
       await queryClient.invalidateQueries();
@@ -336,7 +337,7 @@ export default function SessionPage() {
 
             <div>
               <p className="mb-2 text-sm font-medium">Hur länge ska den jobba?</p>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                 {DURATIONS.map((d) => (
                   <button
                     key={d.id}

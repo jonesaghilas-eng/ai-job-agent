@@ -196,6 +196,7 @@ export async function POST(req: Request) {
     let fetchedCount = run.jobs_fetched;
     let scoredCount = run.jobs_scored;
     let generatedCount = run.jobs_ranked;
+    let foundCount = 0; // raw results returned by sources this cycle (before DB dedupe)
     // Budget kill-switch: set when the run/day cost cap is hit mid-run so we end
     // gracefully as PARTIAL instead of silently spending past the ceiling.
     let haltedForBudget = false;
@@ -220,19 +221,39 @@ export async function POST(req: Request) {
     // ==========================================
     if (canProceed()) {
       await updateCursor("FETCH");
-      // Source across every configured role search, de-duped by URL, capped at MAX_FETCH.
+      // Source across every role search and PAGE FORWARD past jobs already in the
+      // board, so each run surfaces genuinely NEW postings (Platsbanken has
+      // thousands). Bounded per cycle by pages + the time budget.
       const rawJobs: Awaited<ReturnType<typeof fetchAllSources>> = [];
       const seenUrls = new Set<string>();
+      const PAGE = fetchCap;
+      const MAX_PAGES = 8; // how deep to page per query in one cycle
       for (const q of queries) {
         if (rawJobs.length >= fetchCap) break;
-        const batch = await fetchAllSources(q, fetchCap, offset);
-        for (const jd of batch) {
-          if (rawJobs.length >= fetchCap) break;
-          if (seenUrls.has(jd.url)) continue;
-          // Hard location filter — respect the user's chosen cities at the source.
-          if (!locationAllowed(prefs.locations, prefs.remote, jd.location, jd.description)) continue;
-          seenUrls.add(jd.url);
-          rawJobs.push(jd);
+        let pageOffset = offset;
+        for (let p = 0; p < MAX_PAGES && rawJobs.length < fetchCap && canProceed(); p++) {
+          const batch = await fetchAllSources(q, PAGE, pageOffset);
+          foundCount += batch.length;
+          if (batch.length === 0) break; // source exhausted for this query
+          // Keep right-city, not-yet-seen-this-cycle candidates…
+          const candidates = batch.filter(
+            (jd) => !seenUrls.has(jd.url) && locationAllowed(prefs.locations, prefs.remote, jd.location, jd.description),
+          );
+          // …and skip the ones already saved to the board so we add NEW jobs.
+          const urls = candidates.map((c) => c.url);
+          const existing = urls.length
+            ? new Set(
+                (await prisma.job.findMany({ where: { url: { in: urls } }, select: { url: true } })).map((j) => j.url),
+              )
+            : new Set<string>();
+          for (const jd of candidates) {
+            if (rawJobs.length >= fetchCap) break;
+            if (existing.has(jd.url)) continue;
+            seenUrls.add(jd.url);
+            rawJobs.push(jd);
+          }
+          pageOffset += PAGE;
+          if (pageOffset > 1900) break; // JobTech offset ceiling
         }
       }
 
@@ -445,7 +466,7 @@ export async function POST(req: Request) {
       llm_configured: Boolean(llm),
       halted: haltedForBudget ? 'budget' : undefined,
       elapsed_ms: Date.now() - startTime,
-      stats: { fetched: fetchedCount, scored: scoredCount, generated: generatedCount }
+      stats: { fetched: fetchedCount, scored: scoredCount, generated: generatedCount, found: foundCount }
     });
 
     } catch (error) {
