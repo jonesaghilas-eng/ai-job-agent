@@ -12,7 +12,8 @@
  * nothing is submitted without a human commit, so an imperfect fill just means
  * the human edits before confirming.
  */
-import { chromium, type BrowserContext, type ElementHandle, type Page } from 'playwright';
+import { chromium, type Browser, type BrowserContext, type ElementHandle, type Page } from 'playwright';
+import Browserbase from '@browserbasehq/sdk';
 
 const APP_URL = (process.env.APP_URL ?? '').replace(/\/$/, '');
 const WORKER_SECRET = process.env.WORKER_SECRET ?? '';
@@ -20,14 +21,21 @@ const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS ?? '60000');
 const COMMIT_TIMEOUT_MS = Number(process.env.COMMIT_TIMEOUT_MS ?? String(60 * 60 * 1000));
 const COMMIT_POLL_MS = Number(process.env.COMMIT_POLL_MS ?? '15000');
 const HEADLESS = process.env.HEADLESS !== 'false';
-// A PERSISTENT browser profile so logins (LinkedIn, Indeed, company portals) stick
-// across runs and the agent presents as a real, signed-in human — not a fresh bot.
-const USER_DATA_DIR = process.env.USER_DATA_DIR ?? './nexus-profile';
 const USER_AGENT =
   process.env.USER_AGENT ??
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
-// `npm start -- --login` (or LOGIN_MODE=true): open a visible browser so you can
-// sign in once; the session is saved into USER_DATA_DIR and reused headless after.
+// Local fallback profile (used only when Browserbase isn't configured).
+const USER_DATA_DIR = process.env.USER_DATA_DIR ?? './nexus-profile';
+
+// Managed cloud browser (Browserbase): gives the agent its OWN persistent,
+// anti-bot, logged-in browser. With a CONTEXT id the session reuses saved logins.
+const BB_API_KEY = process.env.BROWSERBASE_API_KEY ?? '';
+const BB_PROJECT_ID = process.env.BROWSERBASE_PROJECT_ID ?? '';
+const BB_CONTEXT_ID = process.env.BROWSERBASE_CONTEXT_ID ?? '';
+const useBrowserbase = Boolean(BB_API_KEY && BB_PROJECT_ID);
+
+// `npm start -- --login` (or LOGIN_MODE=true): sign in ONCE so the session persists.
+// With Browserbase it prints a live-view URL; locally it opens a visible browser.
 const LOGIN_MODE = process.argv.includes('--login') || process.env.LOGIN_MODE === 'true';
 const LOGIN_URLS = (process.env.LOGIN_URLS ?? 'https://www.linkedin.com/login')
   .split(',')
@@ -41,12 +49,34 @@ if (!LOGIN_MODE && (!APP_URL || !WORKER_SECRET)) {
   process.exit(1);
 }
 
-function newContext(headless: boolean): Promise<BrowserContext> {
-  return chromium.launchPersistentContext(USER_DATA_DIR, {
+interface Session {
+  context: BrowserContext;
+  close: () => Promise<void>;
+}
+
+/**
+ * Acquire a browser context. Prefer the managed cloud browser (persistent login +
+ * anti-bot) when configured; otherwise fall back to a local persistent profile.
+ */
+async function acquire(headless: boolean): Promise<Session> {
+  if (useBrowserbase) {
+    const bb = new Browserbase({ apiKey: BB_API_KEY });
+    const session = await bb.sessions.create({
+      projectId: BB_PROJECT_ID,
+      keepAlive: true,
+      ...(BB_CONTEXT_ID ? { browserSettings: { context: { id: BB_CONTEXT_ID, persist: true } } } : {}),
+    });
+    const browser: Browser = await chromium.connectOverCDP(session.connectUrl);
+    const context = browser.contexts()[0] ?? (await browser.newContext());
+    console.log(`Connected to cloud browser (session ${session.id}).`);
+    return { context, close: async () => { await browser.close().catch(() => {}); } };
+  }
+  const context = await chromium.launchPersistentContext(USER_DATA_DIR, {
     headless,
     userAgent: USER_AGENT,
     viewport: { width: 1280, height: 900 },
   });
+  return { context, close: async () => { await context.close().catch(() => {}); } };
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -252,16 +282,39 @@ async function tick(context: BrowserContext): Promise<void> {
   }
 }
 
-/** One-time interactive sign-in: opens a visible browser; you log in to the sites
- *  you'll apply through. The session is saved into USER_DATA_DIR and reused. */
+/**
+ * One-time interactive sign-in so the agent's browser stays logged in.
+ *  - Browserbase: ensures a persistent CONTEXT exists and prints a live-view URL
+ *    you open to sign in (LinkedIn etc.). Cookies persist on that context id.
+ *  - Local: opens a visible browser; the session saves into USER_DATA_DIR.
+ */
 async function runLogin(): Promise<void> {
+  if (useBrowserbase) {
+    const bb = new Browserbase({ apiKey: BB_API_KEY });
+    let contextId = BB_CONTEXT_ID;
+    if (!contextId) {
+      const ctx = await bb.contexts.create({ projectId: BB_PROJECT_ID });
+      contextId = ctx.id;
+      console.log(`\nCreated a persistent context. Set this env on the worker:\n  BROWSERBASE_CONTEXT_ID=${contextId}\n`);
+    }
+    const session = await bb.sessions.create({
+      projectId: BB_PROJECT_ID,
+      keepAlive: true,
+      browserSettings: { context: { id: contextId, persist: true } },
+    });
+    const dbg = await bb.sessions.debug(session.id);
+    console.log('Open this live view and sign in to the sites you apply through (LinkedIn, etc.):');
+    console.log(`  ${dbg.debuggerFullscreenUrl}\n`);
+    console.log('When done, stop this process (Ctrl-C). The logins persist on the context.');
+    await new Promise<void>(() => {}); // keep the session alive until Ctrl-C
+    return;
+  }
   console.log('Login mode — a browser will open. Sign in to the sites you apply through, then close it.');
-  const context = await newContext(false);
+  const { context } = await acquire(false);
   for (const url of LOGIN_URLS) {
     const page = await context.newPage();
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
   }
-  // Keep the browser open until the operator closes the last window.
   await new Promise<void>((resolve) => context.on('close', () => resolve()));
   console.log('Login session saved.');
 }
@@ -271,12 +324,24 @@ async function main() {
     await runLogin();
     return;
   }
-  console.log(`Nexus apply worker started. App: ${APP_URL}. Poll: ${POLL_INTERVAL_MS}ms. Profile: ${USER_DATA_DIR}.`);
-  const context = await newContext(HEADLESS);
-  process.on('SIGTERM', () => context.close().then(() => process.exit(0)));
-  process.on('SIGINT', () => context.close().then(() => process.exit(0)));
+  console.log(
+    `Nexus apply worker started. App: ${APP_URL}. Poll: ${POLL_INTERVAL_MS}ms. ` +
+    `Browser: ${useBrowserbase ? 'Browserbase (cloud)' : `local (${USER_DATA_DIR})`}.`,
+  );
+  let session = await acquire(HEADLESS);
+  process.on('SIGTERM', () => session.close().then(() => process.exit(0)));
+  process.on('SIGINT', () => session.close().then(() => process.exit(0)));
   while (true) {
-    await tick(context);
+    await tick(session.context);
+    // A cloud session can drop; re-acquire if the Browserbase browser disconnected.
+    if (useBrowserbase && session.context.browser()?.isConnected() === false) {
+      await session.close().catch(() => {});
+      try {
+        session = await acquire(HEADLESS);
+      } catch (e) {
+        console.error('re-acquire failed:', e instanceof Error ? e.message : e);
+      }
+    }
     await sleep(POLL_INTERVAL_MS);
   }
 }

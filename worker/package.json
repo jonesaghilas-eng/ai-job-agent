@@ -8,6 +8,7 @@
     "start": "tsx src/index.ts"
   },
   "dependencies": {
+    "@browserbasehq/sdk": "^2.6.0",
     "playwright": "^1.49.0",
     "tsx": "^4.19.2"
   }
