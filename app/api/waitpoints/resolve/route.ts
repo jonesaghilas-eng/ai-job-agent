@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { resolveWaitpoint, WaitpointNotOpenError } from '@/lib/waitpoint';
-import { getCurrentUser } from '@/lib/auth';
+import { withUser } from '@/lib/with-tenant';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -11,7 +11,6 @@ export const dynamic = 'force-dynamic';
  * re-running the downstream effect.
  */
 export async function POST(req: Request) {
-  await getCurrentUser(); // sets tenant context; waitpoint writes auto-scoped per user
   let body: { id?: string; resolution?: unknown };
   try {
     body = await req.json();
@@ -30,11 +29,13 @@ export async function POST(req: Request) {
   }
 
   try {
-    const waitpoint = await resolveWaitpoint({
-      id: body.id,
-      resolution: (body.resolution ?? { confirmed: true }) as object,
+    return await withUser(async () => {
+      const waitpoint = await resolveWaitpoint({
+        id: body.id!,
+        resolution: (body.resolution ?? { confirmed: true }) as object,
+      });
+      return NextResponse.json({ success: true, waitpoint });
     });
-    return NextResponse.json({ success: true, waitpoint });
   } catch (error) {
     if (error instanceof WaitpointNotOpenError) {
       return NextResponse.json(

@@ -1,11 +1,11 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { getCurrentUser } from '@/lib/auth';
+import { withUser } from '@/lib/with-tenant';
 
 /** AI transparency: aggregates over the AiLog audit trail + score distribution. */
 export async function GET() {
   try {
-    const user = await getCurrentUser(); // sets tenant context; aggregates auto-scoped
+    return await withUser(async (user) => {
     const [byAction, byModel, totals, bucketRows] = await Promise.all([
       prisma.aiLog.groupBy({
         by: ['action'],
@@ -39,6 +39,7 @@ export async function GET() {
         byModel: byModel.map((m) => ({ model: m.model_version, count: m._count._all })),
         scoreDistribution,
       },
+    });
     });
   } catch (error) {
     console.error('GET /api/insights failed:', error);

@@ -1,11 +1,11 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { getCurrentUser } from '@/lib/auth';
+import { withUser } from '@/lib/with-tenant';
 
 /** Agent run history — surfaces the AgentRun table (previously invisible). */
 export async function GET() {
   try {
-    await getCurrentUser(); // sets tenant context; runs are auto-scoped per user
+    return await withUser(async () => {
     const runs = await prisma.agentRun.findMany({
       orderBy: { started_at: 'desc' },
       take: 50,
@@ -22,6 +22,7 @@ export async function GET() {
       },
     });
     return NextResponse.json({ success: true, runs });
+    });
   } catch (error) {
     console.error('GET /api/runs failed:', error);
     return NextResponse.json({ success: false, error: 'Failed to load runs.' }, { status: 500 });

@@ -12,6 +12,7 @@ import {
 import { transitionJobState, handleJobError } from '@/lib/state-machine';
 import { autoApplyEmail } from '@/lib/apply/auto';
 import { getCurrentUser } from '@/lib/auth';
+import { runWithTenant } from '@/lib/tenant';
 import { budgetOk } from '@/lib/budget';
 import { parsePreferences, searchQueries, preferenceSummary } from '@/lib/preferences';
 import { profileHighlights } from '@/lib/profile';
@@ -24,7 +25,6 @@ const MIN_SCORE_CAP = 0.50;
 
 export async function POST(req: Request) {
   const startTime = Date.now();
-  let run: Awaited<ReturnType<typeof prisma.agentRun.findFirst>> = null;
 
   // Optional per-session controls: how many jobs to pull this run and an
   // optional query override. Body is optional (cron/top-bar send none).
@@ -50,11 +50,21 @@ export async function POST(req: Request) {
     ? body.queries.filter((q): q is string => typeof q === 'string' && q.trim() !== '').map((q) => q.trim())
     : [];
 
+  // Resolve the user OUTSIDE the tenant scope (User isn't tenant-scoped), then run
+  // the entire agent inside a real ALS tenant context (storage.run). enterWith
+  // alone does not reliably survive the await back into this handler, which left
+  // tenant queries running with no context (intermittent 500s); runWithTenant is
+  // reliable and also prevents context bleed across reused serverless instances.
+  let user: Awaited<ReturnType<typeof getCurrentUser>>;
   try {
-    // Resolve the user FIRST so tenant context is set before any tenant query
-    // (all AgentRun/Job/etc. queries below are auto-scoped to this user).
-    const user = await getCurrentUser();
+    user = await getCurrentUser();
+  } catch {
+    return NextResponse.json({ success: false, error: 'UNAUTHENTICATED' }, { status: 401 });
+  }
 
+  return runWithTenant(user.id, async () => {
+    let run: Awaited<ReturnType<typeof prisma.agentRun.findFirst>> = null;
+    try {
     // Self-heal: expire this user's RUNNING runs that crashed (started > 2 min
     // ago) so the per-user lock never wedges permanently.
     const twoMinutesAgo = new Date(Date.now() - 120000);
@@ -375,15 +385,16 @@ export async function POST(req: Request) {
       stats: { fetched: fetchedCount, scored: scoredCount, generated: generatedCount }
     });
 
-  } catch (error) {
-    console.error("Agent Run Error:", error);
-    // Release the lock: never leave the run stuck in RUNNING.
-    if (run) {
-      await prisma.agentRun
-        .update({ where: { id: run.id }, data: { status: "FAILED", ended_at: new Date() } })
-        .catch(() => {});
+    } catch (error) {
+      console.error("Agent Run Error:", error);
+      // Release the lock: never leave the run stuck in RUNNING.
+      if (run) {
+        await prisma.agentRun
+          .update({ where: { id: run.id }, data: { status: "FAILED", ended_at: new Date() } })
+          .catch(() => {});
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      return NextResponse.json({ success: false, error: message }, { status: 500 });
     }
-    const message = error instanceof Error ? error.message : String(error);
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
-  }
+  });
 }

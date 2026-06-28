@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { getCurrentUser } from '@/lib/auth';
+import { withUser } from '@/lib/with-tenant';
 import { buildResume } from '@/lib/resume';
 
 export const runtime = 'nodejs';
@@ -16,15 +16,15 @@ export async function POST(req: Request) {
     body = {};
   }
 
-  const user = await getCurrentUser();
-  const job = body.jobId ? await prisma.job.findUnique({ where: { id: body.jobId } }) : null;
-  if (body.jobId && !job) {
-    return NextResponse.json({ success: false, error: 'Job not found' }, { status: 404 });
-  }
-
   try {
-    const resume = await buildResume(user, job);
-    return NextResponse.json({ success: true, resume });
+    return await withUser(async (user) => {
+      const job = body.jobId ? await prisma.job.findUnique({ where: { id: body.jobId } }) : null;
+      if (body.jobId && !job) {
+        return NextResponse.json({ success: false, error: 'Job not found' }, { status: 404 });
+      }
+      const resume = await buildResume(user, job);
+      return NextResponse.json({ success: true, resume });
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to build résumé';
     const status = message.includes('API key') ? 400 : 500;

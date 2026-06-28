@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getCurrentUser } from '@/lib/auth';
+import { withUser } from '@/lib/with-tenant';
 import { prisma } from '@/lib/db';
 import { parsePreferences, sanitizePreferences, searchQueries } from '@/lib/preferences';
 import { listEnabledSources } from '@/lib/sources';
@@ -13,56 +13,58 @@ export const dynamic = 'force-dynamic';
  * which roles it searches, where, and whether it's ready (CV + key + a target).
  */
 export async function GET() {
-  const user = await getCurrentUser();
-  const prefs = parsePreferences(user.preferences_json);
-  const queries = prefs.queries.length ? searchQueries(prefs) : [];
+  return withUser(async (user) => {
+    const prefs = parsePreferences(user.preferences_json);
+    const queries = prefs.queries.length ? searchQueries(prefs) : [];
 
-  const key = await prisma.apiKey.findFirst({ where: { user_id: user.id, is_active: true } });
+    const key = await prisma.apiKey.findFirst({ where: { user_id: user.id, is_active: true } });
 
-  // Models the user can pick from for THIS run (cover-letter model). Derived from
-  // their active key's provider, de-duped by id. Scoring stays on a JSON-safe
-  // model regardless, so any pick here is safe. `expensive` drives the estimate.
-  const providerId = key && isProviderId(key.provider) ? key.provider : null;
-  const seen = new Set<string>();
-  const models = providerId
-    ? PROVIDERS[providerId].models
-        .filter((m) => (seen.has(m.id) ? false : (seen.add(m.id), true)))
-        .map((m) => ({ id: m.id, label: m.label, expensive: m.id.includes('reasoner') || m.tier === 'premium' }))
-    : [];
-  // Prefer the user's saved cover-letter model if it's available for this provider.
-  const defaultModel =
-    user.premium_model && models.some((m) => m.id === user.premium_model)
-      ? user.premium_model
-      : models[0]?.id ?? null;
+    // Models the user can pick from for THIS run (cover-letter model). Derived from
+    // their active key's provider, de-duped by id. Scoring stays on a JSON-safe
+    // model regardless, so any pick here is safe. `expensive` drives the estimate.
+    const providerId = key && isProviderId(key.provider) ? key.provider : null;
+    const seen = new Set<string>();
+    const models = providerId
+      ? PROVIDERS[providerId].models
+          .filter((m) => (seen.has(m.id) ? false : (seen.add(m.id), true)))
+          .map((m) => ({ id: m.id, label: m.label, expensive: m.id.includes('reasoner') || m.tier === 'premium' }))
+      : [];
+    // Prefer the user's saved cover-letter model if it's available for this provider.
+    const defaultModel =
+      user.premium_model && models.some((m) => m.id === user.premium_model)
+        ? user.premium_model
+        : models[0]?.id ?? null;
 
-  return NextResponse.json({
-    queries,
-    sources: listEnabledSources(),
-    hasCv: Boolean(user.cv_text && user.cv_text.trim()),
-    hasKey: Boolean(key),
-    models,
-    defaultModel,
-    minScore: prefs.min_score,
-    strategy: prefs.strategy || '',
-    autoApply: prefs.auto_apply,
-    gmailConnected: Boolean(user.gmail_refresh_token),
-    canAutoSend:
-      Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET && user.gmail_refresh_token) ||
-      Boolean(process.env.RESEND_API_KEY && process.env.APPLY_FROM_EMAIL),
+    return NextResponse.json({
+      queries,
+      sources: listEnabledSources(),
+      hasCv: Boolean(user.cv_text && user.cv_text.trim()),
+      hasKey: Boolean(key),
+      models,
+      defaultModel,
+      minScore: prefs.min_score,
+      strategy: prefs.strategy || '',
+      autoApply: prefs.auto_apply,
+      gmailConnected: Boolean(user.gmail_refresh_token),
+      canAutoSend:
+        Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET && user.gmail_refresh_token) ||
+        Boolean(process.env.RESEND_API_KEY && process.env.APPLY_FROM_EMAIL),
+    });
   });
 }
 
 /** Toggle auto-apply mode (auto-send email applications during a run). */
 export async function POST(req: Request) {
-  const user = await getCurrentUser();
   let body: { autoApply?: boolean };
   try {
     body = await req.json();
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid body' }, { status: 400 });
   }
-  const current = parsePreferences(user.preferences_json);
-  const updated = sanitizePreferences({ auto_apply: Boolean(body.autoApply) }, current);
-  await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(updated) } });
-  return NextResponse.json({ success: true, autoApply: updated.auto_apply });
+  return withUser(async (user) => {
+    const current = parsePreferences(user.preferences_json);
+    const updated = sanitizePreferences({ auto_apply: Boolean(body.autoApply) }, current);
+    await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(updated) } });
+    return NextResponse.json({ success: true, autoApply: updated.auto_apply });
+  });
 }
