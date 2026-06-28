@@ -31,8 +31,12 @@ export async function GET(req: Request) {
     return NextResponse.json({ success: false, error: 'No CV file on file' }, { status: 404 });
   }
 
-  const bytes = user.cv_file as unknown as Uint8Array;
-  return new Response(Buffer.from(bytes), {
+  // cv_file is stored as base64 text (see schema + cv-upload) — decode to bytes.
+  const buf = Buffer.from(user.cv_file, 'base64');
+  if (buf.length === 0) {
+    return NextResponse.json({ success: false, error: 'CV file is empty — re-upload it' }, { status: 404 });
+  }
+  return new Response(buf, {
     status: 200,
     headers: {
       'Content-Type': user.cv_mime || 'application/octet-stream',
