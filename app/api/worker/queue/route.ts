@@ -50,8 +50,11 @@ export async function GET(req: Request) {
     where: { id: { in: [...new Set(ready.map((c) => c.user_id))] } },
     select: { id: true, preferences_json: true },
   });
-  const contextByUser = new Map(
-    owners.map((u) => [u.id, parsePreferences(u.preferences_json).browserbase_context_id || null]),
+  const prefsByUser = new Map(
+    owners.map((u) => {
+      const p = parsePreferences(u.preferences_json);
+      return [u.id, { contextId: p.browserbase_context_id || null, autoSubmit: p.auto_submit }];
+    }),
   );
 
   const queue = ready.map((c) => ({
@@ -59,7 +62,8 @@ export async function GET(req: Request) {
     applyUrl: c.apply_target ?? c.url,
     title: c.title,
     company: c.company,
-    contextId: contextByUser.get(c.user_id) ?? null,
+    contextId: prefsByUser.get(c.user_id)?.contextId ?? null,
+    autoSubmit: prefsByUser.get(c.user_id)?.autoSubmit ?? false,
   }));
 
   return NextResponse.json({ success: true, queue });

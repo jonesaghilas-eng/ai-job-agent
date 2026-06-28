@@ -45,6 +45,7 @@ export async function GET() {
       minScore: prefs.min_score,
       strategy: prefs.strategy || '',
       autoApply: prefs.auto_apply,
+      autoSubmit: prefs.auto_submit,
       gmailConnected: Boolean(user.gmail_refresh_token),
       canAutoSend:
         Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET && user.gmail_refresh_token) ||
@@ -53,9 +54,9 @@ export async function GET() {
   });
 }
 
-/** Toggle auto-apply mode (auto-send email applications during a run). */
+/** Toggle auto-apply (email) and/or autonomous submit (browser) modes. */
 export async function POST(req: Request) {
-  let body: { autoApply?: boolean };
+  let body: { autoApply?: boolean; autoSubmit?: boolean };
   try {
     body = await req.json();
   } catch {
@@ -63,8 +64,11 @@ export async function POST(req: Request) {
   }
   return withUser(async (user) => {
     const current = parsePreferences(user.preferences_json);
-    const updated = sanitizePreferences({ auto_apply: Boolean(body.autoApply) }, current);
+    const patch: Record<string, boolean> = {};
+    if (typeof body.autoApply === 'boolean') patch.auto_apply = body.autoApply;
+    if (typeof body.autoSubmit === 'boolean') patch.auto_submit = body.autoSubmit;
+    const updated = sanitizePreferences(patch, current);
     await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(updated) } });
-    return NextResponse.json({ success: true, autoApply: updated.auto_apply });
+    return NextResponse.json({ success: true, autoApply: updated.auto_apply, autoSubmit: updated.auto_submit });
   });
 }
