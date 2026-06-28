@@ -14,6 +14,9 @@
  */
 import { chromium, type Browser, type BrowserContext, type ElementHandle, type Page } from 'playwright';
 import Browserbase from '@browserbasehq/sdk';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const APP_URL = (process.env.APP_URL ?? '').replace(/\/$/, '');
 const WORKER_SECRET = process.env.WORKER_SECRET ?? '';
@@ -109,16 +112,19 @@ async function reportFailed(jobKey: string, reason: string): Promise<void> {
 interface QueueItem { jobKey: string; applyUrl: string; title: string; company: string; contextId?: string | null }
 interface RawField { name: string; label?: string; type?: string; options?: string[] }
 
-async function extractFields(page: Page): Promise<{ fields: RawField[]; handles: ElementHandle[] }> {
+async function extractFields(
+  page: Page,
+): Promise<{ fields: RawField[]; handles: ElementHandle[]; fileHandles: ElementHandle[] }> {
   const handles = await page.$$('input, textarea, select');
   const fields: RawField[] = [];
   const kept: ElementHandle[] = [];
+  const fileHandles: ElementHandle[] = [];
   for (let i = 0; i < handles.length; i++) {
     const h = handles[i];
     const meta = await h.evaluate((el) => {
       const e = el as HTMLInputElement;
       const type = e.tagName.toLowerCase() === 'select' ? 'select' : (e.type || 'text');
-      if (['hidden', 'submit', 'button', 'file', 'image', 'reset'].includes(type)) return null;
+      if (['hidden', 'submit', 'button', 'image', 'reset'].includes(type)) return null;
       const label =
         e.getAttribute('aria-label') ||
         e.getAttribute('placeholder') ||
@@ -133,10 +139,38 @@ async function extractFields(page: Page): Promise<{ fields: RawField[]; handles:
       return { type, label, options };
     });
     if (!meta) continue;
+    if (meta.type === 'file') { fileHandles.push(h); continue; } // CV upload, handled separately
     fields.push({ name: `field_${kept.length}`, label: meta.label, type: meta.type, options: meta.options });
     kept.push(h);
   }
-  return { fields, handles: kept };
+  return { fields, handles: kept, fileHandles };
+}
+
+/** Download the user's CV from the app and upload it to every file input. */
+async function uploadCv(jobKey: string, fileHandles: ElementHandle[]): Promise<number> {
+  if (fileHandles.length === 0) return 0;
+  const res = await fetch(`${APP_URL}/api/worker/cv?jobKey=${encodeURIComponent(jobKey)}`, {
+    headers: { Authorization: `Bearer ${WORKER_SECRET}` },
+  });
+  if (!res.ok) {
+    console.log(`[job ${jobKey}] no CV available to upload (${res.status}).`);
+    return 0;
+  }
+  const filename = res.headers.get('x-filename') || 'CV.pdf';
+  const buf = Buffer.from(await res.arrayBuffer());
+  const tmp = path.join(os.tmpdir(), `nexus-cv-${Date.now()}-${filename}`);
+  fs.writeFileSync(tmp, buf);
+  let uploaded = 0;
+  for (const h of fileHandles) {
+    try {
+      await h.setInputFiles(tmp);
+      uploaded++;
+    } catch {
+      // some file inputs are hidden behind custom widgets; the human attaches it
+    }
+  }
+  fs.unlinkSync(tmp);
+  return uploaded;
 }
 
 async function fill(handles: ElementHandle[], answers: { name: string; value: string; confident: boolean }[]) {
@@ -225,8 +259,8 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
       }
     }
 
-    const { fields, handles } = await extractFields(page);
-    if (fields.length === 0) {
+    const { fields, handles, fileHandles } = await extractFields(page);
+    if (fields.length === 0 && fileHandles.length === 0) {
       console.log(`[job ${item.jobKey}] no form fields found — leaving for manual apply.`);
       await reportFailed(item.jobKey, 'no form fields');
       return;
@@ -238,16 +272,23 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
     );
     const filled = await fill(handles, answers);
 
+    // Upload the candidate's real CV to any file inputs (most applications need it).
+    const cvUploaded = await uploadCv(item.jobKey, fileHandles).catch(() => 0);
+    if (cvUploaded) filled.push({ label: 'CV', value: 'uppladdat' });
+
+    const cvNote = fileHandles.length
+      ? ` CV: ${cvUploaded}/${fileHandles.length} uppladdat.`
+      : '';
     await api('/api/worker/prepared', {
       method: 'POST',
       body: JSON.stringify({
         jobKey: item.jobKey,
         applyUrl: item.applyUrl,
-        summary: `Filled ${filled.length}/${fields.length} fields. Review and confirm to submit.`,
+        summary: `Filled ${filled.length} field(s).${cvNote} Review and confirm to submit.`,
         filled,
       }),
     });
-    console.log(`[job ${item.jobKey}] filled ${filled.length}/${fields.length}; waiting for human commit…`);
+    console.log(`[job ${item.jobKey}] filled ${filled.length} fields, CV ${cvUploaded}/${fileHandles.length}; waiting for human commit…`);
 
     // Wait for the human to resolve the CONFIRM_SUBMIT waitpoint.
     const deadline = Date.now() + COMMIT_TIMEOUT_MS;

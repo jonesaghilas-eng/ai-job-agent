@@ -51,10 +51,24 @@ export async function mapFormFields(user: User, job: Job, fields: FormField[]): 
       'You fill job application forms from the candidate\'s real data. For each field, return the best answer grounded ONLY in the provided CV/profile — never invent. If a field asks something not supported by the data (salary, eligibility, custom screening you cannot infer), return an empty value and confident=false so a human completes it. Match select/radio answers to the given options exactly.',
     prompt:
       `Job: ${job.title} @ ${job.company}\n${job.description}\n\n` +
+      `Candidate contact — name: ${user.name || '(unknown)'}, email: ${user.email || '(unknown)'}\n\n` +
       `Candidate profile:\n${profile || user.cv_text}\n\nCV:\n${user.cv_text}\n\n` +
       `Form fields (JSON):\n${JSON.stringify(fields)}`,
     tags: ['form_map'],
   });
   await recordCost({ runId: 'adhoc-worker', node: 'FORM_MAP', model: llm.cover.model, usage });
+
+  // Deterministic backfill for email — it's on the User record, so never let the
+  // model leave it blank or guess it.
+  if (user.email) {
+    const byName = new Map(object.answers.map((a) => [a.name, a]));
+    for (const f of fields) {
+      if (f.type === 'email' || /e-?post|email/i.test(f.label ?? '')) {
+        const a = byName.get(f.name);
+        if (!a) object.answers.push({ name: f.name, value: user.email, confident: true });
+        else if (!a.value) { a.value = user.email; a.confident = true; }
+      }
+    }
+  }
   return object;
 }
