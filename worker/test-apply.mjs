@@ -28,7 +28,7 @@ try {
 
   const handles = await page.$$('input, textarea, select');
   const fields = [];
-  let fileInputs = 0;
+  const fileHandles = [];
   for (const h of handles) {
     const meta = await h.evaluate((el) => {
       const e = el;
@@ -38,10 +38,11 @@ try {
         (e.labels && e.labels[0]?.textContent?.trim()) || e.getAttribute('name') || e.id || '';
       return { type, label };
     });
-    if (meta.type === 'file') { fileInputs++; continue; }
+    if (meta.type === 'file') { fileHandles.push(h); continue; }
     if (['hidden', 'submit', 'button', 'image', 'reset'].includes(meta.type)) continue;
     fields.push({ name: `field_${fields.length}`, label: meta.label, type: meta.type });
   }
+  const fileInputs = fileHandles.length;
 
   let answers = [];
   let mapErr = null;
@@ -56,6 +57,29 @@ try {
     answers = j.answers || [];
   } catch (e) { mapErr = e.message; }
 
+  // Test CV upload against the real file inputs (download from app → setInputFiles).
+  let cvUploaded = 0;
+  let cvErr = null;
+  if (fileHandles.length) {
+    try {
+      const cvRes = await fetch(`${APP_URL}/api/worker/cv?jobKey=${encodeURIComponent(JOB)}`, {
+        headers: { Authorization: `Bearer ${SECRET}` },
+      });
+      if (!cvRes.ok) {
+        cvErr = `cv endpoint HTTP ${cvRes.status}`;
+      } else {
+        const fname = cvRes.headers.get('x-filename') || 'CV.pdf';
+        const buf = Buffer.from(await cvRes.arrayBuffer());
+        const tmp = `/tmp/nexus-cv-${Date.now()}-${fname}`;
+        fs.writeFileSync(tmp, buf);
+        for (const h of fileHandles) {
+          try { await h.setInputFiles(tmp); cvUploaded++; } catch (e) { cvErr = e.message; }
+        }
+        fs.unlinkSync(tmp);
+      }
+    } catch (e) { cvErr = e.message; }
+  }
+
   await page.screenshot({ path: new URL('./apply-test.png', import.meta.url).pathname, fullPage: true }).catch(() => {});
 
   console.log('===RESULT===');
@@ -64,6 +88,8 @@ try {
     fieldsFound: fields.length,
     cvUploadField: fileInputs > 0,
     fileInputs,
+    cvUploaded,
+    cvError: cvErr,
     mapError: mapErr,
     answersCount: answers.length,
     fields,
