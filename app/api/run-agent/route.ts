@@ -62,13 +62,15 @@ export async function POST(req: Request) {
 
   // Optional per-session controls: how many jobs to pull this run and an
   // optional query override. Body is optional (cron/top-bar send none).
-  let body: { limit?: number; queries?: string[]; letterModel?: string; instructions?: string; quality?: boolean } = {};
+  let body: { limit?: number; queries?: string[]; letterModel?: string; instructions?: string; quality?: boolean; offset?: number } = {};
   try {
     body = await req.json();
   } catch {
     body = {};
   }
   const fetchCap = Math.min(30, Math.max(1, Number(body.limit) || MAX_FETCH));
+  // Page offset so repeated cycles in a timed run fetch NEW postings, not the same.
+  const offset = Math.max(0, Math.min(2000, Number(body.offset) || 0));
   const genCap = Math.min(8, Math.max(1, Math.round(fetchCap / 5)));
   // Deliberate quality mode: raise the match bar and draft fewer-but-better.
   const quality = body.quality === true;
@@ -215,7 +217,7 @@ export async function POST(req: Request) {
       const seenUrls = new Set<string>();
       for (const q of queries) {
         if (rawJobs.length >= fetchCap) break;
-        const batch = await fetchAllSources(q, fetchCap);
+        const batch = await fetchAllSources(q, fetchCap, offset);
         for (const jd of batch) {
           if (rawJobs.length >= fetchCap) break;
           if (seenUrls.has(jd.url)) continue;
