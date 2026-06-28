@@ -63,6 +63,10 @@ export default function ApplicationsPage() {
   const [selected, setSelected] = useState<Job | null>(null);
   const [applying, setApplying] = useState(false);
   const [picked, setPicked] = useState<Set<string>>(new Set());
+  // Live apply visualizer: per-job progress so you SEE what the agent is doing.
+  const [runLog, setRunLog] = useState<{ id: string; title: string; status: string; detail?: string }[]>([]);
+
+  const jobById = useMemo(() => new Map(jobs.map((j) => [j.id, j])), [jobs]);
 
   // Any job that isn't already applied/rejected can be applied to (a draft is
   // written on the fly if it doesn't have one yet).
@@ -77,39 +81,32 @@ export default function ApplicationsPage() {
       return next;
     });
 
-  // Select jobs → one button → apply: emails sent now via Gmail; form/external are
-  // queued for the browser agent (which fills + submits per your autonomous/review
-  // setting). No selection = apply to all drafts.
+  // Apply selected jobs ONE AT A TIME, updating a live panel per job — you see it
+  // draft, send, queue, or fail (with the exact reason). No selection = all drafts.
   async function applyJobs(ids: string[]) {
     if (applying) return;
     const targets = ids.length ? ids : draftableIds;
     if (targets.length === 0) return;
     setApplying(true);
-    const id = toast.loading(`Ansöker till ${targets.length} jobb…`);
-    try {
-      const res = await fetch('/api/apply/batch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(ids.length ? { jobIds: ids } : {}),
-      });
-      const json = await res.json().catch(() => ({ success: false }));
-      if (!res.ok || !json.success) {
-        toast.error(json.error ?? 'Kunde inte ansöka.', { id });
-        return;
+    setRunLog(targets.map((id) => ({ id, title: jobById.get(id)?.title ?? 'Jobb', status: 'pending' })));
+    for (const jid of targets) {
+      setRunLog((prev) => prev.map((r) => (r.id === jid ? { ...r, status: 'working' } : r)));
+      try {
+        const res = await fetch('/api/apply/one', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jobId: jid }),
+        });
+        const d = await res.json().catch(() => ({ success: false }));
+        const status = d.success ? d.status : 'failed';
+        setRunLog((prev) => prev.map((r) => (r.id === jid ? { ...r, status, detail: d.detail ?? d.error } : r)));
+      } catch {
+        setRunLog((prev) => prev.map((r) => (r.id === jid ? { ...r, status: 'failed', detail: 'nätverksfel' } : r)));
       }
-      const s = json.summary as { sent: number; queued_browser: number; needs_email_setup: number; failed: number };
-      const parts = [`${s.sent} mejl skickade`];
-      if (s.queued_browser) parts.push(`${s.queued_browser} hanteras av webb-agenten`);
-      if (s.needs_email_setup) parts.push(`${s.needs_email_setup} saknar e-postuppkoppling`);
-      if (s.failed) parts.push(`${s.failed} misslyckades`);
-      toast.success(parts.join(' · '), { id });
-      setPicked(new Set());
-      await queryClient.invalidateQueries();
-    } catch {
-      toast.error('Kunde inte ansöka.', { id });
-    } finally {
-      setApplying(false);
     }
+    setApplying(false);
+    setPicked(new Set());
+    await queryClient.invalidateQueries();
   }
 
   const columns = useMemo<ColumnDef<Job>[]>(
@@ -233,6 +230,41 @@ export default function ApplicationsPage() {
               );
             })}
           </ul>
+        </div>
+      )}
+
+      {/* Live apply visualizer — see exactly what the agent does per job. */}
+      {runLog.length > 0 && (
+        <div className="mb-6 rounded-xl border border-border bg-card p-4">
+          <p className="mb-2 text-sm font-medium">
+            Ansökningskörning {applying ? '— pågår…' : '— klar'} ({runLog.filter((r) => r.status === 'sent').length} skickade ·{' '}
+            {runLog.filter((r) => r.status === 'queued_browser').length} till webb-agent)
+          </p>
+          <ul className="max-h-72 space-y-1.5 overflow-auto">
+            {runLog.map((r) => {
+              const label =
+                r.status === 'pending' ? 'Väntar'
+                : r.status === 'working' ? 'Skriver brev & ansöker…'
+                : r.status === 'sent' ? '✅ Skickad (mejl)'
+                : r.status === 'queued_browser' ? '🌐 Köad för webb-agenten (formulär)'
+                : r.status === 'needs_email_setup' ? '⚠️ Anslut Gmail för att skicka'
+                : r.status === 'no_draft' ? '❌ Kunde inte skriva brev'
+                : r.status === 'skipped' ? 'Hoppad (redan ansökt)'
+                : '❌ Misslyckades';
+              return (
+                <li key={r.id} className="flex items-center gap-2 text-sm">
+                  {r.status === 'working' && <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />}
+                  <span className="min-w-0 flex-1 truncate">{r.title}</span>
+                  <span className="shrink-0 text-xs text-muted-foreground" title={r.detail}>{label}</span>
+                </li>
+              );
+            })}
+          </ul>
+          {runLog.some((r) => r.detail && (r.status === 'failed' || r.status === 'no_draft')) && (
+            <p className="mt-2 text-xs text-muted-foreground">
+              Detalj: {runLog.find((r) => r.detail && (r.status === 'failed' || r.status === 'no_draft'))?.detail}
+            </p>
+          )}
         </div>
       )}
 
