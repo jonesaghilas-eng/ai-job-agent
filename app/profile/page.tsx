@@ -5,7 +5,7 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { toast } from 'sonner';
-import { Save, ArrowLeft } from 'lucide-react';
+import { Save, ArrowLeft, Globe, Loader2, CheckCircle2 } from 'lucide-react';
 import Link from 'next/link';
 import { PageHeader } from '@/components/ui/page-header';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
@@ -211,7 +211,86 @@ export default function ProfilePage() {
         </form>
       )}
 
+      <div className="mt-6"><ApplyBrowserCard /></div>
+
       {!loading && <div className="mt-6"><ProfileGraph /></div>}
     </div>
+  );
+}
+
+/**
+ * One-click setup for the autonomous apply-browser. The operator wires one central
+ * key; here the user just connects and logs in once — no CLI, no keys.
+ */
+function ApplyBrowserCard() {
+  const [status, setStatus] = useState<{ configured: boolean; connected: boolean } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    fetch('/api/browser')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => d && setStatus({ configured: Boolean(d.configured), connected: Boolean(d.connected) }))
+      .catch(() => {});
+  }, []);
+
+  async function connect() {
+    setBusy(true);
+    try {
+      const res = await fetch('/api/browser', { method: 'POST' });
+      const d = await res.json().catch(() => ({ success: false }));
+      if (!res.ok || !d.success) {
+        toast.error(d.error ?? 'Kunde inte starta webbläsaren.');
+        return;
+      }
+      window.open(d.liveViewUrl, '_blank', 'noopener,noreferrer');
+      toast.success('Logga in i fliken som öppnades (LinkedIn m.m.), stäng den sen.');
+      setStatus((s) => (s ? { ...s, connected: true } : s));
+    } catch {
+      toast.error('Kunde inte starta webbläsaren.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2"><Globe className="size-5" /> Autonom ansökan (webbläsare)</CardTitle>
+        <CardDescription>
+          Ge agenten en egen inloggad webbläsare så den kan fylla i och ansöka på företagens sidor åt dig — den stannar
+          alltid för ditt godkännande innan något skickas.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        {status === null ? (
+          <Skeleton className="h-10 w-full" />
+        ) : !status.configured ? (
+          <p className="text-sm text-muted-foreground">
+            Den här funktionen aktiveras av administratören (central nyckel saknas än). Mejlansökningar fungerar redan
+            utan detta.
+          </p>
+        ) : status.connected ? (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span className="inline-flex items-center gap-1.5 text-sm text-emerald-700">
+              <CheckCircle2 className="size-4" /> Ansluten — agenten kan ansöka i ditt namn.
+            </span>
+            <Button variant="outline" size="sm" disabled={busy} onClick={connect}>
+              {busy ? <Loader2 className="size-4 animate-spin" /> : null} Logga in igen
+            </Button>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <p className="text-sm text-muted-foreground">
+              Klicka för att öppna en webbläsare där du loggar in en gång (LinkedIn m.m.). Inloggningen sparas så
+              agenten kan ansöka åt dig i fortsättningen.
+            </p>
+            <Button disabled={busy} onClick={connect}>
+              {busy ? <Loader2 className="size-4 animate-spin" /> : <Globe className="size-4" />}
+              Anslut ansöknings-webbläsare
+            </Button>
+          </div>
+        )}
+      </CardContent>
+    </Card>
   );
 }

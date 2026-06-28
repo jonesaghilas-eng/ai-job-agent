@@ -35,6 +35,7 @@ export interface Preferences {
   must_not_claim: string; // anti-hallucination guardrail — a HARD constraint, always injected
   auto_apply: boolean; // true → auto-send email applications during a run (else draft for review)
   intake_answers: Record<string, string>; // raw onboarding answers, so the wizard reloads exactly
+  browserbase_context_id: string; // the user's persistent cloud-browser context (apply-browser login)
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
@@ -59,6 +60,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   must_not_claim: '',
   auto_apply: false,
   intake_answers: {},
+  browserbase_context_id: '',
 };
 
 /** Parse a stored string→string map (e.g. raw intake answers), ignoring junk. */
@@ -113,6 +115,7 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     must_not_claim: typeof p.must_not_claim === 'string' ? p.must_not_claim.trim() : '',
     auto_apply: p.auto_apply === true,
     intake_answers: strMap(p.intake_answers),
+    browserbase_context_id: typeof p.browserbase_context_id === 'string' ? p.browserbase_context_id : '',
   };
 }
 
@@ -150,6 +153,7 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
       p.intake_answers && typeof p.intake_answers === 'object' && !Array.isArray(p.intake_answers)
         ? strMap(p.intake_answers)
         : current.intake_answers,
+    browserbase_context_id: pick(p.browserbase_context_id, current.browserbase_context_id, (x) => typeof x === 'string'),
   };
 }
 

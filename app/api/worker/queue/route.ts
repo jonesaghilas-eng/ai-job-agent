@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { setOperator } from '@/lib/tenant';
 import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
+import { parsePreferences } from '@/lib/preferences';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -24,7 +25,7 @@ export async function GET(req: Request) {
     },
     take: 10,
     orderBy: { score: 'desc' },
-    select: { id: true, title: true, company: true, apply_target: true, url: true },
+    select: { id: true, title: true, company: true, apply_target: true, url: true, user_id: true },
   });
 
   const ids = candidates.map((c) => c.id);
@@ -41,10 +42,25 @@ export async function GET(req: Request) {
     }),
   ]);
   const skip = new Set([...inProgress, ...failed].map((w) => w.job_key));
+  const ready = candidates.filter((c) => !skip.has(c.id));
 
-  const queue = candidates
-    .filter((c) => !skip.has(c.id))
-    .map((c) => ({ jobKey: c.id, applyUrl: c.apply_target ?? c.url, title: c.title, company: c.company }));
+  // Resolve each job owner's persistent apply-browser context so the worker drives
+  // THAT user's logged-in browser. (User isn't a tenant model — safe under operator.)
+  const owners = await prisma.user.findMany({
+    where: { id: { in: [...new Set(ready.map((c) => c.user_id))] } },
+    select: { id: true, preferences_json: true },
+  });
+  const contextByUser = new Map(
+    owners.map((u) => [u.id, parsePreferences(u.preferences_json).browserbase_context_id || null]),
+  );
+
+  const queue = ready.map((c) => ({
+    jobKey: c.id,
+    applyUrl: c.apply_target ?? c.url,
+    title: c.title,
+    company: c.company,
+    contextId: contextByUser.get(c.user_id) ?? null,
+  }));
 
   return NextResponse.json({ success: true, queue });
 }
