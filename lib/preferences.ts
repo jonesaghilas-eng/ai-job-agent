@@ -167,7 +167,15 @@ export function preferenceSummary(p: Preferences): string {
   const lines: string[] = [];
   if (p.current_role) lines.push(`Currently works as: ${p.current_role}`);
   if (p.queries.length) lines.push(`Roles of interest: ${p.queries.join(', ')}`);
-  if (p.locations.length) lines.push(`Locations: ${p.locations.join(', ')}`);
+  if (p.locations.length) {
+    const remoteNote = p.remote === 'remote' || p.remote === 'hybrid' || p.remote === 'any'
+      ? ' (remote roles are also acceptable)'
+      : '';
+    lines.push(
+      `HARD CONSTRAINT — location: only ${p.locations.join(' or ')}${remoteNote}. ` +
+      `A job in any other city is a poor match — score it low.`,
+    );
+  }
   if (p.remote !== 'any') lines.push(`Work mode: ${p.remote}`);
   if (p.employment_types.length) lines.push(`Employment types: ${p.employment_types.join(', ')}`);
   if (p.seniority.length) lines.push(`Seniority: ${p.seniority.join(', ')}`);
