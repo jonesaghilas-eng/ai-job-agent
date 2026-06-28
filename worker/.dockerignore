@@ -1,0 +1,8 @@
+# Keep the deployed worker image clean — deps are installed in the image, and the
+# local browser profile / test artifacts / secrets must never ship to Railway.
+node_modules
+nexus-profile
+*.png
+test-apply.mjs
+.env
+.env.*

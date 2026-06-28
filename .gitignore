@@ -2,6 +2,7 @@
 
 # dependencies
 /node_modules
+node_modules/
 /.pnp
 .pnp.*
 .yarn/*
@@ -41,3 +42,9 @@ yarn-error.log*
 next-env.d.ts
 
 /app/generated/prisma
+
+# worker (Railway): local browser profile + test artifacts must never be committed
+# — they leak local session state and would ship to the deployed worker.
+worker/nexus-profile/
+worker/*.png
+worker/test-apply.mjs

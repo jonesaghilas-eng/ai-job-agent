@@ -21,35 +21,48 @@ export type TierStatus =
   | 'not_found'
   | 'failed';
 
-export async function applyTiered(user: User, jobId: string): Promise<TierStatus> {
+/** Status + a human-readable detail (esp. WHY something failed) for the UI/logs. */
+export interface TierResult {
+  status: TierStatus;
+  detail?: string;
+}
+
+export async function applyTiered(user: User, jobId: string): Promise<TierResult> {
   const job = await prisma.job.findUnique({
     where: { id: jobId },
     include: { applications: { orderBy: { timestamp: 'desc' }, take: 1 } },
   });
-  if (!job) return 'not_found';
-  if (['APPLIED', 'REJECTED'].includes(job.status)) return 'skipped';
+  if (!job) return { status: 'not_found' };
+  if (['APPLIED', 'REJECTED'].includes(job.status)) return { status: 'skipped' };
 
   // No draft yet? Write one now (grounded in the CV/profile) so a selected job is
   // immediately appliable — you no longer need a separate "generate" step first.
   if (!job.applications[0]?.cover_letter?.trim()) {
     try {
       await draftForJob(user, jobId);
-    } catch {
-      return 'no_draft';
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : 'draft failed';
+      console.error(`applyTiered draft failed for ${jobId}:`, detail);
+      return { status: 'no_draft', detail };
     }
   }
 
   if (job.apply_method === 'EMAIL' && job.apply_target) {
-    const res = await autoApplyEmail(user, jobId);
-    if (res.applied) return 'sent';
-    if (res.reason === 'not_configured') return 'needs_email_setup';
-    if (res.reason === 'not_email') return 'queued_browser'; // defensive — treat as non-email
-    return 'failed'; // needs_verification / not_found
+    try {
+      const res = await autoApplyEmail(user, jobId);
+      if (res.applied) return { status: 'sent' };
+      if (res.reason === 'not_configured') return { status: 'needs_email_setup' };
+      if (res.reason === 'not_email') return { status: 'queued_browser' };
+      return { status: 'failed', detail: `email: ${res.reason}` };
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : 'send failed';
+      console.error(`applyTiered email failed for ${jobId}:`, detail);
+      return { status: 'failed', detail };
+    }
   }
 
-  // FORM / EXTERNAL — needs the browser agent. It stays DRAFTED; the worker queue
-  // (and slice 3) pick it up. Nothing to send from here.
-  return 'queued_browser';
+  // FORM / EXTERNAL — drafted; the browser agent fills + submits it.
+  return { status: 'queued_browser' };
 }
 
 export interface BatchSummary {
@@ -87,7 +100,7 @@ export async function applyBatch(user: User, jobIds?: string[]): Promise<BatchSu
 
   for (const j of jobs) {
     try {
-      const status = await applyTiered(user, j.id);
+      const { status } = await applyTiered(user, j.id);
       summary[status === 'not_found' ? 'failed' : status] += 1;
     } catch (err) {
       console.error('applyBatch failed for', j.id, err);

@@ -32,7 +32,25 @@ export async function draftForJob(user: User, jobId: string, letterModel?: strin
   const prefs = parsePreferences(user.preferences_json);
   const highlights = await profileHighlights(user.id, `${job.title} ${job.description}`);
   const ctx = [preferenceSummary(prefs), highlights].filter(Boolean).join('\n\n');
-  const runId = 'adhoc-draft';
+
+  // Ad-hoc drafts (manual apply) still call the LLM, and every AI call is logged
+  // to AiLog whose run_id is a REQUIRED FK to AgentRun. A literal 'adhoc-draft'
+  // id has no matching run, so the log write hit AiLog_run_id_fkey and silently
+  // killed the draft. Reuse ONE sentinel "manual applications" run per user so
+  // those logs have a real parent. status COMPLETED keeps it out of the runs list
+  // as active and clear of the single-RUNNING per-user lock.
+  const adhocRun = await prisma.agentRun.upsert({
+    where: { id: `adhoc-${user.id}` },
+    create: {
+      id: `adhoc-${user.id}`,
+      user_id: user.id,
+      status: 'COMPLETED',
+      instructions: 'Manuella ansökningar (utkast på begäran)',
+      ended_at: new Date(),
+    },
+    update: {},
+  });
+  const runId = adhocRun.id;
 
   const strategy = await buildStrategy(llm.cover, job.id, job, user.cv_text, runId, ctx);
   const letterCfg = letterModel ? { ...llm.cover, model: letterModel } : llm.cover;
