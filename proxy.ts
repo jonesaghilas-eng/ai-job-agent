@@ -19,24 +19,25 @@ function constantEq(a: string, b: string): boolean {
   return r === 0;
 }
 
-// The one stable production host. Auth cookies are per-domain, so we keep every
-// production visit on this host — otherwise per-deploy URLs each look "logged out"
-// and the user has to sign in again and again.
-const CANONICAL_HOST = process.env.CANONICAL_HOST || 'ai-job-agent-rouge.vercel.app';
+// Optional canonical host (keeps auth cookies on one domain). OFF unless
+// CANONICAL_HOST is explicitly set — and the auth handshake (/auth, /signin) is
+// never redirected, so OAuth can't get stuck mid-flow. Only enable once the host
+// is in Supabase's allowed redirect URLs.
+const CANONICAL_HOST = process.env.CANONICAL_HOST;
 
 export async function proxy(req: NextRequest) {
   const { pathname } = req.nextUrl;
 
-  // Canonicalize the host in production only (never touch previews/localhost, and
-  // never server-to-server /api calls from the worker/cron). Keeps the session
-  // alive across visits by always landing on one domain.
   const host = req.headers.get('host');
   if (
+    CANONICAL_HOST &&
     process.env.VERCEL_ENV === 'production' &&
     host &&
     host !== CANONICAL_HOST &&
     !host.includes('localhost') &&
-    !pathname.startsWith('/api/')
+    !pathname.startsWith('/api/') &&
+    !pathname.startsWith('/auth') &&
+    !pathname.startsWith('/signin')
   ) {
     const url = new URL(req.url);
     url.host = CANONICAL_HOST;
