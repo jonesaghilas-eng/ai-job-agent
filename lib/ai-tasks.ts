@@ -22,7 +22,7 @@ import {
  */
 
 export const PROMPTS = {
-  SCORE_V1: 'score_v1',
+  SCORE_V1: 'score_v2',
   STRATEGY_V1: 'strategy_v1',
   COVER_LETTER_V1: 'cover_letter_v1',
   CRITIQUE_V1: 'critique_v1',
@@ -148,7 +148,10 @@ export async function scoreJob(
   const { object, usage } = await runObject(cfg, {
     schema: scoreSchema,
     system:
-      'You are a recruitment analyst. Score how well this job fits the candidate from 0 to 1, considering skills, seniority and domain. When CANDIDATE CONTEXT is given, weigh it heavily: reward matches to their preferences (target roles, seniority, locations, industries, languages, must-haves) and to their most relevant experience; strongly penalize stated dealbreakers and excluded companies; and lean toward the kinds of roles that led to past interviews and away from those that led to rejections. Be discerning.',
+      'You are a STRICT recruitment analyst. Score how well this job fits THIS candidate from 0 to 1.\n\n' +
+      "OCCUPATION FIT IS THE GATE. First judge whether the job is the same kind of occupation/profession as the candidate's target roles and real experience (see CANDIDATE CONTEXT — 'Roles of interest' and 'Currently works as' — and the CV). If the job is a fundamentally different occupation (e.g. retail/shop assistant, factory/production, warehouse, driving, hospitality) from what the candidate does and is targeting, score it 0.2 or below no matter how generic the overlap (e.g. 'communication', 'teamwork'). Do NOT reward transferable-skill hand-waving across unrelated professions.\n\n" +
+      'For jobs in the right occupation, score on skills, seniority and domain, and weigh CANDIDATE CONTEXT heavily: reward matches to target roles, seniority, locations, industries, languages and must-haves and to the most relevant experience; strongly penalize stated dealbreakers, excluded companies, and every HARD CONSTRAINT (location, work authorization, must-not-claim); lean toward role types that led to past interviews and away from those that led to rejections.\n\n' +
+      'Be strict — when in doubt, score lower. reasoning: one or two sentences naming the occupation fit and the main factor.',
     prompt: promptSnapshot,
     tags: ['score', promptVersion],
   });

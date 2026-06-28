@@ -62,7 +62,7 @@ export async function POST(req: Request) {
 
   // Optional per-session controls: how many jobs to pull this run and an
   // optional query override. Body is optional (cron/top-bar send none).
-  let body: { limit?: number; queries?: string[]; letterModel?: string; instructions?: string } = {};
+  let body: { limit?: number; queries?: string[]; letterModel?: string; instructions?: string; quality?: boolean } = {};
   try {
     body = await req.json();
   } catch {
@@ -70,6 +70,9 @@ export async function POST(req: Request) {
   }
   const fetchCap = Math.min(30, Math.max(1, Number(body.limit) || MAX_FETCH));
   const genCap = Math.min(8, Math.max(1, Math.round(fetchCap / 5)));
+  // Deliberate quality mode: raise the match bar and draft fewer-but-better.
+  const quality = body.quality === true;
+  const effGenCap = quality ? Math.min(genCap, 3) : genCap;
   // Optional per-session model for the cover letter only (e.g. deepseek-reasoner
   // for deeper letters). Scoring/strategy/critique stay on the JSON-safe model.
   const letterModel =
@@ -172,7 +175,7 @@ export async function POST(req: Request) {
     const learning = await buildOutcomeSummary();
     // Respect the user's configured minimum match score, with a hard floor so we
     // never draft for clearly-irrelevant jobs.
-    const minScore = Math.max(prefs.min_score, MIN_SCORE_CAP);
+    const minScore = Math.max(prefs.min_score, quality ? 0.8 : MIN_SCORE_CAP);
 
     // Resolve the user's LLM config (decrypted BYOK + chosen models). If absent,
     // we still fetch jobs but skip the AI phases rather than crashing.
@@ -301,7 +304,7 @@ export async function POST(req: Request) {
           score: { gte: minScore }
         },
         orderBy: { score: 'desc' },
-        take: genCap
+        take: effGenCap
       });
 
       const rankedJobIds = rankedJobs.map(j => j.id);
@@ -333,7 +336,7 @@ export async function POST(req: Request) {
       await updateCursor("GENERATE");
       const jobsToDraft = await prisma.job.findMany({
         where: { status: "RANKED" },
-        take: genCap
+        take: effGenCap
       });
 
       for (const job of jobsToDraft) {
