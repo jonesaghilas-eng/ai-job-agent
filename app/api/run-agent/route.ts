@@ -12,6 +12,7 @@ import {
   CRITIQUE_REVISE_THRESHOLD,
 } from '@/lib/ai-tasks';
 import { transitionJobState, handleJobError } from '@/lib/state-machine';
+import { recordEvent, JobEventType } from '@/lib/events';
 import { autoApplyEmail } from '@/lib/apply/auto';
 import { getCurrentUser } from '@/lib/auth';
 import { runWithTenant } from '@/lib/tenant';
@@ -343,6 +344,7 @@ export async function POST(req: Request) {
             data: { score, status: "SCORED" }
           });
           scoredCount++;
+          await recordEvent({ jobKey: job.id, type: JobEventType.SCORED, payload: { score }, source: 'agent' });
           await persist("SCORE", `Scored ${scoredCount - initialScored} job(s) in this slice`);
         } catch (err) {
           await handleJobError(job.id, "SCORING", err instanceof Error ? err.message : String(err));
@@ -454,6 +456,7 @@ export async function POST(req: Request) {
             data: { status: "DRAFTED" }
           });
           generatedCount++;
+          await recordEvent({ jobKey: job.id, type: JobEventType.DRAFTED, source: 'agent' });
           await persist("GENERATE", `Drafted ${generatedCount - initialGenerated} application(s) in this slice`);
 
           // Auto-apply: in auto mode, send email applications immediately (drafts
