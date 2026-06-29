@@ -65,8 +65,41 @@ export default function ApplicationsPage() {
   const [picked, setPicked] = useState<Set<string>>(new Set());
   // Live apply visualizer: per-job progress so you SEE what the agent is doing.
   const [runLog, setRunLog] = useState<{ id: string; title: string; status: string; detail?: string }[]>([]);
+  // Scoring the FETCHED backlog (jobs the run never got to — they show "—").
+  const [scoring, setScoring] = useState(false);
+  const [scoreMsg, setScoreMsg] = useState<string | null>(null);
 
   const jobById = useMemo(() => new Map(jobs.map((j) => [j.id, j])), [jobs]);
+  const unscoredCount = useMemo(() => jobs.filter((j) => j.score === null || j.score === undefined).length, [jobs]);
+
+  // Drain the unscored backlog: call /api/score/backlog repeatedly (25/batch) until
+  // nothing is left, showing a live count. This is why jobs stop showing "—".
+  async function scoreAll() {
+    if (scoring) return;
+    setScoring(true);
+    let total = 0;
+    try {
+      for (let i = 0; i < 60; i++) {
+        const res = await fetch('/api/score/backlog', { method: 'POST' });
+        const d = await res.json().catch(() => ({ success: false }));
+        if (!res.ok || !d.success) {
+          setScoreMsg(d.error ?? 'Kunde inte poängsätta.');
+          break;
+        }
+        total += d.scored ?? 0;
+        setScoreMsg(`Poängsatte ${total} jobb… ${d.remaining} kvar`);
+        await queryClient.invalidateQueries();
+        if (!d.remaining || d.scored === 0) {
+          setScoreMsg(`Klart — ${total} jobb poängsatta.`);
+          break;
+        }
+      }
+    } catch {
+      setScoreMsg('Kunde inte poängsätta (nätverksfel).');
+    } finally {
+      setScoring(false);
+    }
+  }
 
   // Any job that isn't already applied/rejected can be applied to (a draft is
   // written on the fly if it doesn't have one yet).
@@ -197,6 +230,12 @@ export default function ApplicationsPage() {
               onChange={(e) => setGlobalFilter(e.target.value)}
               className="h-9 w-56"
             />
+            {unscoredCount > 0 && (
+              <Button size="sm" variant="outline" disabled={scoring} onClick={scoreAll}>
+                {scoring ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <Target className="size-4" aria-hidden="true" />}
+                Poängsätt alla ({unscoredCount})
+              </Button>
+            )}
             <Button
               size="sm"
               disabled={applying || draftableIds.length === 0}
@@ -210,6 +249,14 @@ export default function ApplicationsPage() {
           </div>
         }
       />
+
+      {/* Scoring backlog progress. */}
+      {scoreMsg && (
+        <div className="mb-6 flex items-center gap-2 rounded-xl border border-border bg-card p-4 text-sm">
+          {scoring && <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden="true" />}
+          <span>{scoreMsg}</span>
+        </div>
+      )}
 
       {/* Folded-in confirm queue (was the separate "Waitpoints" screen). */}
       {waitpoints.length > 0 && (
