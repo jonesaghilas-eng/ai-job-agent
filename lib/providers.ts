@@ -61,12 +61,11 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
     keyHint: 'sk-…',
     consoleUrl: 'https://platform.deepseek.com/api_keys',
     // Real DeepSeek API model ids. deepseek-chat (V3) supports JSON/structured
-    // output reliably, so it's used for both cheap and premium tiers; reasoner
-    // (R1) is offered but NOT picked by default (R1 lacks JSON/function calling).
+    // output reliably and stays the default for scoring/strategy. R1 is exposed
+    // as the deliberate expensive choice for text-only letter writing and rerank.
     models: [
       { id: 'deepseek/deepseek-chat', label: 'DeepSeek V3 (chat)', tier: 'cheap' },
-      { id: 'deepseek/deepseek-chat', label: 'DeepSeek V3 (chat)', tier: 'premium' },
-      { id: 'deepseek/deepseek-reasoner', label: 'DeepSeek R1 (reasoner)', tier: 'balanced' },
+      { id: 'deepseek/deepseek-reasoner', label: 'DeepSeek R1 (reasoner)', tier: 'premium' },
     ],
   },
 };

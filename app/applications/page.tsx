@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   type ColumnDef, flexRender, getCoreRowModel, getFilteredRowModel, getSortedRowModel,
   type SortingState, useReactTable,
@@ -30,6 +30,8 @@ const statusVariant = (status: string): 'default' | 'secondary' | 'destructive' 
   if (status === 'DRAFTED') return 'secondary';
   return 'outline';
 };
+
+const NON_APPLIABLE_STATUSES = ['APPLIED', 'APPROVED', 'REJECTED', 'DISCARDED'];
 
 export default function ApplicationsPage() {
   const { data, isLoading, isError } = useJobs();
@@ -103,8 +105,7 @@ export default function ApplicationsPage() {
 
   // Any job that isn't already applied/rejected can be applied to (a draft is
   // written on the fly if it doesn't have one yet).
-  const TERMINAL = ['APPLIED', 'REJECTED', 'DISCARDED'];
-  const draftableIds = useMemo(() => jobs.filter((j) => !TERMINAL.includes(j.status)).map((j) => j.id), [jobs]);
+  const draftableIds = useMemo(() => jobs.filter((j) => !NON_APPLIABLE_STATUSES.includes(j.status)).map((j) => j.id), [jobs]);
   const pickedDraftable = useMemo(() => [...picked].filter((id) => draftableIds.includes(id)), [picked, draftableIds]);
 
   const togglePick = (id: string) =>
@@ -149,7 +150,7 @@ export default function ApplicationsPage() {
         header: '',
         cell: ({ row }) => {
           const j = row.original;
-          const appliable = !['APPLIED', 'REJECTED', 'DISCARDED'].includes(j.status);
+          const appliable = !NON_APPLIABLE_STATUSES.includes(j.status);
           return (
             <input
               type="checkbox"
@@ -292,12 +293,12 @@ export default function ApplicationsPage() {
               const label =
                 r.status === 'pending' ? 'Väntar'
                 : r.status === 'working' ? 'Skriver brev & ansöker…'
-                : r.status === 'sent' ? '✅ Skickad (mejl)'
-                : r.status === 'queued_browser' ? '🌐 Köad för webb-agenten (formulär)'
-                : r.status === 'needs_email_setup' ? '⚠️ Anslut Gmail för att skicka'
-                : r.status === 'no_draft' ? '❌ Kunde inte skriva brev'
+                : r.status === 'sent' ? 'Skickad (mejl)'
+                : r.status === 'queued_browser' ? 'Godkänd för webb-agenten'
+                : r.status === 'needs_email_setup' ? 'Anslut Gmail för att skicka'
+                : r.status === 'no_draft' ? 'Kunde inte skriva brev'
                 : r.status === 'skipped' ? 'Hoppad (redan ansökt)'
-                : '❌ Misslyckades';
+                : 'Misslyckades';
               return (
                 <li key={r.id} className="flex items-center gap-2 text-sm">
                   {r.status === 'working' && <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />}
@@ -365,7 +366,7 @@ export default function ApplicationsPage() {
         </div>
       )}
 
-      <JobDrawer job={selected} onClose={() => setSelected(null)} />
+      <JobDrawer key={selected?.id ?? 'empty'} job={selected} onClose={() => setSelected(null)} />
     </div>
   );
 }
@@ -383,10 +384,7 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
   const letter = localLetter ?? (app?.cover_letter?.trim() || '');
   const isEmail = job?.apply_method === 'EMAIL' && Boolean(job.apply_target);
   const applyHref = job?.apply_target || job?.url || '';
-  const canReject = job ? !['REJECTED', 'DISCARDED', 'APPLIED'].includes(job.status) : false;
-
-  // Reset local state when switching jobs.
-  useEffect(() => { setLocalLetter(null); setEditing(false); }, [job?.id]);
+  const canReject = job ? !['REJECTED', 'DISCARDED', 'APPLIED', 'APPROVED'].includes(job.status) : false;
 
   const saveLetter = async () => {
     if (!app) return;
@@ -659,7 +657,7 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
                 )}
                 {/* Primary: actually apply — drafts if needed, then sends (email) or
                     hands form/external to the browser agent. */}
-                {!['APPLIED', 'REJECTED', 'DISCARDED'].includes(job.status) && (
+                {!['APPLIED', 'APPROVED', 'REJECTED', 'DISCARDED'].includes(job.status) && (
                   <>
                     <Button variant="ghost" size="sm" disabled={busy} onClick={() => act('APPROVE')} title="Markera som ansökt manuellt">
                       Markera ansökt
@@ -668,6 +666,11 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
                       <Send aria-hidden="true" /> {isEmail ? 'Skicka ansökan' : 'Ansök'}
                     </Button>
                   </>
+                )}
+                {job.status === 'APPROVED' && (
+                  <span className="text-xs text-muted-foreground">
+                    Vald för webb-agenten. Den fyller formuläret och öppnar en waitpoint om något kräver dig.
+                  </span>
                 )}
                 {job.status === 'APPLIED' && (
                   <>

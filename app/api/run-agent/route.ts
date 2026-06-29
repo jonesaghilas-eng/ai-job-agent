@@ -64,13 +64,23 @@ export async function POST(req: Request) {
 
   // Optional per-session controls: how many jobs to pull this run and an
   // optional query override. Body is optional (cron/top-bar send none).
-  let body: { limit?: number; queries?: string[]; letterModel?: string; instructions?: string; quality?: boolean; offset?: number } = {};
+  let body: {
+    limit?: number;
+    queries?: string[];
+    letterModel?: string;
+    instructions?: string;
+    quality?: boolean;
+    offset?: number;
+    timeBudgetMs?: number;
+    runId?: string;
+  } = {};
   try {
     body = await req.json();
   } catch {
     body = {};
   }
   const fetchCap = Math.min(30, Math.max(1, Number(body.limit) || MAX_FETCH));
+  const requestedBudgetMs = Math.min(55_000, Math.max(10_000, Number(body.timeBudgetMs) || 50_000));
   // Page offset so repeated cycles in a timed run fetch NEW postings, not the same.
   const offset = Math.max(0, Math.min(2000, Number(body.offset) || 0));
   const genCap = Math.min(8, Math.max(1, Math.round(fetchCap / 5)));
@@ -108,9 +118,10 @@ export async function POST(req: Request) {
   return runWithTenant(user.id, async () => {
     let run: Awaited<ReturnType<typeof prisma.agentRun.findFirst>> = null;
     try {
-    // Self-heal: expire this user's RUNNING runs that crashed (started > 2 min
-    // ago) so the per-user lock never wedges permanently.
-    const twoMinutesAgo = new Date(Date.now() - 120000);
+    // Self-heal: expire this user's RUNNING runs that crashed (started > budget
+    // + grace ago) so the per-user lock never wedges permanently.
+    const staleMs = Math.max(120_000, requestedBudgetMs + 60_000);
+    const twoMinutesAgo = new Date(Date.now() - staleMs);
     await prisma.agentRun.updateMany({
       where: { status: "RUNNING", started_at: { lt: twoMinutesAgo } },
       data: { status: "FAILED", ended_at: new Date() },
@@ -120,19 +131,21 @@ export async function POST(req: Request) {
     // status = 'RUNNING' guarantees exclusivity; a concurrent acquirer hits
     // P2002 and is told a run is already in progress (no TOCTOU race).
     try {
-      const partial = await prisma.agentRun.findFirst({
-        where: { status: "PARTIAL" },
-        orderBy: { started_at: 'desc' },
-      });
+      const partial = body.runId
+        ? await prisma.agentRun.findFirst({ where: { id: body.runId, status: "PARTIAL" } })
+        : null;
       if (partial) {
-        await prisma.agentRun.update({
+        run = await prisma.agentRun.update({
           where: { id: partial.id },
-          data: { status: "RUNNING", started_at: new Date() },
+          data: { status: "RUNNING", started_at: new Date(), time_budget_ms: requestedBudgetMs },
         });
-        run = partial;
       } else {
         run = await prisma.agentRun.create({
-          data: { status: "RUNNING", cursor_state: JSON.stringify({ phase: "FETCH" }) },
+          data: {
+            status: "RUNNING",
+            cursor_state: JSON.stringify({ phase: "FETCH", note: "Starting the session work loop" }),
+            time_budget_ms: requestedBudgetMs,
+          },
         });
       }
     } catch (lockErr) {
@@ -153,9 +166,12 @@ export async function POST(req: Request) {
     }
 
     const canProceed = () => {
-      // Time Budget: 80% of 60s = 48s
-      return (Date.now() - startTime) < (run!.time_budget_ms * 0.8);
+      // Keep a small response margin so the caller always gets audited state.
+      return (Date.now() - startTime) < Math.max(1_000, run!.time_budget_ms - 2_500);
     };
+    const initialFetched = run.jobs_fetched;
+    const initialScored = run.jobs_scored;
+    const initialGenerated = run.jobs_ranked;
 
     // Per-user advanced preferences drive sourcing (which role searches to run),
     // scoring (wants/dealbreakers) and tailoring (tone/guidance).
@@ -173,7 +189,19 @@ export async function POST(req: Request) {
       data: {
         instructions: instructions ?? undefined,
         letter_model: letterModel ?? undefined,
-        params_json: JSON.stringify({ limit: fetchCap, queries }),
+        params_json: JSON.stringify({
+          limit: fetchCap,
+          queries,
+          offset,
+          quality,
+          protocol: [
+            'source new jobs',
+            'score fetched backlog with the fast structured model',
+            'rank and optionally R1-rerank the shortlist',
+            'write strategy + letter + critique for selected jobs',
+            'queue approved form jobs for the browser worker',
+          ],
+        }),
       },
     });
     // Feedback half of the loop: past interview/rejection outcomes as a signal
@@ -203,11 +231,11 @@ export async function POST(req: Request) {
 
     // Persist phase + current counts so the UI can show live progress while the
     // run is still executing (polled via /api/runs/active).
-    const persist = async (phase: string) => {
+    const persist = async (phase: string, note?: string) => {
       await prisma.agentRun.update({
         where: { id: run!.id },
         data: {
-          cursor_state: JSON.stringify({ phase }),
+          cursor_state: JSON.stringify({ phase, note, elapsed_ms: Date.now() - startTime }),
           jobs_fetched: fetchedCount,
           jobs_scored: scoredCount,
           jobs_ranked: generatedCount,
@@ -220,7 +248,7 @@ export async function POST(req: Request) {
     // PHASE 1: FETCH
     // ==========================================
     if (canProceed()) {
-      await updateCursor("FETCH");
+      await updateCursor("FETCH", "Searching sources and paging past jobs already on the board");
       // Source across every role search and PAGE FORWARD past jobs already in the
       // board, so each run surfaces genuinely NEW postings (Platsbanken has
       // thousands). Bounded per cycle by pages + the time budget.
@@ -315,7 +343,7 @@ export async function POST(req: Request) {
             data: { score, status: "SCORED" }
           });
           scoredCount++;
-          await persist("SCORE");
+          await persist("SCORE", `Scored ${scoredCount - initialScored} job(s) in this slice`);
         } catch (err) {
           await handleJobError(job.id, "SCORING", err instanceof Error ? err.message : String(err));
         }
@@ -326,7 +354,7 @@ export async function POST(req: Request) {
     // PHASE 3: DB-DRIVEN RANKING & BACKFILL
     // ==========================================
     if (canProceed()) {
-      await updateCursor("RANK");
+      await updateCursor("RANK", reasonerCfg ? "Ranking with score threshold, then R1 rerank for the shortlist" : "Ranking by match score and constraints");
       
       // Pull SCORED and SCORED_OLD
       const rankedJobs = await prisma.job.findMany({
@@ -364,7 +392,7 @@ export async function POST(req: Request) {
     // PHASE 4: STRATEGY → DRAFT → CRITIQUE
     // ==========================================
     if (llm && hasCv && canProceed()) {
-      await updateCursor("GENERATE");
+      await updateCursor("GENERATE", "Writing strategy, cover letter, and critique for the best matches");
       let jobsToDraft = await prisma.job.findMany({
         where: { status: "RANKED" },
         take: rankCap
@@ -426,7 +454,7 @@ export async function POST(req: Request) {
             data: { status: "DRAFTED" }
           });
           generatedCount++;
-          await persist("GENERATE");
+          await persist("GENERATE", `Drafted ${generatedCount - initialGenerated} application(s) in this slice`);
 
           // Auto-apply: in auto mode, send email applications immediately (drafts
           // for FORM/EXTERNAL still wait for the worker/human). Best-effort — a
@@ -466,7 +494,13 @@ export async function POST(req: Request) {
       llm_configured: Boolean(llm),
       halted: haltedForBudget ? 'budget' : undefined,
       elapsed_ms: Date.now() - startTime,
-      stats: { fetched: fetchedCount, scored: scoredCount, generated: generatedCount, found: foundCount }
+        stats: {
+          fetched: fetchedCount - initialFetched,
+          scored: scoredCount - initialScored,
+          generated: generatedCount - initialGenerated,
+          found: foundCount,
+        },
+        totals: { fetched: fetchedCount, scored: scoredCount, generated: generatedCount },
     });
 
     } catch (error) {

@@ -21,8 +21,11 @@ export async function GET() {
     if (!run) return NextResponse.json({ run: null, recent });
 
     let phase = 'FETCH';
+    let note: string | null = null;
     try {
-      phase = (JSON.parse(run.cursor_state || '{}') as { phase?: string }).phase || phase;
+      const cursor = JSON.parse(run.cursor_state || '{}') as { phase?: string; note?: string };
+      phase = cursor.phase || phase;
+      note = cursor.note || null;
     } catch {
       // keep default
     }
@@ -32,6 +35,7 @@ export async function GET() {
         id: run.id,
         status: run.status, // RUNNING | COMPLETED | PARTIAL | FAILED
         phase,
+        note,
         fetched: run.jobs_fetched,
         scored: run.jobs_scored,
         generated: run.jobs_ranked,

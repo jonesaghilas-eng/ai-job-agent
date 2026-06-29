@@ -8,9 +8,9 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 /**
- * Jobs ready for browser-assisted apply: drafted, on-site form/external target,
- * and not already in progress (no CONFIRM_SUBMIT waitpoint yet). The worker
- * picks these, fills the form, and opens a commit waitpoint.
+ * Jobs ready for browser-assisted apply: explicitly approved, on-site
+ * form/external target, and not already in progress. Drafted jobs stay drafts
+ * until the user selects them from Applications.
  */
 export async function GET(req: Request) {
   const unauthorized = checkWorkerAuth(req);
@@ -19,7 +19,7 @@ export async function GET(req: Request) {
 
   const candidates = await prisma.job.findMany({
     where: {
-      status: 'DRAFTED',
+      status: 'APPROVED',
       apply_method: { in: ['FORM', 'EXTERNAL'] },
       apply_target: { not: null },
     },
@@ -29,20 +29,28 @@ export async function GET(req: Request) {
   });
 
   const ids = candidates.map((c) => c.id);
-  // Exclude jobs already being handled (any CONFIRM_SUBMIT waitpoint exists)
-  // and jobs the worker already failed on (so it doesn't re-loop the same one).
-  const [inProgress, failed] = await Promise.all([
+  // Waitpoint-aware queueing so the worker never blocks waiting on the user:
+  //  - any OPEN waitpoint (confirm / captcha / question) → the job is parked,
+  //    awaiting the user; skip it for now.
+  //  - a RESOLVED CONFIRM_SUBMIT waitpoint → the user confirmed; return the job
+  //    with readyToSubmit so the worker re-fills and submits it immediately.
+  //  - a worker ERROR event → don't re-loop the same broken job.
+  const [waitpoints, failed] = await Promise.all([
     prisma.waitpoint.findMany({
-      where: { kind: 'CONFIRM_SUBMIT', job_key: { in: ids } },
-      select: { job_key: true },
+      where: { job_key: { in: ids } },
+      select: { job_key: true, status: true, kind: true },
     }),
     prisma.jobEvent.findMany({
       where: { type: 'ERROR', source: 'worker', job_key: { in: ids } },
       select: { job_key: true },
     }),
   ]);
-  const skip = new Set([...inProgress, ...failed].map((w) => w.job_key));
-  const ready = candidates.filter((c) => !skip.has(c.id));
+  const parked = new Set(waitpoints.filter((w) => w.status === 'OPEN').map((w) => w.job_key));
+  const confirmed = new Set(
+    waitpoints.filter((w) => w.status === 'RESOLVED' && w.kind === 'CONFIRM_SUBMIT').map((w) => w.job_key),
+  );
+  const failedSet = new Set(failed.map((w) => w.job_key));
+  const ready = candidates.filter((c) => !failedSet.has(c.id) && !parked.has(c.id));
 
   // Resolve each job owner's persistent apply-browser context so the worker drives
   // THAT user's logged-in browser. (User isn't a tenant model — safe under operator.)
@@ -64,6 +72,7 @@ export async function GET(req: Request) {
     company: c.company,
     contextId: prefsByUser.get(c.user_id)?.contextId ?? null,
     autoSubmit: prefsByUser.get(c.user_id)?.autoSubmit ?? false,
+    readyToSubmit: confirmed.has(c.id),
   }));
 
   return NextResponse.json({ success: true, queue });

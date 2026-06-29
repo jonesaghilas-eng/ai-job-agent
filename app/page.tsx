@@ -53,8 +53,9 @@ export default function Overview() {
 
   useEffect(() => {
     if (profileQ.isSuccess) {
-      const prefs = (profileQ.data as any)?.profile?.preferences ?? {};
-      const queries = prefs.queries ?? [];
+      const profileData = profileQ.data as { profile?: { preferences?: { queries?: unknown } } } | undefined;
+      const prefs = profileData?.profile?.preferences ?? {};
+      const queries = Array.isArray(prefs.queries) ? prefs.queries : [];
       if (queries.length === 0) {
         router.replace('/onboarding');
       }
