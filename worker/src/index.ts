@@ -135,6 +135,39 @@ async function deadLetter(
   }
 }
 
+/**
+ * Rich failure diagnostics for the patch queue: the landing URL, page title, a DOM
+ * text snapshot, and a compressed screenshot (base64) so a failure is debuggable
+ * after the fact — not just an error string.
+ */
+async function capture(page: Page, extra?: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const diag: Record<string, unknown> = { ...(extra ?? {}) };
+  try { diag.url = page.url(); } catch { /* page gone */ }
+  try { diag.title = await page.title(); } catch { /* ignore */ }
+  try {
+    const text = await page.locator('body').innerText({ timeout: 3000 });
+    diag.domText = text.replace(/\s+/g, ' ').slice(0, 3000);
+  } catch { /* ignore */ }
+  try {
+    const buf = await page.screenshot({ type: 'jpeg', quality: 40 });
+    if (buf.length < 400_000) diag.screenshot = `data:image/jpeg;base64,${buf.toString('base64')}`;
+  } catch { /* ignore */ }
+  return diag;
+}
+
+/**
+ * Did the submit actually land? Don't assume a click == success. Look for success
+ * URL patterns or confirmation copy (SV/EN). Returns false when we can't tell, so
+ * the caller can flag it for review instead of silently claiming success.
+ */
+async function verifySubmitted(page: Page, beforeUrl: string): Promise<boolean> {
+  const url = page.url();
+  if (url !== beforeUrl && /thank|tack|success|complete|received|confirm|submitted|sent|klar/i.test(url)) return true;
+  let text = '';
+  try { text = await page.locator('body').innerText({ timeout: 3000 }); } catch { /* ignore */ }
+  return /(tack för din ansökan|ansökan (har )?(skickats|mottagits|registrerats|tagits emot)|vi har (tagit emot|mottagit)|thank you for (your )?appl|application (was )?(received|submitted|sent|complete)|your application has been)/i.test(text);
+}
+
 interface QueueItem { jobKey: string; applyUrl: string; title: string; company: string; contextId?: string | null; autoSubmit?: boolean; readyToSubmit?: boolean }
 interface RawField { name: string; label?: string; type?: string; options?: string[]; required?: boolean }
 
@@ -326,7 +359,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
       // Log unfillable pages (no captcha/login) to the patch queue so field
       // extraction can be improved; login/captcha are expected human blockers.
       if (!hasPassword && !hasCaptcha) {
-        await deadLetter(item.jobKey, 'no_form', reason, { applyUrl: item.applyUrl });
+        await deadLetter(item.jobKey, 'no_form', reason, await capture(page, { applyUrl: item.applyUrl }));
       }
       await api('/api/worker/prepared', {
         method: 'POST',
@@ -379,6 +412,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
       });
       if (claim.ok) {
         await report(item.jobKey, canAuto ? 'Skickar ansökan (autopilot)…' : 'Skickar ansökan…');
+        const beforeUrl = page.url();
         const clicked = await clickSubmit(page);
         if (clicked) {
           await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
@@ -386,11 +420,18 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
             method: 'POST',
             body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
           });
-          await report(item.jobKey, 'Skickade ansökan ✅', page.url());
-          console.log(`[job ${item.jobKey}] ${canAuto ? 'AUTO-' : ''}submitted ✓`);
+          // Verify the click actually landed — don't assume success.
+          const verified = await verifySubmitted(page, beforeUrl);
+          if (verified) {
+            await report(item.jobKey, 'Skickade ansökan ✅ (bekräftad)', page.url());
+          } else {
+            await report(item.jobKey, '⚠️ Skickade — men kunde inte bekräfta mottagning, kontrollera', page.url());
+            await deadLetter(item.jobKey, 'verify_uncertain', 'submit clicked but no success signal detected', await capture(page, { applyUrl: item.applyUrl }));
+          }
+          console.log(`[job ${item.jobKey}] ${canAuto ? 'AUTO-' : ''}submitted ${verified ? '✓ (verified)' : '? (unverified)'}`);
           return;
         }
-        await deadLetter(item.jobKey, 'submit', 'submit button not found after authorize', { applyUrl: item.applyUrl });
+        await deadLetter(item.jobKey, 'submit', 'submit button not found after authorize', await capture(page, { applyUrl: item.applyUrl }));
         console.log(`[job ${item.jobKey}] submit button not found — leaving parked.`);
         return;
       }
@@ -426,10 +467,9 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'error';
     console.error(`[job ${item.jobKey}] error:`, msg);
-    // Unexpected failure after trying — record to the patch queue with context.
-    let currentUrl = item.applyUrl;
-    try { currentUrl = page.url(); } catch { /* page may be gone */ }
-    await deadLetter(item.jobKey, 'unexpected', msg, { applyUrl: item.applyUrl, currentUrl });
+    // Unexpected failure after trying — record to the patch queue with full context
+    // (url, title, DOM snapshot, screenshot) so it can be diagnosed and patched.
+    await deadLetter(item.jobKey, 'unexpected', msg, await capture(page, { applyUrl: item.applyUrl }));
     await reportFailed(item.jobKey, msg);
   } finally {
     await page.close().catch(() => {});
