@@ -58,15 +58,17 @@ export async function mapFormFields(user: User, job: Job, fields: FormField[]): 
   });
   await recordCost({ runId: 'adhoc-worker', node: 'FORM_MAP', model: llm.cover.model, usage });
 
-  // Deterministic backfill for email — it's on the User record, so never let the
-  // model leave it blank or guess it.
-  if (user.email) {
+  // Deterministic backfill for email — never let the model leave it blank or guess.
+  // Prefer the CONNECTED Gmail so the employer's confirmation lands in the inbox
+  // the user actually watches; fall back to the account email.
+  const contactEmail = user.gmail_email || user.email;
+  if (contactEmail) {
     const byName = new Map(object.answers.map((a) => [a.name, a]));
     for (const f of fields) {
       if (f.type === 'email' || /e-?post|email/i.test(f.label ?? '')) {
         const a = byName.get(f.name);
-        if (!a) object.answers.push({ name: f.name, value: user.email, confident: true });
-        else if (!a.value) { a.value = user.email; a.confident = true; }
+        if (!a) object.answers.push({ name: f.name, value: contactEmail, confident: true });
+        else if (!a.value) { a.value = contactEmail; a.confident = true; }
       }
     }
   }

@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
 import { confirmSubmitted } from '@/lib/apply/submission';
+import { sendAppliedConfirmation } from '@/lib/apply/notify-applied';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -29,8 +30,8 @@ export async function POST(req: Request) {
     out = await withJobOwner(body.jobKey, async () => {
       await confirmSubmitted(body.jobKey!, body.externalRef);
       // Mark applied (idempotent, status-guarded) + the latest application.
-      await prisma.$transaction(async (tx) => {
-        await tx.job.updateMany({
+      const newlyApplied = await prisma.$transaction(async (tx) => {
+        const upd = await tx.job.updateMany({
           where: { id: body.jobKey, status: { notIn: ['APPLIED', 'REJECTED'] } },
           data: { status: 'APPLIED' },
         });
@@ -41,7 +42,23 @@ export async function POST(req: Request) {
         if (application) {
           await tx.application.update({ where: { id: application.id }, data: { status: 'SUBMITTED' } });
         }
+        return upd.count > 0;
       });
+
+      // Email the user a confirmation from their own Gmail — one per application,
+      // only on the genuine first transition to APPLIED (no duplicates on retries).
+      if (newlyApplied) {
+        const job = await prisma.job.findUnique({ where: { id: body.jobKey }, select: { title: true, company: true, user_id: true } });
+        if (job) {
+          const owner = await prisma.user.findUnique({
+            where: { id: job.user_id },
+            select: { gmail_refresh_token: true, gmail_email: true, email: true, name: true },
+          });
+          if (owner) {
+            await sendAppliedConfirmation(owner, { title: job.title, company: job.company }, { method: 'formulär', url: body.externalRef });
+          }
+        }
+      }
       return true;
     });
   } catch (error) {
