@@ -23,6 +23,7 @@ import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from '@/components/ui/table';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
+import { LiveActivity } from '@/components/app/live-activity';
 
 const statusVariant = (status: string): 'default' | 'secondary' | 'destructive' | 'outline' => {
   if (['APPROVED', 'APPLIED'].includes(status)) return 'default';
@@ -250,6 +251,9 @@ export default function ApplicationsPage() {
           </div>
         }
       />
+
+      {/* Live visualizer — what the agent + web-worker are doing, in real time. */}
+      <LiveActivity className="mb-6" />
 
       {/* Scoring backlog progress. */}
       {scoreMsg && (

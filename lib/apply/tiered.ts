@@ -2,6 +2,7 @@ import type { User } from '@prisma/client';
 import { prisma } from '../db';
 import { autoApplyEmail } from './auto';
 import { draftForJob } from './draft';
+import { recordEvent, JobEventType } from '../events';
 
 /**
  * Tiered apply for ONE job — pick the best automatable channel:
@@ -50,7 +51,10 @@ export async function applyTiered(user: User, jobId: string): Promise<TierResult
   if (job.apply_method === 'EMAIL' && job.apply_target) {
     try {
       const res = await autoApplyEmail(user, jobId);
-      if (res.applied) return { status: 'sent' };
+      if (res.applied) {
+        await recordEvent({ jobKey: jobId, type: JobEventType.SUBMITTED, source: 'email' });
+        return { status: 'sent' };
+      }
       if (res.reason === 'not_configured') return { status: 'needs_email_setup' };
       if (res.reason === 'not_email') return { status: 'queued_browser' };
       return { status: 'failed', detail: `email: ${res.reason}` };
@@ -76,6 +80,7 @@ export async function applyTiered(user: User, jobId: string): Promise<TierResult
       await tx.application.update({ where: { id: latest.id }, data: { status: 'APPROVED' } });
     }
   });
+  await recordEvent({ jobKey: jobId, type: JobEventType.QUEUED, source: 'app' });
   return { status: 'queued_browser' };
 }
 

@@ -1,0 +1,74 @@
+import { NextResponse } from 'next/server';
+import { withUser } from '@/lib/with-tenant';
+import { prisma } from '@/lib/db';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+/**
+ * Live activity feed for the visualizer: what the agent/worker is doing RIGHT NOW.
+ *  - activeRun: the in-flight run's phase + note + running counts (the "searching"
+ *    state) read from the AgentRun cursor — so search isn't a black box.
+ *  - feed: the most recent JobEvents (scored, drafted, queued, waitpoints,
+ *    submitted, errors) joined with job titles, newest first.
+ * Polled every couple of seconds by the LiveActivity component.
+ */
+export async function GET() {
+  try {
+    return await withUser(async () => {
+      const [run, events] = await Promise.all([
+        prisma.agentRun.findFirst({
+          where: { status: 'RUNNING' },
+          orderBy: { started_at: 'desc' },
+          select: {
+            cursor_state: true, jobs_fetched: true, jobs_scored: true, jobs_ranked: true, started_at: true,
+          },
+        }),
+        prisma.jobEvent.findMany({
+          orderBy: { occurred_at: 'desc' },
+          take: 40,
+          select: { id: true, job_key: true, type: true, payload: true, source: true, occurred_at: true },
+        }),
+      ]);
+
+      const jobIds = [...new Set(events.map((e) => e.job_key))];
+      const jobs = jobIds.length
+        ? await prisma.job.findMany({ where: { id: { in: jobIds } }, select: { id: true, title: true, company: true } })
+        : [];
+      const jmap = new Map(jobs.map((j) => [j.id, j]));
+
+      const feed = events.map((e) => ({
+        id: e.id,
+        type: e.type,
+        source: e.source,
+        at: e.occurred_at,
+        title: jmap.get(e.job_key)?.title ?? null,
+        company: jmap.get(e.job_key)?.company ?? null,
+        payload: e.payload,
+      }));
+
+      let phase: string | null = null;
+      let note: string | null = null;
+      if (run?.cursor_state) {
+        try {
+          const c = JSON.parse(run.cursor_state) as { phase?: string; note?: string };
+          phase = c.phase ?? null;
+          note = c.note ?? null;
+        } catch {
+          // non-JSON cursor — ignore
+        }
+      }
+
+      return NextResponse.json({
+        success: true,
+        activeRun: run
+          ? { phase, note, fetched: run.jobs_fetched, scored: run.jobs_scored, ranked: run.jobs_ranked, startedAt: run.started_at }
+          : null,
+        feed,
+      });
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Activity failed';
+    return NextResponse.json({ success: false, error: message }, { status: 500 });
+  }
+}

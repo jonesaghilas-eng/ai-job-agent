@@ -14,6 +14,7 @@ import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { cn } from '@/lib/utils';
 import { createClient } from '@/lib/supabase/client';
+import { LiveActivity } from '@/components/app/live-activity';
 
 const GMAIL_SCOPES = 'email profile https://www.googleapis.com/auth/gmail.send';
 
@@ -304,6 +305,9 @@ export default function SessionPage() {
   return (
     <div className="mx-auto max-w-2xl space-y-6 p-4 md:p-8">
       <PageHeader title="Kör agenten" description="Se exakt vad AI:n gör innan du startar, välj hur länge den jobbar, och följ den live." />
+
+      {/* Live visualizer — follow the agent fetch → score → draft in real time. */}
+      <LiveActivity />
 
       {/* Not ready → guide to onboarding/settings */}
       {plan && !ready && (

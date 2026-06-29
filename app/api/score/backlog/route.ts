@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { resolveLlmForUser, scoreJob } from '@/lib/ai-tasks';
 import { profileHighlights } from '@/lib/profile';
 import { parsePreferences, preferenceSummary } from '@/lib/preferences';
+import { recordEvent, JobEventType } from '@/lib/events';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -54,6 +55,7 @@ export async function POST() {
           const ctx = [prefs, highlights].filter(Boolean).join('\n\n');
           const { score } = await scoreJob(llm.score, job.id, job.description, user.cv_text, adhoc.id, ctx);
           await prisma.job.update({ where: { id: job.id }, data: { score, status: 'SCORED' } });
+          await recordEvent({ jobKey: job.id, type: JobEventType.SCORED, payload: { score }, source: 'agent' });
           scored++;
         } catch (e) {
           console.error('score/backlog failed for', job.id, e instanceof Error ? e.message : e);
