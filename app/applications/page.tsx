@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   type ColumnDef, flexRender, getCoreRowModel, getFilteredRowModel, getSortedRowModel,
   type SortingState, useReactTable,
@@ -30,6 +30,8 @@ const statusVariant = (status: string): 'default' | 'secondary' | 'destructive' 
   if (status === 'DRAFTED') return 'secondary';
   return 'outline';
 };
+
+const NON_APPLIABLE_STATUSES = ['APPLIED', 'APPROVED', 'REJECTED', 'DISCARDED'];
 
 export default function ApplicationsPage() {
   const { data, isLoading, isError } = useJobs();
@@ -65,13 +67,45 @@ export default function ApplicationsPage() {
   const [picked, setPicked] = useState<Set<string>>(new Set());
   // Live apply visualizer: per-job progress so you SEE what the agent is doing.
   const [runLog, setRunLog] = useState<{ id: string; title: string; status: string; detail?: string }[]>([]);
+  // Scoring the FETCHED backlog (jobs the run never got to — they show "—").
+  const [scoring, setScoring] = useState(false);
+  const [scoreMsg, setScoreMsg] = useState<string | null>(null);
 
   const jobById = useMemo(() => new Map(jobs.map((j) => [j.id, j])), [jobs]);
+  const unscoredCount = useMemo(() => jobs.filter((j) => j.score === null || j.score === undefined).length, [jobs]);
+
+  // Drain the unscored backlog: call /api/score/backlog repeatedly (25/batch) until
+  // nothing is left, showing a live count. This is why jobs stop showing "—".
+  async function scoreAll() {
+    if (scoring) return;
+    setScoring(true);
+    let total = 0;
+    try {
+      for (let i = 0; i < 60; i++) {
+        const res = await fetch('/api/score/backlog', { method: 'POST' });
+        const d = await res.json().catch(() => ({ success: false }));
+        if (!res.ok || !d.success) {
+          setScoreMsg(d.error ?? 'Kunde inte poängsätta.');
+          break;
+        }
+        total += d.scored ?? 0;
+        setScoreMsg(`Poängsatte ${total} jobb… ${d.remaining} kvar`);
+        await queryClient.invalidateQueries();
+        if (!d.remaining || d.scored === 0) {
+          setScoreMsg(`Klart — ${total} jobb poängsatta.`);
+          break;
+        }
+      }
+    } catch {
+      setScoreMsg('Kunde inte poängsätta (nätverksfel).');
+    } finally {
+      setScoring(false);
+    }
+  }
 
   // Any job that isn't already applied/rejected can be applied to (a draft is
   // written on the fly if it doesn't have one yet).
-  const TERMINAL = ['APPLIED', 'REJECTED', 'DISCARDED'];
-  const draftableIds = useMemo(() => jobs.filter((j) => !TERMINAL.includes(j.status)).map((j) => j.id), [jobs]);
+  const draftableIds = useMemo(() => jobs.filter((j) => !NON_APPLIABLE_STATUSES.includes(j.status)).map((j) => j.id), [jobs]);
   const pickedDraftable = useMemo(() => [...picked].filter((id) => draftableIds.includes(id)), [picked, draftableIds]);
 
   const togglePick = (id: string) =>
@@ -116,7 +150,7 @@ export default function ApplicationsPage() {
         header: '',
         cell: ({ row }) => {
           const j = row.original;
-          const appliable = !['APPLIED', 'REJECTED', 'DISCARDED'].includes(j.status);
+          const appliable = !NON_APPLIABLE_STATUSES.includes(j.status);
           return (
             <input
               type="checkbox"
@@ -197,6 +231,12 @@ export default function ApplicationsPage() {
               onChange={(e) => setGlobalFilter(e.target.value)}
               className="h-9 w-56"
             />
+            {unscoredCount > 0 && (
+              <Button size="sm" variant="outline" disabled={scoring} onClick={scoreAll}>
+                {scoring ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <Target className="size-4" aria-hidden="true" />}
+                Poängsätt alla ({unscoredCount})
+              </Button>
+            )}
             <Button
               size="sm"
               disabled={applying || draftableIds.length === 0}
@@ -210,6 +250,14 @@ export default function ApplicationsPage() {
           </div>
         }
       />
+
+      {/* Scoring backlog progress. */}
+      {scoreMsg && (
+        <div className="mb-6 flex items-center gap-2 rounded-xl border border-border bg-card p-4 text-sm">
+          {scoring && <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden="true" />}
+          <span>{scoreMsg}</span>
+        </div>
+      )}
 
       {/* Folded-in confirm queue (was the separate "Waitpoints" screen). */}
       {waitpoints.length > 0 && (
@@ -245,12 +293,12 @@ export default function ApplicationsPage() {
               const label =
                 r.status === 'pending' ? 'Väntar'
                 : r.status === 'working' ? 'Skriver brev & ansöker…'
-                : r.status === 'sent' ? '✅ Skickad (mejl)'
-                : r.status === 'queued_browser' ? '🌐 Köad för webb-agenten (formulär)'
-                : r.status === 'needs_email_setup' ? '⚠️ Anslut Gmail för att skicka'
-                : r.status === 'no_draft' ? '❌ Kunde inte skriva brev'
+                : r.status === 'sent' ? 'Skickad (mejl)'
+                : r.status === 'queued_browser' ? 'Godkänd för webb-agenten'
+                : r.status === 'needs_email_setup' ? 'Anslut Gmail för att skicka'
+                : r.status === 'no_draft' ? 'Kunde inte skriva brev'
                 : r.status === 'skipped' ? 'Hoppad (redan ansökt)'
-                : '❌ Misslyckades';
+                : 'Misslyckades';
               return (
                 <li key={r.id} className="flex items-center gap-2 text-sm">
                   {r.status === 'working' && <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />}
@@ -318,7 +366,7 @@ export default function ApplicationsPage() {
         </div>
       )}
 
-      <JobDrawer job={selected} onClose={() => setSelected(null)} />
+      <JobDrawer key={selected?.id ?? 'empty'} job={selected} onClose={() => setSelected(null)} />
     </div>
   );
 }
@@ -336,10 +384,7 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
   const letter = localLetter ?? (app?.cover_letter?.trim() || '');
   const isEmail = job?.apply_method === 'EMAIL' && Boolean(job.apply_target);
   const applyHref = job?.apply_target || job?.url || '';
-  const canReject = job ? !['REJECTED', 'DISCARDED', 'APPLIED'].includes(job.status) : false;
-
-  // Reset local state when switching jobs.
-  useEffect(() => { setLocalLetter(null); setEditing(false); }, [job?.id]);
+  const canReject = job ? !['REJECTED', 'DISCARDED', 'APPLIED', 'APPROVED'].includes(job.status) : false;
 
   const saveLetter = async () => {
     if (!app) return;
@@ -612,7 +657,7 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
                 )}
                 {/* Primary: actually apply — drafts if needed, then sends (email) or
                     hands form/external to the browser agent. */}
-                {!['APPLIED', 'REJECTED', 'DISCARDED'].includes(job.status) && (
+                {!['APPLIED', 'APPROVED', 'REJECTED', 'DISCARDED'].includes(job.status) && (
                   <>
                     <Button variant="ghost" size="sm" disabled={busy} onClick={() => act('APPROVE')} title="Markera som ansökt manuellt">
                       Markera ansökt
@@ -621,6 +666,11 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
                       <Send aria-hidden="true" /> {isEmail ? 'Skicka ansökan' : 'Ansök'}
                     </Button>
                   </>
+                )}
+                {job.status === 'APPROVED' && (
+                  <span className="text-xs text-muted-foreground">
+                    Vald för webb-agenten. Den fyller formuläret och öppnar en waitpoint om något kräver dig.
+                  </span>
                 )}
                 {job.status === 'APPLIED' && (
                   <>

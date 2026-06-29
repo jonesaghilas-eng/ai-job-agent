@@ -62,6 +62,20 @@ export async function applyTiered(user: User, jobId: string): Promise<TierResult
   }
 
   // FORM / EXTERNAL — drafted; the browser agent fills + submits it.
+  await prisma.$transaction(async (tx) => {
+    await tx.job.updateMany({
+      where: { id: jobId, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED'] } },
+      data: { status: 'APPROVED' },
+    });
+    const latest = await tx.application.findFirst({
+      where: { job_id: jobId },
+      orderBy: { timestamp: 'desc' },
+      select: { id: true },
+    });
+    if (latest) {
+      await tx.application.update({ where: { id: latest.id }, data: { status: 'APPROVED' } });
+    }
+  });
   return { status: 'queued_browser' };
 }
 

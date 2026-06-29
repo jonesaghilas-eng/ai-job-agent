@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
-import { openWaitpoint, WaitpointKind } from '@/lib/waitpoint';
+import { openWaitpoint, WaitpointKind, type WaitpointKind as WaitpointKindValue } from '@/lib/waitpoint';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -15,7 +15,13 @@ export async function POST(req: Request) {
   const unauthorized = checkWorkerAuth(req);
   if (unauthorized) return unauthorized;
 
-  let body: { jobKey?: string; applyUrl?: string; summary?: string; filled?: { label: string; value: string }[] };
+  let body: {
+    jobKey?: string;
+    applyUrl?: string;
+    summary?: string;
+    filled?: { label: string; value: string }[];
+    kind?: WaitpointKindValue;
+  };
   try {
     body = await req.json();
   } catch {
@@ -24,12 +30,13 @@ export async function POST(req: Request) {
   if (!body.jobKey) {
     return NextResponse.json({ success: false, error: 'Missing jobKey' }, { status: 400 });
   }
+  const kind = body.kind && Object.values(WaitpointKind).includes(body.kind) ? body.kind : WaitpointKind.CONFIRM_SUBMIT;
 
   // Scope the waitpoint to the job's owner so it isn't orphaned (user_id='').
   const wp = await withJobOwner(body.jobKey, () =>
     openWaitpoint({
       jobKey: body.jobKey!,
-      kind: WaitpointKind.CONFIRM_SUBMIT,
+      kind,
       prompt: {
         summary: body.summary ?? 'An application is filled and ready to submit. Review and confirm.',
         applyUrl: body.applyUrl ?? null,

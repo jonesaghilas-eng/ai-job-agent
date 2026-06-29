@@ -111,7 +111,7 @@ async function reportFailed(jobKey: string, reason: string): Promise<void> {
   }
 }
 
-interface QueueItem { jobKey: string; applyUrl: string; title: string; company: string; contextId?: string | null; autoSubmit?: boolean }
+interface QueueItem { jobKey: string; applyUrl: string; title: string; company: string; contextId?: string | null; autoSubmit?: boolean; readyToSubmit?: boolean }
 interface RawField { name: string; label?: string; type?: string; options?: string[]; required?: boolean }
 
 async function extractFields(
@@ -186,7 +186,7 @@ async function fill(handles: ElementHandle[], answers: { name: string; value: st
     try {
       // Bring it into view first — fixes "element not interactable / obscured".
       await h.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
-      const tag = await h.evaluate((el) => el.tagName.toLowerCase());
+      const tag = await h.evaluate((el) => (el as HTMLElement).tagName.toLowerCase());
       if (tag === 'select') {
         await h.selectOption({ label: a.value }).catch(() => h.selectOption(a.value).catch(() => {}));
       } else {
@@ -291,8 +291,17 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
         : hasCaptcha
           ? 'CAPTCHA on page (apply via the posting link)'
           : 'no fillable form found';
-      console.log(`[job ${item.jobKey}] ${reason} — leaving for manual apply.`);
-      await reportFailed(item.jobKey, reason);
+      console.log(`[job ${item.jobKey}] ${reason} — opening a waitpoint instead of dropping the job.`);
+      await api('/api/worker/prepared', {
+        method: 'POST',
+        body: JSON.stringify({
+          jobKey: item.jobKey,
+          applyUrl: item.applyUrl,
+          kind: hasCaptcha ? 'SOLVE_CAPTCHA' : 'ANSWER_QUESTION',
+          summary: `${reason}. The worker is parked at the application page; open it, handle the blocker, then continue from Applications.`,
+          filled: [],
+        }),
+      });
       return;
     }
 
@@ -319,11 +328,14 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
       .catch(() => 0)) > 0;
     const canAuto = Boolean(item.autoSubmit) && missingRequired.length === 0 && cvOk && !hasCaptcha;
 
-    // AUTONOMOUS: complete + opted-in → authorize without a waitpoint and submit.
-    if (canAuto) {
+    // SUBMIT NOW when either: opted-in autopilot on a complete form (canAuto), OR
+    // the user already confirmed this job on a previous pass (readyToSubmit) and we
+    // just re-filled it. Authorize through the at-most-once gate, then click submit.
+    const submitNow = canAuto || Boolean(item.readyToSubmit);
+    if (submitNow) {
       const claim = await api<{ ok: boolean; reason?: string }>('/api/worker/claim-submit', {
         method: 'POST',
-        body: JSON.stringify({ jobKey: item.jobKey, auto: true }),
+        body: JSON.stringify({ jobKey: item.jobKey, auto: canAuto }),
       });
       if (claim.ok) {
         const clicked = await clickSubmit(page);
@@ -333,16 +345,20 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
             method: 'POST',
             body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
           });
-          console.log(`[job ${item.jobKey}] AUTO-submitted ✓`);
+          console.log(`[job ${item.jobKey}] ${canAuto ? 'AUTO-' : ''}submitted ✓`);
           return;
         }
-        console.log(`[job ${item.jobKey}] auto: submit button not found — falling back to review.`);
-      } else {
-        console.log(`[job ${item.jobKey}] auto not authorized (${claim.reason}) — falling back to review.`);
+        console.log(`[job ${item.jobKey}] submit button not found — leaving parked.`);
+        return;
       }
+      console.log(`[job ${item.jobKey}] not authorized to submit (${claim.reason}) — parking for review.`);
+      // fall through and (re)park for human confirmation
     }
 
-    // HUMAN REVIEW (default, or autonomous wasn't safe): park for one-tap commit.
+    // HUMAN REVIEW (default): fill, open a CONFIRM_SUBMIT waitpoint, then MOVE ON —
+    // NEVER block the whole worker waiting on you (that was the "freeze"). You
+    // confirm in Ansökningar; a later pass re-fills this job and submits it in
+    // seconds (the queue returns it with readyToSubmit once the waitpoint resolves).
     const gap = !item.autoSubmit
       ? ''
       : missingRequired.length
@@ -357,45 +373,12 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
       body: JSON.stringify({
         jobKey: item.jobKey,
         applyUrl: item.applyUrl,
-        summary: `Filled ${filled.length} field(s).${cvNote}${gap} Review and confirm to submit.`,
+        summary: `Filled ${filled.length} field(s).${cvNote}${gap} Granska och bekräfta i Ansökningar för att skicka.`,
         filled,
       }),
     });
-    console.log(`[job ${item.jobKey}] filled ${filled.length} fields, CV ${cvUploaded}/${fileHandles.length}; waiting for human commit…`);
-
-    const deadline = Date.now() + COMMIT_TIMEOUT_MS;
-    let committed = false;
-    while (Date.now() < deadline) {
-      const r = await api<{ committed: boolean }>(`/api/worker/commit?jobKey=${item.jobKey}`);
-      if (r.committed) { committed = true; break; }
-      await sleep(COMMIT_POLL_MS);
-    }
-    if (!committed) {
-      console.log(`[job ${item.jobKey}] no commit within timeout — leaving the filled form parked.`);
-      return;
-    }
-
-    // Authorize (writes IN_FLIGHT marker BEFORE we click) — at-most-once gate.
-    const claim = await api<{ ok: boolean; reason?: string }>('/api/worker/claim-submit', {
-      method: 'POST',
-      body: JSON.stringify({ jobKey: item.jobKey }),
-    });
-    if (!claim.ok) {
-      console.log(`[job ${item.jobKey}] not authorized to submit (${claim.reason}) — skipping.`);
-      return;
-    }
-
-    const clicked = await clickSubmit(page);
-    if (!clicked) {
-      console.log(`[job ${item.jobKey}] submit button not found after commit — needs manual submit.`);
-      return;
-    }
-    await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
-    await api('/api/worker/submitted', {
-      method: 'POST',
-      body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
-    });
-    console.log(`[job ${item.jobKey}] submitted ✓`);
+    console.log(`[job ${item.jobKey}] filled ${filled.length} fields, CV ${cvUploaded}/${fileHandles.length}; parked for your confirmation — moving on.`);
+    return;
   } catch (err) {
     console.error(`[job ${item.jobKey}] error:`, err instanceof Error ? err.message : err);
     await reportFailed(item.jobKey, err instanceof Error ? err.message : 'error');

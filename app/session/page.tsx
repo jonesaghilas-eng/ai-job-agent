@@ -4,7 +4,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { Play, Loader2, Search, FileSearch, PenLine, CheckCircle2, RotateCcw, ArrowRight, Database } from 'lucide-react';
+import {
+  Play, Loader2, Search, FileSearch, PenLine, CheckCircle2, RotateCcw, ArrowRight, Database,
+  Clock3, BrainCircuit, ShieldCheck,
+} from 'lucide-react';
 import { PageHeader } from '@/components/ui/page-header';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -34,11 +37,26 @@ interface Plan {
   strategy?: string;
 }
 interface RunState {
+  id?: string;
   status: string;
   phase: string;
+  note?: string | null;
   fetched: number;
   scored: number;
   generated: number;
+}
+
+interface RunAgentResponse {
+  success?: boolean;
+  error?: string;
+  run_id?: string;
+  status?: string;
+  stats?: {
+    fetched?: number;
+    scored?: number;
+    generated?: number;
+    found?: number;
+  };
 }
 
 const LENGTHS = [
@@ -55,6 +73,7 @@ const DURATIONS = [
 ] as const;
 
 const nowMs = () => Date.now();
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Rough up-front estimate so the user knows what they'll get and what it costs. */
 function estimate(limit: number, minutes: number, letterMul: number) {
@@ -94,6 +113,9 @@ export default function SessionPage() {
   const [progress, setProgress] = useState<RunState | null>(null);
   const [recent, setRecent] = useState<{ id: string; title: string; company: string; score: number | null; status: string }[]>([]);
   const [result, setResult] = useState<{ fetched: number; scored: number; generated: number; status: string } | null>(null);
+  const [deadlineMs, setDeadlineMs] = useState<number | null>(null);
+  const [remainingMs, setRemainingMs] = useState(0);
+  const [cycleNote, setCycleNote] = useState<string | null>(null);
   const [resetting, setResetting] = useState(false);
   const [autoApply, setAutoApply] = useState(false);
   const [autoSubmit, setAutoSubmit] = useState(false);
@@ -159,6 +181,12 @@ export default function SessionPage() {
     };
   }, [loadPlan]);
 
+  useEffect(() => {
+    if (!running || !deadlineMs) return;
+    const t = setInterval(() => setRemainingMs(Math.max(0, deadlineMs - nowMs())), 1000);
+    return () => clearInterval(t);
+  }, [deadlineMs, running]);
+
   const limit = LENGTHS.find((l) => l.id === length)!.limit;
   const minutes = DURATIONS.find((d) => d.id === duration)!.minutes;
   const selectedModel = plan?.models?.find((m) => m.id === model);
@@ -170,6 +198,7 @@ export default function SessionPage() {
     if (!ready) return;
     setRunning(true);
     setResult(null);
+    setCycleNote(null);
     setProgress({ status: 'RUNNING', phase: 'FETCH', fetched: 0, scored: 0, generated: 0 });
 
     pollRef.current = setInterval(async () => {
@@ -182,40 +211,59 @@ export default function SessionPage() {
       }
     }, 1500);
 
-    const deadline = nowMs() + minutes * 60_000;
+    const deadline = nowMs() + (minutes === 0 ? 55_000 : minutes * 60_000);
+    setDeadlineMs(deadline);
+    setRemainingMs(Math.max(0, deadline - nowMs()));
     let last: { fetched: number; scored: number; generated: number; status: string } | null = null;
     const totals = { fetched: 0, scored: 0, generated: 0 };
     let offset = 0; // page forward each cycle so we keep finding NEW postings
+    let runId: string | null = null;
+    let idleCycles = 0;
     try {
-      // Timed run: page through results for the whole duration. Stop only when the
-      // time runs out OR a page returns no new jobs (sources exhausted) — so it
-      // works the full time without giving up, but doesn't spin on nothing.
+      // Timed run: keep taking bounded server slices until the requested time is
+      // actually over. Empty pages are treated as a signal to page/search further,
+      // not as a reason to give up.
       do {
-        const res = await fetch('/api/run-agent', {
+        const sliceMs = Math.min(50_000, Math.max(10_000, deadline - nowMs()));
+        setCycleNote(
+          idleCycles > 0
+            ? 'Ingen ny träff i förra slicen — agenten byter sida/fallback och fortsätter.'
+            : 'Arbetsloop: hitta jobb → poängsätt → ranka → skriv utkast → lämna formulärjobb till worker.',
+        );
+        const res: Response = await fetch('/api/run-agent', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
             limit,
             offset,
+            timeBudgetMs: sliceMs,
+            ...(runId ? { runId } : {}),
             ...(model ? { letterModel: model } : {}),
             ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
             ...(quality ? { quality: true } : {}),
           }),
         });
-        const data = await res.json().catch(() => ({ success: false }));
+        const data: RunAgentResponse = await res.json().catch(() => ({ success: false }));
         if (data.success === false) {
           if (!last) toast.error(data.error?.includes('running') ? 'En körning pågår redan.' : 'Körningen misslyckades.');
           break;
         }
-        const s = data.stats ?? { fetched: 0, scored: 0, generated: 0, found: 0 };
-        totals.fetched += s.fetched;
-        totals.scored += s.scored;
-        totals.generated += s.generated;
-        last = { ...totals, status: data.status };
+        if (data.run_id) runId = data.run_id;
+        const s = data.stats ?? {};
+        const fetched = s.fetched ?? 0;
+        const scored = s.scored ?? 0;
+        const generated = s.generated ?? 0;
+        const found = s.found ?? 0;
+        totals.fetched += fetched;
+        totals.scored += scored;
+        totals.generated += generated;
+        last = { ...totals, status: data.status ?? 'PARTIAL' };
         setResult(last);
-        if (minutes === 0) break; // "En körning" = one batch
-        if ((s.found ?? 0) === 0) break; // the SOURCE returned nothing → truly exhausted
+        const didWork = fetched + scored + generated > 0;
+        idleCycles = didWork || found > 0 ? 0 : idleCycles + 1;
+        if (minutes === 0) break; // "En körning" = one bounded batch
         offset += limit * 8; // run-agent paged 8 deep this cycle; jump past it
+        if (idleCycles > 0) await sleep(Math.min(5000, 1500 * idleCycles));
       } while (nowMs() < deadline);
 
       if (last) {
@@ -228,6 +276,8 @@ export default function SessionPage() {
     } finally {
       if (pollRef.current) clearInterval(pollRef.current);
       setRunning(false);
+      setDeadlineMs(null);
+      setRemainingMs(0);
       loadPlan();
     }
   }
@@ -314,6 +364,27 @@ export default function SessionPage() {
               </div>
             )}
 
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div className="rounded-lg border border-border bg-accent/20 p-3">
+                <p className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                  <Search className="size-3.5" /> Sökning
+                </p>
+                <p className="mt-1 text-sm">Platsbanken + aktiva källor, med sid-fallback om en sida är tom.</p>
+              </div>
+              <div className="rounded-lg border border-border bg-accent/20 p-3">
+                <p className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                  <BrainCircuit className="size-3.5" /> Modellmix
+                </p>
+                <p className="mt-1 text-sm">V3 poängsätter strukturerat. Kvalitetsläge använder R1 för djupare shortlist.</p>
+              </div>
+              <div className="rounded-lg border border-border bg-accent/20 p-3">
+                <p className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                  <ShieldCheck className="size-3.5" /> Guardrails
+                </p>
+                <p className="mt-1 text-sm">Formulär skickas bara efter ditt val; CAPTCHA blir en waitpoint.</p>
+              </div>
+            </div>
+
             <div>
               <p className="mb-2 text-sm font-medium">Hur djupt?</p>
               <div className="grid grid-cols-3 gap-2">
@@ -371,8 +442,8 @@ export default function SessionPage() {
                 ))}
               </select>
               <p className="mt-1.5 text-xs text-muted-foreground">
-                Den här modellen skriver dina personliga brev. Poängsättningen körs alltid på en snabb modell, så valet
-                är alltid säkert.
+                Den här modellen skriver själva brevet. Poängsättning och strategi körs på JSON-säker snabbmodell; i
+                kvalitetsläge får R1 även välja den bästa shortlisten när leverantören stödjer det.
               </p>
             </div>
 
@@ -543,7 +614,20 @@ export default function SessionPage() {
       {(running || result) && (
         <Card>
           <CardContent className="space-y-4 py-6">
-            <p className="text-sm font-medium">{running ? 'Pågår…' : result?.status === 'PARTIAL' ? 'Pausad (fortsätter nästa körning)' : 'Klart'}</p>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-sm font-medium">{running ? 'Pågår…' : result?.status === 'PARTIAL' ? 'Pausad (fortsätter nästa körning)' : 'Klart'}</p>
+              {running && deadlineMs && (
+                <p className="inline-flex items-center gap-1.5 rounded-full bg-accent px-2.5 py-1 text-xs font-medium tabular-nums">
+                  <Clock3 className="size-3.5" />
+                  {Math.ceil(remainingMs / 1000)} s kvar
+                </p>
+              )}
+            </div>
+            {(cycleNote || progress?.note) && (
+              <p className="rounded-lg border border-border bg-accent/30 px-3 py-2 text-xs text-muted-foreground">
+                {progress?.note || cycleNote}
+              </p>
+            )}
             <div className="space-y-3">
               {PHASES.map((ph, i) => {
                 const phaseIdx = PHASE_ORDER.indexOf(ph.key);

@@ -1,7 +1,7 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import { BellRing, Briefcase, MapPin, FileText, ExternalLink, ChevronDown, Check } from 'lucide-react';
+import { BellRing, Briefcase, MapPin, FileText, ExternalLink, ChevronDown, Check, PenLine, Loader2 } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { useWaitpoints, useJobs, type Waitpoint, type Job } from '@/lib/api';
@@ -41,6 +41,9 @@ export default function WaitpointsPage() {
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [draftText, setDraftText] = useState('');
+  const [savingLetter, setSavingLetter] = useState(false);
   const waitpoints = data?.waitpoints ?? [];
 
   const jobById = useMemo(() => {
@@ -72,6 +75,28 @@ export default function WaitpointsPage() {
       toast.error('Failed to resolve.', { id });
     } finally {
       setBusy(null);
+    }
+  }
+
+  async function saveLetter(job: Job | undefined) {
+    const app = job?.applications?.[0];
+    if (!app) return;
+    setSavingLetter(true);
+    try {
+      const res = await fetch('/api/apply/letter', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ applicationId: app.id, coverLetter: draftText }),
+      });
+      const json = await res.json().catch(() => ({ success: false }));
+      if (!res.ok || !json.success) throw new Error(json.error || 'Kunde inte spara brevet.');
+      toast.success('Brevet sparat.');
+      setEditing(null);
+      await queryClient.invalidateQueries();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Kunde inte spara brevet.');
+    } finally {
+      setSavingLetter(false);
     }
   }
 
@@ -148,12 +173,45 @@ export default function WaitpointsPage() {
 
                     {letter && (
                       <section>
-                        <h3 className="mb-1.5 flex items-center gap-1.5 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
-                          <FileText className="size-3.5" /> Cover letter to be sent
-                        </h3>
-                        <div className="max-h-60 overflow-auto whitespace-pre-wrap rounded-lg border border-border bg-card p-3 text-sm leading-relaxed text-foreground/90">
-                          {letter}
+                        <div className="mb-1.5 flex items-center justify-between gap-2">
+                          <h3 className="flex items-center gap-1.5 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+                            <FileText className="size-3.5" /> Cover letter to be sent
+                          </h3>
+                          {editing !== wp.id && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                setEditing(wp.id);
+                                setDraftText(letter);
+                              }}
+                            >
+                              <PenLine className="size-3.5" /> Ändra
+                            </Button>
+                          )}
                         </div>
+                        {editing === wp.id ? (
+                          <div className="space-y-2">
+                            <textarea
+                              value={draftText}
+                              onChange={(e) => setDraftText(e.target.value)}
+                              rows={12}
+                              className="w-full resize-y rounded-lg border border-border bg-card p-3 text-sm leading-relaxed"
+                            />
+                            <div className="flex gap-2">
+                              <Button size="sm" disabled={savingLetter} onClick={() => saveLetter(job)}>
+                                {savingLetter ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />} Spara brev
+                              </Button>
+                              <Button variant="outline" size="sm" disabled={savingLetter} onClick={() => setEditing(null)}>
+                                Avbryt
+                              </Button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="max-h-60 overflow-auto whitespace-pre-wrap rounded-lg border border-border bg-card p-3 text-sm leading-relaxed text-foreground/90">
+                            {letter}
+                          </div>
+                        )}
                       </section>
                     )}
 

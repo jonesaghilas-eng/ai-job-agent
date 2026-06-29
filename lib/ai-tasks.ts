@@ -94,10 +94,13 @@ export async function resolveLlmForUser(user: User): Promise<ResolvedLlm | null>
     info.models.find((m) => m.tier === 'cheap')?.id ??
     info.models[info.models.length - 1]?.id ??
     modelsForProvider[0];
+  // Cover-letter pipeline still includes structured strategy/critique calls, so
+  // don't auto-pick R1/reasoner models as the default cover config. Users can
+  // explicitly choose R1 for the text-only letter step in a session.
   const strongest =
-    info.models.find((m) => m.tier === 'premium')?.id ??
-    info.models[0]?.id ??
-    modelsForProvider[0];
+    info.models.find((m) => m.tier === 'premium' && !/reasoner|r1/i.test(m.id))?.id ??
+    info.models.find((m) => m.tier === 'balanced' && !/reasoner|r1/i.test(m.id))?.id ??
+    cheapest;
 
   // Honor the user's explicit picks only if they're a REAL model for the active
   // provider (in the registry). This rejects stale/invalid saved ids (e.g. an
