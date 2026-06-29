@@ -2,7 +2,7 @@
 
 import { useQuery } from '@tanstack/react-query';
 import {
-  Activity, Search, Gauge, ListOrdered, PenLine, Send, Globe, Check, Clock, AlertTriangle, CheckCircle2, Loader2,
+  Activity, Search, Gauge, ListOrdered, PenLine, Globe, Check, Clock, AlertTriangle, CheckCircle2, MousePointerClick,
 } from 'lucide-react';
 
 interface FeedItem {
@@ -36,6 +36,7 @@ const EVENT: Record<string, { label: string; Icon: typeof Activity }> = {
   WAITPOINT_CREATED: { label: 'Ifylld — väntar på din bekräftelse', Icon: Clock },
   WAITPOINT_RESOLVED: { label: 'Du godkände', Icon: Check },
   WAITPOINT_EXPIRED: { label: 'Bekräftelse löpte ut', Icon: Clock },
+  WORKER_STEP: { label: 'Webb-agenten', Icon: MousePointerClick },
 };
 
 const PHASE: Record<string, string> = {
@@ -69,13 +70,7 @@ export function LiveActivity({ className = '' }: { className?: string }) {
   const feed = data?.feed ?? [];
 
   return (
-    <div className={`rounded-xl border border-border bg-card ${className}`}>
-      <div className="flex items-center gap-2 border-b border-border px-4 py-3">
-        <Activity className="size-4 text-brand" aria-hidden="true" />
-        <span className="text-sm font-medium">Vad agenten gör</span>
-        {run && <Loader2 className="size-3.5 animate-spin text-muted-foreground" aria-hidden="true" />}
-      </div>
-
+    <div className={`overflow-hidden rounded-xl border border-border bg-card ${className}`}>
       {/* Active run banner — the "searching" state, never blank during a run. */}
       {run && (
         <div className="border-b border-border bg-brand/5 px-4 py-3">
@@ -103,17 +98,24 @@ export function LiveActivity({ className = '' }: { className?: string }) {
           feed.map((e) => {
             const meta = EVENT[e.type] ?? { label: e.type, Icon: Activity };
             const Icon = meta.Icon;
+            const p = (e.payload && typeof e.payload === 'object' ? e.payload : {}) as Record<string, unknown>;
             const score =
-              e.type === 'SCORED' && e.payload && typeof e.payload === 'object' && 'score' in (e.payload as object)
-                ? Math.round(Number((e.payload as { score: number }).score) * 100)
-                : null;
+              e.type === 'SCORED' && 'score' in p ? Math.round(Number(p.score) * 100) : null;
+            // WORKER_STEP carries the human step text + detail; ERROR carries a reason.
+            const main =
+              e.type === 'WORKER_STEP' && typeof p.step === 'string' ? p.step
+              : `${meta.label}${score !== null ? ` (${score}%)` : ''}`;
+            const detail =
+              typeof p.detail === 'string' ? p.detail
+              : typeof p.error === 'string' ? p.error
+              : null;
+            const jobLine = e.title ? `${e.title}${e.company ? ` · ${e.company}` : ''}` : '';
+            const sub = detail ?? jobLine;
             return (
               <li key={e.id} className="flex items-center gap-2.5 rounded-lg px-2 py-1.5 text-sm hover:bg-muted/50">
                 <Icon className={`size-4 shrink-0 ${e.type === 'ERROR' ? 'text-destructive' : e.type === 'SUBMITTED' ? 'text-green-600' : 'text-muted-foreground'}`} aria-hidden="true" />
-                <span className="shrink-0 font-medium">{meta.label}{score !== null ? ` (${score}%)` : ''}</span>
-                <span className="min-w-0 flex-1 truncate text-muted-foreground">
-                  {e.title ? `${e.title}${e.company ? ` · ${e.company}` : ''}` : ''}
-                </span>
+                <span className="shrink-0 font-medium">{main}</span>
+                <span className="min-w-0 flex-1 truncate text-muted-foreground" title={sub}>{sub}</span>
                 <span className="shrink-0 text-xs text-muted-foreground">{relTime(e.at)}</span>
               </li>
             );

@@ -29,6 +29,9 @@ export const JobEventType = {
   WAITPOINT_CREATED: 'WAITPOINT_CREATED',
   WAITPOINT_RESOLVED: 'WAITPOINT_RESOLVED',
   WAITPOINT_EXPIRED: 'WAITPOINT_EXPIRED',
+  // Granular browser-worker progress (which tool/step, fill quality, blockers) so
+  // the visualizer shows exactly what the agent is doing in the live browser.
+  WORKER_STEP: 'WORKER_STEP',
 } as const;
 
 export type JobEventType = (typeof JobEventType)[keyof typeof JobEventType];
