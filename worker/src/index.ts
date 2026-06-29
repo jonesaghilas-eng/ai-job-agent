@@ -111,6 +111,30 @@ async function reportFailed(jobKey: string, reason: string): Promise<void> {
   }
 }
 
+/** Stream one human-readable step to the live visualizer. Best-effort telemetry. */
+async function report(jobKey: string, step: string, detail?: string): Promise<void> {
+  console.log(`[job ${jobKey}] ${step}${detail ? ` — ${detail}` : ''}`);
+  try {
+    await api('/api/worker/event', { method: 'POST', body: JSON.stringify({ jobKey, step, detail }) });
+  } catch {
+    // telemetry must never break the worker
+  }
+}
+
+/** Persist a rich failure to the patch queue (DeadLetter) after we've tried hard. */
+async function deadLetter(
+  jobKey: string,
+  step: string,
+  error: string,
+  diagnostics?: Record<string, unknown>,
+): Promise<void> {
+  try {
+    await api('/api/worker/deadletter', { method: 'POST', body: JSON.stringify({ jobKey, step, error, diagnostics }) });
+  } catch (e) {
+    console.error('deadLetter post failed:', e instanceof Error ? e.message : e);
+  }
+}
+
 interface QueueItem { jobKey: string; applyUrl: string; title: string; company: string; contextId?: string | null; autoSubmit?: boolean; readyToSubmit?: boolean }
 interface RawField { name: string; label?: string; type?: string; options?: string[]; required?: boolean }
 
@@ -252,6 +276,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
 
   const page = await context.newPage();
   try {
+    await report(item.jobKey, `Öppnade webbläsaren (${useBrowserbase ? 'Browserbase' : 'Chromium'})`, item.applyUrl);
     // Fail-safe: retry transient page loads with backoff before giving up.
     let loaded = false;
     for (let attempt = 0; attempt <= MAX_RETRIES && !loaded; attempt++) {
@@ -260,13 +285,17 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
         loaded = true;
       } catch (e) {
         if (attempt === MAX_RETRIES) {
+          const msg = e instanceof Error ? e.message : 'error';
           console.log(`[job ${item.jobKey}] page load failed after ${MAX_RETRIES + 1} tries — skipping.`);
-          await reportFailed(item.jobKey, `page load: ${e instanceof Error ? e.message : 'error'}`);
+          await deadLetter(item.jobKey, 'page_load', `page load failed after ${MAX_RETRIES + 1} tries: ${msg}`, { applyUrl: item.applyUrl });
+          await reportFailed(item.jobKey, `page load: ${msg}`);
           return;
         }
+        await report(item.jobKey, `Sidan svarade inte — försöker igen (${attempt + 1}/${MAX_RETRIES})`);
         await sleep(2000 * (attempt + 1));
       }
     }
+    await report(item.jobKey, 'Öppnade ansökningssidan');
 
     // Let SPA application forms (Teamtailor, Workday, etc.) finish rendering, and
     // clear cookie/consent banners that otherwise sit on top of the form.
@@ -279,6 +308,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
     await page.waitForTimeout(800);
 
     const { fields, handles, fileHandles } = await extractFields(page);
+    await report(item.jobKey, `Läste formuläret`, `${fields.length} fält, ${fileHandles.length} filuppladdning(ar)`);
     if (fields.length === 0 && fileHandles.length === 0) {
       // Work out WHY so the human gets a useful reason instead of a dead end.
       const hasPassword = (await page.locator('input[type=password]').count().catch(() => 0)) > 0;
@@ -292,6 +322,12 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
           ? 'CAPTCHA on page (apply via the posting link)'
           : 'no fillable form found';
       console.log(`[job ${item.jobKey}] ${reason} — opening a waitpoint instead of dropping the job.`);
+      await report(item.jobKey, 'Stötte på ett hinder', reason);
+      // Log unfillable pages (no captcha/login) to the patch queue so field
+      // extraction can be improved; login/captcha are expected human blockers.
+      if (!hasPassword && !hasCaptcha) {
+        await deadLetter(item.jobKey, 'no_form', reason, { applyUrl: item.applyUrl });
+      }
       await api('/api/worker/prepared', {
         method: 'POST',
         body: JSON.stringify({
@@ -310,10 +346,14 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
       { method: 'POST', body: JSON.stringify({ jobKey: item.jobKey, fields }) },
     );
     const filled = await fill(handles, answers);
+    await report(item.jobKey, `Fyllde ${filled.length} av ${fields.length} fält`);
 
     // Upload the candidate's real CV to any file inputs (most applications need it).
     const cvUploaded = await uploadCv(item.jobKey, fileHandles).catch(() => 0);
-    if (cvUploaded) filled.push({ label: 'CV', value: 'uppladdat' });
+    if (cvUploaded) {
+      filled.push({ label: 'CV', value: 'uppladdat' });
+      await report(item.jobKey, `Laddade upp CV`, `${cvUploaded}/${fileHandles.length} fält`);
+    }
 
     const cvNote = fileHandles.length ? ` CV: ${cvUploaded}/${fileHandles.length} uppladdat.` : '';
 
@@ -338,6 +378,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
         body: JSON.stringify({ jobKey: item.jobKey, auto: canAuto }),
       });
       if (claim.ok) {
+        await report(item.jobKey, canAuto ? 'Skickar ansökan (autopilot)…' : 'Skickar ansökan…');
         const clicked = await clickSubmit(page);
         if (clicked) {
           await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
@@ -345,9 +386,11 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
             method: 'POST',
             body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
           });
+          await report(item.jobKey, 'Skickade ansökan ✅', page.url());
           console.log(`[job ${item.jobKey}] ${canAuto ? 'AUTO-' : ''}submitted ✓`);
           return;
         }
+        await deadLetter(item.jobKey, 'submit', 'submit button not found after authorize', { applyUrl: item.applyUrl });
         console.log(`[job ${item.jobKey}] submit button not found — leaving parked.`);
         return;
       }
@@ -377,11 +420,17 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
         filled,
       }),
     });
+    await report(item.jobKey, 'Ifylld — parkerad för din bekräftelse', `${filled.length} fält ifyllda`);
     console.log(`[job ${item.jobKey}] filled ${filled.length} fields, CV ${cvUploaded}/${fileHandles.length}; parked for your confirmation — moving on.`);
     return;
   } catch (err) {
-    console.error(`[job ${item.jobKey}] error:`, err instanceof Error ? err.message : err);
-    await reportFailed(item.jobKey, err instanceof Error ? err.message : 'error');
+    const msg = err instanceof Error ? err.message : 'error';
+    console.error(`[job ${item.jobKey}] error:`, msg);
+    // Unexpected failure after trying — record to the patch queue with context.
+    let currentUrl = item.applyUrl;
+    try { currentUrl = page.url(); } catch { /* page may be gone */ }
+    await deadLetter(item.jobKey, 'unexpected', msg, { applyUrl: item.applyUrl, currentUrl });
+    await reportFailed(item.jobKey, msg);
   } finally {
     await page.close().catch(() => {});
     if (perJob) await perJob.close().catch(() => {});
