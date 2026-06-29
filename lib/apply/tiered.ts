@@ -3,6 +3,7 @@ import { prisma } from '../db';
 import { autoApplyEmail } from './auto';
 import { draftForJob } from './draft';
 import { recordEvent, JobEventType } from '../events';
+import { sendAppliedConfirmation } from './notify-applied';
 
 /**
  * Tiered apply for ONE job — pick the best automatable channel:
@@ -53,6 +54,7 @@ export async function applyTiered(user: User, jobId: string): Promise<TierResult
       const res = await autoApplyEmail(user, jobId);
       if (res.applied) {
         await recordEvent({ jobKey: jobId, type: JobEventType.SUBMITTED, source: 'email' });
+        await sendAppliedConfirmation(user, { title: job.title, company: job.company }, { method: 'mejl' });
         return { status: 'sent' };
       }
       if (res.reason === 'not_configured') return { status: 'needs_email_setup' };
