@@ -5,7 +5,7 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { toast } from 'sonner';
-import { Save, ArrowLeft, Globe, Loader2, CheckCircle2 } from 'lucide-react';
+import { Save, ArrowLeft, Globe, Loader2, AlertTriangle, RefreshCw, ShieldCheck, Clock } from 'lucide-react';
 import Link from 'next/link';
 import { PageHeader } from '@/components/ui/page-header';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
@@ -222,19 +222,46 @@ export default function ProfilePage() {
  * One-click setup for the autonomous apply-browser. The operator wires one central
  * key; here the user just connects and logs in once — no CLI, no keys.
  */
+type ProviderHealth = {
+  provider: string;
+  status: 'unknown' | 'logged_in' | 'logged_out' | 'blocked';
+  lastCheckedAt: string | null;
+  loginUrl: string;
+  detail?: string | null;
+};
+
+type BrowserCockpitStatus = {
+  configured: boolean;
+  connected: boolean;
+  lastCheckedAt: string | null;
+  health: ProviderHealth[];
+};
+
+const STATUS_COPY: Record<ProviderHealth['status'], { label: string; className: string }> = {
+  logged_in: { label: 'Inloggad', className: 'text-emerald-700' },
+  logged_out: { label: 'Login krävs', className: 'text-amber-700' },
+  blocked: { label: 'Blockerad', className: 'text-destructive' },
+  unknown: { label: 'Okänd', className: 'text-muted-foreground' },
+};
+
 function ApplyBrowserCard() {
-  const [status, setStatus] = useState<{ configured: boolean; connected: boolean } | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<BrowserCockpitStatus | null>(null);
+  const [busy, setBusy] = useState<'connect' | 'check' | null>(null);
 
   useEffect(() => {
     fetch('/api/browser')
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => d && setStatus({ configured: Boolean(d.configured), connected: Boolean(d.connected) }))
+      .then((d) => d && setStatus({
+        configured: Boolean(d.configured),
+        connected: Boolean(d.connected),
+        lastCheckedAt: d.lastCheckedAt ?? null,
+        health: Array.isArray(d.health) ? d.health : [],
+      }))
       .catch(() => {});
   }, []);
 
   async function connect() {
-    setBusy(true);
+    setBusy('connect');
     try {
       const res = await fetch('/api/browser', { method: 'POST' });
       const d = await res.json().catch(() => ({ success: false }));
@@ -248,47 +275,104 @@ function ApplyBrowserCard() {
     } catch {
       toast.error('Kunde inte starta webbläsaren.');
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   }
+
+  async function checkSessions() {
+    setBusy('check');
+    try {
+      const res = await fetch('/api/browser', { method: 'PUT' });
+      const d = await res.json().catch(() => ({ success: false }));
+      if (!res.ok || !d.success) {
+        toast.error(d.error ?? 'Kunde inte kontrollera sessioner.');
+        return;
+      }
+      setStatus({
+        configured: Boolean(d.configured),
+        connected: Boolean(d.connected),
+        lastCheckedAt: d.lastCheckedAt ?? null,
+        health: Array.isArray(d.health) ? d.health : [],
+      });
+      toast.success('Sessioner kontrollerade.');
+    } catch {
+      toast.error('Kunde inte kontrollera sessioner.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const healthy = status?.health.some((h) => h.status === 'logged_in') ?? false;
+  const needsAttention = status?.health.some((h) => h.status === 'logged_out' || h.status === 'blocked') ?? false;
 
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="flex items-center gap-2"><Globe className="size-5" /> Autonom ansökan (webbläsare)</CardTitle>
+        <CardTitle className="flex items-center gap-2"><Globe className="size-5" /> Apply Browser Cockpit</CardTitle>
         <CardDescription>
-          Agenten fyller i och skickar <strong>öppna ansökningsformulär automatiskt</strong> — ingen inloggning behövs,
-          och den stannar alltid för ditt godkännande innan något skickas. Att koppla en inloggad webbläsare nedan är
-          <strong> valfritt</strong> och behövs bara för sajter som kräver inloggning.
+          Agenten använder en persistent Browserbase-session med dina egna inloggningar och cookies. Det är starkt
+          rekommenderat för externa ansökningssajter, och den stannar alltid för ditt godkännande innan något skickas.
         </CardDescription>
       </CardHeader>
-      <CardContent>
+      <CardContent className="space-y-4">
         {status === null ? (
-          <Skeleton className="h-10 w-full" />
-        ) : !status.configured ? (
-          <p className="text-sm text-muted-foreground">
-            Öppna formulär fylls i automatiskt utan något extra. Inloggningssajter (valfritt) kan aktiveras av
-            administratören.
-          </p>
-        ) : status.connected ? (
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <span className="inline-flex items-center gap-1.5 text-sm text-emerald-700">
-              <CheckCircle2 className="size-4" /> Ansluten — agenten kan ansöka i ditt namn.
-            </span>
-            <Button variant="outline" size="sm" disabled={busy} onClick={connect}>
-              {busy ? <Loader2 className="size-4 animate-spin" /> : null} Logga in igen
-            </Button>
+          <div className="space-y-2">
+            <Skeleton className="h-10 w-full" />
+            <Skeleton className="h-24 w-full" />
           </div>
+        ) : !status.configured ? (
+          <p className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-sm text-amber-900">
+            Browserbase är inte aktiverat ännu. Sätt `BROWSERBASE_API_KEY` och `BROWSERBASE_PROJECT_ID` för att använda inloggad apply-browser.
+          </p>
         ) : (
-          <div className="space-y-3">
-            <p className="text-sm text-muted-foreground">
-              Öppna formulär sköts redan automatiskt. <strong>Valfritt:</strong> vill du även låta agenten ansöka på
-              sajter som kräver inloggning, koppla en webbläsare här och logga in en gång.
-            </p>
-            <Button variant="outline" disabled={busy} onClick={connect}>
-              {busy ? <Loader2 className="size-4 animate-spin" /> : <Globe className="size-4" />}
-              Koppla inloggad webbläsare (valfritt)
-            </Button>
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/30 p-3">
+              <span className={`inline-flex items-center gap-1.5 text-sm ${status.connected ? healthy ? 'text-emerald-700' : 'text-amber-700' : 'text-muted-foreground'}`}>
+                {status.connected ? healthy ? <ShieldCheck className="size-4" /> : <Clock className="size-4" /> : <AlertTriangle className="size-4" />}
+                {status.connected
+                  ? healthy
+                    ? 'Ansluten och minst en session ser inloggad ut.'
+                    : 'Ansluten, men kör session-check eller uppdatera login.'
+                  : 'Ingen apply-browser kopplad ännu.'}
+              </span>
+              <div className="flex flex-wrap gap-2">
+                <Button variant="outline" size="sm" disabled={Boolean(busy)} onClick={connect}>
+                  {busy === 'connect' ? <Loader2 className="size-4 animate-spin" /> : <Globe className="size-4" />}
+                  {status.connected ? 'Refresh login' : 'Open login browser'}
+                </Button>
+                <Button variant="outline" size="sm" disabled={Boolean(busy) || !status.connected} onClick={checkSessions}>
+                  {busy === 'check' ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
+                  Check sessions
+                </Button>
+              </div>
+            </div>
+
+            {status.lastCheckedAt && (
+              <p className="text-xs text-muted-foreground">
+                Senast kontrollerad: {new Date(status.lastCheckedAt).toLocaleString('sv-SE', { dateStyle: 'medium', timeStyle: 'short' })}
+              </p>
+            )}
+
+            {needsAttention && (
+              <p className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-sm text-amber-900">
+                Några providers behöver login eller mänsklig kontroll. Öppna login-browsern, logga in, och kör Check sessions igen.
+              </p>
+            )}
+
+            <div className="grid gap-2 md:grid-cols-2">
+              {status.health.map((h) => {
+                const c = STATUS_COPY[h.status] ?? STATUS_COPY.unknown;
+                return (
+                  <div key={h.provider} className="rounded-lg border border-border bg-card p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-sm font-medium">{h.provider}</p>
+                      <span className={`text-xs font-medium ${c.className}`}>{c.label}</span>
+                    </div>
+                    <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{h.detail ?? 'Inte kontrollerad ännu.'}</p>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         )}
       </CardContent>

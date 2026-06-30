@@ -3,7 +3,6 @@ import { prisma } from '../db';
 import { autoApplyEmail } from './auto';
 import { draftForJob } from './draft';
 import { recordEvent, JobEventType } from '../events';
-import { sendAppliedConfirmation } from './notify-applied';
 
 /**
  * Tiered apply for ONE job — pick the best automatable channel:
@@ -37,27 +36,32 @@ export async function applyTiered(user: User, jobId: string): Promise<TierResult
   if (!job) return { status: 'not_found' };
   if (['APPLIED', 'REJECTED'].includes(job.status)) return { status: 'skipped' };
 
-  // No draft yet? Write one now (grounded in the CV/profile) so a selected job is
-  // immediately appliable — you no longer need a separate "generate" step first.
+  const isEmail = job.apply_method === 'EMAIL' && Boolean(job.apply_target);
+
+  // Email applications need a cover letter before sending. Browser/form
+  // applications should still be queued even if drafting fails; the worker can
+  // fill what it can and open waitpoints for missing info instead of dead-ending.
+  let draftError: string | undefined;
   if (!job.applications[0]?.cover_letter?.trim()) {
     try {
       await draftForJob(user, jobId);
     } catch (e) {
-      const detail = e instanceof Error ? e.message : 'draft failed';
-      console.error(`applyTiered draft failed for ${jobId}:`, detail);
-      return { status: 'no_draft', detail };
+      draftError = e instanceof Error ? e.message : 'draft failed';
+      console.error(`applyTiered draft failed for ${jobId}:`, draftError);
+      if (isEmail) return { status: 'no_draft', detail: draftError };
     }
   }
 
-  if (job.apply_method === 'EMAIL' && job.apply_target) {
+  if (isEmail) {
     try {
       const res = await autoApplyEmail(user, jobId);
       if (res.applied) {
         await recordEvent({ jobKey: jobId, type: JobEventType.SUBMITTED, source: 'email' });
-        await sendAppliedConfirmation(user, { title: job.title, company: job.company }, { method: 'mejl' });
         return { status: 'sent' };
       }
       if (res.reason === 'not_configured') return { status: 'needs_email_setup' };
+      if (res.reason === 'gmail_api_disabled') return { status: 'needs_email_setup', detail: 'Gmail API är inte aktiverat i Google Cloud-projektet. Aktivera Gmail API eller konfigurera Resend fallback.' };
+      if (res.reason === 'gmail_permission_denied') return { status: 'needs_email_setup', detail: 'Gmail saknar behörighet att skicka. Koppla Gmail igen och godkänn skicka-behörighet.' };
       if (res.reason === 'not_email') return { status: 'queued_browser' };
       return { status: 'failed', detail: `email: ${res.reason}` };
     } catch (e) {
@@ -83,7 +87,7 @@ export async function applyTiered(user: User, jobId: string): Promise<TierResult
     }
   });
   await recordEvent({ jobKey: jobId, type: JobEventType.QUEUED, source: 'app' });
-  return { status: 'queued_browser' };
+  return { status: 'queued_browser', detail: draftError ? `queued_without_draft: ${draftError}` : undefined };
 }
 
 export interface BatchSummary {

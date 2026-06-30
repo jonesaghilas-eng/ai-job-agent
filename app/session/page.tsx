@@ -577,7 +577,7 @@ export default function SessionPage() {
                 </div>
                 {autoSubmit && (
                   <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
-                    ⚠️ Helt autonomt: kompletta ansökningar skickas i ditt namn utan granskning och kan inte ångras.
+                    Helt autonomt: kompletta ansökningar skickas i ditt namn utan granskning och kan inte ångras.
                     Endast jobb du redan godkänt köras, och allt loggas i Runs/Applications.
                   </p>
                 )}
@@ -683,8 +683,7 @@ export default function SessionPage() {
 
             {result && (
               <div className="flex flex-wrap gap-2 border-t border-border pt-4">
-                <Button render={<Link href="/applications" />}>Se utkasten <ArrowRight className="size-4" /></Button>
-                <Button variant="outline" render={<Link href="/jobs" />}>Jobbtavlan</Button>
+                <Button render={<Link href="/applications" />}>Se ansökningar <ArrowRight className="size-4" /></Button>
               </div>
             )}
           </CardContent>

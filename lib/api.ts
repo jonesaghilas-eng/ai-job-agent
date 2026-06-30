@@ -15,6 +15,12 @@ export type Job = {
   apply_method: string | null;
   apply_target: string | null;
   created_at: string;
+  last_error?: string | null;
+  latest_error?: {
+    payload: unknown;
+    occurred_at: string;
+    source: string | null;
+  };
   applications: Application[];
 };
 

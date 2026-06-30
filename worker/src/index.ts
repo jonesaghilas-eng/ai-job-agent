@@ -21,8 +21,6 @@ import path from 'node:path';
 const APP_URL = (process.env.APP_URL ?? '').replace(/\/$/, '');
 const WORKER_SECRET = process.env.WORKER_SECRET ?? '';
 const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS ?? '60000');
-const COMMIT_TIMEOUT_MS = Number(process.env.COMMIT_TIMEOUT_MS ?? String(60 * 60 * 1000));
-const COMMIT_POLL_MS = Number(process.env.COMMIT_POLL_MS ?? '15000');
 const HEADLESS = process.env.HEADLESS !== 'false';
 const USER_AGENT =
   process.env.USER_AGENT ??
@@ -45,6 +43,10 @@ const LOGIN_URLS = (process.env.LOGIN_URLS ?? 'https://www.linkedin.com/login')
   .map((s) => s.trim())
   .filter(Boolean);
 const MAX_RETRIES = Number(process.env.MAX_RETRIES ?? '2'); // fail-safe retries for transient errors
+const MAX_FORM_STEPS = Number(process.env.MAX_FORM_STEPS ?? '6'); // multi-page forms: Teamtailor, Workday, etc.
+const HUMAN_HANDOFF_TIMEOUT_MS = Number(process.env.HUMAN_HANDOFF_TIMEOUT_MS ?? String(10 * 60 * 1000));
+const HUMAN_HANDOFF_POLL_MS = Number(process.env.HUMAN_HANDOFF_POLL_MS ?? '5000');
+const WORKER_CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY ?? (useBrowserbase ? '2' : '1')));
 
 // Login mode doesn't need the app; the normal worker does.
 if (!LOGIN_MODE && (!APP_URL || !WORKER_SECRET)) {
@@ -54,6 +56,8 @@ if (!LOGIN_MODE && (!APP_URL || !WORKER_SECRET)) {
 
 interface Session {
   context: BrowserContext;
+  sessionId?: string;
+  liveViewUrl?: string;
   close: () => Promise<void>;
 }
 
@@ -72,8 +76,10 @@ async function acquire(headless: boolean, contextId?: string): Promise<Session> 
     });
     const browser: Browser = await chromium.connectOverCDP(session.connectUrl);
     const context = browser.contexts()[0] ?? (await browser.newContext());
+    const debug = await bb.sessions.debug(session.id).catch(() => null);
+    const liveViewUrl = debug?.debuggerFullscreenUrl;
     console.log(`Connected to cloud browser (session ${session.id}).`);
-    return { context, close: async () => { await browser.close().catch(() => {}); } };
+    return { context, sessionId: session.id, liveViewUrl, close: async () => { await browser.close().catch(() => {}); } };
   }
   const context = await chromium.launchPersistentContext(USER_DATA_DIR, {
     headless,
@@ -168,13 +174,46 @@ async function verifySubmitted(page: Page, beforeUrl: string): Promise<boolean> 
   return /(tack för din ansökan|ansökan (har )?(skickats|mottagits|registrerats|tagits emot)|vi har (tagit emot|mottagit)|thank you for (your )?appl|application (was )?(received|submitted|sent|complete)|your application has been)/i.test(text);
 }
 
-interface QueueItem { jobKey: string; applyUrl: string; title: string; company: string; contextId?: string | null; autoSubmit?: boolean; readyToSubmit?: boolean }
+interface BrowserHealth { provider: string; status: 'unknown' | 'logged_in' | 'logged_out' | 'blocked'; loginUrl: string; lastCheckedAt?: string | null; detail?: string | null }
+interface QueueItem { jobKey: string; applyUrl: string; title: string; company: string; contextId?: string | null; autoSubmit?: boolean; readyToSubmit?: boolean; browserHealth?: BrowserHealth[] }
 interface RawField { name: string; label?: string; type?: string; options?: string[]; required?: boolean }
+interface FieldAnswer { name: string; value: string; confident: boolean; reason?: string }
+interface FilledField { label: string; value: string }
+interface MissingField { label: string; name?: string; reason: string; required?: boolean }
+interface PageClassification {
+  provider: string;
+  pageKind: 'form' | 'login' | 'captcha' | 'confirmation' | 'external_listing' | 'unknown';
+  blockers: string[];
+}
+interface StageReport {
+  step: number;
+  url: string;
+  provider: string;
+  pageKind: PageClassification['pageKind'];
+  fields: number;
+  uploads: number;
+  missing: number;
+}
+
+function providerForUrl(url: string): string {
+  const u = url.toLowerCase();
+  if (/teamtailor/.test(u)) return 'Teamtailor';
+  if (/linkedin/.test(u)) return 'LinkedIn';
+  if (/arbetsformedlingen|platsbanken|jobtech/.test(u)) return 'Platsbanken';
+  if (/workday|myworkdayjobs/.test(u)) return 'Workday';
+  if (/greenhouse/.test(u)) return 'Greenhouse';
+  return 'Generic';
+}
+
+function healthForApplyUrl(item: QueueItem): BrowserHealth | null {
+  const provider = providerForUrl(item.applyUrl);
+  return item.browserHealth?.find((h) => h.provider === provider) ?? null;
+}
 
 async function extractFields(
   page: Page,
 ): Promise<{ fields: RawField[]; handles: ElementHandle[]; fileHandles: ElementHandle[] }> {
-  const handles = await page.$$('input, textarea, select');
+  const handles = await page.$$('input, textarea, select, [contenteditable="true"]');
   const fields: RawField[] = [];
   const kept: ElementHandle[] = [];
   const fileHandles: ElementHandle[] = [];
@@ -182,18 +221,31 @@ async function extractFields(
     const h = handles[i];
     const meta = await h.evaluate((el) => {
       const e = el as HTMLInputElement;
-      const type = e.tagName.toLowerCase() === 'select' ? 'select' : (e.type || 'text');
+      const tag = e.tagName.toLowerCase();
+      const type = tag === 'select' ? 'select' : tag === 'textarea' ? 'textarea' : e.getAttribute('contenteditable') === 'true' ? 'textarea' : (e.type || 'text');
       if (['hidden', 'submit', 'button', 'image', 'reset'].includes(type)) return null;
+      const text = (node: Element | null) => node?.textContent?.replace(/\s+/g, ' ').trim() || '';
+      const labelledBy = (e.getAttribute('aria-labelledby') || '')
+        .split(/\s+/)
+        .map((id) => text(document.getElementById(id)))
+        .filter(Boolean)
+        .join(' ');
+      const idLabel = e.id ? text(document.querySelector(`label[for="${CSS.escape(e.id)}"]`)) : '';
+      const parentText = text(e.closest('label') || e.closest('[data-testid], .field, .form-group, .form-field, div'));
       const label =
+        labelledBy ||
         e.getAttribute('aria-label') ||
         e.getAttribute('placeholder') ||
+        e.getAttribute('autocomplete') ||
         (e.labels && e.labels[0]?.textContent?.trim()) ||
+        idLabel ||
+        parentText.slice(0, 180) ||
         e.getAttribute('name') ||
         e.id ||
         '';
       const options =
-        e.tagName.toLowerCase() === 'select'
-          ? Array.from((e as unknown as HTMLSelectElement).options).map((o) => o.text)
+        tag === 'select'
+          ? Array.from((e as unknown as HTMLSelectElement).options).map((o) => o.text || o.value).filter(Boolean)
           : undefined;
       const required = e.required || e.getAttribute('aria-required') === 'true' || /\*/.test(label);
       return { type, label, options, required };
@@ -206,6 +258,98 @@ async function extractFields(
   return { fields, handles: kept, fileHandles };
 }
 
+async function classifyPage(page: Page): Promise<PageClassification> {
+  const url = page.url();
+  const title = await page.title().catch(() => '');
+  let body = '';
+  try { body = await page.locator('body').innerText({ timeout: 3000 }); } catch { /* ignore */ }
+  const haystack = `${url} ${title} ${body.slice(0, 4000)}`.toLowerCase();
+  const provider =
+    /teamtailor/.test(haystack) ? 'Teamtailor' :
+      /workday|myworkdayjobs/.test(haystack) ? 'Workday' :
+        /greenhouse/.test(haystack) ? 'Greenhouse' :
+          /lever\.co|jobs\.lever/.test(haystack) ? 'Lever' :
+            /ashbyhq|ashby/.test(haystack) ? 'Ashby' :
+              /smartrecruiters/.test(haystack) ? 'SmartRecruiters' :
+                /arbetsformedlingen|platsbanken|jobtech/.test(haystack) ? 'Platsbanken' :
+                  'Generic';
+
+  const hasCaptcha = (await page
+    .locator('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], .g-recaptcha, [data-sitekey], text=/captcha|robot/i')
+    .count()
+    .catch(() => 0)) > 0;
+  const hasPassword = (await page.locator('input[type=password]').count().catch(() => 0)) > 0;
+  const fillableCount = (await page.locator('input:not([type=hidden]):not([type=submit]):not([type=button]), textarea, select, [contenteditable="true"]').count().catch(() => 0));
+  const looksConfirmed = /(tack för din ansökan|ansökan (har )?(skickats|mottagits|registrerats|tagits emot)|thank you for (your )?appl|application (was )?(received|submitted|sent|complete)|your application has been)/i.test(`${url} ${title} ${body}`);
+
+  const blockers: string[] = [];
+  if (hasCaptcha) blockers.push('captcha');
+  if (hasPassword) blockers.push('login');
+
+  let pageKind: PageClassification['pageKind'] = 'unknown';
+  if (looksConfirmed) pageKind = 'confirmation';
+  else if (hasCaptcha) pageKind = 'captcha';
+  else if (hasPassword) pageKind = 'login';
+  else if (fillableCount > 0) pageKind = 'form';
+  else if (/ansök|apply|application|career|jobb|job/.test(haystack)) pageKind = 'external_listing';
+
+  return { provider, pageKind, blockers };
+}
+
+async function acceptConsent(page: Page): Promise<void> {
+  for (const t of ['Godkänn alla', 'Acceptera alla', 'Godkänn', 'Acceptera', 'Accept all', 'Allow all', 'Tillåt alla']) {
+    const b = page.locator(`button:has-text("${t}")`).first();
+    if (await b.count().catch(() => 0)) {
+      await b.click({ timeout: 4000 }).catch(() => {});
+      break;
+    }
+  }
+}
+
+function includesAny(value: string, needles: string[]): boolean {
+  const v = value.toLowerCase().replace(/\s+/g, ' ').trim();
+  return needles.some((needle) => v.includes(needle));
+}
+
+async function findAction(page: Page, labels: string[]): Promise<ElementHandle | null> {
+  const candidates = await page.$$('button, a, input[type=submit], input[type=button], input[type=image], [role=button]');
+  for (const h of candidates) {
+    const meta = await h.evaluate((el) => {
+      const e = el as HTMLElement;
+      const style = window.getComputedStyle(e);
+      const input = e as HTMLInputElement;
+      const label = [
+        e.innerText,
+        e.textContent,
+        e.getAttribute('aria-label'),
+        e.getAttribute('title'),
+        input.value,
+      ].filter(Boolean).join(' ');
+      const rect = e.getBoundingClientRect();
+      const disabled = input.disabled || e.getAttribute('aria-disabled') === 'true';
+      const visible = rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+      return { label, disabled, visible };
+    }).catch(() => null);
+    if (!meta || meta.disabled || !meta.visible) continue;
+    if (includesAny(meta.label, labels)) return h;
+  }
+  return null;
+}
+
+async function hasAction(page: Page, labels: string[]): Promise<boolean> {
+  const h = await findAction(page, labels);
+  return Boolean(h);
+}
+
+async function hasSubmitCandidate(page: Page): Promise<boolean> {
+  if (await hasAction(page, SUBMIT_ACTIONS)) return true;
+  const count = await page
+    .locator('form button[type=submit], form input[type=submit], button[type=submit], input[type=submit]')
+    .count()
+    .catch(() => 0);
+  return count > 0;
+}
+
 /** Download the user's CV from the app and upload it to every file input. */
 async function uploadCv(jobKey: string, fileHandles: ElementHandle[]): Promise<number> {
   if (fileHandles.length === 0) return 0;
@@ -216,7 +360,7 @@ async function uploadCv(jobKey: string, fileHandles: ElementHandle[]): Promise<n
     console.log(`[job ${jobKey}] no CV available to upload (${res.status}).`);
     return 0;
   }
-  const filename = res.headers.get('x-filename') || 'CV.pdf';
+  const filename = (res.headers.get('x-filename') || 'CV.pdf').replace(/[^\w.-]+/g, '_');
   const buf = Buffer.from(await res.arrayBuffer());
   const tmp = path.join(os.tmpdir(), `nexus-cv-${Date.now()}-${filename}`);
   fs.writeFileSync(tmp, buf);
@@ -233,19 +377,32 @@ async function uploadCv(jobKey: string, fileHandles: ElementHandle[]): Promise<n
   return uploaded;
 }
 
-async function fill(handles: ElementHandle[], answers: { name: string; value: string; confident: boolean }[]) {
-  const filled: { label: string; value: string }[] = [];
-  for (const a of answers) {
-    if (!a.value) continue;
+async function fill(handles: ElementHandle[], fields: RawField[], answers: FieldAnswer[]) {
+  const filled: FilledField[] = [];
+  const missing: MissingField[] = [];
+  const byName = new Map(answers.map((a) => [a.name, a]));
+  for (const field of fields) {
+    const a = byName.get(field.name);
+    const label = field.label || field.name;
+    if (!a?.value) {
+      if (field.required) missing.push({ label, name: field.name, reason: a?.reason || 'missing_answer', required: true });
+      continue;
+    }
     const idx = Number(a.name.replace('field_', ''));
     const h = handles[idx];
-    if (!h) continue;
+    if (!h) {
+      if (field.required) missing.push({ label, name: field.name, reason: 'field_handle_missing', required: true });
+      continue;
+    }
     try {
       // Bring it into view first — fixes "element not interactable / obscured".
       await h.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
       const tag = await h.evaluate((el) => (el as HTMLElement).tagName.toLowerCase());
       if (tag === 'select') {
-        await h.selectOption({ label: a.value }).catch(() => h.selectOption(a.value).catch(() => {}));
+        let selected = false;
+        await h.selectOption({ label: a.value }).then(() => { selected = true; }).catch(() => {});
+        if (!selected) await h.selectOption(a.value).then(() => { selected = true; }).catch(() => {});
+        if (!selected) throw new Error('select_failed');
       } else {
         const type = await h.evaluate((el) => (el as HTMLInputElement).type);
         if (type === 'checkbox' || type === 'radio') {
@@ -254,36 +411,135 @@ async function fill(handles: ElementHandle[], answers: { name: string; value: st
           // fill() clears+types; fall back to click+type for custom inputs.
           await h.fill(a.value, { timeout: 4000 }).catch(async () => {
             await h.click({ timeout: 4000 }).catch(() => {});
-            await h.type(a.value, { delay: 10 }).catch(() => {});
+            await h.type(a.value, { delay: 10 }).catch(async () => {
+              await h.evaluate((el, value) => {
+                const target = el as HTMLInputElement | HTMLTextAreaElement;
+                if ((el as HTMLElement).getAttribute('contenteditable') === 'true') {
+                  (el as HTMLElement).textContent = value;
+                } else {
+                  target.value = value;
+                }
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+              }, a.value);
+            });
           });
         }
       }
-      filled.push({ label: a.name, value: a.value });
+      filled.push({ label, value: a.value });
     } catch {
-      // best-effort; skip fields we can't fill, the human completes them
+      if (field.required) missing.push({ label, name: field.name, reason: 'fill_failed', required: true });
     }
   }
-  return filled;
+  return { filled, missing };
 }
 
-async function clickSubmit(page: Page): Promise<boolean> {
-  const candidates = [
-    'button[type=submit]',
-    'input[type=submit]',
-    'button:has-text("Submit")',
-    'button:has-text("Apply")',
-    'button:has-text("Send")',
-    'button:has-text("Skicka")',
-    'button:has-text("Ansök")',
-  ];
-  for (const sel of candidates) {
-    const el = page.locator(sel).first();
-    if (await el.count()) {
-      await el.click().catch(() => {});
-      return true;
+const NEXT_ACTIONS = ['next', 'continue', 'fortsätt', 'nästa', 'proceed', 'save and continue', 'spara och fortsätt', 'vidare'];
+const INITIAL_APPLY_ACTIONS = ['apply now', 'apply', 'ansök nu', 'ansök här', 'ansök', 'start application', 'börja ansökan', 'skicka ansökan'];
+const SUBMIT_ACTIONS = [
+  'submit application',
+  'submit',
+  'send application',
+  'send',
+  'skicka ansökan',
+  'skicka in ansökan',
+  'skicka in',
+  'skicka',
+  'slutför ansökan',
+  'slutför',
+  'lämna in ansökan',
+  'lämna in',
+  'ansök',
+  'finish',
+  'complete application',
+];
+
+async function clickAction(page: Page, labels: string[]): Promise<boolean> {
+  const h = await findAction(page, labels);
+  if (!h) return false;
+  await h.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
+  await h.click({ timeout: 8000 }).catch(async () => {
+    await h.evaluate((el) => (el as HTMLElement).click()).catch(() => {});
+  });
+  return true;
+}
+
+async function clickSubmit(page: Page): Promise<{ clicked: boolean; strategy: string }> {
+  if (await clickAction(page, SUBMIT_ACTIONS)) return { clicked: true, strategy: 'label' };
+
+  const submit = page.locator('form button[type=submit], form input[type=submit], button[type=submit], input[type=submit]').first();
+  if ((await submit.count().catch(() => 0)) > 0) {
+    await submit.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
+    const clicked = await submit.click({ timeout: 8000 }).then(() => true).catch(async () => {
+      return submit.evaluate((el) => {
+        (el as HTMLElement).click();
+        return true;
+      }).catch(() => false);
+    });
+    if (clicked) return { clicked: true, strategy: 'type_submit' };
+  }
+
+  const requested = await page.evaluate(() => {
+    const forms = Array.from(document.querySelectorAll('form')).filter((form) => {
+      const rect = form.getBoundingClientRect();
+      const fields = form.querySelectorAll('input:not([type=hidden]), textarea, select, [contenteditable="true"]').length;
+      return rect.width > 0 && rect.height > 0 && fields > 0;
+    });
+    const form = forms.at(-1) as HTMLFormElement | undefined;
+    if (!form) return false;
+    if (typeof form.requestSubmit === 'function') form.requestSubmit();
+    else form.submit();
+    return true;
+  }).catch(() => false);
+  if (requested) return { clicked: true, strategy: 'request_submit' };
+
+  return { clicked: false, strategy: 'none' };
+}
+
+async function parkWaitpoint(args: {
+  item: QueueItem;
+  kind?: 'ANSWER_QUESTION' | 'SOLVE_CAPTCHA' | 'CONFIRM_SUBMIT';
+  summary: string;
+  filled: FilledField[];
+  missing?: MissingField[];
+  provider?: string;
+  stageReport?: StageReport[];
+  liveViewUrl?: string;
+  browserSessionId?: string;
+}): Promise<string | null> {
+  const res = await api<{ waitpointId: string }>('/api/worker/prepared', {
+    method: 'POST',
+    body: JSON.stringify({
+      jobKey: args.item.jobKey,
+      applyUrl: args.item.applyUrl,
+      kind: args.kind,
+      summary: args.summary,
+      filled: args.filled,
+      missing: args.missing ?? [],
+      provider: args.provider ?? null,
+      stageReport: args.stageReport ?? [],
+      liveViewUrl: args.liveViewUrl ?? null,
+      browserSessionId: args.browserSessionId ?? null,
+    }),
+  });
+  return res.waitpointId ?? null;
+}
+
+async function waitForWaitpointResolution(jobKey: string, waitpointId: string): Promise<'RESOLVED' | 'OPEN' | 'EXPIRED' | 'UNKNOWN'> {
+  const deadline = Date.now() + HUMAN_HANDOFF_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    await sleep(HUMAN_HANDOFF_POLL_MS);
+    try {
+      const { status } = await api<{ status: 'OPEN' | 'RESOLVED' | 'EXPIRED' | 'UNKNOWN' }>(
+        `/api/worker/waitpoint-status?id=${encodeURIComponent(waitpointId)}`,
+      );
+      if (status === 'RESOLVED' || status === 'EXPIRED') return status;
+      await report(jobKey, 'Väntar på mänskligt steg', `${Math.ceil((deadline - Date.now()) / 1000)}s kvar`);
+    } catch (e) {
+      console.error(`[job ${jobKey}] waitpoint poll failed:`, e instanceof Error ? e.message : e);
     }
   }
-  return false;
+  return 'OPEN';
 }
 
 async function processJob(shared: BrowserContext | null, item: QueueItem): Promise<void> {
@@ -295,7 +551,16 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
   if (useBrowserbase) {
     if (!item.contextId) {
       console.log(`[job ${item.jobKey}] user hasn't connected an apply-browser — skipping.`);
-      await reportFailed(item.jobKey, 'no apply-browser connected for this user');
+      await report(item.jobKey, 'Apply-browser saknas', 'Koppla inloggad webbläsare i profilen innan workern kan ansöka externt.');
+      await parkWaitpoint({
+        item,
+        kind: 'ANSWER_QUESTION',
+        summary: 'Koppla en inloggad apply-browser i profilen. Workern behöver din persistenta Browserbase-session för externa ansökningsformulär.',
+        filled: [],
+        missing: [{ label: 'Apply browser', reason: 'browserbase_context_missing', required: true }],
+        provider: providerForUrl(item.applyUrl),
+        stageReport: [],
+      });
       return;
     }
     perJob = await acquire(true, item.contextId);
@@ -309,6 +574,42 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
 
   const page = await context.newPage();
   try {
+    const providerHealth = healthForApplyUrl(item);
+    if (providerHealth) {
+      await report(item.jobKey, 'Kontrollerar inloggad browser', `${providerHealth.provider}: ${providerHealth.status}`);
+      if (providerHealth.status === 'logged_in') {
+        await report(item.jobKey, `${providerHealth.provider} inloggad`, 'Fortsätter med samma browser-session.');
+      }
+      if (providerHealth.status === 'logged_out' || providerHealth.status === 'blocked') {
+        const reason = providerHealth.status === 'blocked'
+          ? `${providerHealth.provider} kräver mänsklig kontroll innan workern fortsätter`
+          : `${providerHealth.provider} kräver inloggning innan workern fortsätter`;
+        if (providerHealth.loginUrl) {
+          await page.goto(providerHealth.loginUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+        }
+        const waitpointId = await parkWaitpoint({
+          item,
+          kind: 'ANSWER_QUESTION',
+          summary: `${reason}. Öppna live browser, logga in eller lös kontrollen, och tryck Done, fortsätt.`,
+          filled: [],
+          missing: [{ label: providerHealth.provider, reason, required: true }],
+          provider: providerHealth.provider,
+          stageReport: [],
+          liveViewUrl: perJob?.liveViewUrl,
+          browserSessionId: perJob?.sessionId,
+        });
+        await report(item.jobKey, `Login behövs på ${providerHealth.provider}`, perJob?.liveViewUrl ? 'Live browser är redo.' : providerHealth.detail ?? undefined);
+        if (!waitpointId || !perJob?.liveViewUrl) return;
+        const status = await waitForWaitpointResolution(item.jobKey, waitpointId);
+        if (status === 'RESOLVED') {
+          await report(item.jobKey, 'Fortsätter i samma session', `${providerHealth.provider} handoff klar.`);
+        } else {
+          await report(item.jobKey, 'Login-waitpoint väntar fortfarande', 'Jobbet ligger kvar parkerat.');
+          return;
+        }
+      }
+    }
+
     await report(item.jobKey, `Öppnade webbläsaren (${useBrowserbase ? 'Browserbase' : 'Chromium'})`, item.applyUrl);
     // Fail-safe: retry transient page loads with backoff before giving up.
     let loaded = false;
@@ -330,139 +631,260 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
     }
     await report(item.jobKey, 'Öppnade ansökningssidan');
 
-    // Let SPA application forms (Teamtailor, Workday, etc.) finish rendering, and
-    // clear cookie/consent banners that otherwise sit on top of the form.
-    await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
-    await page.waitForTimeout(2500);
-    for (const t of ['Godkänn alla', 'Acceptera alla', 'Godkänn', 'Acceptera', 'Accept all', 'Allow all', 'Tillåt alla']) {
-      const b = page.locator(`button:has-text("${t}")`).first();
-      if (await b.count().catch(() => 0)) { await b.click().catch(() => {}); break; }
-    }
-    await page.waitForTimeout(800);
+    // Multi-step external applications: keep moving through "apply/next" pages,
+    // fill each step, and only park when the worker reaches either a human
+    // blocker or the final submit gate.
+    const allFilled: FilledField[] = [];
+    const allMissing: MissingField[] = [];
+    const stageReport: StageReport[] = [];
+    let provider = 'Generic';
 
-    const { fields, handles, fileHandles } = await extractFields(page);
-    await report(item.jobKey, `Läste formuläret`, `${fields.length} fält, ${fileHandles.length} filuppladdning(ar)`);
-    if (fields.length === 0 && fileHandles.length === 0) {
-      // Work out WHY so the human gets a useful reason instead of a dead end.
-      const hasPassword = (await page.locator('input[type=password]').count().catch(() => 0)) > 0;
-      const hasCaptcha = (await page
-        .locator('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], .g-recaptcha, [data-sitekey]')
-        .count()
-        .catch(() => 0)) > 0;
-      const reason = hasPassword
-        ? 'login required (apply via the posting link)'
-        : hasCaptcha
-          ? 'CAPTCHA on page (apply via the posting link)'
-          : 'no fillable form found';
-      console.log(`[job ${item.jobKey}] ${reason} — opening a waitpoint instead of dropping the job.`);
-      await report(item.jobKey, 'Stötte på ett hinder', reason);
-      // Log unfillable pages (no captcha/login) to the patch queue so field
-      // extraction can be improved; login/captcha are expected human blockers.
-      if (!hasPassword && !hasCaptcha) {
-        await deadLetter(item.jobKey, 'no_form', reason, await capture(page, { applyUrl: item.applyUrl }));
+    for (let step = 1; step <= MAX_FORM_STEPS; step++) {
+      await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
+      await page.waitForTimeout(step === 1 ? 2500 : 1200);
+      await acceptConsent(page);
+      await page.waitForTimeout(500);
+
+      const classification = await classifyPage(page);
+      provider = classification.provider;
+      await report(item.jobKey, `Analyserar sida ${step}`, `${classification.provider} · ${classification.pageKind}`);
+
+      if (classification.pageKind === 'confirmation') {
+        await api('/api/worker/submitted', {
+          method: 'POST',
+          body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
+        });
+        await report(item.jobKey, 'Ansökan verkar redan vara mottagen', page.url());
+        return;
       }
-      await api('/api/worker/prepared', {
-        method: 'POST',
-        body: JSON.stringify({
-          jobKey: item.jobKey,
-          applyUrl: item.applyUrl,
-          kind: hasCaptcha ? 'SOLVE_CAPTCHA' : 'ANSWER_QUESTION',
-          summary: `${reason}. The worker is parked at the application page; open it, handle the blocker, then continue from Applications.`,
-          filled: [],
-        }),
+
+      if (classification.blockers.includes('captcha') || classification.blockers.includes('login')) {
+        const captcha = classification.blockers.includes('captcha');
+        const reason = captcha
+          ? 'CAPTCHA eller bot-kontroll kräver mänskligt steg'
+          : 'Inloggning krävs i ansökningsflödet';
+        const hasLiveView = Boolean(perJob?.liveViewUrl);
+        await report(
+          item.jobKey,
+          captcha ? 'Pausad för CAPTCHA' : 'Pausad för inloggning',
+          hasLiveView ? 'Öppna live browser och tryck Done när det är löst.' : reason,
+        );
+        const waitpointId = await parkWaitpoint({
+          item,
+          kind: captcha ? 'SOLVE_CAPTCHA' : 'ANSWER_QUESTION',
+          summary: `${reason}. Öppna live browser, lös steget i samma inloggade session och tryck Done, fortsätt. Workern väntar upp till ${Math.round(HUMAN_HANDOFF_TIMEOUT_MS / 60000)} minuter och fortsätter automatiskt om du hinner.`,
+          filled: allFilled,
+          missing: [{ label: captcha ? 'CAPTCHA' : 'Login', reason, required: true }],
+          provider,
+          stageReport,
+          liveViewUrl: perJob?.liveViewUrl,
+          browserSessionId: perJob?.sessionId,
+        });
+
+        if (!waitpointId || !hasLiveView) return;
+
+        const status = await waitForWaitpointResolution(item.jobKey, waitpointId);
+        if (status === 'RESOLVED') {
+          await report(item.jobKey, captcha ? 'CAPTCHA löst — fortsätter' : 'Inloggning klar — fortsätter');
+          continue;
+        }
+        if (status === 'EXPIRED') {
+          await report(item.jobKey, 'Mänskligt steg löpte ut', 'Jobbet ligger kvar som waitpoint.');
+          return;
+        }
+        await report(item.jobKey, 'Mänskligt steg väntar fortfarande', 'Sessionen stängs; jobbet kan fortsätta från kön när waitpointen är löst.');
+        return;
+      }
+
+      const { fields, handles, fileHandles } = await extractFields(page);
+      await report(item.jobKey, `Läste steg ${step}`, `${fields.length} fält, ${fileHandles.length} filuppladdning(ar)`);
+
+      if (fields.length === 0 && fileHandles.length === 0) {
+        const clicked = await clickAction(page, INITIAL_APPLY_ACTIONS);
+        if (clicked) {
+          await report(item.jobKey, 'Hittade ansökningsknapp — går vidare');
+          await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
+          continue;
+        }
+
+        const reason = classification.pageKind === 'external_listing'
+          ? 'hittade jobbannons men ingen fungerande ansökningsknapp'
+          : 'no fillable form found';
+        await deadLetter(item.jobKey, 'no_form', reason, await capture(page, { applyUrl: item.applyUrl, classification }));
+        await report(item.jobKey, 'Stötte på ett hinder', reason);
+        await parkWaitpoint({
+          item,
+          kind: 'ANSWER_QUESTION',
+          summary: `${reason}. Workern är parkerad på sidan och har sparat diagnostik så flödet kan förbättras.`,
+          filled: allFilled,
+          missing: [{ label: 'Application form', reason, required: true }],
+          provider,
+          stageReport,
+        });
+        return;
+      }
+
+      let answers: FieldAnswer[];
+      try {
+        const mapped = await api<{ answers: FieldAnswer[] }>(
+          '/api/worker/map-fields',
+          { method: 'POST', body: JSON.stringify({ jobKey: item.jobKey, fields, page: { url: page.url(), provider, step } }) },
+        );
+        answers = mapped.answers;
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : 'field_mapping_failed';
+        const missing = fields
+          .filter((field) => field.required)
+          .map((field) => ({
+            label: field.label || field.name,
+            name: field.name,
+            reason: 'ai_mapping_failed',
+            required: true,
+          }));
+        await report(item.jobKey, 'Parkerad för formulärkomplettering', reason);
+        await parkWaitpoint({
+          item,
+          kind: 'ANSWER_QUESTION',
+          summary: `AI:n kunde inte mappa formuläret på steg ${step}, så jobbet parkerades i stället för att markeras som misslyckat. Fyll i saknade fält i live browser och tryck Done för att fortsätta.`,
+          filled: allFilled,
+          missing: missing.length > 0 ? missing : [{ label: 'Formulärfält', reason: 'ai_mapping_failed', required: true }],
+          provider,
+          stageReport,
+        });
+        return;
+      }
+      const fillResult = await fill(handles, fields, answers);
+      allFilled.push(...fillResult.filled.map((f) => ({ ...f, label: `Steg ${step}: ${f.label}` })));
+      allMissing.push(...fillResult.missing);
+      await report(item.jobKey, `Fyllde ${fillResult.filled.length} av ${fields.length} fält`, fillResult.missing.length ? `${fillResult.missing.length} saknas` : undefined);
+
+      const cvUploaded = await uploadCv(item.jobKey, fileHandles).catch(() => 0);
+      if (cvUploaded) {
+        allFilled.push({ label: `Steg ${step}: CV`, value: 'uppladdat' });
+        await report(item.jobKey, 'Laddade upp CV', `${cvUploaded}/${fileHandles.length} fält`);
+      }
+      if (fileHandles.length > 0 && cvUploaded === 0) {
+        allMissing.push({ label: 'CV', reason: 'cv_upload_failed_or_missing', required: true });
+      }
+
+      const stepMissing = fillResult.missing.length + (fileHandles.length > 0 && cvUploaded === 0 ? 1 : 0);
+      stageReport.push({
+        step,
+        url: page.url(),
+        provider,
+        pageKind: classification.pageKind,
+        fields: fields.length,
+        uploads: fileHandles.length,
+        missing: stepMissing,
+      });
+
+      if (stepMissing > 0) {
+        await report(item.jobKey, 'Behöver komplettering', `${stepMissing} obligatoriska saker saknas`);
+        await parkWaitpoint({
+          item,
+          kind: 'ANSWER_QUESTION',
+          summary: `Workern fyllde det den kunde på steg ${step}, men ${stepMissing} obligatoriska saker saknas. Komplettera detta, sedan kan jobbet fortsätta.`,
+          filled: allFilled,
+          missing: allMissing,
+          provider,
+          stageReport,
+        });
+        return;
+      }
+
+      const hasNext = await hasAction(page, NEXT_ACTIONS);
+      if (hasNext) {
+        await report(item.jobKey, `Steg ${step} klart — fortsätter`);
+        await clickAction(page, NEXT_ACTIONS);
+        await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
+        continue;
+      }
+
+      const hasSubmit = await hasSubmitCandidate(page);
+      const canAuto = Boolean(item.autoSubmit) && allMissing.length === 0 && !classification.blockers.length;
+      const submitNow = canAuto || Boolean(item.readyToSubmit);
+      if (submitNow) {
+        const claim = await api<{ ok: boolean; reason?: string }>('/api/worker/claim-submit', {
+          method: 'POST',
+          body: JSON.stringify({ jobKey: item.jobKey, auto: canAuto }),
+        });
+        if (claim.ok) {
+          await report(item.jobKey, canAuto ? 'Skickar ansökan (autopilot)' : 'Skickar ansökan');
+          const beforeUrl = page.url();
+          const submit = await clickSubmit(page);
+          if (submit.clicked) {
+            await report(item.jobKey, 'Submit klickad', submit.strategy);
+            await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
+            const verified = await verifySubmitted(page, beforeUrl);
+            await api('/api/worker/submitted', {
+              method: 'POST',
+              body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
+            });
+            if (verified) {
+              await report(item.jobKey, 'Skickade ansökan (bekräftad)', page.url());
+            } else {
+              await report(item.jobKey, 'Submit klickad — verifiera mottagning manuellt vid behov', page.url());
+            }
+            return;
+          }
+          const reason = 'submit button not found after authorize';
+          await api('/api/worker/submit-failed', { method: 'POST', body: JSON.stringify({ jobKey: item.jobKey, reason }) }).catch(() => {});
+          await report(item.jobKey, 'Submit-knapp saknas efter godkännande', 'Jobbet parkerades för manuell slutgranskning i stället för att låsas.');
+          await parkWaitpoint({
+            item,
+            kind: 'ANSWER_QUESTION',
+            summary: 'Workern kunde inte hitta eller aktivera slutknappen efter ditt godkännande. Granska sista steget, klicka submit manuellt om knappen syns, eller tryck Done för att låta workern försöka igen.',
+            filled: allFilled,
+            missing: [{ label: 'Submit', reason, required: true }],
+            provider,
+            stageReport,
+            liveViewUrl: perJob?.liveViewUrl,
+            browserSessionId: perJob?.sessionId,
+          });
+          return;
+        }
+        await report(item.jobKey, 'Submit ej auktoriserad ännu', claim.reason);
+      }
+
+      if (hasSubmit) {
+        await parkWaitpoint({
+          item,
+          kind: 'CONFIRM_SUBMIT',
+          summary: `Workern har fyllt ansökan genom ${stageReport.length} steg hos ${provider}. Granska och bekräfta för att skicka.`,
+          filled: allFilled,
+          missing: allMissing,
+          provider,
+          stageReport,
+        });
+        await report(item.jobKey, 'Ifylld — parkerad för din bekräftelse', `${allFilled.length} fält ifyllda`);
+        return;
+      }
+
+      const reason = 'form step completed but neither next nor submit was found';
+      await deadLetter(item.jobKey, 'navigation_stuck', reason, await capture(page, { applyUrl: item.applyUrl, stageReport }));
+      await parkWaitpoint({
+        item,
+        kind: 'ANSWER_QUESTION',
+        summary: `${reason}. Workern är parkerad så du kan granska sidan; diagnostik har sparats.`,
+        filled: allFilled,
+        missing: [{ label: 'Navigation', reason, required: true }],
+        provider,
+        stageReport,
       });
       return;
     }
 
-    const { answers } = await api<{ answers: { name: string; value: string; confident: boolean }[] }>(
-      '/api/worker/map-fields',
-      { method: 'POST', body: JSON.stringify({ jobKey: item.jobKey, fields }) },
-    );
-    const filled = await fill(handles, answers);
-    await report(item.jobKey, `Fyllde ${filled.length} av ${fields.length} fält`);
-
-    // Upload the candidate's real CV to any file inputs (most applications need it).
-    const cvUploaded = await uploadCv(item.jobKey, fileHandles).catch(() => 0);
-    if (cvUploaded) {
-      filled.push({ label: 'CV', value: 'uppladdat' });
-      await report(item.jobKey, `Laddade upp CV`, `${cvUploaded}/${fileHandles.length} fält`);
-    }
-
-    const cvNote = fileHandles.length ? ` CV: ${cvUploaded}/${fileHandles.length} uppladdat.` : '';
-
-    // Guardrails for autonomous submit: every REQUIRED field answered, CV attached
-    // if the form needs one, and no CAPTCHA. Otherwise fall back to human review.
-    const answeredNames = new Set(answers.filter((a) => a.value).map((a) => a.name));
-    const missingRequired = fields.filter((f) => f.required && !answeredNames.has(f.name));
-    const cvOk = fileHandles.length === 0 || cvUploaded > 0;
-    const hasCaptcha = (await page
-      .locator('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], .g-recaptcha, [data-sitekey]')
-      .count()
-      .catch(() => 0)) > 0;
-    const canAuto = Boolean(item.autoSubmit) && missingRequired.length === 0 && cvOk && !hasCaptcha;
-
-    // SUBMIT NOW when either: opted-in autopilot on a complete form (canAuto), OR
-    // the user already confirmed this job on a previous pass (readyToSubmit) and we
-    // just re-filled it. Authorize through the at-most-once gate, then click submit.
-    const submitNow = canAuto || Boolean(item.readyToSubmit);
-    if (submitNow) {
-      const claim = await api<{ ok: boolean; reason?: string }>('/api/worker/claim-submit', {
-        method: 'POST',
-        body: JSON.stringify({ jobKey: item.jobKey, auto: canAuto }),
-      });
-      if (claim.ok) {
-        await report(item.jobKey, canAuto ? 'Skickar ansökan (autopilot)…' : 'Skickar ansökan…');
-        const beforeUrl = page.url();
-        const clicked = await clickSubmit(page);
-        if (clicked) {
-          await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
-          await api('/api/worker/submitted', {
-            method: 'POST',
-            body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
-          });
-          // Verify the click actually landed — don't assume success.
-          const verified = await verifySubmitted(page, beforeUrl);
-          if (verified) {
-            await report(item.jobKey, 'Skickade ansökan ✅ (bekräftad)', page.url());
-          } else {
-            await report(item.jobKey, '⚠️ Skickade — men kunde inte bekräfta mottagning, kontrollera', page.url());
-            await deadLetter(item.jobKey, 'verify_uncertain', 'submit clicked but no success signal detected', await capture(page, { applyUrl: item.applyUrl }));
-          }
-          console.log(`[job ${item.jobKey}] ${canAuto ? 'AUTO-' : ''}submitted ${verified ? '✓ (verified)' : '? (unverified)'}`);
-          return;
-        }
-        await deadLetter(item.jobKey, 'submit', 'submit button not found after authorize', await capture(page, { applyUrl: item.applyUrl }));
-        console.log(`[job ${item.jobKey}] submit button not found — leaving parked.`);
-        return;
-      }
-      console.log(`[job ${item.jobKey}] not authorized to submit (${claim.reason}) — parking for review.`);
-      // fall through and (re)park for human confirmation
-    }
-
-    // HUMAN REVIEW (default): fill, open a CONFIRM_SUBMIT waitpoint, then MOVE ON —
-    // NEVER block the whole worker waiting on you (that was the "freeze"). You
-    // confirm in Ansökningar; a later pass re-fills this job and submits it in
-    // seconds (the queue returns it with readyToSubmit once the waitpoint resolves).
-    const gap = !item.autoSubmit
-      ? ''
-      : missingRequired.length
-        ? ` Behöver dig: ${missingRequired.length} obligatoriska fält.`
-        : !cvOk
-          ? ' CV-uppladdning misslyckades.'
-          : hasCaptcha
-            ? ' CAPTCHA på sidan.'
-            : '';
-    await api('/api/worker/prepared', {
-      method: 'POST',
-      body: JSON.stringify({
-        jobKey: item.jobKey,
-        applyUrl: item.applyUrl,
-        summary: `Filled ${filled.length} field(s).${cvNote}${gap} Granska och bekräfta i Ansökningar för att skicka.`,
-        filled,
-      }),
+    const reason = `max form steps reached (${MAX_FORM_STEPS})`;
+    await deadLetter(item.jobKey, 'max_form_steps', reason, await capture(page, { applyUrl: item.applyUrl, stageReport }));
+    await parkWaitpoint({
+      item,
+      kind: 'ANSWER_QUESTION',
+      summary: `${reason}. Workern har fyllt det den kunde men stoppar för granskning så den inte klickar runt okontrollerat.`,
+      filled: allFilled,
+      missing: [{ label: 'Form flow', reason, required: true }],
+      provider,
+      stageReport,
     });
-    await report(item.jobKey, 'Ifylld — parkerad för din bekräftelse', `${filled.length} fält ifyllda`);
-    console.log(`[job ${item.jobKey}] filled ${filled.length} fields, CV ${cvUploaded}/${fileHandles.length}; parked for your confirmation — moving on.`);
     return;
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'error';
@@ -481,8 +903,16 @@ async function tick(shared: BrowserContext | null): Promise<void> {
   try {
     const { queue } = await api<{ queue: QueueItem[] }>('/api/worker/queue');
     if (queue.length === 0) return;
-    console.log(`Picked up ${queue.length} job(s).`);
-    for (const item of queue) await processJob(shared, item);
+    console.log(`Picked up ${queue.length} job(s). Concurrency: ${WORKER_CONCURRENCY}.`);
+    for (let i = 0; i < queue.length; i += WORKER_CONCURRENCY) {
+      const batch = queue.slice(i, i + WORKER_CONCURRENCY);
+      const results = await Promise.allSettled(batch.map((item) => processJob(shared, item)));
+      results.forEach((result, idx) => {
+        if (result.status === 'rejected') {
+          console.error('processJob rejected:', batch[idx]?.jobKey, result.reason instanceof Error ? result.reason.message : result.reason);
+        }
+      });
+    }
   } catch (err) {
     console.error('tick error:', err instanceof Error ? err.message : err);
   }

@@ -58,6 +58,8 @@ export async function POST(req: Request) {
         not_found: ['Job not found', 404],
         not_email: ['This job is not an email application', 400],
         not_configured: ['Connect your Gmail (on Kör agenten) to send from the platform, or use the email draft.', 400],
+        gmail_api_disabled: ['Gmail API är inte aktiverat i Google Cloud-projektet. Aktivera Gmail API och försök igen om några minuter.', 400],
+        gmail_permission_denied: ['Gmail saknar behörighet att skicka. Koppla Gmail igen och godkänn skicka-behörighet.', 400],
         needs_verification: ['A previous send for this job is unconfirmed — verify it before resending to avoid a duplicate.', 409],
       };
       const [msg, status] = map[result.reason] ?? ['Send failed', 500];

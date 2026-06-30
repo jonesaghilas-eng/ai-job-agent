@@ -38,6 +38,9 @@ export async function POST(req: Request) {
     });
   } catch (error) {
     if (error instanceof WaitpointNotOpenError) {
+      if (error.currentStatus === 'RESOLVED') {
+        return NextResponse.json({ success: true, alreadyResolved: true });
+      }
       return NextResponse.json(
         { success: false, error: error.message, status: error.currentStatus },
         { status: 409 },

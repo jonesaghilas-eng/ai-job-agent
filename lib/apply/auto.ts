@@ -3,12 +3,12 @@ import { prisma } from '../db';
 import { cvAttachment } from '../cv';
 import { buildApplyPlan } from './index';
 import { sendViaResend } from './email';
-import { sendViaGmail, gmailConfigured, userHasGmail } from './gmail';
+import { GmailSendError, sendViaGmail, gmailConfigured, userHasGmail } from './gmail';
 import { submitWithBoundary } from './submission';
 
 export type AutoApplyResult =
   | { applied: true }
-  | { applied: false; reason: 'not_found' | 'not_email' | 'not_configured' | 'needs_verification' };
+  | { applied: false; reason: 'not_found' | 'not_email' | 'not_configured' | 'needs_verification' | 'gmail_api_disabled' | 'gmail_permission_denied' };
 
 /**
  * Auto-send a drafted EMAIL application for a job, end-to-end and idempotently:
@@ -39,15 +39,31 @@ export async function autoApplyEmail(user: User, jobId: string): Promise<AutoApp
   const useGmail = gmailConfigured() && userHasGmail(user);
   if (!useGmail && !plan.canAutoSend) return { applied: false, reason: 'not_configured' };
 
-  const outcome = await submitWithBoundary({
-    jobKey: job.id,
-    mode: 'API_AUTO',
-    perform: async () => ({
-      externalRef: useGmail
-        ? (await sendViaGmail(user, plan.email)).id
-        : (await sendViaResend(plan.email)).id,
-    }),
-  });
+  let outcome;
+  try {
+    outcome = await submitWithBoundary({
+      jobKey: job.id,
+      mode: 'API_AUTO',
+      perform: async () => ({
+        externalRef: useGmail
+          ? await sendViaGmail(user, plan.email)
+              .then((sent) => sent.id)
+              .catch(async (error) => {
+                if (error instanceof GmailSendError && plan.canAutoSend) {
+                  return (await sendViaResend(plan.email)).id;
+                }
+                throw error;
+              })
+          : (await sendViaResend(plan.email)).id,
+      }),
+    });
+  } catch (error) {
+    if (error instanceof GmailSendError) {
+      if (error.reason === 'service_disabled') return { applied: false, reason: 'gmail_api_disabled' };
+      if (error.reason === 'permission_denied') return { applied: false, reason: 'gmail_permission_denied' };
+    }
+    throw error;
+  }
   if (outcome.status === 'NEEDS_VERIFICATION') return { applied: false, reason: 'needs_verification' };
 
   await prisma.$transaction(async (tx) => {

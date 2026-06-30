@@ -1,7 +1,7 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import { BellRing, Briefcase, MapPin, FileText, ExternalLink, ChevronDown, Check, PenLine, Loader2 } from 'lucide-react';
+import { BellRing, Briefcase, MapPin, FileText, ExternalLink, ChevronDown, Check, PenLine, Loader2, AlertTriangle, Globe } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { useWaitpoints, useJobs, type Waitpoint, type Job } from '@/lib/api';
@@ -22,7 +22,7 @@ const KIND_LABEL: Record<string, string> = {
 const ACTION_LABEL: Record<string, string> = {
   APPROVE_DRAFT: 'Approve',
   ANSWER_QUESTION: 'Mark answered',
-  SOLVE_CAPTCHA: 'Done',
+  SOLVE_CAPTCHA: 'Done, fortsätt',
   CONFIRM_SUBMIT: 'Approve & submit',
 };
 
@@ -30,6 +30,19 @@ interface WpPrompt {
   summary?: string;
   applyUrl?: string | null;
   filled?: { label: string; value: string }[];
+  missing?: { label: string; name?: string; reason: string; required?: boolean }[];
+  provider?: string | null;
+  liveViewUrl?: string | null;
+  browserSessionId?: string | null;
+  stageReport?: {
+    step: number;
+    url: string;
+    provider: string;
+    pageKind: string;
+    fields: number;
+    uploads: number;
+    missing: number;
+  }[];
 }
 function parsePrompt(prompt: unknown): WpPrompt {
   return prompt && typeof prompt === 'object' ? (prompt as WpPrompt) : {};
@@ -55,7 +68,7 @@ export default function WaitpointsPage() {
   async function resolve(wp: Waitpoint) {
     if (busy) return;
     setBusy(wp.id);
-    const id = toast.loading('Submitting…');
+    const id = toast.loading(wp.kind === 'SOLVE_CAPTCHA' ? 'Fortsätter workern…' : 'Submitting…');
     try {
       const res = await fetch('/api/waitpoints/resolve', {
         method: 'POST',
@@ -68,7 +81,7 @@ export default function WaitpointsPage() {
       } else if (!json.success) {
         toast.error(json.error ?? 'Failed to resolve.', { id });
       } else {
-        toast.success('Approved — the agent will submit.', { id });
+        toast.success(wp.kind === 'SOLVE_CAPTCHA' ? 'Done — workern fortsätter.' : 'Approved — the agent will submit.', { id });
       }
       await queryClient.invalidateQueries({ queryKey: ['waitpoints'] });
     } catch {
@@ -123,9 +136,10 @@ export default function WaitpointsPage() {
             const job = jobById.get(wp.job_key);
             const letter = job?.applications?.[0]?.cover_letter?.trim() || '';
             const applyUrl = p.applyUrl || job?.apply_target || job?.url || '';
+            const liveViewUrl = p.liveViewUrl || '';
             const isOpen = open === wp.id;
             return (
-              <li key={wp.id} className="overflow-hidden rounded-xl border border-border bg-card">
+              <li key={wp.id} className={cn('overflow-hidden rounded-xl border bg-card', wp.kind === 'SOLVE_CAPTCHA' ? 'border-destructive/40' : 'border-border')}>
                 {/* Header — always visible */}
                 <div className="flex items-start justify-between gap-4 p-4">
                   <div className="min-w-0">
@@ -148,6 +162,11 @@ export default function WaitpointsPage() {
                     )}
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
+                    {liveViewUrl && (
+                      <Button variant="outline" size="sm" onClick={() => window.open(liveViewUrl, '_blank', 'noopener,noreferrer')}>
+                        Öppna live browser <ExternalLink className="size-3.5" />
+                      </Button>
+                    )}
                     <Button variant="outline" size="sm" onClick={() => setOpen(isOpen ? null : wp.id)}>
                       Review <ChevronDown className={cn('size-4 transition-transform', isOpen && 'rotate-180')} />
                     </Button>
@@ -161,6 +180,82 @@ export default function WaitpointsPage() {
                 {isOpen && (
                   <div className="space-y-4 border-t border-border bg-muted/20 px-4 py-4">
                     {p.summary && <p className="text-sm text-foreground/90">{p.summary}</p>}
+
+                    {wp.kind === 'SOLVE_CAPTCHA' && liveViewUrl && (
+                      <section className="rounded-lg border border-destructive/30 bg-destructive/5 p-3">
+                        <h3 className="mb-1.5 flex items-center gap-1.5 text-xs font-medium uppercase tracking-[0.12em] text-destructive">
+                          <AlertTriangle className="size-3.5" /> CAPTCHA handoff
+                        </h3>
+                        <p className="text-sm text-foreground/90">
+                          Lös CAPTCHA i den öppna live-browsern. När sidan har släppt igenom dig, tryck Done, fortsätt här.
+                        </p>
+                        <div className="mt-3 flex flex-wrap gap-2">
+                          <Button size="sm" variant="outline" onClick={() => window.open(liveViewUrl, '_blank', 'noopener,noreferrer')}>
+                            Öppna live browser <ExternalLink className="size-3.5" />
+                          </Button>
+                          <Button size="sm" disabled={busy === wp.id} onClick={() => resolve(wp)}>
+                            {busy === wp.id ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />}
+                            Done, fortsätt
+                          </Button>
+                        </div>
+                      </section>
+                    )}
+
+                    {wp.kind !== 'SOLVE_CAPTCHA' && liveViewUrl && (
+                      <section className="rounded-lg border border-border bg-card p-3">
+                        <h3 className="mb-1.5 flex items-center gap-1.5 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+                          <Globe className="size-3.5" /> Live browser handoff
+                        </h3>
+                        <p className="text-sm text-foreground/90">
+                          Fortsätt i samma inloggade browser-session. När steget är klart, tryck {ACTION_LABEL[wp.kind] ?? 'Done'}.
+                        </p>
+                        <Button className="mt-3" size="sm" variant="outline" onClick={() => window.open(liveViewUrl, '_blank', 'noopener,noreferrer')}>
+                          Öppna live browser <ExternalLink className="size-3.5" />
+                        </Button>
+                      </section>
+                    )}
+
+                    {(p.provider || (p.stageReport && p.stageReport.length > 0)) && (
+                      <section>
+                        <h3 className="mb-1.5 flex items-center gap-1.5 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+                          <Globe className="size-3.5" /> Worker route
+                        </h3>
+                        <div className="rounded-lg border border-border bg-card p-3 text-sm">
+                          {p.provider && <p className="font-medium">{p.provider}</p>}
+                          {p.stageReport && p.stageReport.length > 0 && (
+                            <ol className="mt-2 space-y-1.5">
+                              {p.stageReport.map((s) => (
+                                <li key={`${s.step}-${s.url}`} className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                                  <span className="font-medium text-foreground">Steg {s.step}</span>
+                                  <span>{s.pageKind}</span>
+                                  <span>{s.fields} fält</span>
+                                  <span>{s.uploads} uppladdning(ar)</span>
+                                  {s.missing > 0 && <span className="text-amber-700">{s.missing} saknas</span>}
+                                </li>
+                              ))}
+                            </ol>
+                          )}
+                        </div>
+                      </section>
+                    )}
+
+                    {p.missing && p.missing.length > 0 && (
+                      <section>
+                        <h3 className="mb-1.5 flex items-center gap-1.5 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+                          <AlertTriangle className="size-3.5" /> Needs input
+                        </h3>
+                        <dl className="divide-y divide-border rounded-lg border border-amber-200 bg-amber-50/70 text-sm">
+                          {p.missing.map((m, i) => (
+                            <div key={i} className="flex gap-3 p-2.5">
+                              <dt className="w-1/3 shrink-0 text-amber-900">{m.label}</dt>
+                              <dd className="min-w-0 flex-1 break-words text-amber-950">
+                                {m.reason}{m.required ? ' · obligatoriskt' : ''}
+                              </dd>
+                            </div>
+                          ))}
+                        </dl>
+                      </section>
+                    )}
 
                     {job?.description && (
                       <section>

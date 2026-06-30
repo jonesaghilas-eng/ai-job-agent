@@ -13,7 +13,7 @@ export async function POST(req: Request) {
   const unauthorized = checkWorkerAuth(req);
   if (unauthorized) return unauthorized;
 
-  let body: { jobKey?: string; fields?: FormField[] };
+  let body: { jobKey?: string; fields?: FormField[]; page?: { provider?: string; url?: string; step?: number } };
   try {
     body = await req.json();
   } catch {
@@ -31,7 +31,7 @@ export async function POST(req: Request) {
   if (!user) return NextResponse.json({ success: false, error: 'Job owner not found' }, { status: 404 });
 
   try {
-    const result = await runWithTenant(job.user_id, () => mapFormFields(user, job, body.fields!));
+    const result = await runWithTenant(job.user_id, () => mapFormFields(user, job, body.fields!, body.page));
     return NextResponse.json({ success: true, ...result });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to map fields';

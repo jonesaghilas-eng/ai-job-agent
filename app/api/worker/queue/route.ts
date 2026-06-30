@@ -34,22 +34,33 @@ export async function GET(req: Request) {
   //    awaiting the user; skip it for now.
   //  - a RESOLVED CONFIRM_SUBMIT waitpoint → the user confirmed; return the job
   //    with readyToSubmit so the worker re-fills and submits it immediately.
-  //  - a worker ERROR event → don't re-loop the same broken job.
-  const [waitpoints, failed] = await Promise.all([
+  //  - a worker ERROR event pauses only until a newer QUEUED/WAITPOINT_RESOLVED
+  //    event exists. That lets a fixed worker or a manual "retry" recover old
+  //    stuck jobs instead of making one transient bug permanent.
+  const [waitpoints, recoveryEvents] = await Promise.all([
     prisma.waitpoint.findMany({
       where: { job_key: { in: ids } },
       select: { job_key: true, status: true, kind: true },
     }),
     prisma.jobEvent.findMany({
-      where: { type: 'ERROR', source: 'worker', job_key: { in: ids } },
-      select: { job_key: true },
+      where: { type: { in: ['ERROR', 'QUEUED', 'WAITPOINT_RESOLVED'] }, job_key: { in: ids } },
+      orderBy: { occurred_at: 'desc' },
+      select: { job_key: true, type: true, source: true },
     }),
   ]);
   const parked = new Set(waitpoints.filter((w) => w.status === 'OPEN').map((w) => w.job_key));
   const confirmed = new Set(
     waitpoints.filter((w) => w.status === 'RESOLVED' && w.kind === 'CONFIRM_SUBMIT').map((w) => w.job_key),
   );
-  const failedSet = new Set(failed.map((w) => w.job_key));
+  const latestRecoveryEvent = new Map<string, { type: string; source: string | null }>();
+  for (const event of recoveryEvents) {
+    if (!latestRecoveryEvent.has(event.job_key)) latestRecoveryEvent.set(event.job_key, event);
+  }
+  const failedSet = new Set(
+    [...latestRecoveryEvent.entries()]
+      .filter(([, event]) => event.type === 'ERROR' && event.source === 'worker')
+      .map(([jobKey]) => jobKey),
+  );
   const ready = candidates.filter((c) => !failedSet.has(c.id) && !parked.has(c.id));
 
   // Resolve each job owner's persistent apply-browser context so the worker drives
@@ -61,7 +72,7 @@ export async function GET(req: Request) {
   const prefsByUser = new Map(
     owners.map((u) => {
       const p = parsePreferences(u.preferences_json);
-      return [u.id, { contextId: p.browserbase_context_id || null, autoSubmit: p.auto_submit }];
+      return [u.id, { contextId: p.browserbase_context_id || null, autoSubmit: p.auto_submit, browserHealth: p.browser_health }];
     }),
   );
 
@@ -72,6 +83,7 @@ export async function GET(req: Request) {
     company: c.company,
     contextId: prefsByUser.get(c.user_id)?.contextId ?? null,
     autoSubmit: prefsByUser.get(c.user_id)?.autoSubmit ?? false,
+    browserHealth: prefsByUser.get(c.user_id)?.browserHealth ?? [],
     readyToSubmit: confirmed.has(c.id),
   }));
 

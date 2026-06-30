@@ -9,7 +9,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
   ArrowUpDown, Briefcase, MapPin, FileText, Target, Send, Check, X, ArrowUpRight, ListChecks,
-  Copy, ExternalLink, PenLine, Loader2,
+  Copy, ExternalLink, PenLine, Loader2, RotateCcw, AlertTriangle,
 } from 'lucide-react';
 import { useJobs, useWaitpoints, parseStrategy, type Job, type Waitpoint } from '@/lib/api';
 import { PageHeader } from '@/components/ui/page-header';
@@ -34,6 +34,34 @@ const statusVariant = (status: string): 'default' | 'secondary' | 'destructive' 
 
 const NON_APPLIABLE_STATUSES = ['APPLIED', 'APPROVED', 'REJECTED', 'DISCARDED'];
 
+function waitpointPrompt(prompt: unknown): { liveViewUrl?: string | null } {
+  return prompt && typeof prompt === 'object' ? (prompt as { liveViewUrl?: string | null }) : {};
+}
+
+function waitpointCopy(kind: string) {
+  if (kind === 'SOLVE_CAPTCHA') {
+    return { text: 'CAPTCHA kräver dig — öppna live browser, lös och fortsätt', action: 'Done, fortsätt' };
+  }
+  if (kind === 'ANSWER_QUESTION') {
+    return { text: 'Behöver komplettering eller inloggning — granska och fortsätt', action: 'Klart, fortsätt' };
+  }
+  if (kind === 'CONFIRM_SUBMIT') {
+    return { text: 'Agenten fyllde i — granska och skicka', action: 'Godkänn & skicka' };
+  }
+  return { text: 'Väntar på dig', action: 'Fortsätt' };
+}
+
+function errorDetail(error: Job['latest_error']): string {
+  if (!error) return '';
+  const payload = error.payload;
+  if (payload && typeof payload === 'object') {
+    const p = payload as { detail?: unknown; reason?: unknown; stage?: unknown; step?: unknown };
+    const parts = [p.step ?? p.stage, p.detail ?? p.reason].filter(Boolean).map(String);
+    if (parts.length > 0) return parts.join(': ');
+  }
+  return 'Worker-fel utan detaljer.';
+}
+
 export default function ApplicationsPage() {
   const { data, isLoading, isError } = useJobs();
   const { data: wpData } = useWaitpoints();
@@ -44,7 +72,7 @@ export default function ApplicationsPage() {
 
   async function confirmWaitpoint(wp: Waitpoint) {
     setConfirming(wp.id);
-    const id = toast.loading('Godkänner…');
+    const id = toast.loading(wp.kind === 'CONFIRM_SUBMIT' ? 'Godkänner…' : 'Fortsätter workern…');
     try {
       const res = await fetch('/api/waitpoints/resolve', {
         method: 'POST',
@@ -52,9 +80,15 @@ export default function ApplicationsPage() {
         body: JSON.stringify({ id: wp.id, resolution: { confirmed: true } }),
       });
       const json = await res.json().catch(() => ({ success: false }));
-      if (res.ok && json.success) toast.success('Godkänd — agenten skickar.', { id });
+      if (res.ok && json.success) {
+        toast.success(wp.kind === 'CONFIRM_SUBMIT' ? 'Godkänd — agenten skickar.' : 'Klart — agenten fortsätter.', { id });
+      }
       else toast.error(json.error ?? 'Kunde inte godkänna.', { id });
-      await queryClient.invalidateQueries();
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['waitpoints'] }),
+        queryClient.invalidateQueries({ queryKey: ['activity'] }),
+        queryClient.invalidateQueries({ queryKey: ['jobs'] }),
+      ]);
     } catch {
       toast.error('Kunde inte godkänna.', { id });
     } finally {
@@ -270,14 +304,23 @@ export default function ApplicationsPage() {
           <ul className="space-y-2">
             {waitpoints.map((wp) => {
               const j = jobs.find((x) => x.id === wp.job_key);
+              const p = waitpointPrompt(wp.prompt);
+              const copy = waitpointCopy(wp.kind);
               return (
                 <li key={wp.id} className="flex items-center justify-between gap-3 rounded-lg bg-card px-3 py-2 text-sm">
                   <span className="min-w-0 truncate">
-                    {j ? `${j.title} · ${j.company}` : `Jobb ${wp.job_key}`} — agenten fyllde i, granska & godkänn
+                    {j ? `${j.title} · ${j.company}` : `Jobb ${wp.job_key}`} — {copy.text}
                   </span>
-                  <Button size="sm" disabled={confirming === wp.id} onClick={() => confirmWaitpoint(wp)}>
-                    {confirming === wp.id ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />} Godkänn & skicka
-                  </Button>
+                  <div className="flex shrink-0 gap-2">
+                    {p.liveViewUrl && (
+                      <Button size="sm" variant="outline" onClick={() => window.open(p.liveViewUrl ?? '', '_blank', 'noopener,noreferrer')}>
+                        <ExternalLink className="size-4" /> Live browser
+                      </Button>
+                    )}
+                    <Button size="sm" disabled={confirming === wp.id} onClick={() => confirmWaitpoint(wp)}>
+                      {confirming === wp.id ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />} {copy.action}
+                    </Button>
+                  </div>
                 </li>
               );
             })}
@@ -389,6 +432,8 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
   const isEmail = job?.apply_method === 'EMAIL' && Boolean(job.apply_target);
   const applyHref = job?.apply_target || job?.url || '';
   const canReject = job ? !['REJECTED', 'DISCARDED', 'APPLIED', 'APPROVED'].includes(job.status) : false;
+  const hasWorkerProblem = Boolean(job?.latest_error) || job?.status === 'FAILED';
+  const canRetryWorker = Boolean(job && !['APPLIED', 'REJECTED', 'DISCARDED'].includes(job.status) && (hasWorkerProblem || job.status === 'APPROVED'));
 
   const saveLetter = async () => {
     if (!app) return;
@@ -450,28 +495,56 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
     setBusy(true);
     const id = toast.loading('Ansöker…');
     try {
-      const res = await fetch('/api/apply/batch', {
+      const res = await fetch('/api/apply/one', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jobIds: [job.id] }),
+        body: JSON.stringify({ jobId: job.id }),
       });
       const json = await res.json().catch(() => ({ success: false }));
-      const s = json.summary;
       if (!res.ok || !json.success) {
         toast.error(json.error ?? 'Kunde inte ansöka.', { id });
-      } else if (s.sent) {
+      } else if (json.status === 'sent') {
         toast.success('Ansökan skickad (mejl).', { id });
         await queryClient.invalidateQueries();
         onClose();
-      } else if (s.queued_browser) {
-        toast.success('Köad för webb-agenten (fyller i + skickar).', { id });
+      } else if (json.status === 'queued_browser') {
+        toast.success(json.detail ? `Köad för webb-agenten. Obs: ${json.detail}` : 'Köad för webb-agenten (fyller i + skickar).', { id });
         await queryClient.invalidateQueries();
         onClose();
-      } else if (s.needs_email_setup) {
-        toast.error('Anslut Gmail för att skicka mejlansökningar.', { id });
+      } else if (json.status === 'needs_email_setup') {
+        toast.error(json.detail ?? 'Anslut Gmail eller aktivera Gmail API för att skicka mejlansökningar.', { id });
+      } else if (json.status === 'no_draft') {
+        toast.error(json.detail ? `Kunde inte skapa utkast: ${json.detail}` : 'Kunde inte skapa utkast.', { id });
+      } else if (json.status === 'skipped') {
+        toast.info('Jobbet är redan hanterat.', { id });
       } else {
-        toast.error('Kunde inte ansöka (inget utkast kunde skapas).', { id });
+        toast.error(json.detail ?? 'Kunde inte ansöka.', { id });
       }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const retryWorker = async () => {
+    if (!job) return;
+    setBusy(true);
+    const id = toast.loading('Återköar ansökan…');
+    try {
+      const res = await fetch('/api/apply/retry', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jobId: job.id }),
+      });
+      const json = await res.json().catch(() => ({ success: false }));
+      if (res.ok && json.success) {
+        toast.success('Återköad — workern tar upp jobbet igen.', { id });
+        await queryClient.invalidateQueries();
+        onClose();
+      } else {
+        toast.error(json.error ?? 'Kunde inte återköa.', { id });
+      }
+    } catch {
+      toast.error('Kunde inte återköa.', { id });
     } finally {
       setBusy(false);
     }
@@ -492,37 +565,6 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
         onClose();
       } else {
         toast.error('Could not update.');
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const sendEmail = async () => {
-    if (!job) return;
-    setBusy(true);
-    try {
-      const plan = await fetch(`/api/apply/email?jobId=${encodeURIComponent(job.id)}`).then((r) => r.json());
-      if (!plan.success || plan.plan?.method !== 'EMAIL') {
-        toast.error('Could not build the email.');
-        return;
-      }
-      if (plan.plan.canAutoSend) {
-        const sent = await fetch('/api/apply/email', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ jobId: job.id }),
-        }).then((r) => r.json());
-        if (sent.success) {
-          toast.success('Application sent.');
-          await queryClient.invalidateQueries();
-          onClose();
-        } else {
-          toast.error(sent.error ?? 'Send failed.');
-        }
-      } else {
-        window.open(plan.plan.mailto, '_blank');
-        await act('APPROVE');
       }
     } finally {
       setBusy(false);
@@ -566,6 +608,20 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
             </SheetHeader>
 
             <div className="flex-1 space-y-6 overflow-y-auto px-6 py-5">
+              {hasWorkerProblem && (
+                <section className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm">
+                  <div className="mb-1 flex items-center gap-2 font-medium text-destructive">
+                    <AlertTriangle className="size-4" aria-hidden="true" />
+                    Workern fastnade
+                  </div>
+                  <p className="text-muted-foreground">{errorDetail(job.latest_error) || job.last_error || 'Okänt worker-fel.'}</p>
+                  <Button size="sm" className="mt-3" disabled={busy} onClick={retryWorker}>
+                    {busy ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <RotateCcw className="size-4" aria-hidden="true" />}
+                    Återställ & kör igen
+                  </Button>
+                </section>
+              )}
+
               {strategy && (
                 <section>
                   <h3 className="mb-2 flex items-center gap-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
@@ -672,9 +728,17 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
                   </>
                 )}
                 {job.status === 'APPROVED' && (
-                  <span className="text-xs text-muted-foreground">
-                    Vald för webb-agenten. Den fyller formuläret och öppnar en waitpoint om något kräver dig.
-                  </span>
+                  <>
+                    <span className="text-xs text-muted-foreground">
+                      Vald för webb-agenten. Den fyller formuläret och öppnar en waitpoint om något kräver dig.
+                    </span>
+                    {canRetryWorker && (
+                      <Button variant="outline" size="sm" disabled={busy} onClick={retryWorker}>
+                        {busy ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <RotateCcw className="size-4" aria-hidden="true" />}
+                        Kör igen
+                      </Button>
+                    )}
+                  </>
                 )}
                 {job.status === 'APPLIED' && (
                   <>

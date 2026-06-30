@@ -304,7 +304,22 @@ export async function POST(req: Request) {
             status: "FETCHED",
           }
         });
-        if (job.run_id === run.id) fetchedCount++;
+        if (job.run_id === run.id) {
+          fetchedCount++;
+          await recordEvent({
+            jobKey: job.id,
+            type: JobEventType.OBSERVED,
+            payload: {
+              title: jobData.title,
+              company: jobData.company,
+              location: jobData.location,
+              applyMethod: jobData.applyMethod,
+              applyTarget: jobData.applyTarget,
+              runId: run.id,
+            },
+            source: 'agent',
+          });
+        }
       }
     }
 
@@ -381,6 +396,16 @@ export async function POST(req: Request) {
           where: { id: { in: rankedJobIds }, status: "SCORED_OLD" },
           data: { status: "RANKED" }
         });
+        await Promise.all(
+          rankedJobs.map((job, index) =>
+            recordEvent({
+              jobKey: job.id,
+              type: JobEventType.RANKED,
+              payload: { rank: index + 1, score: job.score, minScore, quality },
+              source: reasonerCfg ? 'agent:r1-rerank' : 'agent',
+            }),
+          ),
+        );
       }
 
       // Safe Replay: Move remaining SCORED to SCORED_OLD (CANDIDATE_BACKLOG)
@@ -431,6 +456,12 @@ export async function POST(req: Request) {
             where: { id: job.id },
             data: { strategy_json: JSON.stringify(strategy) }
           });
+          await recordEvent({
+            jobKey: job.id,
+            type: JobEventType.STRATEGY_SET,
+            payload: { angle: strategy.candidate_angle, tone: strategy.tone },
+            source: 'agent',
+          });
 
           // 2. Draft the letter executing that strategy (optional stronger model).
           const letterCfg = letterModel ? { ...llm.cover, model: letterModel } : llm.cover;
@@ -441,6 +472,12 @@ export async function POST(req: Request) {
           if (critique.score < CRITIQUE_REVISE_THRESHOLD && critique.revised_letter) {
             coverLetter = critique.revised_letter;
           }
+          await recordEvent({
+            jobKey: job.id,
+            type: JobEventType.CRITIQUED,
+            payload: { score: critique.score, revised: Boolean(critique.revised_letter) },
+            source: 'agent',
+          });
 
           await prisma.application.create({
             data: {
