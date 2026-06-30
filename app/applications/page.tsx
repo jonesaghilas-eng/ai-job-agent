@@ -26,13 +26,27 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '
 import { LiveActivity } from '@/components/app/live-activity';
 
 const statusVariant = (status: string): 'default' | 'secondary' | 'destructive' | 'outline' => {
-  if (['APPROVED', 'APPLIED'].includes(status)) return 'default';
-  if (['REJECTED', 'DISCARDED', 'FAILED'].includes(status)) return 'destructive';
+  if (status === 'APPLIED') return 'default';
+  if (status === 'APPROVED') return 'secondary';
+  if (['REJECTED', 'DISCARDED', 'FAILED', 'SUBMIT_UNVERIFIED'].includes(status)) return 'destructive';
   if (status === 'DRAFTED') return 'secondary';
   return 'outline';
 };
 
 const NON_APPLIABLE_STATUSES = ['APPLIED', 'APPROVED', 'REJECTED', 'DISCARDED'];
+
+function statusLabel(status: string): string {
+  const labels: Record<string, string> = {
+    APPROVED: 'köad för worker',
+    APPLIED: 'bekräftat skickad',
+    SUBMIT_UNVERIFIED: 'osäker submit',
+    DRAFTED: 'utkast',
+    REJECTED: 'avböjd',
+    DISCARDED: 'borttagen',
+    FAILED: 'fel',
+  };
+  return labels[status] ?? status.toLowerCase().replaceAll('_', ' ');
+}
 
 function waitpointPrompt(prompt: unknown): { liveViewUrl?: string | null } {
   return prompt && typeof prompt === 'object' ? (prompt as { liveViewUrl?: string | null }) : {};
@@ -60,6 +74,22 @@ function errorDetail(error: Job['latest_error']): string {
     if (parts.length > 0) return parts.join(': ');
   }
   return 'Worker-fel utan detaljer.';
+}
+
+function eventTitle(event: NonNullable<Job['recent_events']>[number]): string {
+  const payload = event.payload && typeof event.payload === 'object' ? event.payload as Record<string, unknown> : {};
+  if (event.type === 'WORKER_STEP' && typeof payload.step === 'string') return payload.step;
+  if (event.type === 'SUBMITTED') return 'Bekräftat skickad';
+  if (event.type === 'QUEUED') return 'Köad för worker';
+  if (event.type === 'WAITPOINT_CREATED') return 'Parkerad för åtgärd';
+  if (event.type === 'WAITPOINT_RESOLVED') return 'Åtgärd godkänd';
+  if (event.type === 'ERROR') return 'Fel';
+  return event.type;
+}
+
+function eventDetail(event: NonNullable<Job['recent_events']>[number]): string {
+  const payload = event.payload && typeof event.payload === 'object' ? event.payload as Record<string, unknown> : {};
+  return [payload.detail, payload.reason, payload.externalRef].filter((v): v is string => typeof v === 'string' && v.length > 0).join(' · ');
 }
 
 export default function ApplicationsPage() {
@@ -224,7 +254,7 @@ export default function ApplicationsPage() {
         header: 'Status',
         cell: ({ getValue }) => {
           const s = getValue() as string;
-          return <Badge variant={statusVariant(s)}>{s.toLowerCase().replace('_', ' ')}</Badge>;
+          return <Badge variant={statusVariant(s)}>{statusLabel(s)}</Badge>;
         },
       },
       {
@@ -433,6 +463,7 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
   const applyHref = job?.apply_target || job?.url || '';
   const canReject = job ? !['REJECTED', 'DISCARDED', 'APPLIED', 'APPROVED'].includes(job.status) : false;
   const hasWorkerProblem = Boolean(job?.latest_error) || job?.status === 'FAILED';
+  const submitUnverified = job?.status === 'SUBMIT_UNVERIFIED';
   const canRetryWorker = Boolean(job && !['APPLIED', 'REJECTED', 'DISCARDED'].includes(job.status) && (hasWorkerProblem || job.status === 'APPROVED'));
 
   const saveLetter = async () => {
@@ -608,6 +639,29 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
             </SheetHeader>
 
             <div className="flex-1 space-y-6 overflow-y-auto px-6 py-5">
+              {submitUnverified && (
+                <section className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm">
+                  <div className="mb-1 flex items-center gap-2 font-medium text-amber-950">
+                    <AlertTriangle className="size-4" aria-hidden="true" />
+                    Submit osäker
+                  </div>
+                  <p className="text-amber-900">
+                    Workern klickade submit men hittade ingen bekräftelsesida eller bekräftelsetext. Det här jobbet räknas inte som bekräftat ansökt förrän portalen eller arbetsgivaren bekräftar.
+                  </p>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {applyHref && (
+                      <Button variant="outline" size="sm" render={<a href={applyHref} target="_blank" rel="noreferrer" />}>
+                        Kontrollera portal <ExternalLink className="size-4" aria-hidden="true" />
+                      </Button>
+                    )}
+                    <Button size="sm" disabled={busy} onClick={retryWorker}>
+                      {busy ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <RotateCcw className="size-4" aria-hidden="true" />}
+                      Försök igen
+                    </Button>
+                  </div>
+                </section>
+              )}
+
               {hasWorkerProblem && (
                 <section className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm">
                   <div className="mb-1 flex items-center gap-2 font-medium text-destructive">
@@ -642,6 +696,28 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
                       </div>
                     )}
                   </div>
+                </section>
+              )}
+
+              {job.recent_events && job.recent_events.length > 0 && (
+                <section>
+                  <h3 className="mb-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">Ansökningsrapport</h3>
+                  <ul className="space-y-1.5 rounded-lg border border-border bg-muted/30 p-3 text-sm">
+                    {job.recent_events.slice(0, 8).map((event, index) => {
+                      const detail = eventDetail(event);
+                      return (
+                        <li key={`${event.type}-${event.occurred_at}-${index}`} className="flex gap-3">
+                          <span className="w-28 shrink-0 text-xs text-muted-foreground">
+                            {new Date(event.occurred_at).toLocaleString('sv-SE', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="font-medium">{eventTitle(event)}</span>
+                            {detail && <span className="text-muted-foreground"> · {detail}</span>}
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ul>
                 </section>
               )}
 

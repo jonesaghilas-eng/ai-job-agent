@@ -21,6 +21,12 @@ export type Job = {
     occurred_at: string;
     source: string | null;
   };
+  recent_events?: {
+    type: string;
+    payload: unknown;
+    occurred_at: string;
+    source: string | null;
+  }[];
   applications: Application[];
 };
 

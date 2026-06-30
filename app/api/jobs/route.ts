@@ -15,11 +15,28 @@ export async function GET() {
         },
       });
 
-      const latestErrors = await prisma.jobEvent.findMany({
-        where: { user_id: user.id, job_key: { in: jobs.map((job) => job.id) }, type: 'ERROR' },
-        orderBy: { occurred_at: 'desc' },
-        select: { job_key: true, payload: true, occurred_at: true, source: true },
-      });
+      const jobKeys = jobs.map((job) => job.id);
+      const [latestErrors, recentEvents] = await Promise.all([
+        prisma.jobEvent.findMany({
+          where: { user_id: user.id, job_key: { in: jobKeys }, type: 'ERROR' },
+          orderBy: { occurred_at: 'desc' },
+          select: { job_key: true, payload: true, occurred_at: true, source: true },
+        }),
+        prisma.jobEvent.findMany({
+          where: { user_id: user.id, job_key: { in: jobKeys }, type: { in: ['QUEUED', 'WORKER_STEP', 'WAITPOINT_CREATED', 'WAITPOINT_RESOLVED', 'SUBMITTED', 'ERROR'] } },
+          orderBy: { occurred_at: 'desc' },
+          take: 240,
+          select: { job_key: true, type: true, payload: true, occurred_at: true, source: true },
+        }),
+      ]);
+      const recentByJob = new Map<string, typeof recentEvents>();
+      for (const event of recentEvents) {
+        const list = recentByJob.get(event.job_key) ?? [];
+        if (list.length < 10) {
+          list.push(event);
+          recentByJob.set(event.job_key, list);
+        }
+      }
       const latestErrorByJob = new Map<string, (typeof latestErrors)[number]>();
       for (const event of latestErrors) {
         if (!latestErrorByJob.has(event.job_key)) latestErrorByJob.set(event.job_key, event);
@@ -35,8 +52,9 @@ export async function GET() {
                 occurred_at: latest.occurred_at,
                 source: latest.source,
               },
+              recent_events: recentByJob.get(job.id) ?? [],
             }
-          : job;
+          : { ...job, recent_events: recentByJob.get(job.id) ?? [] };
       });
 
       return NextResponse.json({ success: true, jobs: enriched });

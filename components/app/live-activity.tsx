@@ -237,6 +237,7 @@ function WaitpointAction({
   const copy = waitpointCopy(waitpoint.kind);
   const detail = prompt.provider || prompt.summary || waitpoint.job_key;
   const liveUrl = prompt.liveViewUrl || '';
+  const applyUrl = prompt.applyUrl || '';
   return (
     <li className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-card px-3 py-2 text-sm">
       <span className="min-w-0 flex-1 truncate">
@@ -252,6 +253,16 @@ function WaitpointAction({
           >
             <ExternalLink className="size-3.5" aria-hidden="true" />
             Live browser
+          </button>
+        )}
+        {!liveUrl && applyUrl && (
+          <button
+            type="button"
+            onClick={() => window.open(applyUrl, '_blank', 'noopener,noreferrer')}
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border px-2.5 text-xs font-medium hover:bg-muted"
+          >
+            <ExternalLink className="size-3.5" aria-hidden="true" />
+            Öppna ansökan
           </button>
         )}
         <button

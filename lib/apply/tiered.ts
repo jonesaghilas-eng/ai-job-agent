@@ -3,6 +3,7 @@ import { prisma } from '../db';
 import { autoApplyEmail } from './auto';
 import { draftForJob } from './draft';
 import { recordEvent, JobEventType } from '../events';
+import { WaitpointKind } from '../waitpoint';
 
 /**
  * Tiered apply for ONE job — pick the best automatable channel:
@@ -85,8 +86,35 @@ export async function applyTiered(user: User, jobId: string): Promise<TierResult
     if (latest) {
       await tx.application.update({ where: { id: latest.id }, data: { status: 'APPROVED' } });
     }
+    await tx.waitpoint.updateMany({
+      where: { job_key: jobId, kind: WaitpointKind.CONFIRM_SUBMIT, status: 'OPEN' },
+      data: { status: 'EXPIRED' },
+    });
+    await tx.waitpoint.create({
+      data: {
+        job_key: jobId,
+        kind: WaitpointKind.CONFIRM_SUBMIT,
+        status: 'RESOLVED',
+        resolution: { confirmed: true, mode: 'preauthorized_apply_click' },
+        resolved_at: new Date(),
+        prompt: {
+          summary: 'Användaren tryckte Ansök och gav workern mandat att fylla och skicka ansökan om inga blockeringar uppstår.',
+          applyUrl: job.apply_target ?? job.url,
+          filled: [],
+          missing: [],
+          provider: null,
+          stageReport: [],
+        },
+      },
+    });
   });
   await recordEvent({ jobKey: jobId, type: JobEventType.QUEUED, source: 'app' });
+  await recordEvent({
+    jobKey: jobId,
+    type: JobEventType.WAITPOINT_RESOLVED,
+    payload: { kind: WaitpointKind.CONFIRM_SUBMIT, mode: 'preauthorized_apply_click' },
+    source: 'human',
+  });
   return { status: 'queued_browser', detail: draftError ? `queued_without_draft: ${draftError}` : undefined };
 }
 

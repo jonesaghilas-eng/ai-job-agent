@@ -97,8 +97,8 @@ const PHASE_ORDER = ['FETCH', 'SCORE', 'RANK', 'GENERATE'];
 
 const STATUS_LABELS: Record<string, string> = {
   FETCHED: 'Hämtad', SCORING: 'Poängsätts', SCORED: 'Poängsatt', SCORED_OLD: 'Poängsatt',
-  RANKED: 'Vald', DRAFTING: 'Skriver…', DRAFTED: 'Utkast', APPROVED: 'Godkänd',
-  APPLIED: 'Skickad', REJECTED: 'Avböjd', FAILED: 'Fel',
+  RANKED: 'Vald', DRAFTING: 'Skriver…', DRAFTED: 'Utkast', APPROVED: 'Köad',
+  APPLIED: 'Skickad', SUBMIT_UNVERIFIED: 'Osäker submit', REJECTED: 'Avböjd', FAILED: 'Fel',
 };
 const statusLabel = (s: string) => STATUS_LABELS[s] ?? s;
 

@@ -816,14 +816,22 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
             await report(item.jobKey, 'Submit klickad', submit.strategy);
             await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
             const verified = await verifySubmitted(page, beforeUrl);
-            await api('/api/worker/submitted', {
-              method: 'POST',
-              body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
-            });
             if (verified) {
+              await api('/api/worker/submitted', {
+                method: 'POST',
+                body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
+              });
               await report(item.jobKey, 'Skickade ansökan (bekräftad)', page.url());
             } else {
-              await report(item.jobKey, 'Submit klickad — verifiera mottagning manuellt vid behov', page.url());
+              await api('/api/worker/unverified-submission', {
+                method: 'POST',
+                body: JSON.stringify({
+                  jobKey: item.jobKey,
+                  externalRef: page.url(),
+                  reason: 'submit clicked but no success signal detected',
+                }),
+              }).catch(() => {});
+              await report(item.jobKey, 'Submit klickad men inte verifierad', 'Jobbet markerades inte som ansökt. Väntar på riktig portalbekräftelse eller manuell kontroll.');
             }
             return;
           }
@@ -850,7 +858,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
         await parkWaitpoint({
           item,
           kind: 'CONFIRM_SUBMIT',
-          summary: `Workern har fyllt ansökan genom ${stageReport.length} steg hos ${provider}. Granska och bekräfta för att skicka.`,
+          summary: `Workern har fyllt ansökan genom ${stageReport.length} steg hos ${provider}, men saknar submit-mandat. Tryck Ansök från jobbet igen om detta inte var avsiktligt.`,
           filled: allFilled,
           missing: allMissing,
           provider,
