@@ -5,7 +5,7 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { toast } from 'sonner';
-import { Save, ArrowLeft, Globe, Loader2, AlertTriangle, RefreshCw, ShieldCheck, Clock } from 'lucide-react';
+import { Save, ArrowLeft, Globe, Loader2, AlertTriangle, RefreshCw, ShieldCheck, Clock, UserPlus, KeyRound } from 'lucide-react';
 import Link from 'next/link';
 import { PageHeader } from '@/components/ui/page-header';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
@@ -211,10 +211,167 @@ export default function ProfilePage() {
         </form>
       )}
 
+      <div className="mt-6"><ApplyAccountCard /></div>
       <div className="mt-6"><ApplyBrowserCard /></div>
 
       {!loading && <div className="mt-6"><ProfileGraph /></div>}
     </div>
+  );
+}
+
+type ApplyAccountStatus = {
+  email: string;
+  autoCreate: boolean;
+  passwordConfigured: boolean;
+  passwordMasked: string | null;
+};
+
+function ApplyAccountCard() {
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [account, setAccount] = useState<ApplyAccountStatus>({
+    email: '',
+    autoCreate: false,
+    passwordConfigured: false,
+    passwordMasked: null,
+  });
+  const [password, setPassword] = useState('');
+  const [clearPassword, setClearPassword] = useState(false);
+
+  useEffect(() => {
+    fetch('/api/profile/apply-account')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.success && d.account) {
+          setAccount({
+            email: d.account.email ?? '',
+            autoCreate: Boolean(d.account.autoCreate),
+            passwordConfigured: Boolean(d.account.passwordConfigured),
+            passwordMasked: d.account.passwordMasked ?? null,
+          });
+        }
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, []);
+
+  async function saveAccount() {
+    setSaving(true);
+    try {
+      const res = await fetch('/api/profile/apply-account', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: account.email,
+          autoCreate: account.autoCreate,
+          password: clearPassword ? '' : password,
+          clearPassword,
+        }),
+      });
+      const d = await res.json().catch(() => ({ success: false }));
+      if (!res.ok || !d.success) {
+        toast.error(d.error ?? 'Kunde inte spara apply-konto.');
+        return;
+      }
+      setAccount({
+        email: d.account.email ?? '',
+        autoCreate: Boolean(d.account.autoCreate),
+        passwordConfigured: Boolean(d.account.passwordConfigured),
+        passwordMasked: d.account.passwordMasked ?? null,
+      });
+      setPassword('');
+      setClearPassword(false);
+      toast.success('Apply-konto sparat.');
+    } catch {
+      toast.error('Kunde inte spara apply-konto.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2"><UserPlus className="size-5" /> Apply account automation</CardTitle>
+        <CardDescription>
+          Uppgifter workern får använda när en ansökningssida kräver kandidatkonto. CAPTCHA, BankID, 2FA och e-postkod pausas fortfarande.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {loading ? (
+          <div className="space-y-2">
+            <Skeleton className="h-10 w-full" />
+            <Skeleton className="h-10 w-full" />
+          </div>
+        ) : (
+          <>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div>
+                <Label htmlFor="apply_account_email" className="mb-1.5 block">Kandidatmejl för formulär och konton</Label>
+                <Input
+                  id="apply_account_email"
+                  type="email"
+                  value={account.email}
+                  onChange={(e) => setAccount((a) => ({ ...a, email: e.target.value }))}
+                  placeholder="din.email@example.com"
+                />
+              </div>
+              <div>
+                <Label htmlFor="apply_account_password" className="mb-1.5 block">
+                  Standardlösenord {account.passwordConfigured && account.passwordMasked ? `(${account.passwordMasked})` : ''}
+                </Label>
+                <Input
+                  id="apply_account_password"
+                  type="password"
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (e.target.value) setClearPassword(false);
+                  }}
+                  placeholder={account.passwordConfigured ? 'Lämna tomt för att behålla' : 'Minst 10 tecken'}
+                  autoComplete="new-password"
+                />
+              </div>
+            </div>
+
+            <label className="flex items-start gap-2 rounded-lg border border-border bg-muted/30 p-3 text-sm">
+              <input
+                type="checkbox"
+                checked={account.autoCreate}
+                onChange={(e) => setAccount((a) => ({ ...a, autoCreate: e.target.checked }))}
+                className="mt-0.5 size-4 accent-[var(--brand)]"
+              />
+              <span>
+                <span className="block font-medium">Tillåt agenten att skapa kandidatkonton när portalen kräver det</span>
+                <span className="text-muted-foreground">Den använder mejlen och lösenordet ovan, accepterar nödvändiga kontovillkor, och fortsätter ansökan när kontot skapats.</span>
+              </span>
+            </label>
+
+            {account.passwordConfigured && (
+              <label className="flex items-center gap-2 text-sm text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={clearPassword}
+                  onChange={(e) => setClearPassword(e.target.checked)}
+                  className="size-4 accent-[var(--brand)]"
+                />
+                Ta bort sparat standardlösenord
+              </label>
+            )}
+
+            <div className="flex flex-wrap items-center gap-3">
+              <Button type="button" disabled={saving} onClick={saveAccount}>
+                {saving ? <Loader2 className="size-4 animate-spin" /> : <KeyRound className="size-4" />}
+                Spara apply-konto
+              </Button>
+              <p className="text-xs text-muted-foreground">
+                Lösenordet krypteras server-side och visas aldrig i webbläsaren efter sparning.
+              </p>
+            </div>
+          </>
+        )}
+      </CardContent>
+    </Card>
   );
 }
 

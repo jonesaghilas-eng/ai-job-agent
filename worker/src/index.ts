@@ -175,7 +175,8 @@ async function verifySubmitted(page: Page, beforeUrl: string): Promise<boolean> 
 }
 
 interface BrowserHealth { provider: string; status: 'unknown' | 'logged_in' | 'logged_out' | 'blocked'; loginUrl: string; lastCheckedAt?: string | null; detail?: string | null }
-interface QueueItem { jobKey: string; applyUrl: string; title: string; company: string; contextId?: string | null; autoSubmit?: boolean; readyToSubmit?: boolean; browserHealth?: BrowserHealth[] }
+interface ApplyAccount { name?: string | null; email?: string | null; password?: string | null; autoCreate?: boolean }
+interface QueueItem { jobKey: string; applyUrl: string; title: string; company: string; contextId?: string | null; autoSubmit?: boolean; readyToSubmit?: boolean; browserHealth?: BrowserHealth[]; applyAccount?: ApplyAccount }
 interface RawField { name: string; label?: string; type?: string; options?: string[]; required?: boolean }
 interface FieldAnswer { name: string; value: string; confident: boolean; reason?: string }
 interface FilledField { label: string; value: string }
@@ -436,6 +437,9 @@ async function fill(handles: ElementHandle[], fields: RawField[], answers: Field
 
 const NEXT_ACTIONS = ['next', 'continue', 'fortsätt', 'nästa', 'proceed', 'save and continue', 'spara och fortsätt', 'vidare'];
 const INITIAL_APPLY_ACTIONS = ['apply now', 'apply', 'ansök nu', 'ansök här', 'ansök', 'start application', 'börja ansökan', 'skicka ansökan'];
+const LOGIN_ACTIONS = ['log in', 'login', 'sign in', 'continue', 'fortsätt', 'nästa', 'logga in', 'signa in'];
+const CREATE_ACCOUNT_ACTIONS = ['create account', 'sign up', 'register', 'registrera', 'skapa konto', 'create profile', 'new account', 'continue'];
+const CREATE_ACCOUNT_LINKS = ['create account', 'sign up', 'register', 'registrera', 'skapa konto', 'new account', 'don’t have an account', "don't have an account"];
 const SUBMIT_ACTIONS = [
   'submit application',
   'submit',
@@ -462,6 +466,167 @@ async function clickAction(page: Page, labels: string[]): Promise<boolean> {
     await h.evaluate((el) => (el as HTMLElement).click()).catch(() => {});
   });
   return true;
+}
+
+async function bodyText(page: Page): Promise<string> {
+  return page.locator('body').innerText({ timeout: 3000 }).catch(() => '');
+}
+
+async function fillVisible(page: Page, selectors: string[], value: string, options?: { all?: boolean }): Promise<number> {
+  if (!value) return 0;
+  let filled = 0;
+  for (const selector of selectors) {
+    const loc = page.locator(selector);
+    const count = await loc.count().catch(() => 0);
+    for (let i = 0; i < count; i++) {
+      const field = loc.nth(i);
+      const usable = await field.evaluate((el) => {
+        const e = el as HTMLInputElement | HTMLTextAreaElement;
+        const style = window.getComputedStyle(e);
+        const rect = e.getBoundingClientRect();
+        return !e.disabled && rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+      }).catch(() => false);
+      if (!usable) continue;
+      await field.fill(value, { timeout: 4000 }).catch(async () => {
+        await field.click({ timeout: 3000 }).catch(() => {});
+        await field.type(value, { delay: 10 }).catch(async () => {
+          await field.evaluate((el, v) => {
+            (el as HTMLInputElement | HTMLTextAreaElement).value = v;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }, value);
+        });
+      });
+      filled++;
+      if (!options?.all) return filled;
+    }
+  }
+  return filled;
+}
+
+async function checkRequiredAccountBoxes(page: Page): Promise<number> {
+  const boxes = await page.$$('input[type=checkbox]');
+  let checked = 0;
+  for (const box of boxes) {
+    const meta = await box.evaluate((el) => {
+      const e = el as HTMLInputElement;
+      const text = (node: Element | null) => node?.textContent?.replace(/\s+/g, ' ').trim() || '';
+      const idLabel = e.id ? text(document.querySelector(`label[for="${CSS.escape(e.id)}"]`)) : '';
+      const label = [
+        idLabel,
+        text(e.closest('label')),
+        text(e.closest('.field, .form-group, .form-field, div')),
+        e.getAttribute('aria-label'),
+      ].filter(Boolean).join(' ');
+      return { checked: e.checked, disabled: e.disabled, required: e.required || e.getAttribute('aria-required') === 'true', label };
+    }).catch(() => null);
+    if (!meta || meta.checked || meta.disabled) continue;
+    const label = meta.label.toLowerCase();
+    const necessary = meta.required || /terms|privacy|gdpr|consent|villkor|integritet|personuppgift|samtycke|policy/.test(label);
+    const marketing = /newsletter|nyhetsbrev|marketing|erbjudanden|kampanj/.test(label);
+    if (!necessary || marketing) continue;
+    await box.check({ timeout: 3000 }).catch(async () => {
+      await box.evaluate((el) => {
+        (el as HTMLInputElement).checked = true;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }).catch(() => {});
+    });
+    checked++;
+  }
+  return checked;
+}
+
+function splitName(name?: string | null, email?: string | null): { fullName: string; firstName: string; lastName: string } {
+  const fallback = email?.split('@')[0]?.replace(/[._-]+/g, ' ') ?? '';
+  const fullName = (name || fallback).trim();
+  const parts = fullName.split(/\s+/).filter(Boolean);
+  return { fullName, firstName: parts[0] ?? '', lastName: parts.slice(1).join(' ') };
+}
+
+async function submitAuthForm(page: Page, item: QueueItem, mode: 'login' | 'create'): Promise<{ ok: boolean; detail: string }> {
+  const account = item.applyAccount;
+  const email = account?.email?.trim() ?? '';
+  const password = account?.password?.trim() ?? '';
+  if (!email || !password) return { ok: false, detail: 'apply_account_credentials_missing' };
+
+  const beforeUrl = page.url();
+  const { fullName, firstName, lastName } = splitName(account?.name, email);
+  const emailFilled = await fillVisible(page, [
+    'input[type=email]',
+    'input[autocomplete=email]',
+    'input[name*="email" i]',
+    'input[id*="email" i]',
+    'input[placeholder*="email" i]',
+    'input[placeholder*="e-post" i]',
+    'input[name*="mail" i]',
+    'input[id*="mail" i]',
+  ], email);
+  const passwordFilled = await fillVisible(page, ['input[type=password]'], password, { all: mode === 'create' });
+
+  if (mode === 'create') {
+    await fillVisible(page, ['input[autocomplete=name]', 'input[name*="full" i][name*="name" i]', 'input[id*="full" i][id*="name" i]', 'input[placeholder*="name" i]', 'input[placeholder*="namn" i]'], fullName);
+    await fillVisible(page, ['input[autocomplete=given-name]', 'input[name*="first" i]', 'input[id*="first" i]', 'input[placeholder*="förnamn" i]'], firstName);
+    await fillVisible(page, ['input[autocomplete=family-name]', 'input[name*="last" i]', 'input[id*="last" i]', 'input[placeholder*="efternamn" i]'], lastName);
+    await checkRequiredAccountBoxes(page);
+  }
+
+  if (emailFilled === 0 && passwordFilled === 0) return { ok: false, detail: 'auth_fields_not_found' };
+  const clicked = await clickAction(page, mode === 'create' ? CREATE_ACCOUNT_ACTIONS : LOGIN_ACTIONS);
+  if (!clicked) {
+    const submit = await page.locator('form button[type=submit], form input[type=submit], button[type=submit], input[type=submit]').first();
+    if ((await submit.count().catch(() => 0)) > 0) {
+      await submit.click({ timeout: 8000 }).catch(async () => {
+        await submit.evaluate((el) => (el as HTMLElement).click()).catch(() => {});
+      });
+    } else {
+      return { ok: false, detail: 'auth_submit_not_found' };
+    }
+  }
+  await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
+  await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => {});
+  await page.waitForTimeout(1500);
+
+  const text = `${page.url()} ${await bodyText(page)}`;
+  if (/verify|verification|confirm.*email|bekräfta.*e-?post|kod|code|two.?factor|2fa|bankid|magic link/i.test(text)) {
+    return { ok: false, detail: 'email_or_2fa_verification_required' };
+  }
+  const stillPassword = (await page.locator('input[type=password]').count().catch(() => 0)) > 0;
+  const authError = /invalid|incorrect|wrong password|fel lösenord|kunde inte logga in|no account|not found|already exists|redan registrerad/i.test(text);
+  if (!stillPassword && (page.url() !== beforeUrl || !authError)) return { ok: true, detail: `${mode}_submitted` };
+  return { ok: false, detail: authError ? 'auth_rejected' : 'auth_did_not_progress' };
+}
+
+async function attemptAccountAutomation(page: Page, item: QueueItem): Promise<{ status: 'continued' | 'needs_human' | 'failed'; reason: string }> {
+  const account = item.applyAccount;
+  if (!account?.email || !account.password) return { status: 'needs_human', reason: 'apply_account_credentials_missing' };
+
+  const text = `${page.url()} ${await bodyText(page)}`.toLowerCase();
+  if (/captcha|robot|verify you are human|bankid|two.?factor|2fa|verification code|magic link|bekräftelsekod/.test(text)) {
+    return { status: 'needs_human', reason: 'human_verification_required' };
+  }
+
+  const looksCreate = /create account|sign up|register|skapa konto|registrera|new account|candidate account/.test(text);
+  if (looksCreate && account.autoCreate) {
+    const created = await submitAuthForm(page, item, 'create');
+    return created.ok ? { status: 'continued', reason: created.detail } : { status: 'needs_human', reason: created.detail };
+  }
+
+  const loggedIn = await submitAuthForm(page, item, 'login');
+  if (loggedIn.ok) return { status: 'continued', reason: loggedIn.detail };
+  if (loggedIn.detail === 'email_or_2fa_verification_required') return { status: 'needs_human', reason: loggedIn.detail };
+
+  if (account.autoCreate) {
+    const openedCreate = await clickAction(page, CREATE_ACCOUNT_LINKS);
+    if (openedCreate) {
+      await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
+      await page.waitForTimeout(1200);
+      const created = await submitAuthForm(page, item, 'create');
+      return created.ok ? { status: 'continued', reason: created.detail } : { status: 'needs_human', reason: created.detail };
+    }
+  }
+
+  return { status: 'needs_human', reason: loggedIn.detail };
 }
 
 async function clickSubmit(page: Page): Promise<{ clicked: boolean; strategy: string }> {
@@ -580,17 +745,20 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
       if (providerHealth.status === 'logged_in') {
         await report(item.jobKey, `${providerHealth.provider} inloggad`, 'Fortsätter med samma browser-session.');
       }
-      if (providerHealth.status === 'logged_out' || providerHealth.status === 'blocked') {
+      if (providerHealth.status === 'logged_out' && item.applyAccount?.email && item.applyAccount?.password) {
+        await report(item.jobKey, `${providerHealth.provider} ej inloggad`, 'Workern fortsätter till ansökan och försöker login/skapa konto automatiskt.');
+      }
+      if (providerHealth.status === 'blocked' || (providerHealth.status === 'logged_out' && (!item.applyAccount?.email || !item.applyAccount?.password))) {
         const reason = providerHealth.status === 'blocked'
           ? `${providerHealth.provider} kräver mänsklig kontroll innan workern fortsätter`
-          : `${providerHealth.provider} kräver inloggning innan workern fortsätter`;
+          : `${providerHealth.provider} kräver inloggning och apply-konto saknar mejl/lösenord`;
         if (providerHealth.loginUrl) {
           await page.goto(providerHealth.loginUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
         }
         const waitpointId = await parkWaitpoint({
           item,
           kind: 'ANSWER_QUESTION',
-          summary: `${reason}. Öppna live browser, logga in eller lös kontrollen, och tryck Done, fortsätt.`,
+          summary: `${reason}. Lägg in apply-konto i profilen eller öppna live browser, logga in/lös kontrollen, och tryck Done, fortsätt.`,
           filled: [],
           missing: [{ label: providerHealth.provider, reason, required: true }],
           provider: providerHealth.provider,
@@ -660,9 +828,20 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
 
       if (classification.blockers.includes('captcha') || classification.blockers.includes('login')) {
         const captcha = classification.blockers.includes('captcha');
+        let authReason = '';
+        if (!captcha) {
+          await report(item.jobKey, 'Försöker login/konto automatiskt', `${provider} · ${item.applyAccount?.autoCreate ? 'konto-skapande tillåtet' : 'login först'}`);
+          const auth = await attemptAccountAutomation(page, item);
+          if (auth.status === 'continued') {
+            await report(item.jobKey, 'Login/konto klart — fortsätter', auth.reason);
+            continue;
+          }
+          authReason = auth.reason;
+          await report(item.jobKey, 'Login/konto kräver mänskligt steg', auth.reason);
+        }
         const reason = captcha
           ? 'CAPTCHA eller bot-kontroll kräver mänskligt steg'
-          : 'Inloggning krävs i ansökningsflödet';
+          : `Inloggning, konto eller e-postverifiering krävs i ansökningsflödet (${authReason || 'auth_needs_human'})`;
         const hasLiveView = Boolean(perJob?.liveViewUrl);
         await report(
           item.jobKey,
@@ -674,7 +853,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
           kind: captcha ? 'SOLVE_CAPTCHA' : 'ANSWER_QUESTION',
           summary: `${reason}. Öppna live browser, lös steget i samma inloggade session och tryck Done, fortsätt. Workern väntar upp till ${Math.round(HUMAN_HANDOFF_TIMEOUT_MS / 60000)} minuter och fortsätter automatiskt om du hinner.`,
           filled: allFilled,
-          missing: [{ label: captcha ? 'CAPTCHA' : 'Login', reason, required: true }],
+          missing: [{ label: captcha ? 'CAPTCHA' : 'Login/konto', reason: captcha ? reason : (authReason || 'auth_automation_needs_human'), required: true }],
           provider,
           stageReport,
           liveViewUrl: perJob?.liveViewUrl,

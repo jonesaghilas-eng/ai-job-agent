@@ -3,12 +3,13 @@ import { prisma } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
 import { encryptSecret, maskSecret } from '@/lib/crypto';
 import { isProviderId } from '@/lib/ai';
+import { APPLY_ACCOUNT_PASSWORD_PROVIDER } from '@/lib/apply-account';
 
 /** List the current user's keys — masked only, ciphertext never leaves the server. */
 export async function GET() {
   const user = await getCurrentUser();
   const keys = await prisma.apiKey.findMany({
-    where: { user_id: user.id },
+    where: { user_id: user.id, provider: { not: APPLY_ACCOUNT_PASSWORD_PROVIDER } },
     orderBy: { created_at: 'desc' },
     select: { id: true, provider: true, label: true, masked: true, is_active: true, created_at: true },
   });

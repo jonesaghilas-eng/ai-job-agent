@@ -219,7 +219,7 @@ function parsePrompt(prompt: unknown): WaitpointPrompt {
 
 function waitpointCopy(kind: string) {
   if (kind === 'SOLVE_CAPTCHA') return { title: 'CAPTCHA kräver dig', action: 'Done, fortsätt' };
-  if (kind === 'ANSWER_QUESTION') return { title: 'Behöver komplettering/login', action: 'Klart, fortsätt' };
+  if (kind === 'ANSWER_QUESTION') return { title: 'Komplettering/login/konto', action: 'Klart, fortsätt' };
   if (kind === 'CONFIRM_SUBMIT') return { title: 'Redo att skickas', action: 'Godkänn & skicka' };
   return { title: 'Väntar på dig', action: 'Fortsätt' };
 }

@@ -14,14 +14,14 @@ import { cn } from '@/lib/utils';
 
 const KIND_LABEL: Record<string, string> = {
   APPROVE_DRAFT: 'Approve draft',
-  ANSWER_QUESTION: 'Answer question',
+  ANSWER_QUESTION: 'Komplettering/login',
   SOLVE_CAPTCHA: 'Solve CAPTCHA',
   CONFIRM_SUBMIT: 'Confirm & submit',
 };
 
 const ACTION_LABEL: Record<string, string> = {
   APPROVE_DRAFT: 'Approve',
-  ANSWER_QUESTION: 'Mark answered',
+  ANSWER_QUESTION: 'Klart, fortsätt',
   SOLVE_CAPTCHA: 'Done, fortsätt',
   CONFIRM_SUBMIT: 'Approve & submit',
 };
@@ -68,7 +68,7 @@ export default function WaitpointsPage() {
   async function resolve(wp: Waitpoint) {
     if (busy) return;
     setBusy(wp.id);
-    const id = toast.loading(wp.kind === 'SOLVE_CAPTCHA' ? 'Fortsätter workern…' : 'Submitting…');
+    const id = toast.loading(wp.kind === 'SOLVE_CAPTCHA' || wp.kind === 'ANSWER_QUESTION' ? 'Fortsätter workern…' : 'Submitting…');
     try {
       const res = await fetch('/api/waitpoints/resolve', {
         method: 'POST',
@@ -81,7 +81,7 @@ export default function WaitpointsPage() {
       } else if (!json.success) {
         toast.error(json.error ?? 'Failed to resolve.', { id });
       } else {
-        toast.success(wp.kind === 'SOLVE_CAPTCHA' ? 'Done — workern fortsätter.' : 'Approved — the agent will submit.', { id });
+        toast.success(wp.kind === 'SOLVE_CAPTCHA' || wp.kind === 'ANSWER_QUESTION' ? 'Done — workern fortsätter.' : 'Approved — the agent will submit.', { id });
       }
       await queryClient.invalidateQueries({ queryKey: ['waitpoints'] });
     } catch {

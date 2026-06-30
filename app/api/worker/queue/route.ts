@@ -3,6 +3,7 @@ import { setOperator } from '@/lib/tenant';
 import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { parsePreferences } from '@/lib/preferences';
+import { getApplyAccountPassword } from '@/lib/apply-account';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -67,14 +68,26 @@ export async function GET(req: Request) {
   // THAT user's logged-in browser. (User isn't a tenant model — safe under operator.)
   const owners = await prisma.user.findMany({
     where: { id: { in: [...new Set(ready.map((c) => c.user_id))] } },
-    select: { id: true, preferences_json: true },
+    select: { id: true, name: true, preferences_json: true, email: true, gmail_email: true },
   });
-  const prefsByUser = new Map(
-    owners.map((u) => {
+  const prefsEntries = await Promise.all(
+    owners.map(async (u) => {
       const p = parsePreferences(u.preferences_json);
-      return [u.id, { contextId: p.browserbase_context_id || null, autoSubmit: p.auto_submit, browserHealth: p.browser_health }];
+      const password = await getApplyAccountPassword(u.id).catch(() => null);
+      return [u.id, {
+        contextId: p.browserbase_context_id || null,
+        autoSubmit: p.auto_submit,
+        browserHealth: p.browser_health,
+        applyAccount: {
+          name: u.name || null,
+          email: p.apply_account_email || u.gmail_email || u.email || null,
+          password,
+          autoCreate: p.apply_account_auto_create,
+        },
+      }] as const;
     }),
   );
+  const prefsByUser = new Map(prefsEntries);
 
   const queue = ready.map((c) => ({
     jobKey: c.id,
@@ -84,6 +97,7 @@ export async function GET(req: Request) {
     contextId: prefsByUser.get(c.user_id)?.contextId ?? null,
     autoSubmit: prefsByUser.get(c.user_id)?.autoSubmit ?? false,
     browserHealth: prefsByUser.get(c.user_id)?.browserHealth ?? [],
+    applyAccount: prefsByUser.get(c.user_id)?.applyAccount ?? { email: null, password: null, autoCreate: false },
     readyToSubmit: confirmed.has(c.id),
   }));
 

@@ -4,6 +4,7 @@ import { runObject } from './ai';
 import { resolveLlmForUser } from './ai-tasks';
 import { selectRelevant, ProfileKind } from './profile';
 import { recordCost } from './budget';
+import { parsePreferences } from './preferences';
 
 /**
  * AI form-field mapping for the browser worker.
@@ -44,7 +45,8 @@ function deterministicFormAnswers(user: User, fields: FormField[], failureReason
   const nameParts = fullName.split(/\s+/).filter(Boolean);
   const firstName = nameParts[0] ?? '';
   const lastName = nameParts.slice(1).join(' ');
-  const contactEmail = user.gmail_email || user.email || '';
+  const prefs = parsePreferences(user.preferences_json);
+  const contactEmail = prefs.apply_account_email || user.gmail_email || user.email || '';
   const phone = user.cv_text.match(/(?:\+46|0046|0)\s?(?:\d[\s-]?){7,12}\d/)?.[0]?.replace(/\s+/g, ' ').trim() ?? '';
   const links = user.cv_text.match(/https?:\/\/[^\s)]+/gi) ?? [];
   const linkedin = links.find((link) => /linkedin/i.test(link)) ?? '';
@@ -113,6 +115,8 @@ export async function mapFormFields(
 ): Promise<FormAnswers> {
   const llm = await resolveLlmForUser(user);
   const deterministic = deterministicFormAnswers(user, fields);
+  const prefs = parsePreferences(user.preferences_json);
+  const contactEmail = prefs.apply_account_email || user.gmail_email || user.email || '(unknown)';
   if (!llm) return deterministicFormAnswers(user, fields, 'no_active_api_key');
 
   const relevant = await selectRelevant({
@@ -134,7 +138,7 @@ export async function mapFormFields(
       prompt:
         `Job: ${job.title} @ ${job.company}\n${job.description}\n\n` +
         `Application page context: ${JSON.stringify(pageContext ?? {})}\n\n` +
-        `Candidate contact — name: ${user.name || '(unknown)'}, email: ${user.email || '(unknown)'}\n\n` +
+        `Candidate contact — name: ${user.name || '(unknown)'}, email: ${contactEmail}\n\n` +
         `Candidate profile:\n${profile || user.cv_text}\n\nCV:\n${user.cv_text}\n\n` +
         `Form fields (JSON):\n${JSON.stringify(fields)}`,
       tags: ['form_map'],

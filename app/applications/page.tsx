@@ -57,7 +57,7 @@ function waitpointCopy(kind: string) {
     return { text: 'CAPTCHA kräver dig — öppna live browser, lös och fortsätt', action: 'Done, fortsätt' };
   }
   if (kind === 'ANSWER_QUESTION') {
-    return { text: 'Behöver komplettering eller inloggning — granska och fortsätt', action: 'Klart, fortsätt' };
+    return { text: 'Behöver komplettering, login eller konto — granska och fortsätt', action: 'Klart, fortsätt' };
   }
   if (kind === 'CONFIRM_SUBMIT') {
     return { text: 'Agenten fyllde i — granska och skicka', action: 'Godkänn & skicka' };
