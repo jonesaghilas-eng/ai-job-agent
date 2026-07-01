@@ -16,12 +16,13 @@ export async function getCurrentUser(): Promise<User> {
   } = await supabase.auth.getUser();
   if (!user?.email) throw new Error('UNAUTHENTICATED');
 
-  const name = (user.user_metadata?.full_name as string | undefined) ?? user.email;
+  const signedInEmail = user.email.toLowerCase();
+  const name = (user.user_metadata?.full_name as string | undefined) ?? signedInEmail;
   const image = (user.user_metadata?.avatar_url as string | undefined) ?? null;
   const appUser = await prisma.user.upsert({
-    where: { email: user.email },
+    where: { email: signedInEmail },
     update: { image },
-    create: { email: user.email, name, image },
+    create: { email: signedInEmail, name, image },
   });
   // Establish tenant context for the rest of this request so every tenant-model
   // query is auto-scoped to this user (see lib/db.ts + lib/tenant.ts).

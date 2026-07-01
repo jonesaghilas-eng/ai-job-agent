@@ -65,7 +65,7 @@ export default function Overview() {
   const metrics = [
     { label: 'Sourced', value: jobs.length },
     { label: 'Needs approval', value: statusOf(jobs, ['DRAFTED']) },
-    { label: 'Applied', value: statusOf(jobs, ['APPROVED', 'APPLIED']) },
+    { label: 'Applied', value: statusOf(jobs, ['APPLIED']) },
     { label: 'Rejected', value: statusOf(jobs, ['REJECTED', 'DISCARDED']) },
   ];
   const queue = jobs.filter((j) => j.status === 'DRAFTED').slice(0, 5);

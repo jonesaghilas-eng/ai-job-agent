@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { withUser } from '@/lib/with-tenant';
 import { prisma } from '@/lib/db';
+import { isHardHumanWaitpoint } from '@/lib/waitpoint';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -16,7 +17,7 @@ export const dynamic = 'force-dynamic';
 export async function GET() {
   try {
     return await withUser(async () => {
-      const [run, events] = await Promise.all([
+      const [run, events, openWaitpoints, approvedForms, inFlightSubmissions, deadLetters] = await Promise.all([
         prisma.agentRun.findFirst({
           where: { status: 'RUNNING' },
           orderBy: { started_at: 'desc' },
@@ -29,6 +30,16 @@ export async function GET() {
           take: 40,
           select: { id: true, job_key: true, type: true, payload: true, source: true, occurred_at: true },
         }),
+        prisma.waitpoint.findMany({ where: { status: 'OPEN' }, select: { kind: true, prompt: true } }),
+        prisma.job.count({
+          where: {
+            status: 'APPROVED',
+            apply_method: { in: ['FORM', 'EXTERNAL'] },
+            apply_target: { not: null },
+          },
+        }),
+        prisma.submissionIntent.count({ where: { status: { in: ['IN_FLIGHT', 'RECOVERING'] } } }),
+        prisma.deadLetter.count({ where: { resolved_at: null } }),
       ]);
 
       const jobIds = [...new Set(events.map((e) => e.job_key))];
@@ -64,6 +75,12 @@ export async function GET() {
         activeRun: run
           ? { phase, note, fetched: run.jobs_fetched, scored: run.jobs_scored, ranked: run.jobs_ranked, startedAt: run.started_at }
           : null,
+        worker: {
+          queued: approvedForms,
+          active: inFlightSubmissions,
+          waiting: openWaitpoints.filter(isHardHumanWaitpoint).length,
+          failed: deadLetters,
+        },
         feed,
       });
     });

@@ -20,6 +20,19 @@ export async function POST(req: Request) {
     applyUrl?: string;
     summary?: string;
     filled?: { label: string; value: string }[];
+    missing?: { label: string; name?: string; reason: string; required?: boolean }[];
+    provider?: string | null;
+    liveViewUrl?: string | null;
+    browserSessionId?: string | null;
+    stageReport?: {
+      step: number;
+      url: string;
+      provider: string;
+      pageKind: string;
+      fields: number;
+      uploads: number;
+      missing: number;
+    }[];
     kind?: WaitpointKindValue;
   };
   try {
@@ -41,6 +54,11 @@ export async function POST(req: Request) {
         summary: body.summary ?? 'An application is filled and ready to submit. Review and confirm.',
         applyUrl: body.applyUrl ?? null,
         filled: body.filled ?? [],
+        missing: body.missing ?? [],
+        provider: body.provider ?? null,
+        liveViewUrl: body.liveViewUrl ?? null,
+        browserSessionId: body.browserSessionId ?? null,
+        stageReport: body.stageReport ?? [],
       },
       expiresInMs: 24 * 60 * 60 * 1000,
     }),

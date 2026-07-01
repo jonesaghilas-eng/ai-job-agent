@@ -34,7 +34,18 @@ export async function POST(req: Request) {
       // Guardrail: autonomous submit is only allowed if the owner opted in.
       const u = await prisma.user.findUnique({ where: { id: userId }, select: { preferences_json: true } });
       const autoOn = u ? parsePreferences(u.preferences_json).auto_submit : false;
-      if (!autoOn) return { ok: false as const, reason: 'auto_disabled' as const };
+      const runAuthorized = await prisma.applyTask.findFirst({
+        where: {
+          job_id: body.jobKey!,
+          status: 'BROWSER_RUNNING',
+          applyRun: { mode: { contains: 'FULL_AUTOPILOT' } },
+        },
+        select: { id: true },
+      });
+      const preauthorized = await prisma.waitpoint.count({
+        where: { job_key: body.jobKey!, kind: 'CONFIRM_SUBMIT', status: 'RESOLVED' },
+      });
+      if (!autoOn && !runAuthorized && preauthorized === 0) return { ok: false as const, reason: 'auto_disabled' as const };
       return claimSubmit(body.jobKey!, 'API_AUTO'); // no waitpoint required
     }
     return claimSubmit(body.jobKey!, 'BROWSER_ASSISTED');

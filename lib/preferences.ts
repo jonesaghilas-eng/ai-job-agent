@@ -12,6 +12,15 @@
  */
 
 export type RemoteMode = 'any' | 'remote' | 'hybrid' | 'onsite';
+export type BrowserProviderStatus = 'unknown' | 'logged_in' | 'logged_out' | 'blocked';
+
+export interface BrowserProviderHealth {
+  provider: string;
+  status: BrowserProviderStatus;
+  lastCheckedAt: string | null;
+  loginUrl: string;
+  detail?: string | null;
+}
 
 export interface Preferences {
   queries: string[]; // one or more role searches
@@ -37,6 +46,9 @@ export interface Preferences {
   auto_submit: boolean; // true → the browser agent submits complete form applications itself (no review)
   intake_answers: Record<string, string>; // raw onboarding answers, so the wizard reloads exactly
   browserbase_context_id: string; // the user's persistent cloud-browser context (apply-browser login)
+  browser_health: BrowserProviderHealth[];
+  apply_account_email: string; // email the worker may use for ATS accounts/forms
+  apply_account_auto_create: boolean; // true -> create candidate accounts when a site requires one
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
@@ -63,6 +75,9 @@ export const DEFAULT_PREFERENCES: Preferences = {
   auto_submit: false,
   intake_answers: {},
   browserbase_context_id: '',
+  browser_health: [],
+  apply_account_email: '',
+  apply_account_auto_create: false,
 };
 
 /** Parse a stored string→string map (e.g. raw intake answers), ignoring junk. */
@@ -77,6 +92,25 @@ const strMap = (v: unknown): Record<string, string> => {
 
 const strArray = (v: unknown): string[] =>
   Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((s) => s.trim()) : [];
+
+const browserHealth = (v: unknown): BrowserProviderHealth[] => {
+  if (!Array.isArray(v)) return [];
+  return v.flatMap((x): BrowserProviderHealth[] => {
+    if (!x || typeof x !== 'object' || Array.isArray(x)) return [];
+    const r = x as Record<string, unknown>;
+    const status = ['unknown', 'logged_in', 'logged_out', 'blocked'].includes(String(r.status))
+      ? (r.status as BrowserProviderStatus)
+      : 'unknown';
+    if (typeof r.provider !== 'string' || typeof r.loginUrl !== 'string') return [];
+    return [{
+      provider: r.provider,
+      status,
+      lastCheckedAt: typeof r.lastCheckedAt === 'string' ? r.lastCheckedAt : null,
+      loginUrl: r.loginUrl,
+      detail: typeof r.detail === 'string' ? r.detail : null,
+    }];
+  });
+};
 
 const REMOTE: RemoteMode[] = ['any', 'remote', 'hybrid', 'onsite'];
 
@@ -119,6 +153,9 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     auto_submit: p.auto_submit === true,
     intake_answers: strMap(p.intake_answers),
     browserbase_context_id: typeof p.browserbase_context_id === 'string' ? p.browserbase_context_id : '',
+    browser_health: browserHealth(p.browser_health),
+    apply_account_email: typeof p.apply_account_email === 'string' ? p.apply_account_email.trim() : '',
+    apply_account_auto_create: p.apply_account_auto_create === true,
   };
 }
 
@@ -158,6 +195,9 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
         ? strMap(p.intake_answers)
         : current.intake_answers,
     browserbase_context_id: pick(p.browserbase_context_id, current.browserbase_context_id, (x) => typeof x === 'string'),
+    browser_health: Array.isArray(p.browser_health) ? browserHealth(p.browser_health) : current.browser_health,
+    apply_account_email: pick(p.apply_account_email, current.apply_account_email, (x) => typeof x === 'string'),
+    apply_account_auto_create: typeof p.apply_account_auto_create === 'boolean' ? p.apply_account_auto_create : current.apply_account_auto_create,
   };
 }
 

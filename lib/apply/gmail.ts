@@ -18,6 +18,29 @@ export function userHasGmail(user: Pick<User, 'gmail_refresh_token'>): boolean {
   return Boolean(user.gmail_refresh_token);
 }
 
+export class GmailSendError extends Error {
+  constructor(
+    message: string,
+    public readonly reason: 'service_disabled' | 'permission_denied' | 'send_failed',
+    public readonly status?: number,
+  ) {
+    super(message);
+    this.name = 'GmailSendError';
+  }
+}
+
+export function gmailErrorMessage(error: unknown): string {
+  if (error instanceof GmailSendError) {
+    if (error.reason === 'service_disabled') {
+      return 'Gmail API är inte aktiverat i Google Cloud-projektet. Aktivera Gmail API och försök igen om några minuter.';
+    }
+    if (error.reason === 'permission_denied') {
+      return 'Gmail saknar behörighet att skicka. Koppla Gmail igen och kontrollera att gmail.send-scope är godkänd.';
+    }
+  }
+  return error instanceof Error ? error.message : 'Gmail send failed';
+}
+
 async function accessTokenFor(refreshTokenCipher: string): Promise<string> {
   const refresh_token = decryptSecret(refreshTokenCipher);
   const res = await fetch('https://oauth2.googleapis.com/token', {
@@ -90,7 +113,11 @@ export async function sendViaGmail(
     body: JSON.stringify({ raw }),
   });
   if (!res.ok) {
-    throw new Error(`Gmail send failed (${res.status}): ${await res.text()}`);
+    const detail = await res.text();
+    let reason: GmailSendError['reason'] = 'send_failed';
+    if (/SERVICE_DISABLED|accessNotConfigured|has not been used|disabled/i.test(detail)) reason = 'service_disabled';
+    else if (/PERMISSION_DENIED|insufficient|forbidden/i.test(detail)) reason = 'permission_denied';
+    throw new GmailSendError(gmailErrorMessage(new GmailSendError('', reason, res.status)), reason, res.status);
   }
   const json = (await res.json()) as { id?: string };
   return { id: json.id || 'sent' };

@@ -303,8 +303,8 @@ export default function OnboardingPage() {
           <Button variant="outline" onClick={() => setStrategy(null)}>
             Justera svar
           </Button>
-          <Button onClick={() => router.push('/jobs')}>
-            Till jobben <ArrowRight className="size-4" />
+          <Button onClick={() => router.push('/applications')}>
+            Till ansökningar <ArrowRight className="size-4" />
           </Button>
         </div>
       </div>

@@ -137,10 +137,32 @@ export async function hasResolvedWaitpoint(jobKey: string, kind: WaitpointKind):
   return count > 0;
 }
 
+function promptText(prompt: unknown): string {
+  try {
+    return JSON.stringify(prompt ?? {}).toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Only these should ever interrupt the user in the UI. Everything else is a
+ * worker/autopilot problem and should retry, fail, or self-heal without a
+ * "Bekräfta/komplettera" prompt.
+ */
+export function isHardHumanWaitpoint(input: Pick<Waitpoint, 'kind' | 'prompt'>): boolean {
+  const text = promptText(input.prompt);
+  if (input.kind === WaitpointKind.SOLVE_CAPTCHA) return true;
+  if (input.kind === WaitpointKind.CONFIRM_SUBMIT) return false;
+  if (input.kind !== WaitpointKind.ANSWER_QUESTION) return false;
+  return /captcha|bankid|2fa|two[-\s]?factor|mfa|verification code|verifieringskod|bekräftelsekod|e-?postkod|sms[-\s]?kod|engångskod|one[-\s]?time code|personnummer|social security|ssn|national id|passnummer|passport|saknad sann|missing truthful|unknown factual|okänd information/.test(text);
+}
+
 /** Open waitpoints, newest first — for the review-queue UI. */
-export function listOpenWaitpoints() {
-  return prisma.waitpoint.findMany({
+export async function listOpenWaitpoints() {
+  const waitpoints = await prisma.waitpoint.findMany({
     where: { status: 'OPEN' },
     orderBy: { created_at: 'desc' },
   });
+  return waitpoints.filter(isHardHumanWaitpoint);
 }

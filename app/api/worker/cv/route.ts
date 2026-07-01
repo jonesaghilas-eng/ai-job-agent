@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { runAsOperator } from '@/lib/tenant';
 import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
+import { buildGeneratedCvPdf } from '@/lib/generated-cv-pdf';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -24,11 +25,23 @@ export async function GET(req: Request) {
     async () =>
       await prisma.user.findUnique({
         where: { id: job.user_id },
-        select: { cv_file: true, cv_filename: true, cv_mime: true },
+        select: { cv_file: true, cv_filename: true, cv_mime: true, cv_text: true, name: true, email: true },
       }),
   );
   if (!user?.cv_file) {
-    return NextResponse.json({ success: false, error: 'No CV file on file' }, { status: 404 });
+    if (!user?.cv_text?.trim()) {
+      return NextResponse.json({ success: false, error: 'No CV file on file' }, { status: 404 });
+    }
+    const generated = buildGeneratedCvPdf({ name: user.name, email: user.email, cvText: user.cv_text });
+    return new Response(new Uint8Array(generated), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/pdf',
+        'X-Filename': 'Generated-CV.pdf',
+        'X-Generated-CV': 'true',
+        'Cache-Control': 'no-store',
+      },
+    });
   }
 
   // cv_file is stored as base64 text (see schema + cv-upload) — decode to bytes.
@@ -36,7 +49,7 @@ export async function GET(req: Request) {
   if (buf.length === 0) {
     return NextResponse.json({ success: false, error: 'CV file is empty — re-upload it' }, { status: 404 });
   }
-  return new Response(buf, {
+  return new Response(new Uint8Array(buf), {
     status: 200,
     headers: {
       'Content-Type': user.cv_mime || 'application/octet-stream',

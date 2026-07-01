@@ -1,0 +1,231 @@
+import type { Prisma, User } from '@prisma/client';
+import { prisma } from '@/lib/db';
+import { recordEvent, JobEventType } from '@/lib/events';
+import { WaitpointKind } from '@/lib/waitpoint';
+import { applyTiered, type TierResult } from './tiered';
+
+export const ApplyRunStatus = {
+  RUNNING: 'RUNNING',
+  COMPLETED: 'COMPLETED',
+  PAUSED: 'PAUSED',
+  FAILED: 'FAILED',
+} as const;
+
+export const ApplyTaskStatus = {
+  QUEUED: 'QUEUED',
+  PREPARING: 'PREPARING',
+  BROWSER_RUNNING: 'BROWSER_RUNNING',
+  RETRY_SCHEDULED: 'RETRY_SCHEDULED',
+  BLOCKED_HUMAN: 'BLOCKED_HUMAN',
+  SUBMIT_UNVERIFIED: 'SUBMIT_UNVERIFIED',
+  SUBMITTED_VERIFIED: 'SUBMITTED_VERIFIED',
+  FAILED: 'FAILED',
+  SKIPPED: 'SKIPPED',
+} as const;
+
+export type ApplyTaskStatus = (typeof ApplyTaskStatus)[keyof typeof ApplyTaskStatus];
+
+const TERMINAL = new Set<string>([
+  ApplyTaskStatus.SUBMITTED_VERIFIED,
+  ApplyTaskStatus.SUBMIT_UNVERIFIED,
+  ApplyTaskStatus.BLOCKED_HUMAN,
+  ApplyTaskStatus.FAILED,
+  ApplyTaskStatus.SKIPPED,
+]);
+
+export function providerForApplyUrl(url: string | null | undefined): string {
+  const u = (url ?? '').toLowerCase();
+  if (/teamtailor/.test(u)) return 'Teamtailor';
+  if (/linkedin/.test(u)) return 'LinkedIn';
+  if (/arbetsformedlingen|platsbanken|jobtech/.test(u)) return 'Platsbanken';
+  if (/workday|myworkdayjobs/.test(u)) return 'Workday';
+  if (/greenhouse/.test(u)) return 'Greenhouse';
+  if (/lever\.co|jobs\.lever/.test(u)) return 'Lever';
+  if (/smartrecruiters/.test(u)) return 'SmartRecruiters';
+  return 'Generic';
+}
+
+export async function refreshApplyRunCounts(applyRunId: string) {
+  const tasks = await prisma.applyTask.findMany({
+    where: { apply_run_id: applyRunId },
+    select: { status: true },
+  });
+  const total = tasks.length;
+  const submitted = tasks.filter((t) => t.status === ApplyTaskStatus.SUBMITTED_VERIFIED).length;
+  const unverified = tasks.filter((t) => t.status === ApplyTaskStatus.SUBMIT_UNVERIFIED).length;
+  const blocked = tasks.filter((t) => t.status === ApplyTaskStatus.BLOCKED_HUMAN).length;
+  const failed = tasks.filter((t) => t.status === ApplyTaskStatus.FAILED).length;
+  const running = tasks.some((t) => !TERMINAL.has(t.status));
+  const status =
+    total === 0 ? ApplyRunStatus.COMPLETED :
+    running ? ApplyRunStatus.RUNNING :
+    submitted > 0 || unverified > 0 ? ApplyRunStatus.COMPLETED :
+    blocked > 0 ? ApplyRunStatus.PAUSED :
+    ApplyRunStatus.FAILED;
+
+  return prisma.applyRun.update({
+    where: { id: applyRunId },
+    data: {
+      status,
+      total,
+      submitted_count: submitted,
+      unverified_count: unverified,
+      blocked_count: blocked,
+      failed_count: failed,
+      ended_at: status === ApplyRunStatus.RUNNING ? null : new Date(),
+    },
+    include: { tasks: { orderBy: { created_at: 'asc' } } },
+  });
+}
+
+async function preauthorizeBrowserJob(tx: Prisma.TransactionClient, jobId: string, applyUrl: string) {
+  await tx.job.updateMany({
+    where: { id: jobId, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED'] } },
+    data: { status: 'APPROVED', last_error: null, retry_count: 0, next_retry_at: null },
+  });
+  const latest = await tx.application.findFirst({
+    where: { job_id: jobId },
+    orderBy: { timestamp: 'desc' },
+    select: { id: true },
+  });
+  if (latest) {
+    await tx.application.update({ where: { id: latest.id }, data: { status: 'APPROVED' } });
+  }
+  await tx.waitpoint.updateMany({
+    where: { job_key: jobId, kind: WaitpointKind.CONFIRM_SUBMIT, status: 'OPEN' },
+    data: { status: 'EXPIRED' },
+  });
+  await tx.waitpoint.create({
+    data: {
+      job_key: jobId,
+      kind: WaitpointKind.CONFIRM_SUBMIT,
+      status: 'RESOLVED',
+      resolution: { confirmed: true, mode: 'full_autopilot_run' },
+      resolved_at: new Date(),
+      prompt: {
+        summary: 'Full autopilot är godkänd för det här jobbet: fyll formulär, ladda upp CV och skicka om inga blockerare uppstår.',
+        applyUrl,
+        filled: [],
+        missing: [],
+        provider: providerForApplyUrl(applyUrl),
+        stageReport: [],
+      },
+    },
+  });
+}
+
+export async function createApplyRun(args: {
+  user: User;
+  jobIds?: string[];
+  maxJobs?: number;
+  mode?: string;
+  speedProfile?: string;
+}) {
+  const maxJobs = Math.min(Math.max(args.maxJobs ?? 100, 1), 100);
+  const where = args.jobIds?.length
+    ? { id: { in: args.jobIds }, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED'] } }
+    : { status: { in: ['DRAFTED', 'SCORED', 'RANKED', 'FAILED', 'SUBMIT_UNVERIFIED'] } };
+
+  const jobs = await prisma.job.findMany({
+    where,
+    orderBy: [{ score: 'desc' }, { created_at: 'desc' }],
+    take: maxJobs,
+    select: {
+      id: true,
+      title: true,
+      company: true,
+      apply_method: true,
+      apply_target: true,
+      url: true,
+      status: true,
+    },
+  });
+
+  const browserJobs = jobs.filter((job) => ['FORM', 'EXTERNAL'].includes(job.apply_method ?? '') && Boolean(job.apply_target || job.url));
+  const emailJobs = jobs.filter((job) => job.apply_method === 'EMAIL' && Boolean(job.apply_target));
+  const skipped = jobs.filter((job) => !browserJobs.some((b) => b.id === job.id) && !emailJobs.some((e) => e.id === job.id));
+
+  const run = await prisma.$transaction(async (tx) => {
+    const created = await tx.applyRun.create({
+      data: {
+        status: ApplyRunStatus.RUNNING,
+        mode: args.mode ?? 'FULL_AUTOPILOT',
+        speed_profile: args.speedProfile ?? 'AGGRESSIVE_HUMAN',
+        total: browserJobs.length,
+        settings_json: JSON.stringify({
+          source: args.jobIds?.length ? 'selected_jobs' : 'autopilot_backlog',
+          requested: jobs.length,
+          emailJobs: emailJobs.length,
+          skipped: skipped.length,
+        }),
+      },
+    });
+
+    for (const job of browserJobs) {
+      const applyUrl = job.apply_target || job.url;
+      await preauthorizeBrowserJob(tx, job.id, applyUrl);
+      await tx.applyTask.create({
+        data: {
+          user_id: args.user.id,
+          apply_run_id: created.id,
+          job_id: job.id,
+          status: ApplyTaskStatus.QUEUED,
+          phase: 'QUEUED',
+          provider: providerForApplyUrl(applyUrl),
+          next_attempt_at: new Date(),
+          stage_report: {
+            jobTitle: job.title,
+            company: job.company,
+            applyUrl,
+          },
+        },
+      });
+    }
+
+    for (const job of skipped) {
+      await tx.applyTask.create({
+        data: {
+          user_id: args.user.id,
+          apply_run_id: created.id,
+          job_id: job.id,
+          status: ApplyTaskStatus.SKIPPED,
+          phase: 'UNSUPPORTED_APPLY_METHOD',
+          provider: providerForApplyUrl(job.apply_target || job.url),
+          last_error: 'Jobbet saknar automatiserbar apply-metod eller apply-url.',
+          stage_report: { jobTitle: job.title, company: job.company },
+        },
+      });
+    }
+
+    return created;
+  });
+
+  await Promise.all(
+    browserJobs.map((job) =>
+      recordEvent({
+        jobKey: job.id,
+        type: JobEventType.QUEUED,
+        payload: { reason: 'full_autopilot_run', applyRunId: run.id },
+        source: 'autopilot',
+      }),
+    ),
+  );
+
+  const emailResults: { jobId: string; result: TierResult }[] = [];
+  for (const job of emailJobs) {
+    const result = await applyTiered(args.user, job.id);
+    emailResults.push({ jobId: job.id, result });
+  }
+
+  const refreshed = await refreshApplyRunCounts(run.id);
+  return {
+    run: refreshed,
+    summary: {
+      requested: jobs.length,
+      browserQueued: browserJobs.length,
+      emailHandled: emailResults.length,
+      skipped: skipped.length,
+      emailResults,
+    },
+  };
+}

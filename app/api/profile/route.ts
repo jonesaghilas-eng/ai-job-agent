@@ -1,21 +1,33 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
+import { withUser } from '@/lib/with-tenant';
 import { isProviderId, providerFromModel } from '@/lib/ai';
 import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
 
 export async function GET() {
-  const user = await getCurrentUser();
-  return NextResponse.json({
-    success: true,
-    profile: {
-      name: user.name,
-      cv_text: user.cv_text,
-      default_provider: user.default_provider,
-      default_model: user.default_model,
-      premium_model: user.premium_model,
-      preferences: parsePreferences(user.preferences_json),
-    },
+  return withUser(async (user) => {
+    const [jobs, applications, waitpoints, applyRuns] = await Promise.all([
+      prisma.job.count(),
+      prisma.application.count(),
+      prisma.waitpoint.count({ where: { status: 'OPEN' } }),
+      prisma.applyRun.count(),
+    ]);
+    return NextResponse.json({
+      success: true,
+      profile: {
+        id: user.id,
+        email: user.email,
+        gmail_email: user.gmail_email,
+        name: user.name,
+        cv_text: user.cv_text,
+        default_provider: user.default_provider,
+        default_model: user.default_model,
+        premium_model: user.premium_model,
+        counts: { jobs, applications, openWaitpoints: waitpoints, applyRuns },
+        preferences: parsePreferences(user.preferences_json),
+      },
+    });
   });
 }
 

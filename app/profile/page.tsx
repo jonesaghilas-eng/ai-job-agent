@@ -5,7 +5,7 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { toast } from 'sonner';
-import { Save, ArrowLeft, Globe, Loader2, CheckCircle2 } from 'lucide-react';
+import { Save, ArrowLeft, Globe, Loader2, AlertTriangle, RefreshCw, ShieldCheck, Clock, UserPlus, KeyRound } from 'lucide-react';
 import Link from 'next/link';
 import { PageHeader } from '@/components/ui/page-header';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
@@ -211,6 +211,7 @@ export default function ProfilePage() {
         </form>
       )}
 
+      <div className="mt-6"><ApplyAccountCard /></div>
       <div className="mt-6"><ApplyBrowserCard /></div>
 
       {!loading && <div className="mt-6"><ProfileGraph /></div>}
@@ -218,23 +219,208 @@ export default function ProfilePage() {
   );
 }
 
+type ApplyAccountStatus = {
+  email: string;
+  autoCreate: boolean;
+  passwordConfigured: boolean;
+  passwordMasked: string | null;
+};
+
+function ApplyAccountCard() {
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [account, setAccount] = useState<ApplyAccountStatus>({
+    email: '',
+    autoCreate: false,
+    passwordConfigured: false,
+    passwordMasked: null,
+  });
+  const [password, setPassword] = useState('');
+  const [clearPassword, setClearPassword] = useState(false);
+
+  useEffect(() => {
+    fetch('/api/profile/apply-account')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.success && d.account) {
+          setAccount({
+            email: d.account.email ?? '',
+            autoCreate: Boolean(d.account.autoCreate),
+            passwordConfigured: Boolean(d.account.passwordConfigured),
+            passwordMasked: d.account.passwordMasked ?? null,
+          });
+        }
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, []);
+
+  async function saveAccount() {
+    setSaving(true);
+    try {
+      const res = await fetch('/api/profile/apply-account', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: account.email,
+          autoCreate: account.autoCreate,
+          password: clearPassword ? '' : password,
+          clearPassword,
+        }),
+      });
+      const d = await res.json().catch(() => ({ success: false }));
+      if (!res.ok || !d.success) {
+        toast.error(d.error ?? 'Kunde inte spara apply-konto.');
+        return;
+      }
+      setAccount({
+        email: d.account.email ?? '',
+        autoCreate: Boolean(d.account.autoCreate),
+        passwordConfigured: Boolean(d.account.passwordConfigured),
+        passwordMasked: d.account.passwordMasked ?? null,
+      });
+      setPassword('');
+      setClearPassword(false);
+      toast.success('Apply-konto sparat.');
+    } catch {
+      toast.error('Kunde inte spara apply-konto.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2"><UserPlus className="size-5" /> Apply account automation</CardTitle>
+        <CardDescription>
+          Uppgifter workern får använda när en ansökningssida kräver kandidatkonto. CAPTCHA, BankID, 2FA och e-postkod pausas fortfarande.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {loading ? (
+          <div className="space-y-2">
+            <Skeleton className="h-10 w-full" />
+            <Skeleton className="h-10 w-full" />
+          </div>
+        ) : (
+          <>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div>
+                <Label htmlFor="apply_account_email" className="mb-1.5 block">Kandidatmejl för formulär och konton</Label>
+                <Input
+                  id="apply_account_email"
+                  type="email"
+                  value={account.email}
+                  onChange={(e) => setAccount((a) => ({ ...a, email: e.target.value }))}
+                  placeholder="din.email@example.com"
+                />
+              </div>
+              <div>
+                <Label htmlFor="apply_account_password" className="mb-1.5 block">
+                  Standardlösenord {account.passwordConfigured && account.passwordMasked ? `(${account.passwordMasked})` : ''}
+                </Label>
+                <Input
+                  id="apply_account_password"
+                  type="password"
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (e.target.value) setClearPassword(false);
+                  }}
+                  placeholder={account.passwordConfigured ? 'Lämna tomt för att behålla' : 'Minst 10 tecken'}
+                  autoComplete="new-password"
+                />
+              </div>
+            </div>
+
+            <label className="flex items-start gap-2 rounded-lg border border-border bg-muted/30 p-3 text-sm">
+              <input
+                type="checkbox"
+                checked={account.autoCreate}
+                onChange={(e) => setAccount((a) => ({ ...a, autoCreate: e.target.checked }))}
+                className="mt-0.5 size-4 accent-[var(--brand)]"
+              />
+              <span>
+                <span className="block font-medium">Tillåt agenten att skapa kandidatkonton när portalen kräver det</span>
+                <span className="text-muted-foreground">Den använder mejlen och lösenordet ovan, accepterar nödvändiga kontovillkor, och fortsätter ansökan när kontot skapats.</span>
+              </span>
+            </label>
+
+            {account.passwordConfigured && (
+              <label className="flex items-center gap-2 text-sm text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={clearPassword}
+                  onChange={(e) => setClearPassword(e.target.checked)}
+                  className="size-4 accent-[var(--brand)]"
+                />
+                Ta bort sparat standardlösenord
+              </label>
+            )}
+
+            <div className="flex flex-wrap items-center gap-3">
+              <Button type="button" disabled={saving} onClick={saveAccount}>
+                {saving ? <Loader2 className="size-4 animate-spin" /> : <KeyRound className="size-4" />}
+                Spara apply-konto
+              </Button>
+              <p className="text-xs text-muted-foreground">
+                Lösenordet krypteras server-side och visas aldrig i webbläsaren efter sparning.
+              </p>
+            </div>
+          </>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 /**
  * One-click setup for the autonomous apply-browser. The operator wires one central
  * key; here the user just connects and logs in once — no CLI, no keys.
  */
+type ProviderHealth = {
+  provider: string;
+  status: 'unknown' | 'logged_in' | 'logged_out' | 'blocked';
+  lastCheckedAt: string | null;
+  loginUrl: string;
+  detail?: string | null;
+};
+
+type BrowserCockpitStatus = {
+  configured: boolean;
+  connected: boolean;
+  lastCheckedAt: string | null;
+  health: ProviderHealth[];
+  missingEnv?: string[];
+};
+
+const STATUS_COPY: Record<ProviderHealth['status'], { label: string; className: string }> = {
+  logged_in: { label: 'Inloggad', className: 'text-emerald-700' },
+  logged_out: { label: 'Login krävs', className: 'text-amber-700' },
+  blocked: { label: 'Blockerad', className: 'text-destructive' },
+  unknown: { label: 'Okänd', className: 'text-muted-foreground' },
+};
+
 function ApplyBrowserCard() {
-  const [status, setStatus] = useState<{ configured: boolean; connected: boolean } | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<BrowserCockpitStatus | null>(null);
+  const [busy, setBusy] = useState<'connect' | 'check' | null>(null);
 
   useEffect(() => {
     fetch('/api/browser')
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => d && setStatus({ configured: Boolean(d.configured), connected: Boolean(d.connected) }))
+      .then((d) => d && setStatus({
+        configured: Boolean(d.configured),
+        connected: Boolean(d.connected),
+        lastCheckedAt: d.lastCheckedAt ?? null,
+        health: Array.isArray(d.health) ? d.health : [],
+        missingEnv: Array.isArray(d.missingEnv) ? d.missingEnv : [],
+      }))
       .catch(() => {});
   }, []);
 
   async function connect() {
-    setBusy(true);
+    setBusy('connect');
     try {
       const res = await fetch('/api/browser', { method: 'POST' });
       const d = await res.json().catch(() => ({ success: false }));
@@ -248,47 +434,106 @@ function ApplyBrowserCard() {
     } catch {
       toast.error('Kunde inte starta webbläsaren.');
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   }
+
+  async function checkSessions() {
+    setBusy('check');
+    try {
+      const res = await fetch('/api/browser', { method: 'PUT' });
+      const d = await res.json().catch(() => ({ success: false }));
+      if (!res.ok || !d.success) {
+        toast.error(d.error ?? 'Kunde inte kontrollera sessioner.');
+        return;
+      }
+      setStatus({
+        configured: Boolean(d.configured),
+        connected: Boolean(d.connected),
+        lastCheckedAt: d.lastCheckedAt ?? null,
+        health: Array.isArray(d.health) ? d.health : [],
+        missingEnv: Array.isArray(d.missingEnv) ? d.missingEnv : [],
+      });
+      toast.success('Sessioner kontrollerade.');
+    } catch {
+      toast.error('Kunde inte kontrollera sessioner.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const healthy = status?.health.some((h) => h.status === 'logged_in') ?? false;
+  const needsAttention = status?.health.some((h) => h.status === 'logged_out' || h.status === 'blocked') ?? false;
 
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="flex items-center gap-2"><Globe className="size-5" /> Autonom ansökan (webbläsare)</CardTitle>
+        <CardTitle className="flex items-center gap-2"><Globe className="size-5" /> Apply Browser Cockpit</CardTitle>
         <CardDescription>
-          Agenten fyller i och skickar <strong>öppna ansökningsformulär automatiskt</strong> — ingen inloggning behövs,
-          och den stannar alltid för ditt godkännande innan något skickas. Att koppla en inloggad webbläsare nedan är
-          <strong> valfritt</strong> och behövs bara för sajter som kräver inloggning.
+          Agenten använder en persistent Browserbase-session med dina egna inloggningar och cookies. Det är starkt
+          rekommenderat för externa ansökningssajter och full autopilot. BankID, 2FA och verifieringskoder kräver fortfarande dig.
         </CardDescription>
       </CardHeader>
-      <CardContent>
+      <CardContent className="space-y-4">
         {status === null ? (
-          <Skeleton className="h-10 w-full" />
-        ) : !status.configured ? (
-          <p className="text-sm text-muted-foreground">
-            Öppna formulär fylls i automatiskt utan något extra. Inloggningssajter (valfritt) kan aktiveras av
-            administratören.
-          </p>
-        ) : status.connected ? (
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <span className="inline-flex items-center gap-1.5 text-sm text-emerald-700">
-              <CheckCircle2 className="size-4" /> Ansluten — agenten kan ansöka i ditt namn.
-            </span>
-            <Button variant="outline" size="sm" disabled={busy} onClick={connect}>
-              {busy ? <Loader2 className="size-4 animate-spin" /> : null} Logga in igen
-            </Button>
+          <div className="space-y-2">
+            <Skeleton className="h-10 w-full" />
+            <Skeleton className="h-24 w-full" />
           </div>
+        ) : !status.configured ? (
+          <p className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-sm text-amber-900">
+            Browserbase är inte aktiverat ännu. Saknas: {(status.missingEnv?.length ? status.missingEnv : ['BROWSERBASE_API_KEY']).join(', ')}.
+            Sätt nyckeln på Vercel och Railway för att använda persistent inloggad apply-browser med cookies.
+          </p>
         ) : (
-          <div className="space-y-3">
-            <p className="text-sm text-muted-foreground">
-              Öppna formulär sköts redan automatiskt. <strong>Valfritt:</strong> vill du även låta agenten ansöka på
-              sajter som kräver inloggning, koppla en webbläsare här och logga in en gång.
-            </p>
-            <Button variant="outline" disabled={busy} onClick={connect}>
-              {busy ? <Loader2 className="size-4 animate-spin" /> : <Globe className="size-4" />}
-              Koppla inloggad webbläsare (valfritt)
-            </Button>
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/30 p-3">
+              <span className={`inline-flex items-center gap-1.5 text-sm ${status.connected ? healthy ? 'text-emerald-700' : 'text-amber-700' : 'text-muted-foreground'}`}>
+                {status.connected ? healthy ? <ShieldCheck className="size-4" /> : <Clock className="size-4" /> : <AlertTriangle className="size-4" />}
+                {status.connected
+                  ? healthy
+                    ? 'Ansluten och minst en session ser inloggad ut.'
+                    : 'Ansluten, men kör session-check eller uppdatera login.'
+                  : 'Ingen apply-browser kopplad ännu.'}
+              </span>
+              <div className="flex flex-wrap gap-2">
+                <Button variant="outline" size="sm" disabled={Boolean(busy)} onClick={connect}>
+                  {busy === 'connect' ? <Loader2 className="size-4 animate-spin" /> : <Globe className="size-4" />}
+                  {status.connected ? 'Refresh login' : 'Open login browser'}
+                </Button>
+                <Button variant="outline" size="sm" disabled={Boolean(busy) || !status.connected} onClick={checkSessions}>
+                  {busy === 'check' ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
+                  Check sessions
+                </Button>
+              </div>
+            </div>
+
+            {status.lastCheckedAt && (
+              <p className="text-xs text-muted-foreground">
+                Senast kontrollerad: {new Date(status.lastCheckedAt).toLocaleString('sv-SE', { dateStyle: 'medium', timeStyle: 'short' })}
+              </p>
+            )}
+
+            {needsAttention && (
+              <p className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-sm text-amber-900">
+                Några providers behöver login eller mänsklig kontroll. Öppna login-browsern, logga in, och kör Check sessions igen.
+              </p>
+            )}
+
+            <div className="grid gap-2 md:grid-cols-2">
+              {status.health.map((h) => {
+                const c = STATUS_COPY[h.status] ?? STATUS_COPY.unknown;
+                return (
+                  <div key={h.provider} className="rounded-lg border border-border bg-card p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-sm font-medium">{h.provider}</p>
+                      <span className={`text-xs font-medium ${c.className}`}>{c.label}</span>
+                    </div>
+                    <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{h.detail ?? 'Inte kontrollerad ännu.'}</p>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         )}
       </CardContent>

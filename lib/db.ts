@@ -12,6 +12,8 @@ const TENANT_MODELS = new Set([
   'JobEvent',
   'Waitpoint',
   'SubmissionIntent',
+  'ApplyRun',
+  'ApplyTask',
   'RunCost',
   'DeadLetter',
   'SourceRun',
@@ -36,8 +38,8 @@ function createPrismaClient() {
   // across many short-lived Fluid Compute instances.
   const pool = new Pool({
     connectionString,
-    max: Number(process.env.PG_POOL_MAX ?? '3'),
-    idleTimeoutMillis: 10_000,
+    max: Number(process.env.PG_POOL_MAX ?? '1'),
+    idleTimeoutMillis: 2_000,
     connectionTimeoutMillis: 10_000,
   })
   const adapter = new PrismaPg(pool)

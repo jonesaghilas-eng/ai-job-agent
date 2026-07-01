@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
 import { confirmSubmitted } from '@/lib/apply/submission';
-import { sendAppliedConfirmation } from '@/lib/apply/notify-applied';
+import { ApplyTaskStatus, refreshApplyRunCounts } from '@/lib/apply/run';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -44,20 +44,28 @@ export async function POST(req: Request) {
         }
         return upd.count > 0;
       });
+      const tasks = await prisma.applyTask.findMany({
+        where: { job_id: body.jobKey, status: { notIn: [ApplyTaskStatus.SUBMITTED_VERIFIED, ApplyTaskStatus.SKIPPED] } },
+        select: { id: true, apply_run_id: true },
+      });
+      if (tasks.length > 0) {
+        await prisma.applyTask.updateMany({
+          where: { id: { in: tasks.map((task) => task.id) } },
+          data: {
+            status: ApplyTaskStatus.SUBMITTED_VERIFIED,
+            phase: 'SUBMITTED_VERIFIED',
+            lease_until: null,
+            worker_id: null,
+            next_attempt_at: null,
+            last_error: null,
+          },
+        });
+        await Promise.all([...new Set(tasks.map((task) => task.apply_run_id))].map((runId) => refreshApplyRunCounts(runId)));
+      }
 
-      // Email the user a confirmation from their own Gmail — one per application,
-      // only on the genuine first transition to APPLIED (no duplicates on retries).
       if (newlyApplied) {
-        const job = await prisma.job.findUnique({ where: { id: body.jobKey }, select: { title: true, company: true, user_id: true } });
-        if (job) {
-          const owner = await prisma.user.findUnique({
-            where: { id: job.user_id },
-            select: { gmail_refresh_token: true, gmail_email: true, email: true, name: true },
-          });
-          if (owner) {
-            await sendAppliedConfirmation(owner, { title: job.title, company: job.company }, { method: 'formulär', url: body.externalRef });
-          }
-        }
+        const job = await prisma.job.findUnique({ where: { id: body.jobKey }, select: { title: true, company: true } });
+        if (job) console.log(`confirmed submitted: ${job.title} @ ${job.company}`);
       }
       return true;
     });
