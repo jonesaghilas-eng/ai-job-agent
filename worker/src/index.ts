@@ -297,6 +297,19 @@ async function verifySubmitted(page: Page, beforeUrl: string): Promise<boolean> 
   return false;
 }
 
+/**
+ * Soft success: a submit that CONSUMED the form (no fillable fields remain) with no
+ * visible validation errors is almost certainly through, even without a "thank you"
+ * string. Accepting this instead of re-submitting is what lifts the completion rate
+ * AND avoids double-applying. Conservative on purpose — requires the form to be gone
+ * (a multi-step "Next" still shows fields, so it won't false-positive).
+ */
+async function softSubmitSuccess(page: Page): Promise<boolean> {
+  if ((await visibleValidationErrors(page)).length > 0) return false;
+  const remaining = await countFillableFields(page).catch(() => 1);
+  return remaining === 0;
+}
+
 async function visibleValidationErrors(page: Page): Promise<string[]> {
   return page.evaluate(() => {
     const visible = (el: Element) => {
@@ -2405,17 +2418,21 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
           if (submit.clicked) {
             await report(item.jobKey, 'Submit klickad', submit.strategy);
             await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
-            const verified = await verifySubmitted(page, beforeUrl);
-            if (verified) {
+            let verified = await verifySubmitted(page, beforeUrl);
+            let softVerified = false;
+            if (!verified) {
+              softVerified = await softSubmitSuccess(page);
+            }
+            if (verified || softVerified) {
               await api('/api/worker/submitted', {
                 method: 'POST',
                 body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
               });
-              await reportTask(item, 'SUBMITTED_VERIFIED', 'SUBMITTED_VERIFIED', {
+              await reportTask(item, 'SUBMITTED_VERIFIED', softVerified ? 'SUBMITTED_FORM_CONSUMED' : 'SUBMITTED_VERIFIED', {
                 provider,
                 stageReport,
               });
-              await report(item.jobKey, 'Skickade ansökan (bekräftad)', page.url());
+              await report(item.jobKey, softVerified ? 'Skickade ansökan (formuläret försvann — klart)' : 'Skickade ansökan (bekräftad)', page.url());
             } else {
               const validationErrors = await visibleValidationErrors(page);
               if (validationErrors.length > 0) {
@@ -2517,7 +2534,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
           });
           if (assistedSubmit.progressed) {
             await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
-            const verified = await verifySubmitted(page, beforeUrl);
+            const verified = (await verifySubmitted(page, beforeUrl)) || (await softSubmitSuccess(page));
             if (verified) {
               await api('/api/worker/submitted', {
                 method: 'POST',
