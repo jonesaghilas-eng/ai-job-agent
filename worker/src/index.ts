@@ -104,8 +104,30 @@ async function acquire(headless: boolean, contextId?: string, runtime: BrowserRu
     timezoneId: 'Europe/Stockholm',
     acceptDownloads: true,
     ignoreHTTPSErrors: true,
+    // Legitimate browser-realism (the Browserbase "avoid triggering CAPTCHA" part):
+    // present as a normal Chrome instead of advertising Playwright automation, so
+    // real job applications aren't needlessly challenged. This is NOT solving or
+    // evading a specific CAPTCHA — just not looking like a bot up front.
+    ignoreDefaultArgs: ['--enable-automation'],
+    args: [
+      '--disable-blink-features=AutomationControlled',
+      '--no-sandbox',
+      '--disable-dev-shm-usage',
+    ],
+  });
+  // Drop the obvious navigator.webdriver automation tell that anti-bot scripts key on.
+  await context.addInitScript(() => {
+    try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch { /* noop */ }
   });
   return { context, close: async () => { await context.close().catch(() => {}); } };
+}
+
+/** Type a value at a randomized human pace, so instant robotic fills don't flag. */
+async function humanType(handle: ElementHandle, value: string): Promise<void> {
+  await handle.click({ timeout: 4000 }).catch(() => {});
+  for (const ch of value) {
+    await handle.type(ch, { delay: 35 + Math.random() * 85 }).catch(() => {});
+  }
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -794,10 +816,9 @@ async function fill(handles: ElementHandle[], fields: RawField[], answers: Field
         if (type === 'checkbox' || type === 'radio') {
           if (a.value && a.value.toLowerCase() !== 'false' && a.value !== '0') await h.check({ timeout: 4000 }).catch(() => {});
         } else {
-          // fill() clears+types; fall back to click+type for custom inputs.
+          // fill() clears+types; fall back to human-paced typing for custom inputs.
           await h.fill(a.value, { timeout: 4000 }).catch(async () => {
-            await h.click({ timeout: 4000 }).catch(() => {});
-            await h.type(a.value, { delay: 10 }).catch(async () => {
+            await humanType(h, a.value).catch(async () => {
               await h.evaluate((el, value) => {
                 const target = el as HTMLInputElement | HTMLTextAreaElement;
                 if ((el as HTMLElement).getAttribute('contenteditable') === 'true') {
@@ -892,7 +913,7 @@ async function fillVisible(root: Page | Frame, selectors: string[], value: strin
       if (!usable) continue;
       await field.fill(value, { timeout: 4000 }).catch(async () => {
         await field.click({ timeout: 3000 }).catch(() => {});
-        await field.type(value, { delay: 10 }).catch(async () => {
+        await field.type(value, { delay: 55 }).catch(async () => {
           await field.evaluate((el, v) => {
             (el as HTMLInputElement | HTMLTextAreaElement).value = v;
             el.dispatchEvent(new Event('input', { bubbles: true }));
