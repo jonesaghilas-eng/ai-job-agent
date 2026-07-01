@@ -50,7 +50,7 @@ const EVENT: Record<string, { label: string; Icon: typeof Activity }> = {
   REJECTED: { label: 'Avböjde', Icon: AlertTriangle },
   OUTCOME_RECORDED: { label: 'Loggade utfall', Icon: Check },
   ERROR: { label: 'Fel', Icon: AlertTriangle },
-  WAITPOINT_CREATED: { label: 'Ifylld — väntar på din bekräftelse', Icon: Clock },
+  WAITPOINT_CREATED: { label: 'Hård blocker skapad', Icon: Clock },
   WAITPOINT_RESOLVED: { label: 'Du godkände', Icon: Check },
   WAITPOINT_EXPIRED: { label: 'Bekräftelse löpte ut', Icon: Clock },
   WORKER_STEP: { label: 'Webb-agenten', Icon: MousePointerClick },
@@ -135,7 +135,7 @@ export function LiveActivity({ className = '' }: { className?: string }) {
             <div className="flex flex-wrap items-center gap-2">
               <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${workerWorking ? 'bg-emerald-100 text-emerald-800' : worker.waiting > 0 ? 'bg-amber-100 text-amber-900' : 'bg-muted text-muted-foreground'}`}>
                 {workerWorking ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : worker.waiting > 0 ? <Clock className="size-3.5" aria-hidden="true" /> : <Check className="size-3.5" aria-hidden="true" />}
-                {workerWorking ? 'Webb-agent arbetar' : worker.waiting > 0 ? 'Väntar på dig' : 'Worker idle'}
+                {workerWorking ? 'Webb-agent arbetar' : worker.waiting > 0 ? 'Hård blocker' : 'Worker idle'}
               </span>
               {run && (
                 <span className="inline-flex items-center gap-1.5 rounded-full bg-brand/10 px-2.5 py-1 text-xs font-medium text-brand">
@@ -162,8 +162,8 @@ export function LiveActivity({ className = '' }: { className?: string }) {
           <div className="border-b border-amber-200 bg-amber-50/80 px-4 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <p className="text-sm font-medium text-amber-950">Väntar på dig ({waitpoints.length})</p>
-                <p className="text-xs text-amber-800">Bekräfta, komplettera eller öppna live browser direkt här.</p>
+                <p className="text-sm font-medium text-amber-950">Hård blocker ({waitpoints.length})</p>
+                <p className="text-xs text-amber-800">Endast CAPTCHA, BankID/2FA, verifieringskod eller saknad sann information ska hamna här.</p>
               </div>
               <a href="/waitpoints" className="text-xs font-medium text-amber-900 underline">Öppna hela kön</a>
             </div>
@@ -190,7 +190,7 @@ export function LiveActivity({ className = '' }: { className?: string }) {
           />
           <ActivityColumn
             title="Ansökningar & worker"
-            subtitle="Det som faktiskt skickar mejl, fyller formulär och parkerar hinder."
+            subtitle="Det som faktiskt skickar mejl, fyller formulär, skapar konton och fortsätter genom mjuka fel."
             empty={
               worker.queued || worker.waiting || worker.failed
                 ? 'Worker-status finns, men inga nya events ännu.'
@@ -202,7 +202,7 @@ export function LiveActivity({ className = '' }: { className?: string }) {
               <div className="grid grid-cols-4 gap-2 border-t border-border p-2 text-xs">
                 <Metric icon={Globe} label="Kö" value={worker.queued} compact />
                 <Metric icon={MousePointerClick} label="Aktiv" value={worker.active} compact />
-                <Metric icon={Clock} label="Waitpoints" value={worker.waiting} compact />
+                <Metric icon={Clock} label="Hårda blockers" value={worker.waiting} compact />
                 <Metric icon={ShieldAlert} label="Patchkö" value={worker.failed} compact />
               </div>
             }
@@ -219,8 +219,8 @@ function parsePrompt(prompt: unknown): WaitpointPrompt {
 
 function waitpointCopy(kind: string) {
   if (kind === 'SOLVE_CAPTCHA') return { title: 'CAPTCHA kräver dig', action: 'Done, fortsätt' };
-  if (kind === 'ANSWER_QUESTION') return { title: 'Komplettering/login/konto', action: 'Klart, fortsätt' };
-  if (kind === 'CONFIRM_SUBMIT') return { title: 'Redo att skickas', action: 'Godkänn & skicka' };
+  if (kind === 'ANSWER_QUESTION') return { title: 'Sann info/verifiering krävs', action: 'Klart, fortsätt' };
+  if (kind === 'CONFIRM_SUBMIT') return { title: 'Autopilot-submit', action: 'Fortsätt' };
   return { title: 'Väntar på dig', action: 'Fortsätt' };
 }
 

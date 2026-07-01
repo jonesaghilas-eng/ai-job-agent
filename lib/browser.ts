@@ -1,5 +1,5 @@
 import type { User } from '@prisma/client';
-import { chromium, type Page } from 'playwright';
+import type { Page } from 'playwright';
 import { prisma } from './db';
 import {
   parsePreferences,
@@ -12,19 +12,21 @@ import {
  * Apply-browser (Browserbase) wiring so the autonomous agent has its own
  * persistent, signed-in, anti-bot browser — configured entirely from the app UI.
  *
- * The operator sets ONE central key (BROWSERBASE_API_KEY + BROWSERBASE_PROJECT_ID
- * in the app env). Each user gets their OWN persistent context (one-time login via
- * a live-view link), whose id is stored in their preferences. No CLI, no per-user
- * keys.
+ * The operator sets ONE central key (BROWSERBASE_API_KEY in the app env).
+ * BROWSERBASE_PROJECT_ID is accepted as an optional compatibility fallback for
+ * older SDK/API behavior, but Browserbase can infer the project from the API key.
+ * Each user gets their OWN persistent context (one-time login via a live-view
+ * link), whose id is stored in their preferences. No per-user keys.
  */
 
 const BB_API = 'https://api.browserbase.com/v1';
 const apiKey = () => process.env.BROWSERBASE_API_KEY ?? '';
 const projectId = () => process.env.BROWSERBASE_PROJECT_ID ?? '';
+const projectBody = () => (projectId() ? { projectId: projectId() } : {});
 
 /** True when the operator has wired a central Browserbase key — i.e. the feature is available. */
 export function browserConfigured(): boolean {
-  return Boolean(apiKey() && projectId());
+  return Boolean(apiKey());
 }
 
 async function bb<T>(path: string, init?: RequestInit): Promise<T> {
@@ -47,6 +49,7 @@ export interface BrowserStatus {
   connected: boolean; // this user has a persistent context (logged in at least once)
   lastCheckedAt: string | null;
   health: BrowserProviderHealth[];
+  missingEnv: string[];
 }
 
 export const APPLY_BROWSER_PROVIDERS = [
@@ -90,6 +93,9 @@ export const APPLY_BROWSER_PROVIDERS = [
 
 export function browserStatus(user: User): BrowserStatus {
   const prefs = parsePreferences(user.preferences_json);
+  const missingEnv = [
+    apiKey() ? null : 'BROWSERBASE_API_KEY',
+  ].filter((v): v is string => Boolean(v));
   const lastCheckedAt = prefs.browser_health
     .map((h) => h.lastCheckedAt)
     .filter((v): v is string => Boolean(v))
@@ -103,7 +109,7 @@ export function browserStatus(user: User): BrowserStatus {
     loginUrl: p.loginUrl,
     detail: null,
   });
-  return { configured: browserConfigured(), connected: Boolean(prefs.browserbase_context_id), lastCheckedAt, health };
+  return { configured: browserConfigured(), connected: Boolean(prefs.browserbase_context_id), lastCheckedAt, health, missingEnv };
 }
 
 /**
@@ -115,29 +121,32 @@ export async function connectBrowser(user: User): Promise<{ liveViewUrl: string;
   if (!browserConfigured()) {
     throw new Error('Apply-browser is not enabled yet (operator must set BROWSERBASE_API_KEY).');
   }
-  const prefs = parsePreferences(user.preferences_json);
-  let contextId = prefs.browserbase_context_id;
-
-  if (!contextId) {
-    const ctx = await bb<{ id: string }>('/contexts', {
-      method: 'POST',
-      body: JSON.stringify({ projectId: projectId() }),
-    });
-    contextId = ctx.id;
-    const updated = sanitizePreferences({ browserbase_context_id: contextId }, prefs);
-    await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(updated) } });
-  }
+  const contextId = await ensureBrowserbaseContext(user);
+  if (!contextId) throw new Error('Apply-browser is not enabled yet (operator must set BROWSERBASE_API_KEY).');
 
   const session = await bb<{ id: string }>('/sessions', {
     method: 'POST',
     body: JSON.stringify({
-      projectId: projectId(),
+      ...projectBody(),
       keepAlive: true,
       browserSettings: { context: { id: contextId, persist: true } },
     }),
   });
   const debug = await bb<{ debuggerFullscreenUrl: string }>(`/sessions/${session.id}/debug`);
   return { liveViewUrl: debug.debuggerFullscreenUrl, contextId };
+}
+
+export async function ensureBrowserbaseContext(user: Pick<User, 'id' | 'preferences_json'>): Promise<string | null> {
+  if (!browserConfigured()) return null;
+  const prefs = parsePreferences(user.preferences_json);
+  if (prefs.browserbase_context_id) return prefs.browserbase_context_id;
+  const ctx = await bb<{ id: string }>('/contexts', {
+    method: 'POST',
+    body: JSON.stringify(projectBody()),
+  });
+  const updated = sanitizePreferences({ browserbase_context_id: ctx.id }, prefs);
+  await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(updated) } });
+  return ctx.id;
 }
 
 function classifyProviderPage(provider: (typeof APPLY_BROWSER_PROVIDERS)[number], url: string, text: string): { status: BrowserProviderStatus; detail: string } {
@@ -182,13 +191,14 @@ export async function checkBrowserHealth(user: User): Promise<BrowserStatus> {
   const session = await bb<{ id: string; connectUrl?: string }>('/sessions', {
     method: 'POST',
     body: JSON.stringify({
-      projectId: projectId(),
+      ...projectBody(),
       keepAlive: true,
       browserSettings: { context: { id: prefs.browserbase_context_id, persist: true } },
     }),
   });
   if (!session.connectUrl) throw new Error('Browserbase did not return a CDP URL for health check.');
 
+  const { chromium } = await import('playwright');
   const browser = await chromium.connectOverCDP(session.connectUrl);
   try {
     const context = browser.contexts()[0] ?? (await browser.newContext());

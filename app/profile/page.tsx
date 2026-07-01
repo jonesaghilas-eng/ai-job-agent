@@ -392,6 +392,7 @@ type BrowserCockpitStatus = {
   connected: boolean;
   lastCheckedAt: string | null;
   health: ProviderHealth[];
+  missingEnv?: string[];
 };
 
 const STATUS_COPY: Record<ProviderHealth['status'], { label: string; className: string }> = {
@@ -413,6 +414,7 @@ function ApplyBrowserCard() {
         connected: Boolean(d.connected),
         lastCheckedAt: d.lastCheckedAt ?? null,
         health: Array.isArray(d.health) ? d.health : [],
+        missingEnv: Array.isArray(d.missingEnv) ? d.missingEnv : [],
       }))
       .catch(() => {});
   }, []);
@@ -450,6 +452,7 @@ function ApplyBrowserCard() {
         connected: Boolean(d.connected),
         lastCheckedAt: d.lastCheckedAt ?? null,
         health: Array.isArray(d.health) ? d.health : [],
+        missingEnv: Array.isArray(d.missingEnv) ? d.missingEnv : [],
       });
       toast.success('Sessioner kontrollerade.');
     } catch {
@@ -468,7 +471,7 @@ function ApplyBrowserCard() {
         <CardTitle className="flex items-center gap-2"><Globe className="size-5" /> Apply Browser Cockpit</CardTitle>
         <CardDescription>
           Agenten använder en persistent Browserbase-session med dina egna inloggningar och cookies. Det är starkt
-          rekommenderat för externa ansökningssajter, och den stannar alltid för ditt godkännande innan något skickas.
+          rekommenderat för externa ansökningssajter och full autopilot. BankID, 2FA och verifieringskoder kräver fortfarande dig.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -479,7 +482,8 @@ function ApplyBrowserCard() {
           </div>
         ) : !status.configured ? (
           <p className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-sm text-amber-900">
-            Browserbase är inte aktiverat ännu. Sätt `BROWSERBASE_API_KEY` och `BROWSERBASE_PROJECT_ID` för att använda inloggad apply-browser.
+            Browserbase är inte aktiverat ännu. Saknas: {(status.missingEnv?.length ? status.missingEnv : ['BROWSERBASE_API_KEY']).join(', ')}.
+            Sätt nyckeln på Vercel och Railway för att använda persistent inloggad apply-browser med cookies.
           </p>
         ) : (
           <div className="space-y-4">

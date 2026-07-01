@@ -3,6 +3,7 @@ import { runAsOperator, runWithTenant } from '@/lib/tenant';
 import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { mapFormFields, type FormField } from '@/lib/forms';
+import { getApplyAccountPassword } from '@/lib/apply-account';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -31,7 +32,10 @@ export async function POST(req: Request) {
   if (!user) return NextResponse.json({ success: false, error: 'Job owner not found' }, { status: 404 });
 
   try {
-    const result = await runWithTenant(job.user_id, () => mapFormFields(user, job, body.fields!, body.page));
+    const result = await runWithTenant(job.user_id, async () => {
+      const applyAccountPassword = await getApplyAccountPassword(user.id).catch(() => null);
+      return mapFormFields(user, job, body.fields!, body.page, { applyAccountPassword });
+    });
     return NextResponse.json({ success: true, ...result });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to map fields';

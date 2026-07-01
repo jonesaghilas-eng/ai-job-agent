@@ -42,6 +42,40 @@ export type Run = {
   letter_model?: string | null;
 };
 
+export type ApplyTask = {
+  id: string;
+  apply_run_id: string;
+  job_id: string;
+  status: string;
+  phase: string | null;
+  provider: string | null;
+  attempt_count: number;
+  next_attempt_at: string | null;
+  lease_until: string | null;
+  live_view_url: string | null;
+  stage_report: unknown;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+  job?: { id: string; title: string; company: string; status: string; apply_target?: string | null; url?: string | null } | null;
+};
+
+export type ApplyRun = {
+  id: string;
+  status: string;
+  mode: string;
+  speed_profile: string;
+  total: number;
+  submitted_count: number;
+  unverified_count: number;
+  blocked_count: number;
+  failed_count: number;
+  started_at: string;
+  ended_at: string | null;
+  updated_at: string;
+  tasks: ApplyTask[];
+};
+
 export type ApiKeyInfo = { id: string; provider: string; label: string | null; masked: string; is_active: boolean };
 
 export type Insights = {
@@ -67,6 +101,9 @@ export const useJobs = () =>
 
 export const useRuns = () =>
   useQuery({ queryKey: ['runs'], queryFn: () => getJSON<{ runs: Run[] }>('/api/runs') });
+
+export const useApplyRuns = () =>
+  useQuery({ queryKey: ['apply-runs'], queryFn: () => getJSON<{ runs: ApplyRun[] }>('/api/apply/runs') });
 
 export const useKeys = () =>
   useQuery({ queryKey: ['keys'], queryFn: () => getJSON<{ keys: ApiKeyInfo[] }>('/api/keys') });

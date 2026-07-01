@@ -1,0 +1,135 @@
+import { NextResponse } from 'next/server';
+import { prisma } from '@/lib/db';
+import { checkWorkerAuth } from '@/lib/worker-auth';
+import { runAsOperator, setOperator } from '@/lib/tenant';
+import { parsePreferences } from '@/lib/preferences';
+import { ensureApplyAccountCredentials } from '@/lib/apply-account';
+import { ApplyTaskStatus } from '@/lib/apply/run';
+import { ensureBrowserbaseContext } from '@/lib/browser';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+const LEASE_MS = 15 * 60 * 1000;
+const MAX_ATTEMPTS = 5;
+
+export async function GET(req: Request) {
+  const unauthorized = checkWorkerAuth(req);
+  if (unauthorized) return unauthorized;
+  setOperator();
+
+  const now = new Date();
+  const workerId = req.headers.get('x-worker-id') || 'railway-worker';
+  const limit = Math.min(Math.max(Number(new URL(req.url).searchParams.get('limit') ?? '10'), 1), 10);
+
+  await runAsOperator(async () => {
+    const stale = await prisma.applyTask.findMany({
+      where: { status: ApplyTaskStatus.BROWSER_RUNNING, lease_until: { lt: now } },
+      select: { id: true, attempt_count: true },
+      take: 50,
+    });
+    await Promise.all(stale.map((task) =>
+      prisma.applyTask.update({
+        where: { id: task.id },
+        data: task.attempt_count >= MAX_ATTEMPTS
+          ? { status: ApplyTaskStatus.FAILED, phase: 'LEASE_EXPIRED', lease_until: null, worker_id: null, last_error: 'Worker lease expired after max attempts' }
+          : { status: ApplyTaskStatus.RETRY_SCHEDULED, phase: 'LEASE_EXPIRED_RETRY', lease_until: null, worker_id: null, next_attempt_at: now },
+      }),
+    ));
+  });
+
+  const tasks = await prisma.applyTask.findMany({
+    where: {
+      status: { in: [ApplyTaskStatus.QUEUED, ApplyTaskStatus.RETRY_SCHEDULED] },
+      OR: [{ next_attempt_at: null }, { next_attempt_at: { lte: now } }],
+      attempt_count: { lt: MAX_ATTEMPTS },
+    },
+    orderBy: [{ updated_at: 'asc' }],
+    take: 30,
+  });
+
+  const claimed: typeof tasks = [];
+  const usedProviders = new Set<string>();
+  const usedUsers = new Set<string>();
+  for (const task of tasks) {
+    if (claimed.length >= limit) break;
+    const provider = task.provider || 'Generic';
+    if (usedProviders.has(provider)) continue;
+    if (task.user_id && usedUsers.has(task.user_id)) continue;
+    const updated = await prisma.applyTask.updateMany({
+      where: {
+        id: task.id,
+        status: { in: [ApplyTaskStatus.QUEUED, ApplyTaskStatus.RETRY_SCHEDULED] },
+        attempt_count: { lt: MAX_ATTEMPTS },
+      },
+      data: {
+        status: ApplyTaskStatus.BROWSER_RUNNING,
+        phase: 'CLAIMED',
+        worker_id: workerId,
+        lease_until: new Date(Date.now() + LEASE_MS),
+        attempt_count: { increment: 1 },
+      },
+    });
+    if (updated.count === 1) {
+      usedProviders.add(provider);
+      if (task.user_id) usedUsers.add(task.user_id);
+      const fresh = await prisma.applyTask.findUnique({ where: { id: task.id } });
+      if (fresh) claimed.push(fresh);
+    }
+  }
+
+  const jobs = await prisma.job.findMany({
+    where: { id: { in: claimed.map((t) => t.job_id) }, apply_method: { in: ['FORM', 'EXTERNAL'] }, apply_target: { not: null } },
+    select: { id: true, title: true, company: true, apply_target: true, url: true, user_id: true },
+  });
+  const jobById = new Map(jobs.map((job) => [job.id, job]));
+  const owners = await prisma.user.findMany({
+    where: { id: { in: [...new Set(jobs.map((j) => j.user_id))] } },
+    select: { id: true, name: true, preferences_json: true, email: true, gmail_email: true },
+  });
+  const prefsEntries = await Promise.all(
+    owners.map(async (u) => {
+      const p = parsePreferences(u.preferences_json);
+      const credentials = await ensureApplyAccountCredentials(u).catch(() => null);
+      const contextId = await ensureBrowserbaseContext(u).catch(() => p.browserbase_context_id || null);
+      return [u.id, {
+        contextId,
+        autoSubmit: true,
+        browserHealth: p.browser_health,
+        applyAccount: {
+          name: u.name || null,
+          email: credentials?.email || p.apply_account_email || u.gmail_email || u.email || null,
+          password: credentials?.password ?? null,
+          autoCreate: credentials?.autoCreate ?? p.apply_account_auto_create,
+        },
+      }] as const;
+    }),
+  );
+  const prefsByUser = new Map(prefsEntries);
+
+  const queue = claimed
+    .map((task) => {
+      const job = jobById.get(task.job_id);
+      if (!job) return null;
+      const prefs = prefsByUser.get(job.user_id);
+      return {
+        applyTaskId: task.id,
+        applyRunId: task.apply_run_id,
+        attemptCount: task.attempt_count,
+        phase: task.phase,
+        userId: job.user_id,
+        jobKey: job.id,
+        applyUrl: job.apply_target ?? job.url,
+        title: job.title,
+        company: job.company,
+        contextId: prefs?.contextId ?? null,
+        autoSubmit: true,
+        readyToSubmit: true,
+        browserHealth: prefs?.browserHealth ?? [],
+        applyAccount: prefs?.applyAccount ?? { email: null, password: null, autoCreate: false },
+      };
+    })
+    .filter(Boolean);
+
+  return NextResponse.json({ success: true, queue });
+}

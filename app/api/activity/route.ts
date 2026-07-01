@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { withUser } from '@/lib/with-tenant';
 import { prisma } from '@/lib/db';
+import { isHardHumanWaitpoint } from '@/lib/waitpoint';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -29,7 +30,7 @@ export async function GET() {
           take: 40,
           select: { id: true, job_key: true, type: true, payload: true, source: true, occurred_at: true },
         }),
-        prisma.waitpoint.count({ where: { status: 'OPEN' } }),
+        prisma.waitpoint.findMany({ where: { status: 'OPEN' }, select: { kind: true, prompt: true } }),
         prisma.job.count({
           where: {
             status: 'APPROVED',
@@ -77,7 +78,7 @@ export async function GET() {
         worker: {
           queued: approvedForms,
           active: inFlightSubmissions,
-          waiting: openWaitpoints,
+          waiting: openWaitpoints.filter(isHardHumanWaitpoint).length,
           failed: deadLetters,
         },
         feed,

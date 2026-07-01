@@ -3,7 +3,8 @@ import { setOperator } from '@/lib/tenant';
 import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { parsePreferences } from '@/lib/preferences';
-import { getApplyAccountPassword } from '@/lib/apply-account';
+import { ensureApplyAccountCredentials } from '@/lib/apply-account';
+import { ensureBrowserbaseContext } from '@/lib/browser';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -73,16 +74,17 @@ export async function GET(req: Request) {
   const prefsEntries = await Promise.all(
     owners.map(async (u) => {
       const p = parsePreferences(u.preferences_json);
-      const password = await getApplyAccountPassword(u.id).catch(() => null);
+      const credentials = await ensureApplyAccountCredentials(u).catch(() => null);
+      const contextId = await ensureBrowserbaseContext(u).catch(() => p.browserbase_context_id || null);
       return [u.id, {
-        contextId: p.browserbase_context_id || null,
+        contextId,
         autoSubmit: p.auto_submit,
         browserHealth: p.browser_health,
         applyAccount: {
           name: u.name || null,
-          email: p.apply_account_email || u.gmail_email || u.email || null,
-          password,
-          autoCreate: p.apply_account_auto_create,
+          email: credentials?.email || p.apply_account_email || u.gmail_email || u.email || null,
+          password: credentials?.password ?? null,
+          autoCreate: credentials?.autoCreate ?? p.apply_account_auto_create,
         },
       }] as const;
     }),
@@ -90,6 +92,7 @@ export async function GET(req: Request) {
   const prefsByUser = new Map(prefsEntries);
 
   const queue = ready.map((c) => ({
+    userId: c.user_id,
     jobKey: c.id,
     applyUrl: c.apply_target ?? c.url,
     title: c.title,

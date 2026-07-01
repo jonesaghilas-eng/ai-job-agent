@@ -9,9 +9,9 @@ import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
   ArrowUpDown, Briefcase, MapPin, FileText, Target, Send, Check, X, ArrowUpRight, ListChecks,
-  Copy, ExternalLink, PenLine, Loader2, RotateCcw, AlertTriangle,
+  Copy, ExternalLink, PenLine, Loader2, RotateCcw, AlertTriangle, Activity, ShieldCheck,
 } from 'lucide-react';
-import { useJobs, useWaitpoints, parseStrategy, type Job, type Waitpoint } from '@/lib/api';
+import { useApplyRuns, useJobs, useProfile, useWaitpoints, parseStrategy, type Job, type Waitpoint } from '@/lib/api';
 import { PageHeader } from '@/components/ui/page-header';
 import { ScoreRing } from '@/components/ui/score-ring';
 import { EmptyState } from '@/components/ui/empty-state';
@@ -48,8 +48,10 @@ function statusLabel(status: string): string {
   return labels[status] ?? status.toLowerCase().replaceAll('_', ' ');
 }
 
-function waitpointPrompt(prompt: unknown): { liveViewUrl?: string | null } {
-  return prompt && typeof prompt === 'object' ? (prompt as { liveViewUrl?: string | null }) : {};
+function waitpointPrompt(prompt: unknown): { liveViewUrl?: string | null; provider?: string | null; summary?: string | null; applyUrl?: string | null } {
+  return prompt && typeof prompt === 'object'
+    ? (prompt as { liveViewUrl?: string | null; provider?: string | null; summary?: string | null; applyUrl?: string | null })
+    : {};
 }
 
 function waitpointCopy(kind: string) {
@@ -57,12 +59,12 @@ function waitpointCopy(kind: string) {
     return { text: 'CAPTCHA kräver dig — öppna live browser, lös och fortsätt', action: 'Done, fortsätt' };
   }
   if (kind === 'ANSWER_QUESTION') {
-    return { text: 'Behöver komplettering, login eller konto — granska och fortsätt', action: 'Klart, fortsätt' };
+    return { text: 'Hård blocker: sann info eller verifiering krävs', action: 'Klart, fortsätt' };
   }
   if (kind === 'CONFIRM_SUBMIT') {
-    return { text: 'Agenten fyllde i — granska och skicka', action: 'Godkänn & skicka' };
+    return { text: 'Autopilot-submit förberedd', action: 'Fortsätt' };
   }
-  return { text: 'Väntar på dig', action: 'Fortsätt' };
+  return { text: 'Hård blocker', action: 'Fortsätt' };
 }
 
 function errorDetail(error: Job['latest_error']): string {
@@ -95,9 +97,13 @@ function eventDetail(event: NonNullable<Job['recent_events']>[number]): string {
 export default function ApplicationsPage() {
   const { data, isLoading, isError } = useJobs();
   const { data: wpData } = useWaitpoints();
+  const { data: applyRunsData } = useApplyRuns();
+  const { data: profileData } = useProfile();
   const queryClient = useQueryClient();
   const jobs = useMemo(() => data?.jobs ?? [], [data]);
   const waitpoints = wpData?.waitpoints ?? [];
+  const latestRun = applyRunsData?.runs?.[0] ?? null;
+  const profile = profileData?.profile as { email?: string | null; gmail_email?: string | null; counts?: { jobs?: number; applications?: number; openWaitpoints?: number; applyRuns?: number } } | undefined;
   const [confirming, setConfirming] = useState<string | null>(null);
 
   async function confirmWaitpoint(wp: Waitpoint) {
@@ -118,6 +124,7 @@ export default function ApplicationsPage() {
         queryClient.invalidateQueries({ queryKey: ['waitpoints'] }),
         queryClient.invalidateQueries({ queryKey: ['activity'] }),
         queryClient.invalidateQueries({ queryKey: ['jobs'] }),
+        queryClient.invalidateQueries({ queryKey: ['apply-runs'] }),
       ]);
     } catch {
       toast.error('Kunde inte godkänna.', { id });
@@ -180,32 +187,42 @@ export default function ApplicationsPage() {
       return next;
     });
 
-  // Apply selected jobs ONE AT A TIME, updating a live panel per job — you see it
-  // draft, send, queue, or fail (with the exact reason). No selection = all drafts.
+  // Start one durable autopilot run. The worker leases tasks from this queue, so
+  // one CAPTCHA/login/blocker parks that job while the rest of the run continues.
   async function applyJobs(ids: string[]) {
     if (applying) return;
     const targets = ids.length ? ids : draftableIds;
     if (targets.length === 0) return;
     setApplying(true);
     setRunLog(targets.map((id) => ({ id, title: jobById.get(id)?.title ?? 'Jobb', status: 'pending' })));
-    for (const jid of targets) {
-      setRunLog((prev) => prev.map((r) => (r.id === jid ? { ...r, status: 'working' } : r)));
-      try {
-        const res = await fetch('/api/apply/one', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ jobId: jid }),
-        });
-        const d = await res.json().catch(() => ({ success: false }));
-        const status = d.success ? d.status : 'failed';
-        setRunLog((prev) => prev.map((r) => (r.id === jid ? { ...r, status, detail: d.detail ?? d.error } : r)));
-      } catch {
-        setRunLog((prev) => prev.map((r) => (r.id === jid ? { ...r, status: 'failed', detail: 'nätverksfel' } : r)));
+    try {
+      const res = await fetch('/api/apply/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jobIds: targets, mode: 'FULL_AUTOPILOT', speedProfile: 'AGGRESSIVE_HUMAN', maxJobs: 100 }),
+      });
+      const d = await res.json().catch(() => ({ success: false }));
+      if (!res.ok || !d.success) {
+        setRunLog((prev) => prev.map((r) => ({ ...r, status: 'failed', detail: d.error ?? 'kunde inte starta run' })));
+        toast.error(d.error ?? 'Kunde inte starta autopilot.');
+      } else {
+        const tasks = Array.isArray(d.run?.tasks) ? d.run.tasks : [];
+        setRunLog((prev) => prev.map((r) => {
+          const task = tasks.find((t: { job_id: string }) => t.job_id === r.id);
+          return { ...r, status: task?.status ?? 'queued_browser', detail: task?.phase ?? undefined };
+        }));
+        toast.success(`Autopilot startad: ${d.summary?.browserQueued ?? tasks.length} jobb köade.`);
       }
+    } catch {
+      setRunLog((prev) => prev.map((r) => ({ ...r, status: 'failed', detail: 'nätverksfel' })));
     }
     setApplying(false);
     setPicked(new Set());
-    await queryClient.invalidateQueries();
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['jobs'] }),
+      queryClient.invalidateQueries({ queryKey: ['apply-runs'] }),
+      queryClient.invalidateQueries({ queryKey: ['activity'] }),
+    ]);
   }
 
   const columns = useMemo<ColumnDef<Job>[]>(
@@ -319,6 +336,39 @@ export default function ApplicationsPage() {
       {/* Live visualizer — what the agent + web-worker are doing, in real time. */}
       <LiveActivity className="mb-6" />
 
+      <div className="mb-6 grid gap-3 md:grid-cols-4">
+        <div className="rounded-lg border border-border bg-card p-4">
+          <div className="mb-1 flex items-center gap-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+            <Activity className="size-4" aria-hidden="true" /> Autopilot
+          </div>
+          <p className="text-2xl font-semibold">{latestRun?.status?.toLowerCase().replaceAll('_', ' ') ?? 'idle'}</p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            {latestRun ? `${latestRun.tasks.filter((t) => ['QUEUED', 'BROWSER_RUNNING', 'RETRY_SCHEDULED'].includes(t.status)).length} aktiva · ${latestRun.total} totalt` : 'Ingen körning startad än'}
+          </p>
+        </div>
+        <div className="rounded-lg border border-border bg-card p-4">
+          <div className="mb-1 flex items-center gap-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+            <ShieldCheck className="size-4" aria-hidden="true" /> Verifierade
+          </div>
+          <p className="text-2xl font-semibold">{latestRun?.submitted_count ?? 0}</p>
+          <p className="mt-1 text-xs text-muted-foreground">Endast portal/arbetsgivare-bekräftade submits räknas.</p>
+        </div>
+        <div className="rounded-lg border border-border bg-card p-4">
+          <div className="mb-1 flex items-center gap-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+            <AlertTriangle className="size-4" aria-hidden="true" /> Blockers
+          </div>
+          <p className="text-2xl font-semibold">{latestRun?.blocked_count ?? waitpoints.length}</p>
+          <p className="mt-1 text-xs text-muted-foreground">CAPTCHA, BankID, 2FA, login eller saknad sann info.</p>
+        </div>
+        <div className="rounded-lg border border-border bg-card p-4">
+          <div className="mb-1 flex items-center gap-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+            <Send className="size-4" aria-hidden="true" /> Osäker submit
+          </div>
+          <p className="text-2xl font-semibold">{latestRun?.unverified_count ?? jobs.filter((j) => j.status === 'SUBMIT_UNVERIFIED').length}</p>
+          <p className="mt-1 text-xs text-muted-foreground">Klickad men ingen bekräftelse hittades.</p>
+        </div>
+      </div>
+
       {/* Scoring backlog progress. */}
       {scoreMsg && (
         <div className="mb-6 flex items-center gap-2 rounded-xl border border-border bg-card p-4 text-sm">
@@ -336,10 +386,11 @@ export default function ApplicationsPage() {
               const j = jobs.find((x) => x.id === wp.job_key);
               const p = waitpointPrompt(wp.prompt);
               const copy = waitpointCopy(wp.kind);
+              const fallbackTitle = p.summary || [p.provider, p.applyUrl].filter(Boolean).join(' · ') || 'Ansökan behöver åtgärd';
               return (
                 <li key={wp.id} className="flex items-center justify-between gap-3 rounded-lg bg-card px-3 py-2 text-sm">
                   <span className="min-w-0 truncate">
-                    {j ? `${j.title} · ${j.company}` : `Jobb ${wp.job_key}`} — {copy.text}
+                    {j ? `${j.title} · ${j.company}` : fallbackTitle} — {copy.text}
                   </span>
                   <div className="flex shrink-0 gap-2">
                     {p.liveViewUrl && (
@@ -370,6 +421,12 @@ export default function ApplicationsPage() {
               const label =
                 r.status === 'pending' ? 'Väntar'
                 : r.status === 'working' ? 'Skriver brev & ansöker…'
+                : r.status === 'QUEUED' ? 'Köad i autopilot'
+                : r.status === 'BROWSER_RUNNING' ? 'Workern arbetar'
+                : r.status === 'RETRY_SCHEDULED' ? 'Retry schemalagd'
+                : r.status === 'BLOCKED_HUMAN' ? 'Parkerad blocker'
+                : r.status === 'SUBMIT_UNVERIFIED' ? 'Submit osäker'
+                : r.status === 'SUBMITTED_VERIFIED' ? 'Verifierat skickad'
                 : r.status === 'sent' ? 'Skickad (mejl)'
                 : r.status === 'queued_browser' ? 'Godkänd för webb-agenten'
                 : r.status === 'needs_email_setup' ? 'Anslut Gmail för att skicka'
@@ -400,7 +457,19 @@ export default function ApplicationsPage() {
           {Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-14 w-full" />)}
         </div>
       ) : jobs.length === 0 ? (
-        <EmptyState icon={ListChecks} title="No applications yet" description="Run the agent to populate your pipeline." />
+        <div className="rounded-xl border border-border bg-card p-8">
+          <EmptyState
+            icon={ListChecks}
+            title="Inga ansökningar på det här kontot"
+            description={`Inloggad som ${profile?.email ?? profile?.gmail_email ?? 'okänt konto'}. Konton är separerade, så jobb från andra konton visas inte här.`}
+          />
+          <div className="mx-auto mt-4 grid max-w-xl grid-cols-4 gap-2 text-center text-xs text-muted-foreground">
+            <div className="rounded-lg border border-border p-2"><p className="text-lg font-semibold text-foreground">{profile?.counts?.jobs ?? 0}</p><p>Jobb</p></div>
+            <div className="rounded-lg border border-border p-2"><p className="text-lg font-semibold text-foreground">{profile?.counts?.applications ?? 0}</p><p>Ansökningar</p></div>
+            <div className="rounded-lg border border-border p-2"><p className="text-lg font-semibold text-foreground">{profile?.counts?.applyRuns ?? 0}</p><p>Runs</p></div>
+            <div className="rounded-lg border border-border p-2"><p className="text-lg font-semibold text-foreground">{profile?.counts?.openWaitpoints ?? 0}</p><p>Blockers</p></div>
+          </div>
+        </div>
       ) : (
         <div className="overflow-hidden rounded-xl border border-border bg-card">
           <Table>
@@ -526,20 +595,20 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
     setBusy(true);
     const id = toast.loading('Ansöker…');
     try {
-      const res = await fetch('/api/apply/one', {
+      const res = await fetch(isEmail ? '/api/apply/one' : '/api/apply/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jobId: job.id }),
+        body: JSON.stringify(isEmail ? { jobId: job.id } : { jobIds: [job.id], mode: 'FULL_AUTOPILOT', speedProfile: 'AGGRESSIVE_HUMAN' }),
       });
       const json = await res.json().catch(() => ({ success: false }));
       if (!res.ok || !json.success) {
         toast.error(json.error ?? 'Kunde inte ansöka.', { id });
-      } else if (json.status === 'sent') {
+      } else if (isEmail && json.status === 'sent') {
         toast.success('Ansökan skickad (mejl).', { id });
         await queryClient.invalidateQueries();
         onClose();
-      } else if (json.status === 'queued_browser') {
-        toast.success(json.detail ? `Köad för webb-agenten. Obs: ${json.detail}` : 'Köad för webb-agenten (fyller i + skickar).', { id });
+      } else if (!isEmail || json.status === 'queued_browser') {
+        toast.success('Autopilot startad — workern fyller, skickar och verifierar.', { id });
         await queryClient.invalidateQueries();
         onClose();
       } else if (json.status === 'needs_email_setup') {

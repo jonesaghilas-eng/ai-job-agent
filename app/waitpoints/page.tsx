@@ -14,16 +14,16 @@ import { cn } from '@/lib/utils';
 
 const KIND_LABEL: Record<string, string> = {
   APPROVE_DRAFT: 'Approve draft',
-  ANSWER_QUESTION: 'Komplettering/login',
+  ANSWER_QUESTION: 'Sann info/verifiering',
   SOLVE_CAPTCHA: 'Solve CAPTCHA',
-  CONFIRM_SUBMIT: 'Confirm & submit',
+  CONFIRM_SUBMIT: 'Autopilot-submit',
 };
 
 const ACTION_LABEL: Record<string, string> = {
   APPROVE_DRAFT: 'Approve',
   ANSWER_QUESTION: 'Klart, fortsätt',
   SOLVE_CAPTCHA: 'Done, fortsätt',
-  CONFIRM_SUBMIT: 'Approve & submit',
+  CONFIRM_SUBMIT: 'Fortsätt',
 };
 
 interface WpPrompt {
@@ -117,8 +117,8 @@ export default function WaitpointsPage() {
     <div className="mx-auto max-w-3xl px-5 py-10 sm:px-8">
       <PageHeader
         eyebrow="Human-in-the-loop"
-        title="Review & approve"
-        description="The agent pauses here before anything is submitted. Read the job and exactly what it will send, then approve — nothing goes out without you."
+        title="Blockers"
+        description="Här hamnar bara det autopiloten inte legitimt kan lösa själv: CAPTCHA, BankID/2FA, login, saknad sann information eller osäker submit."
       />
 
       {isError ? (
@@ -152,7 +152,7 @@ export default function WaitpointsPage() {
                       </span>
                     </div>
                     <p className="mt-1.5 truncate text-sm font-medium text-foreground">
-                      {job ? job.title : (p.summary ?? `Job ${wp.job_key}`)}
+                      {job ? job.title : (p.summary || [p.provider, p.applyUrl].filter(Boolean).join(' · ') || 'Ansökan behöver åtgärd')}
                     </p>
                     {job && (
                       <p className="flex items-center gap-2 truncate text-xs text-muted-foreground">

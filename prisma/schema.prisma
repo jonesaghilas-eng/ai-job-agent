@@ -200,6 +200,57 @@ model SubmissionIntent {
   @@index([user_id])
 }
 
+// Durable autopilot layer for browser-based applications. One ApplyRun is the
+// user's selected batch; each ApplyTask is leased/retried independently so one
+// blocked job never kills the rest of a 50-100 job run.
+model ApplyRun {
+  id              String      @id @default(uuid())
+  user_id         String      @default("") // tenant owner
+  status          String      @default("RUNNING") // RUNNING | COMPLETED | PAUSED | FAILED
+  mode            String      @default("FULL_AUTOPILOT")
+  speed_profile   String      @default("AGGRESSIVE_HUMAN")
+  total           Int         @default(0)
+  submitted_count Int         @default(0)
+  unverified_count Int        @default(0)
+  blocked_count   Int         @default(0)
+  failed_count    Int         @default(0)
+  settings_json   String?     @db.Text
+  started_at      DateTime    @default(now())
+  ended_at        DateTime?
+  updated_at      DateTime    @updatedAt
+  tasks           ApplyTask[]
+
+  @@index([user_id])
+  @@index([status, started_at])
+}
+
+model ApplyTask {
+  id                 String    @id @default(uuid())
+  user_id            String    @default("") // tenant owner
+  apply_run_id       String
+  applyRun           ApplyRun  @relation(fields: [apply_run_id], references: [id], onDelete: Cascade)
+  job_id             String
+  status             String    @default("QUEUED") // QUEUED | PREPARING | BROWSER_RUNNING | RETRY_SCHEDULED | BLOCKED_HUMAN | SUBMIT_UNVERIFIED | SUBMITTED_VERIFIED | FAILED | SKIPPED
+  phase              String?
+  provider           String?
+  attempt_count      Int       @default(0)
+  next_attempt_at    DateTime?
+  lease_until        DateTime?
+  worker_id          String?
+  live_view_url      String?   @db.Text
+  browser_session_id String?
+  stage_report       Json?
+  last_error         String?   @db.Text
+  created_at         DateTime  @default(now())
+  updated_at         DateTime  @updatedAt
+
+  @@unique([apply_run_id, job_id])
+  @@index([user_id, status])
+  @@index([status, next_attempt_at])
+  @@index([job_id])
+  @@index([apply_run_id])
+}
+
 // ── v2 core spine (Slice 2) ──────────────────────────────────────────────
 // Personal profile graph: ONE store, five node kinds. CV variants and answer
 // templates are derived views over this, not separate tables. `relevance` is a
