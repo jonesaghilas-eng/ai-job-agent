@@ -1316,6 +1316,58 @@ async function fillCommonApplicationAnswers(root: Page | Frame): Promise<number>
   }).catch(() => 0);
 }
 
+/**
+ * Fill still-empty required text inputs by their VISIBLE LABEL (not just HTML
+ * attributes) using the candidate's real data. Portals like Oniverse label a field
+ * "EFTERNAMN" but give the input a non-English name/id, so attribute selectors miss
+ * it — this catches those. Grounded only in real name/email (never fabricated).
+ */
+async function fillLabeledText(
+  root: Page | Frame,
+  data: { firstName: string; lastName: string; fullName: string; email: string },
+): Promise<number> {
+  return root
+    .evaluate((d) => {
+      const norm = (v: string) => (v || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      const text = (n: Element | null) => n?.textContent?.replace(/\s+/g, ' ').trim() || '';
+      const setValue = (el: HTMLInputElement, val: string) => {
+        if (!val) return false;
+        const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set;
+        if (setter) setter.call(el, val); else el.value = val;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new Event('blur', { bubbles: true }));
+        return true;
+      };
+      let filled = 0;
+      for (const el of Array.from(document.querySelectorAll('input, textarea')) as HTMLInputElement[]) {
+        const type = (el.tagName.toLowerCase() === 'textarea' ? 'text' : el.type || 'text').toLowerCase();
+        if (['hidden', 'submit', 'button', 'checkbox', 'radio', 'file', 'password'].includes(type)) continue;
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        if (rect.width <= 0 || rect.height <= 0 || style.visibility === 'hidden' || style.display === 'none' || el.disabled) continue;
+        if (el.value && el.value.trim()) continue; // already filled — don't overwrite
+        const label = norm([
+          el.getAttribute('aria-label') || '',
+          el.getAttribute('placeholder') || '',
+          el.id ? text(document.querySelector('label[for="' + CSS.escape(el.id) + '"]')) : '',
+          text(el.closest('label')),
+          text(el.closest('.field, .form-group, .form-field, .form-row, div')),
+          el.getAttribute('name') || '',
+          el.id || '',
+        ].join(' '));
+        let val = '';
+        if (/efternamn|last ?name|surname|family ?name|cognome|nachname|apellido/.test(label)) val = d.lastName;
+        else if (/förnamn|fornamn|first ?name|given ?name|\bnome\b|vorname|nombre/.test(label)) val = d.firstName;
+        else if (/full ?name|fullständigt|hela namnet|ditt namn/.test(label) || (/\bnamn\b|\bname\b/.test(label) && !/användar|user|company|företag|referen|kontakt.*person/.test(label))) val = d.fullName;
+        else if (type === 'email' || /e-?post|e-?mail|email/.test(label)) val = d.email;
+        if (val && setValue(el, val)) filled++;
+      }
+      return filled;
+    }, data)
+    .catch(() => 0);
+}
+
 async function autonomousDomSweep(page: Page, item: QueueItem): Promise<number> {
   const account = item.applyAccount;
   const email = account?.email?.trim() ?? '';
@@ -1351,10 +1403,22 @@ async function autonomousDomSweep(page: Page, item: QueueItem): Promise<number> 
       'input[placeholder*="efternamn" i]',
       'input[placeholder*="last" i]',
     ], lastName, { all: true });
+    // Label-based rescue for fields whose attributes don't match (e.g. Oniverse's
+    // "EFTERNAMN" with a non-English input name) — grounded in the real candidate.
+    changed += await fillLabeledText(root, { firstName, lastName, fullName, email });
     changed += await checkRequiredAccountBoxes(root);
     changed += await selectAutonomousOptions(root);
     changed += await checkAutonomousRadios(root);
     changed += await fillCommonApplicationAnswers(root);
+  }
+  // Cascading dropdowns (Hemort: land -> stad -> kommun) populate their dependent
+  // options only AFTER the parent changes. Give them a beat, then run the select
+  // pass again so the now-populated dependents get filled where we can match them
+  // (Sweden/Swedish); genuinely unknown required selects are left for the human
+  // rather than fabricated.
+  await sleep(1200);
+  for (const root of pageRoots(page)) {
+    changed += await selectAutonomousOptions(root);
   }
   return changed;
 }
