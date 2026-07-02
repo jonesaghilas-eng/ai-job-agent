@@ -48,6 +48,13 @@ const WORKER_CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY ?? 
 const browserbaseProject = () => (BB_PROJECT_ID ? { projectId: BB_PROJECT_ID } : {});
 const STAGEHAND_ENABLED = process.env.STAGEHAND_ENABLED !== 'false';
 const STAGEHAND_MODEL = process.env.STAGEHAND_MODEL ?? 'openai/gpt-5';
+// Local Stagehand: run the AI act/observe/extract layer against the LOCAL browser
+// (no Browserbase). Opt-in and needs its own LLM key on the worker. When off, the
+// worker behaves exactly as before (deterministic fill only) — additive, safe.
+const STAGEHAND_LOCAL = process.env.STAGEHAND_LOCAL === 'true';
+const STAGEHAND_LLM_API_KEY = process.env.STAGEHAND_LLM_API_KEY ?? '';
+const STAGEHAND_CDP_PORT = Number(process.env.STAGEHAND_CDP_PORT ?? '9222');
+const stagehandLocalReady = STAGEHAND_ENABLED && STAGEHAND_LOCAL && Boolean(STAGEHAND_LLM_API_KEY);
 const STAGEHAND_MODE = (process.env.STAGEHAND_MODE ?? 'hybrid') as 'dom' | 'hybrid';
 const STAGEHAND_MAX_STEPS = Number(process.env.STAGEHAND_MAX_STEPS ?? '8');
 const STAGEHAND_TOOL_TIMEOUT_MS = Number(process.env.STAGEHAND_TOOL_TIMEOUT_MS ?? '45000');
@@ -115,6 +122,9 @@ async function acquire(headless: boolean, contextId?: string, runtime: BrowserRu
       '--disable-blink-features=AutomationControlled',
       '--no-sandbox',
       '--disable-dev-shm-usage',
+      // Expose a CDP port so local Stagehand can attach to THIS same browser (shared
+      // session/cookies) and drive the same page. Only added when local Stagehand is on.
+      ...(stagehandLocalReady ? [`--remote-debugging-port=${STAGEHAND_CDP_PORT}`] : []),
     ],
   });
   // Drop the obvious navigator.webdriver automation tell that anti-bot scripts key on.
@@ -1257,6 +1267,13 @@ async function checkAutonomousRadios(root: Page | Frame): Promise<number> {
       if (/terms|privacy|gdpr|consent|villkor|integritet|samtycke/.test(groupLabel)) choice = pick([/yes|ja|accept|agree|godkänner|samtycker/]);
       else if (/source|heard|hittade|kanal|referrer/.test(groupLabel)) choice = pick([/arbetsförmedlingen|arbetsformedlingen|platsbanken|job board|other|annat/]);
       else if (/newsletter|marketing|nyhetsbrev|erbjudanden|kampanj/.test(groupLabel)) choice = pick([/no|nej|not|inte/]);
+      // Grounded "Ja" for standard eligibility/acknowledgement questions on job
+      // forms (a job applicant is an adult; profile carries work authorization;
+      // schedule/terms acknowledgements are affirmations). Only these known-safe
+      // affirmatives are auto-answered — any other Yes/No is left for the human.
+      else if (/fyllt 18|18 ?år|18 ?ar|över 18|minst 18|myndig|18 ?years|over 18|at least 18|är du 18/.test(groupLabel)) choice = pick([/^ja$|yes|\bja\b/]);
+      else if (/arbetstillstånd|arbetstillstand|rätt att arbeta|ratt att arbeta|right to work|eligible to work|legally.*work|arbeta i sverige/.test(groupLabel)) choice = pick([/^ja$|yes|\bja\b/]);
+      else if (/införstådd|inforstadd|medveten|aware|acknowledge|förstår du|forstar du|accepterar|kan du arbeta|schemat är förlagt|schemat ar forlagt|dag,? kväll|dag,? kvall/.test(groupLabel)) choice = pick([/^ja$|yes|accept|agree|\bja\b/]);
       if (!choice) continue;
       choice.checked = true;
       choice.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1719,30 +1736,47 @@ type StagehandClient = {
 };
 
 async function createStagehandClient(session: Session | null, item: QueueItem): Promise<StagehandClient | null> {
-  if (!STAGEHAND_ENABLED || !session?.sessionId || !BB_API_KEY) return null;
+  if (!STAGEHAND_ENABLED) return null;
+  const useCloud = Boolean(session?.sessionId && BB_API_KEY);
+  // Cloud (Browserbase) OR local (attach to the worker's own Chromium via CDP).
+  if (!useCloud && !stagehandLocalReady) return null;
   try {
     const { Stagehand } = await import('@browserbasehq/stagehand');
-    const stagehand = new Stagehand({
-      env: 'BROWSERBASE',
-      apiKey: BB_API_KEY,
-      projectId: BB_PROJECT_ID || undefined,
-      browserbaseSessionID: session.sessionId,
-      model: STAGEHAND_MODEL,
-      selfHeal: true,
-      waitForCaptchaSolves: true,
-      keepAlive: true,
-      disablePino: true,
-      logger: (line: { message?: string; category?: string }) => {
-        if (line?.message && /error|warn|captcha|action/i.test(line.message)) {
-          console.log(`[job ${item.jobKey}] stagehand: ${line.message}`);
+    const logger = (line: { message?: string; category?: string }) => {
+      if (line?.message && /error|warn|captcha|action/i.test(line.message)) {
+        console.log(`[job ${item.jobKey}] stagehand: ${line.message}`);
+      }
+    };
+    const config = useCloud
+      ? {
+          env: 'BROWSERBASE' as const,
+          apiKey: BB_API_KEY,
+          projectId: BB_PROJECT_ID || undefined,
+          browserbaseSessionID: session!.sessionId,
+          model: STAGEHAND_MODEL,
+          selfHeal: true,
+          waitForCaptchaSolves: true,
+          keepAlive: true,
+          disablePino: true,
+          logger,
         }
-      },
-    }) as unknown as StagehandClient;
+      : {
+          // LOCAL: connect to the same Chromium the worker already drives (shared
+          // cookies/session) so agent.execute({ page }) acts on the real form.
+          env: 'LOCAL' as const,
+          modelName: STAGEHAND_MODEL,
+          modelClientOptions: { apiKey: STAGEHAND_LLM_API_KEY },
+          localBrowserLaunchOptions: { cdpUrl: `http://127.0.0.1:${STAGEHAND_CDP_PORT}` },
+          selfHeal: true,
+          disablePino: true,
+          logger,
+        };
+    const stagehand = new Stagehand(config as unknown as ConstructorParameters<typeof Stagehand>[0]) as unknown as StagehandClient;
     await stagehand.init();
     return stagehand;
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
-    await report(item.jobKey, 'Browserbase Playground-assist kunde inte starta', msg);
+    await report(item.jobKey, `${useCloud ? 'Browserbase' : 'Lokal'} Stagehand-assist kunde inte starta`, msg);
     return null;
   }
 }
@@ -2228,6 +2262,8 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
   let page = await context.newPage();
   let stagehand: StagehandClient | null = null;
   try {
+    // Cloud → pass the Browserbase session; local → createStagehandClient attaches
+    // to this worker's own Chromium via CDP (stagehandLocalReady gates it).
     stagehand = await createStagehandClient(browserRuntime === 'browserbase' ? perJob : null, item);
     await reportTask(item, 'BROWSER_RUNNING', 'CHECKING_BROWSER_HEALTH', {
       provider: providerForUrl(item.applyUrl),
