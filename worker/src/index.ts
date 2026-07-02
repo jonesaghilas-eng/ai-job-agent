@@ -70,6 +70,10 @@ const STAGEHAND_MODE = (process.env.STAGEHAND_MODE ?? 'dom') as 'dom' | 'hybrid'
 const STAGEHAND_MAX_STEPS = Number(process.env.STAGEHAND_MAX_STEPS ?? '8');
 const STAGEHAND_TOOL_TIMEOUT_MS = Number(process.env.STAGEHAND_TOOL_TIMEOUT_MS ?? '45000');
 const STAGEHAND_OWNED_MAX_STEPS = Number(process.env.STAGEHAND_OWNED_MAX_STEPS ?? '28');
+// DeepSeek is text-only: fail fast on hung tools (a dead CDP frame otherwise burns
+// 90s × 28 steps) and hard-cap the whole owned run so the chain reaches Skyvern.
+const STAGEHAND_OWNED_TOOL_TIMEOUT_MS = Number(process.env.STAGEHAND_OWNED_TOOL_TIMEOUT_MS ?? '30000');
+const STAGEHAND_OWNED_DEADLINE_MS = Number(process.env.STAGEHAND_OWNED_DEADLINE_MS ?? String(6 * 60 * 1000));
 const STAGEHAND_OWNED_FIRST = process.env.STAGEHAND_OWNED_FIRST !== 'false';
 const BROWSERBASE_CAPTCHA_WAIT_MS = Number(process.env.BROWSERBASE_CAPTCHA_WAIT_MS ?? '45000');
 const SKYVERN_API_KEY = process.env.SKYVERN_API_KEY ?? '';
@@ -2711,15 +2715,35 @@ async function runLocalStagehandOwnedFullApply(args: {
       mode: STAGEHAND_MODE,
       systemPrompt,
     });
-    const result = await agent.execute({
-      page: ownedPage,
-      instruction,
-      variables: stagehandVariables(args.item),
-      maxSteps: STAGEHAND_OWNED_MAX_STEPS,
-      toolTimeout: STAGEHAND_TOOL_TIMEOUT_MS,
-      useSearch: false,
-      highlightCursor: false,
-    });
+    // Keep the DB lease alive while the agent works (reportTask re-arms it) so a
+    // long run can never be swept + double-claimed mid-flight.
+    const heartbeat = setInterval(() => {
+      void reportTask(args.item, 'BROWSER_RUNNING', 'LOCAL_STAGEHAND_OWNED_RUNNING', { provider }).catch(() => {});
+    }, 4 * 60 * 1000);
+    let result: { success?: boolean; completed?: boolean; message?: string; actions?: Array<Record<string, unknown>> };
+    try {
+      result = await Promise.race([
+        agent.execute({
+          page: ownedPage,
+          instruction,
+          variables: stagehandVariables(args.item),
+          maxSteps: STAGEHAND_OWNED_MAX_STEPS,
+          toolTimeout: STAGEHAND_OWNED_TOOL_TIMEOUT_MS,
+          // DeepSeek has no vision — the screenshot tool only produces images the
+          // model can't read and 90s timeouts on hung pages. DOM tools (ariaTree,
+          // act, fillForm) carry the whole flow.
+          excludeTools: ['screenshot'],
+          useSearch: false,
+          highlightCursor: false,
+        }),
+        (async () => {
+          await sleep(STAGEHAND_OWNED_DEADLINE_MS);
+          throw new Error(`local Stagehand exceeded ${Math.round(STAGEHAND_OWNED_DEADLINE_MS / 1000)}s deadline — handing over to fallback chain`);
+        })(),
+      ]);
+    } finally {
+      clearInterval(heartbeat);
+    }
     await ownedPage.waitForLoadState('networkidle', 20_000).catch(() => {});
     await ownedPage.waitForTimeout(2000);
     const actionText = JSON.stringify(result.actions ?? []).slice(0, 5000);
