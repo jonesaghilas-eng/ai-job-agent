@@ -20,6 +20,16 @@ function parseEmail(value: string): string | null {
   return match?.[0]?.toLowerCase() ?? null;
 }
 
+// Pull the most plausible application/contact email out of free text (the job ad),
+// so a form dead-end can still complete via email. Prefer application-ish
+// addresses; skip obvious noise (noreply, example, tracking pixels).
+function discoverEmailFromText(text: string): string | null {
+  const found = [...text.matchAll(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi)].map((m) => m[0].toLowerCase());
+  const clean = found.filter((e) => !/(no-?reply|noreply|donotreply|example\.|@sentry|@wixpress|\.(png|jpg|gif))/i.test(e));
+  if (clean.length === 0) return null;
+  return clean.find((e) => /(jobb|job|ansok|ansök|apply|rekry|recruit|\bhr\b|career|karriar|karriär|kontakt|info)/i.test(e)) ?? clean[0];
+}
+
 export async function POST(req: Request) {
   const unauthorized = checkWorkerAuth(req);
   if (unauthorized) return unauthorized;
@@ -31,8 +41,8 @@ export async function POST(req: Request) {
     return NextResponse.json({ success: false, error: 'Invalid JSON body' }, { status: 400 });
   }
   if (!body.jobKey) return NextResponse.json({ success: false, error: 'Missing jobKey' }, { status: 400 });
-  const email = parseEmail(body.email ?? '');
-  if (!email) return NextResponse.json({ success: false, error: 'Missing valid email' }, { status: 400 });
+  // Email may be passed (page-discovered) OR resolved from the job description below.
+  let email = parseEmail(body.email ?? '');
 
   const out = await withJobOwner(body.jobKey, async (userId) => {
     const user = await prisma.user.findUnique({ where: { id: userId } });
@@ -44,6 +54,15 @@ export async function POST(req: Request) {
     if (!job) return { success: false, error: 'Job not found', httpStatus: 404 };
     if (['APPLIED', 'REJECTED', 'DISCARDED'].includes(job.status)) {
       return { success: true, status: 'skipped', reason: 'job_already_final' };
+    }
+
+    // No email passed (or invalid)? Discover one from the job ad so a failed form
+    // can still complete via email. If there's genuinely no address, report cleanly.
+    if (!email) {
+      email = parseEmail(job.apply_target ?? '') || discoverEmailFromText(job.description ?? '');
+    }
+    if (!email) {
+      return { success: true, status: 'not_sent', reason: 'no_email_found' };
     }
 
     await prisma.job.update({

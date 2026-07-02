@@ -2061,6 +2061,41 @@ async function applyDiscoveredEmail(item: QueueItem, emailOrMailto: string, prov
   return true;
 }
 
+/** Scrape a plausible application/contact email from the visible page text. */
+async function scrapePageEmail(page: Page): Promise<string | null> {
+  try {
+    const text = await page.locator('body').innerText({ timeout: 3000 });
+    const found = [...text.matchAll(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi)].map((m) => m[0].toLowerCase());
+    const clean = found.filter((e) => !/(no-?reply|noreply|donotreply|example\.|@sentry|@wixpress|\.(png|jpg|gif))/i.test(e));
+    if (clean.length === 0) return null;
+    return clean.find((e) => /(jobb|job|ansok|ansök|apply|rekry|recruit|\bhr\b|career|karriar|karriär|kontakt|info)/i.test(e)) ?? clean[0];
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Last-resort completion when a form can't be filled/submitted: apply by EMAIL.
+ * Scrapes the page for a contact address and hands off to /api/worker/email-apply,
+ * which ALSO checks the job ad's description — so a form dead-end still completes as
+ * a real emailed application whenever any address exists. Returns true if it landed.
+ */
+async function tryEmailFallback(item: QueueItem, page: Page, provider: string, stageReport: StageReport[]): Promise<boolean> {
+  const pageEmail = await scrapePageEmail(page);
+  await report(item.jobKey, 'Formulär gick inte — provar e-postansökan', pageEmail ?? 'söker kontaktadress i annonsen');
+  const result = await api<{ status: string; reason?: string }>('/api/worker/email-apply', {
+    method: 'POST',
+    body: JSON.stringify({ jobKey: item.jobKey, email: pageEmail ?? '', sourceUrl: item.applyUrl }),
+  }).catch(() => ({ status: 'error' as const, reason: 'request_failed' }));
+  if (result.status === 'sent') {
+    await report(item.jobKey, 'Skickade e-postansökan (fallback)', pageEmail ?? 'kontakt ur annonsen');
+    await reportTask(item, 'SUBMITTED_VERIFIED', 'EMAIL_APPLIED_FALLBACK', { provider, stageReport });
+    return true;
+  }
+  if (result.status === 'skipped') return true;
+  return false; // no address found → caller proceeds to its normal failure path
+}
+
 async function processJob(shared: BrowserContext | null, item: QueueItem): Promise<void> {
   console.log(`[job ${item.jobKey}] ${item.title} @ ${item.company} → ${item.applyUrl}`);
   await reportTask(item, 'BROWSER_RUNNING', 'STARTING', { provider: providerForUrl(item.applyUrl) });
@@ -2339,6 +2374,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
         if (consecutiveEmptyFormSteps >= 3 && classification.provider === 'Teamtailor') {
           const reason = `Teamtailor showed ${consecutiveEmptyFormSteps} consecutive empty form steps`;
           await report(item.jobKey, 'Teamtailor-formulär laddade inte fält', reason);
+          if (await tryEmailFallback(item, page, provider, stageReport)) return;
           await softEscalate({
             item,
             phase: 'TEAMTAILOR_EMPTY_FORM_LOOP',
@@ -2455,6 +2491,10 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
           ? 'hittade jobbannons men ingen fungerande ansökningsknapp'
           : 'no fillable form found';
         await report(item.jobKey, 'Stötte på ett hinder', reason);
+        // Before giving up on a formless page, try to COMPLETE by email (page or ad
+        // contains a contact address) — this converts NO_FORM_FOUND into a real
+        // emailed application instead of a dead end.
+        if (await tryEmailFallback(item, page, provider, stageReport)) return;
         await softEscalate({
           item,
           phase: 'NO_FORM_FOUND',
