@@ -11,6 +11,7 @@ import Browserbase from '@browserbasehq/sdk';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const APP_URL = (process.env.APP_URL ?? '').replace(/\/$/, '');
 const WORKER_SECRET = process.env.WORKER_SECRET ?? '';
@@ -34,6 +35,7 @@ const APPLY_BROWSER_MODE = (process.env.APPLY_BROWSER_MODE ?? 'tiered').toLowerC
 // `npm start -- --login` (or LOGIN_MODE=true): sign in ONCE so the session persists.
 // With Browserbase it prints a live-view URL; locally it opens a visible browser.
 const LOGIN_MODE = process.argv.includes('--login') || process.env.LOGIN_MODE === 'true';
+const IS_MAIN = Boolean(process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href);
 const LOGIN_URLS = (process.env.LOGIN_URLS ?? 'https://www.linkedin.com/login')
   .split(',')
   .map((s) => s.trim())
@@ -52,7 +54,7 @@ const STAGEHAND_TOOL_TIMEOUT_MS = Number(process.env.STAGEHAND_TOOL_TIMEOUT_MS ?
 const BROWSERBASE_CAPTCHA_WAIT_MS = Number(process.env.BROWSERBASE_CAPTCHA_WAIT_MS ?? '45000');
 
 // Login mode doesn't need the app; the normal worker does.
-if (!LOGIN_MODE && (!APP_URL || !WORKER_SECRET)) {
+if (IS_MAIN && !LOGIN_MODE && (!APP_URL || !WORKER_SECRET)) {
   console.error('APP_URL and WORKER_SECRET are required.');
   process.exit(1);
 }
@@ -276,7 +278,7 @@ async function capture(page: Page, extra?: Record<string, unknown>): Promise<Rec
  * URL patterns or confirmation copy (SV/EN). Returns false when we can't tell, so
  * the caller can flag it for review instead of silently claiming success.
  */
-async function verifySubmitted(page: Page, beforeUrl: string): Promise<boolean> {
+export async function verifySubmitted(page: Page, beforeUrl: string): Promise<boolean> {
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
     const url = page.url();
@@ -370,8 +372,8 @@ async function visibleValidationErrors(page: Page): Promise<string[]> {
 }
 
 interface BrowserHealth { provider: string; status: 'unknown' | 'logged_in' | 'logged_out' | 'blocked'; loginUrl: string; lastCheckedAt?: string | null; detail?: string | null }
-interface ApplyAccount { name?: string | null; email?: string | null; password?: string | null; autoCreate?: boolean }
-interface QueueItem {
+export interface ApplyAccount { name?: string | null; email?: string | null; password?: string | null; autoCreate?: boolean }
+export interface QueueItem {
   applyTaskId?: string;
   applyRunId?: string;
   attemptCount?: number;
@@ -597,7 +599,7 @@ async function extractFields(
   return { fields, handles: kept, fileHandles };
 }
 
-async function classifyPage(page: Page): Promise<PageClassification> {
+export async function classifyPage(page: Page): Promise<PageClassification> {
   const url = page.url();
   const title = await page.title().catch(() => '');
   let body = '';
@@ -923,6 +925,259 @@ async function fillVisible(root: Page | Frame, selectors: string[], value: strin
       });
       filled++;
       if (!options?.all) return filled;
+    }
+  }
+  return filled;
+}
+
+async function fillVisibleEverywhere(page: Page, selectors: string[], value: string, options?: { all?: boolean }): Promise<number> {
+  let filled = 0;
+  for (const root of pageRoots(page)) {
+    const count = await fillVisible(root, selectors, value, options);
+    filled += count;
+    if (count > 0 && !options?.all) return filled;
+  }
+  return filled;
+}
+
+async function fillAuthBySemanticLabel(page: Page, args: {
+  email: string;
+  password: string;
+  fullName: string;
+  firstName: string;
+  lastName: string;
+}): Promise<number> {
+  const all = await Promise.all(pageRoots(page).map((root) => root.evaluate((data) => {
+    const text = (node: Element | null) => node?.textContent?.replace(/\s+/g, ' ').trim() || '';
+    const visible = (el: Element) => {
+      const rect = el.getBoundingClientRect();
+      const style = window.getComputedStyle(el);
+      return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+    };
+    const labelFor = (el: Element) => {
+      const e = el as HTMLInputElement;
+      return [
+        e.getAttribute('aria-label') || '',
+        e.getAttribute('placeholder') || '',
+        e.getAttribute('autocomplete') || '',
+        e.getAttribute('name') || '',
+        e.id || '',
+        e.id ? text(document.querySelector(`label[for="${CSS.escape(e.id)}"]`)) : '',
+        text(e.closest('label')),
+        text(e.closest('.field, .form-group, .form-field, .form-row, fieldset, div')),
+      ].filter(Boolean).join(' ').toLowerCase();
+    };
+    const setValue = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+      if (!value || String(el.value || '').trim()) return false;
+      el.value = value;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    };
+    let filled = 0;
+    for (const el of Array.from(document.querySelectorAll('input, textarea')) as Array<HTMLInputElement | HTMLTextAreaElement>) {
+      if (!visible(el) || el.disabled) continue;
+      const type = ((el as HTMLInputElement).type || el.tagName).toLowerCase();
+      if (['hidden', 'submit', 'button', 'image', 'reset', 'file', 'checkbox', 'radio'].includes(type)) continue;
+      const label = labelFor(el);
+      if (type === 'email' || /e-?post|email|mail/.test(label)) {
+        if (setValue(el, data.email)) filled++;
+      } else if (type === 'password' || /lösenord|losenord|password/.test(label)) {
+        if (setValue(el, data.password)) filled++;
+      } else if (/förnamn|fornamn|first name|given-name|given name/.test(label)) {
+        if (setValue(el, data.firstName)) filled++;
+      } else if (/efternamn|last name|family-name|family name|surname/.test(label)) {
+        if (setValue(el, data.lastName)) filled++;
+      } else if (/full.?name|namn|name/.test(label)) {
+        if (setValue(el, data.fullName)) filled++;
+      }
+    }
+    return filled;
+  }, args).catch(() => 0)));
+  return all.reduce((sum, count) => sum + count, 0);
+}
+
+async function visiblePasswordCount(page: Page): Promise<number> {
+  const counts = await Promise.all(pageRoots(page).map((root) =>
+    root.locator('input[type=password]:visible').count().catch(() => 0),
+  ));
+  return counts.reduce((sum, count) => sum + count, 0);
+}
+
+async function looksLikeCreateAccountForm(page: Page): Promise<boolean> {
+  if ((await visiblePasswordCount(page)) >= 2) return true;
+  const counts = await Promise.all(pageRoots(page).map((root) =>
+    root.locator('button, a, input[type=submit], input[type=button], [role=button]').evaluateAll((nodes) =>
+      nodes.filter((node) => {
+        const el = node as HTMLElement;
+        const input = node as HTMLInputElement;
+        const label = [
+          el.innerText,
+          el.textContent,
+          el.getAttribute('aria-label'),
+          el.getAttribute('title'),
+          input.value,
+        ].filter(Boolean).join(' ').toLowerCase();
+        return /create account|sign up|register|registrera|skapa konto|skapa profil|new account|nytt konto/.test(label);
+      }).length,
+    ).catch(() => 0),
+  ));
+  return counts.some((count) => count > 0);
+}
+
+async function fillRemainingAuthFields(page: Page, args: { email: string; fullName: string }): Promise<number> {
+  let filled = 0;
+  let genericText = 0;
+  for (const root of pageRoots(page)) {
+    const fields = await root.$$('input, textarea');
+    for (const field of fields) {
+      const meta = await field.evaluate((el) => {
+        const e = el as HTMLInputElement | HTMLTextAreaElement;
+        const text = (node: Element | null) => node?.textContent?.replace(/\s+/g, ' ').trim() || '';
+        const rect = e.getBoundingClientRect();
+        const style = window.getComputedStyle(e);
+        const visible = rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+        const idLabel = e.id ? text(document.querySelector(`label[for="${CSS.escape(e.id)}"]`)) : '';
+        const label = [
+          e.getAttribute('aria-label') || '',
+          e.getAttribute('placeholder') || '',
+          e.getAttribute('name') || '',
+          e.id || '',
+          idLabel,
+          text(e.closest('label')),
+          text(e.closest('.field, .form-group, .form-field, .form-row, fieldset, div')),
+        ].filter(Boolean).join(' ').toLowerCase();
+        return {
+          visible,
+          disabled: e.disabled,
+          type: ((e as HTMLInputElement).type || e.tagName).toLowerCase(),
+          value: String(e.value || '').trim(),
+          required: e.required || e.getAttribute('aria-required') === 'true',
+          checked: (e as HTMLInputElement).checked === true,
+          label,
+        };
+      }).catch(() => null);
+      if (!meta || !meta.visible || meta.disabled) continue;
+      if (meta.type === 'checkbox') {
+        const required = meta.required || /villkor|terms|privacy|integritet|gdpr|samtycke|consent/.test(meta.label);
+        const marketing = /newsletter|nyhetsbrev|marketing|erbjudanden|kampanj/.test(meta.label);
+        if (required && !marketing && !meta.checked) {
+          await field.check({ timeout: 3000 }).catch(async () => {
+            await field.evaluate((el) => {
+              (el as HTMLInputElement).checked = true;
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+            }).catch(() => {});
+          });
+          filled++;
+        }
+        continue;
+      }
+      if (['hidden', 'submit', 'button', 'image', 'reset', 'file', 'radio', 'password'].includes(meta.type)) continue;
+      if (meta.value || !meta.required) continue;
+      const value = /e-?post|email|mail/.test(meta.label)
+        ? args.email
+        : /namn|name/.test(meta.label)
+          ? args.fullName
+          : genericText++ === 0
+            ? args.fullName
+            : args.email;
+      await field.fill(value, { timeout: 3000 }).catch(async () => {
+        await field.evaluate((el, v) => {
+          (el as HTMLInputElement | HTMLTextAreaElement).value = v;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        }, value).catch(() => {});
+      });
+      filled++;
+    }
+  }
+  return filled;
+}
+
+async function forceFillRequiredAuthDom(page: Page, args: { email: string; fullName: string }): Promise<number> {
+  const all = await Promise.all(pageRoots(page).map((root) => root.evaluate((data) => {
+    let filled = 0;
+    let textIndex = 0;
+    const fire = (el: Element) => {
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    for (const node of Array.from(document.querySelectorAll('input, textarea'))) {
+      const el = node as HTMLInputElement | HTMLTextAreaElement;
+      const type = ((el as HTMLInputElement).type || el.tagName).toLowerCase();
+      if (['hidden', 'submit', 'button', 'image', 'reset', 'file', 'radio', 'password'].includes(type)) continue;
+      if (type === 'checkbox') {
+        const box = el as HTMLInputElement;
+        if ((box.required || box.getAttribute('aria-required') === 'true') && !box.checked) {
+          box.checked = true;
+          fire(box);
+          filled++;
+        }
+        continue;
+      }
+      if (!(el.required || el.getAttribute('aria-required') === 'true') || String(el.value || '').trim()) continue;
+      el.value = textIndex++ === 0 ? data.fullName : data.email;
+      fire(el);
+      filled++;
+    }
+    return filled;
+  }, args).catch(() => 0)));
+  return all.reduce((sum, count) => sum + count, 0);
+}
+
+async function fillRequiredAuthByLocator(page: Page, args: { email: string; fullName: string }): Promise<number> {
+  let filled = 0;
+  let textIndex = 0;
+  for (const root of pageRoots(page)) {
+    const fields = root.locator('input:visible:required:not([type="password"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]), textarea:visible:required');
+    const count = await fields.count().catch(() => 0);
+    for (let i = 0; i < count; i++) {
+      const field = fields.nth(i);
+      const current = await field.inputValue().catch(() => '');
+      if (current.trim()) continue;
+      const meta = await field.evaluate((el) => {
+        const e = el as HTMLInputElement | HTMLTextAreaElement;
+        const text = (node: Element | null) => node?.textContent?.replace(/\s+/g, ' ').trim() || '';
+        return [
+          e.getAttribute('aria-label') || '',
+          e.getAttribute('placeholder') || '',
+          e.getAttribute('name') || '',
+          e.id || '',
+          e.id ? text(document.querySelector(`label[for="${CSS.escape(e.id)}"]`)) : '',
+          text(e.closest('label')),
+          text(e.closest('.field, .form-group, .form-field, .form-row, fieldset, div')),
+        ].filter(Boolean).join(' ').toLowerCase();
+      }).catch(() => '');
+      const value = /e-?post|email|mail/.test(meta)
+        ? args.email
+        : /namn|name/.test(meta)
+          ? args.fullName
+          : textIndex++ === 0
+            ? args.fullName
+            : args.email;
+      await field.fill(value, { timeout: 3000 }).catch(async () => {
+        await field.evaluate((el, v) => {
+          (el as HTMLInputElement | HTMLTextAreaElement).value = v;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        }, value).catch(() => {});
+      });
+      filled++;
+    }
+    const boxes = root.locator('input:visible:required[type="checkbox"]');
+    const boxCount = await boxes.count().catch(() => 0);
+    for (let i = 0; i < boxCount; i++) {
+      const box = boxes.nth(i);
+      if (await box.isChecked().catch(() => true)) continue;
+      await box.check({ timeout: 3000 }).catch(async () => {
+        await box.evaluate((el) => {
+          (el as HTMLInputElement).checked = true;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        }).catch(() => {});
+      });
+      filled++;
     }
   }
   return filled;
@@ -1524,7 +1779,7 @@ async function stagehandAssist(args: {
   }
 }
 
-async function submitAuthForm(page: Page, item: QueueItem, mode: 'login' | 'create'): Promise<{ ok: boolean; detail: string }> {
+export async function submitAuthForm(page: Page, item: QueueItem, mode: 'login' | 'create'): Promise<{ ok: boolean; detail: string }> {
   const account = item.applyAccount;
   const email = account?.email?.trim() ?? '';
   const password = account?.password?.trim() ?? '';
@@ -1532,7 +1787,7 @@ async function submitAuthForm(page: Page, item: QueueItem, mode: 'login' | 'crea
 
   const beforeUrl = page.url();
   const { fullName, firstName, lastName } = splitName(account?.name, email);
-  const emailFilled = await fillVisible(page, [
+  let emailFilled = await fillVisibleEverywhere(page, [
     'input[type=email]',
     'input[autocomplete=email]',
     'input[name*="email" i]',
@@ -1542,13 +1797,23 @@ async function submitAuthForm(page: Page, item: QueueItem, mode: 'login' | 'crea
     'input[name*="mail" i]',
     'input[id*="mail" i]',
   ], email);
-  const passwordFilled = await fillVisible(page, ['input[type=password]'], password, { all: mode === 'create' });
+  let passwordFilled = await fillVisibleEverywhere(page, ['input[type=password]'], password, { all: mode === 'create' });
+  const semanticFilled = await fillAuthBySemanticLabel(page, { email, password, fullName, firstName, lastName });
+  const remainingFilled = await fillRemainingAuthFields(page, { email, fullName });
+  if (semanticFilled) {
+    emailFilled = Math.max(emailFilled, 1);
+    passwordFilled = Math.max(passwordFilled, 1);
+  }
+  if (remainingFilled) emailFilled = Math.max(emailFilled, 1);
 
   if (mode === 'create') {
-    await fillVisible(page, ['input[autocomplete=name]', 'input[name*="full" i][name*="name" i]', 'input[id*="full" i][id*="name" i]', 'input[placeholder*="name" i]', 'input[placeholder*="namn" i]'], fullName);
-    await fillVisible(page, ['input[autocomplete=given-name]', 'input[name*="first" i]', 'input[id*="first" i]', 'input[placeholder*="förnamn" i]'], firstName);
-    await fillVisible(page, ['input[autocomplete=family-name]', 'input[name*="last" i]', 'input[id*="last" i]', 'input[placeholder*="efternamn" i]'], lastName);
-    await checkRequiredAccountBoxes(page);
+    await fillVisibleEverywhere(page, ['input[autocomplete=name]', 'input[name*="full" i][name*="name" i]', 'input[id*="full" i][id*="name" i]', 'input[placeholder*="name" i]', 'input[placeholder*="namn" i]'], fullName);
+    await fillVisibleEverywhere(page, ['input[autocomplete=given-name]', 'input[name*="first" i]', 'input[id*="first" i]', 'input[placeholder*="förnamn" i]'], firstName);
+    await fillVisibleEverywhere(page, ['input[autocomplete=family-name]', 'input[name*="last" i]', 'input[id*="last" i]', 'input[placeholder*="efternamn" i]'], lastName);
+    await fillRemainingAuthFields(page, { email, fullName });
+    await forceFillRequiredAuthDom(page, { email, fullName });
+    await fillRequiredAuthByLocator(page, { email, fullName });
+    for (const root of pageRoots(page)) await checkRequiredAccountBoxes(root);
   }
 
   if (emailFilled === 0 && passwordFilled === 0) return { ok: false, detail: 'auth_fields_not_found' };
@@ -1567,17 +1832,46 @@ async function submitAuthForm(page: Page, item: QueueItem, mode: 'login' | 'crea
   await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => {});
   await page.waitForTimeout(1500);
 
-  const text = `${page.url()} ${await bodyText(page)}`;
+  let text = `${page.url()} ${await bodyText(page)}`;
   if (/verify|verification|confirm.*email|bekräfta.*e-?post|kod|code|two.?factor|2fa|bankid|magic link/i.test(text)) {
     return { ok: false, detail: 'email_or_2fa_verification_required' };
   }
-  const stillPassword = (await page.locator('input[type=password]').count().catch(() => 0)) > 0;
-  const authError = /invalid|incorrect|wrong password|fel lösenord|kunde inte logga in|no account|not found|already exists|redan registrerad/i.test(text);
+  let stillPassword = (await visiblePasswordCount(page)) > 0;
+  const authError = /invalid|incorrect|wrong password|fel lösenord|kunde inte logga in|no account|not found/i.test(text);
+  if (mode === 'create' && /already exists|redan registrerad|finns redan|account exists|email.*taken|e-?post.*används/i.test(text)) {
+    return { ok: false, detail: 'account_already_exists' };
+  }
   if (!stillPassword && (page.url() !== beforeUrl || !authError)) return { ok: true, detail: `${mode}_submitted` };
+
+  const requested = await page.evaluate(() => {
+    const visible = (el: Element) => {
+      const rect = el.getBoundingClientRect();
+      const style = window.getComputedStyle(el);
+      return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+    };
+    const form = Array.from(document.querySelectorAll('form')).find((candidate) =>
+      visible(candidate) && candidate.querySelector('input[type="password"], input[type="email"], input[name*="mail" i]'),
+    ) as HTMLFormElement | undefined;
+    if (!form) return false;
+    if (typeof form.requestSubmit === 'function') form.requestSubmit();
+    else form.submit();
+    return true;
+  }).catch(() => false);
+  if (requested) {
+    await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
+    await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => {});
+    await page.waitForTimeout(1000);
+    text = `${page.url()} ${await bodyText(page)}`;
+    if (/verify|verification|confirm.*email|bekräfta.*e-?post|kod|code|two.?factor|2fa|bankid|magic link/i.test(text)) {
+      return { ok: false, detail: 'email_or_2fa_verification_required' };
+    }
+    stillPassword = (await visiblePasswordCount(page)) > 0;
+    if (!stillPassword && page.url() !== beforeUrl) return { ok: true, detail: `${mode}_submitted_native` };
+  }
   return { ok: false, detail: authError ? 'auth_rejected' : 'auth_did_not_progress' };
 }
 
-async function attemptAccountAutomation(page: Page, item: QueueItem): Promise<{ status: 'continued' | 'needs_human' | 'failed'; reason: string }> {
+export async function attemptAccountAutomation(page: Page, item: QueueItem): Promise<{ status: 'continued' | 'needs_human' | 'failed'; reason: string }> {
   const account = item.applyAccount;
   if (!account?.email || !account.password) return { status: 'needs_human', reason: 'apply_account_credentials_missing' };
 
@@ -1586,10 +1880,16 @@ async function attemptAccountAutomation(page: Page, item: QueueItem): Promise<{ 
     return { status: 'needs_human', reason: 'human_verification_required' };
   }
 
-  const looksCreate = /create account|sign up|register|skapa konto|registrera|new account|candidate account/.test(text);
+  const looksCreate = /create account|sign up|register|skapa konto|registrera|new account|candidate account/.test(text) || await looksLikeCreateAccountForm(page);
   if (looksCreate && account.autoCreate) {
     const created = await submitAuthForm(page, item, 'create');
-    return created.ok ? { status: 'continued', reason: created.detail } : { status: 'needs_human', reason: created.detail };
+    if (created.ok) return { status: 'continued', reason: created.detail };
+    if (created.detail === 'account_already_exists') {
+      const loggedIn = await submitAuthForm(page, item, 'login');
+      if (loggedIn.ok) return { status: 'continued', reason: 'existing_account_login_submitted' };
+      return { status: 'needs_human', reason: loggedIn.detail };
+    }
+    return { status: 'needs_human', reason: created.detail };
   }
 
   const loggedIn = await submitAuthForm(page, item, 'login');
@@ -1602,14 +1902,20 @@ async function attemptAccountAutomation(page: Page, item: QueueItem): Promise<{ 
       await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
       await page.waitForTimeout(1200);
       const created = await submitAuthForm(page, item, 'create');
-      return created.ok ? { status: 'continued', reason: created.detail } : { status: 'needs_human', reason: created.detail };
+      if (created.ok) return { status: 'continued', reason: created.detail };
+      if (created.detail === 'account_already_exists') {
+        const relogged = await submitAuthForm(page, item, 'login');
+        if (relogged.ok) return { status: 'continued', reason: 'existing_account_login_submitted' };
+        return { status: 'needs_human', reason: relogged.detail };
+      }
+      return { status: 'needs_human', reason: created.detail };
     }
   }
 
   return { status: 'needs_human', reason: loggedIn.detail };
 }
 
-async function clickSubmit(page: Page): Promise<{ clicked: boolean; strategy: string }> {
+export async function clickSubmit(page: Page): Promise<{ clicked: boolean; strategy: string }> {
   if (await clickAction(page, SUBMIT_ACTIONS)) return { clicked: true, strategy: 'label' };
 
   for (const root of pageRoots(page)) {
@@ -1762,6 +2068,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
   // Tiered apply router: local Playwright is the cheap default; Browserbase is a
   // premium fallback for blocked providers, cloud-required runs, or later retries.
   const browserRuntime = chooseBrowserRuntime(item);
+  const browserbaseEscalated = (item.phase ?? '').startsWith('ESCALATE_BROWSERBASE');
   let perJob: Session | null = null;
   let context: BrowserContext;
   if (browserRuntime === 'browserbase' && REQUIRE_BROWSERBASE && !useBrowserbase) {
@@ -1790,16 +2097,24 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
         context = perJob.context;
       } catch (error) {
         const acquireError = browserbaseAcquirePhase(error);
-        await report(item.jobKey, `${acquireError.title} — faller tillbaka lokalt`, acquireError.message);
+        await report(
+          item.jobKey,
+          browserbaseEscalated ? acquireError.title : `${acquireError.title} — faller tillbaka lokalt`,
+          browserbaseEscalated
+            ? 'Svårt fall kräver Browserbase/agent-läge. Väntar i stället för att bränna lokala försök.'
+            : acquireError.message,
+        );
         await deadLetter(item.jobKey, acquireError.phase.toLowerCase(), acquireError.message, {
           applyUrl: item.applyUrl,
           provider: providerForUrl(item.applyUrl),
           browserbaseContextId: item.contextId,
+          browserbaseEscalated,
         });
         await reportTask(item, 'RETRY_SCHEDULED', acquireError.phase, {
           provider: providerForUrl(item.applyUrl),
           lastError: acquireError.message,
         });
+        if (browserbaseEscalated) return;
         perJob = await acquire(true, undefined, 'local', localProfileKey(item));
         context = perJob.context;
       }
@@ -2439,7 +2754,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
           if (submit.clicked) {
             await report(item.jobKey, 'Submit klickad', submit.strategy);
             await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
-            let verified = await verifySubmitted(page, beforeUrl);
+            const verified = await verifySubmitted(page, beforeUrl);
             let softVerified = false;
             if (!verified) {
               softVerified = await softSubmitSuccess(page);
@@ -2813,4 +3128,6 @@ async function main() {
   }
 }
 
-main();
+if (IS_MAIN) {
+  main();
+}

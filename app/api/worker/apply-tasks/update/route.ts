@@ -9,6 +9,25 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const MAX_ATTEMPTS = 5;
+const MAX_SUBMIT_UNVERIFIED_ATTEMPTS = Math.max(1, Number(process.env.MAX_SUBMIT_UNVERIFIED_ATTEMPTS ?? '1'));
+
+// Deterministic dead-ends: re-running these opens a fresh browser session and
+// reaches the exact same wall, so we never reschedule them (that was the worker
+// "working in vain" — NO_FORM_FOUND ×5 etc.). Human-blocked ones wait for the
+// user, not for a retry. Match on the phase with the ESCALATE_BROWSERBASE_ prefix
+// stripped so escalated variants are caught too.
+const TERMINAL_PHASES = new Set<string>([
+  'NO_FORM_FOUND',
+  'TEAMTAILOR_EMPTY_FORM_LOOP',
+  'JOB_CLOSED',
+  'SUBMIT_CONFIRMATION_REQUIRED',
+  'MISSING_TRUTHFUL',
+  'BROWSERBASE_NOT_CONFIGURED',
+]);
+function isTerminalPhase(phase: string | null | undefined): boolean {
+  if (!phase) return false;
+  return TERMINAL_PHASES.has(String(phase).replace(/^ESCALATE_BROWSERBASE_/, ''));
+}
 const RETRY_STATUSES = new Set<string>([ApplyTaskStatus.RETRY_SCHEDULED]);
 
 export async function POST(req: Request) {
@@ -61,20 +80,27 @@ export async function POST(req: Request) {
     : task.status;
   const shouldRetryUnverifiedSubmit =
     requested === ApplyTaskStatus.SUBMIT_UNVERIFIED &&
-    task.attempt_count < MAX_ATTEMPTS;
+    task.attempt_count < MAX_SUBMIT_UNVERIFIED_ATTEMPTS;
   const effectiveStatus = shouldRetryUnverifiedSubmit ? ApplyTaskStatus.RETRY_SCHEDULED : requested;
   const effectivePhase = shouldRetryUnverifiedSubmit
     ? 'SUBMIT_UNVERIFIED_RETRY_SCHEDULED'
     : body.phase ?? task.phase;
-  const retryDelayMs = String(effectivePhase).startsWith('ESCALATE_BROWSERBASE')
-    ? 5_000
-    : Math.min(5 * 60 * 1000, 20_000 * Math.max(task.attempt_count, 1));
-  const nextAttemptAt = RETRY_STATUSES.has(effectiveStatus)
+  const retryDelayMs = effectivePhase === 'BROWSERBASE_QUOTA_EXHAUSTED'
+    ? 30 * 60 * 1000
+    : String(effectivePhase).startsWith('ESCALATE_BROWSERBASE')
+      ? 5_000
+      : Math.min(5 * 60 * 1000, 20_000 * Math.max(task.attempt_count, 1));
+  // A deterministic dead-end must not be rescheduled — go terminal immediately so
+  // the worker stops re-opening browsers for a wall it can't get past.
+  const terminal = isTerminalPhase(effectivePhase);
+  const nextAttemptAt = RETRY_STATUSES.has(effectiveStatus) && !terminal
     ? new Date(Date.now() + retryDelayMs)
     : null;
-  const finalStatus = requested === ApplyTaskStatus.RETRY_SCHEDULED && task.attempt_count >= MAX_ATTEMPTS
+  const finalStatus = terminal
     ? ApplyTaskStatus.FAILED
-    : effectiveStatus;
+    : requested === ApplyTaskStatus.RETRY_SCHEDULED && task.attempt_count >= MAX_ATTEMPTS
+      ? ApplyTaskStatus.FAILED
+      : effectiveStatus;
 
   const data: Prisma.ApplyTaskUpdateInput = {
     status: finalStatus,
