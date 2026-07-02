@@ -8,7 +8,7 @@ import { ApplyTaskStatus, refreshApplyRunCounts } from '@/lib/apply/run';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-const MAX_ATTEMPTS = 5;
+const MAX_SUBMIT_UNVERIFIED_ATTEMPTS = Math.max(1, Number(process.env.MAX_SUBMIT_UNVERIFIED_ATTEMPTS ?? '1'));
 
 export async function POST(req: Request) {
   const unauthorized = checkWorkerAuth(req);
@@ -45,7 +45,7 @@ export async function POST(req: Request) {
       await tx.applyTask.updateMany({
         where: {
           job_id: body.jobKey,
-          attempt_count: { lt: MAX_ATTEMPTS },
+          attempt_count: { lt: MAX_SUBMIT_UNVERIFIED_ATTEMPTS },
           status: { notIn: [ApplyTaskStatus.SUBMITTED_VERIFIED, ApplyTaskStatus.SKIPPED] },
         },
         data: {
@@ -60,12 +60,12 @@ export async function POST(req: Request) {
       await tx.applyTask.updateMany({
         where: {
           job_id: body.jobKey,
-          attempt_count: { gte: MAX_ATTEMPTS },
+          attempt_count: { gte: MAX_SUBMIT_UNVERIFIED_ATTEMPTS },
           status: { notIn: [ApplyTaskStatus.SUBMITTED_VERIFIED, ApplyTaskStatus.SKIPPED] },
         },
         data: {
           status: ApplyTaskStatus.SUBMIT_UNVERIFIED,
-          phase: 'SUBMIT_CLICKED_UNVERIFIED_MAX_ATTEMPTS',
+          phase: 'SUBMIT_CLICKED_UNVERIFIED_EXHAUSTED',
           lease_until: null,
           worker_id: null,
           next_attempt_at: null,
