@@ -1,0 +1,57 @@
+import { NextResponse } from 'next/server';
+import { prisma } from '@/lib/db';
+import { checkWorkerAuth } from '@/lib/worker-auth';
+import { withJobOwner } from '@/lib/worker-scope';
+import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+/**
+ * The worker hit a REQUIRED field it couldn't answer from the user's Application Info.
+ * Record it as a request so it shows up in the Profile tab for the user to fill —
+ * that's what makes the profile "grow" from real form encounters. Deduped against
+ * fields already answered or already requested.
+ */
+export async function POST(req: Request) {
+  const unauthorized = checkWorkerAuth(req);
+  if (unauthorized) return unauthorized;
+
+  let body: { jobKey?: string; fields?: { key?: string; label?: string }[] };
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ success: false, error: 'Invalid JSON body' }, { status: 400 });
+  }
+  if (!body.jobKey || !Array.isArray(body.fields) || body.fields.length === 0) {
+    return NextResponse.json({ success: false, error: 'Missing jobKey or fields' }, { status: 400 });
+  }
+
+  const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 40);
+
+  try {
+    await withJobOwner(body.jobKey, async (userId) => {
+      const user = await prisma.user.findUnique({ where: { id: userId }, select: { preferences_json: true } });
+      if (!user) return;
+      const prefs = parsePreferences(user.preferences_json);
+      const have = new Set([...Object.keys(prefs.apply_profile), ...prefs.apply_requests.map((r) => r.key)]);
+      const additions = (body.fields ?? [])
+        .map((f) => ({ key: (f.key && slug(f.key)) || slug(f.label ?? ''), label: (f.label ?? f.key ?? '').trim() }))
+        .filter((f) => f.key && f.label && !have.has(f.key));
+      if (additions.length === 0) return;
+      // Dedup within this batch too.
+      const seen = new Set<string>();
+      const merged = [...prefs.apply_requests];
+      for (const a of additions) {
+        if (seen.has(a.key)) continue;
+        seen.add(a.key);
+        merged.push(a);
+      }
+      const next = sanitizePreferences({ apply_requests: merged.slice(0, 50) }, prefs);
+      await prisma.user.update({ where: { id: userId }, data: { preferences_json: JSON.stringify(next) } });
+    });
+  } catch (e) {
+    console.error('worker/field-request failed:', e instanceof Error ? e.message : e);
+  }
+  return NextResponse.json({ success: true });
+}

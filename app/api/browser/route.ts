@@ -12,10 +12,11 @@ export async function GET() {
 }
 
 /** Start a one-time sign-in: returns a live-view URL to log in (LinkedIn, etc.). */
-export async function POST() {
+export async function POST(req: Request) {
   try {
+    const body = await req.json().catch(() => ({})) as { provider?: string };
     return await withUser(async (user) => {
-      const { liveViewUrl } = await connectBrowser(user);
+      const { liveViewUrl } = await connectBrowser(user, body.provider);
       return NextResponse.json({ success: true, liveViewUrl });
     });
   } catch (error) {

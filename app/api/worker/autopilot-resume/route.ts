@@ -57,6 +57,7 @@ async function resolveSoftWaitpointsForAutopilot(jobKey: string) {
 
 async function ensureDurableApplyTask(job: {
   id: string;
+  user_id: string;
   title: string | null;
   company: string | null;
   apply_method: string | null;
@@ -100,7 +101,16 @@ async function ensureDurableApplyTask(job: {
   const recyclable = await prisma.applyTask.findMany({
     where: {
       job_id: job.id,
-      status: { in: [ApplyTaskStatus.BLOCKED_HUMAN, ApplyTaskStatus.FAILED, ApplyTaskStatus.SUBMIT_UNVERIFIED, ApplyTaskStatus.RETRY_SCHEDULED] },
+      status: {
+        in: [
+          ApplyTaskStatus.QUEUED,
+          ApplyTaskStatus.BROWSER_RUNNING,
+          ApplyTaskStatus.BLOCKED_HUMAN,
+          ApplyTaskStatus.FAILED,
+          ApplyTaskStatus.SUBMIT_UNVERIFIED,
+          ApplyTaskStatus.RETRY_SCHEDULED,
+        ],
+      },
     },
     select: { id: true, apply_run_id: true },
   });
@@ -108,6 +118,7 @@ async function ensureDurableApplyTask(job: {
     await prisma.applyTask.updateMany({
       where: { id: { in: recyclable.map((task) => task.id) } },
       data: {
+        user_id: job.user_id,
         status: ApplyTaskStatus.QUEUED,
         phase: 'AUTOPILOT_FORCE_RESUME',
         next_attempt_at: new Date(),
@@ -129,6 +140,7 @@ async function ensureDurableApplyTask(job: {
       settings_json: JSON.stringify({ source: 'autopilot_resume', jobId: job.id }),
       tasks: {
         create: {
+          user_id: job.user_id,
           job_id: job.id,
           status: ApplyTaskStatus.QUEUED,
           phase: 'AUTOPILOT_FORCE_RESUME',

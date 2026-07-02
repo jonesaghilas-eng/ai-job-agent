@@ -23,14 +23,16 @@ const USER_AGENT =
 // Local fallback profile (used only when Browserbase isn't configured).
 const USER_DATA_DIR = process.env.USER_DATA_DIR ?? './nexus-profile';
 
-// Managed cloud browser (Browserbase): gives the agent its OWN persistent,
-// anti-bot, logged-in browser. With a CONTEXT id the session reuses saved logins.
+// Managed cloud browser (Browserbase). The worker keeps this code path for an
+// explicit future opt-in, but local Stagehand is the default because Browserbase
+// quota must never stop the apply queue.
 const BB_API_KEY = process.env.BROWSERBASE_API_KEY ?? '';
 const BB_PROJECT_ID = process.env.BROWSERBASE_PROJECT_ID ?? '';
 const BB_CONTEXT_ID = process.env.BROWSERBASE_CONTEXT_ID ?? '';
-const useBrowserbase = Boolean(BB_API_KEY);
+const BROWSERBASE_WORKER_ENABLED = process.env.BROWSERBASE_WORKER_ENABLED === 'true';
+const useBrowserbase = BROWSERBASE_WORKER_ENABLED && Boolean(BB_API_KEY);
 const REQUIRE_BROWSERBASE = process.env.REQUIRE_BROWSERBASE === 'true';
-const APPLY_BROWSER_MODE = (process.env.APPLY_BROWSER_MODE ?? 'tiered').toLowerCase();
+const APPLY_BROWSER_MODE = (process.env.APPLY_BROWSER_MODE ?? 'local').toLowerCase();
 
 // `npm start -- --login` (or LOGIN_MODE=true): sign in ONCE so the session persists.
 // With Browserbase it prints a live-view URL; locally it opens a visible browser.
@@ -48,24 +50,36 @@ const WORKER_CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY ?? 
 const browserbaseProject = () => (BB_PROJECT_ID ? { projectId: BB_PROJECT_ID } : {});
 const STAGEHAND_ENABLED = process.env.STAGEHAND_ENABLED !== 'false';
 const STAGEHAND_MODEL = process.env.STAGEHAND_MODEL ?? 'openai/gpt-5';
-// Local Stagehand: run the AI act/observe/extract layer against the LOCAL browser
-// (no Browserbase). Opt-in and needs its own LLM key on the worker. When off, the
-// worker behaves exactly as before (deterministic fill only) — additive, safe.
-const STAGEHAND_LOCAL = process.env.STAGEHAND_LOCAL === 'true';
+// Local Stagehand: run the AI act/observe/extract layer without Browserbase. The
+// reliable path is "Stagehand owns Chromium"; CDP-attach stays opt-in only.
+const STAGEHAND_LOCAL = process.env.STAGEHAND_LOCAL !== 'false';
+const STAGEHAND_LOCAL_OWNED = process.env.STAGEHAND_LOCAL_OWNED !== 'false';
 const STAGEHAND_LLM_API_KEY = process.env.STAGEHAND_LLM_API_KEY ?? '';
 // DeepSeek is OpenAI-compatible — point Stagehand's LLM client at its endpoint so the
 // DOM observe/act layer runs on DeepSeek (no OpenAI/Anthropic, no vision needed).
 const STAGEHAND_LLM_BASE_URL = process.env.STAGEHAND_LLM_BASE_URL ?? 'https://api.deepseek.com/v1';
 const STAGEHAND_LOCAL_MODEL = process.env.STAGEHAND_LOCAL_MODEL ?? 'deepseek-chat';
 const STAGEHAND_CDP_PORT = Number(process.env.STAGEHAND_CDP_PORT ?? '9222');
-// Master switch for the local DOM layer (adds the CDP port to the browser). The LLM
-// key is sourced per-job from the user's saved DeepSeek key (plumbed via the queue)
-// or STAGEHAND_LLM_API_KEY — so activating needs only STAGEHAND_LOCAL=true on Railway.
-const stagehandLocalReady = STAGEHAND_ENABLED && STAGEHAND_LOCAL;
-const STAGEHAND_MODE = (process.env.STAGEHAND_MODE ?? 'hybrid') as 'dom' | 'hybrid';
+// Local Stagehand via CDP is intentionally guarded behind a second flag. Empirical
+// verification showed that exposing CDP for a Playwright persistent context breaks
+// Playwright's own control pipe in our Railway setup. Keep it off unless we later
+// refactor to Stagehand-owned browser sessions.
+const STAGEHAND_LOCAL_CDP = process.env.STAGEHAND_LOCAL_CDP === 'true';
+const stagehandLocalReady = STAGEHAND_ENABLED && STAGEHAND_LOCAL && STAGEHAND_LOCAL_CDP;
+const STAGEHAND_MODE = (process.env.STAGEHAND_MODE ?? 'dom') as 'dom' | 'hybrid';
 const STAGEHAND_MAX_STEPS = Number(process.env.STAGEHAND_MAX_STEPS ?? '8');
 const STAGEHAND_TOOL_TIMEOUT_MS = Number(process.env.STAGEHAND_TOOL_TIMEOUT_MS ?? '45000');
+const STAGEHAND_OWNED_MAX_STEPS = Number(process.env.STAGEHAND_OWNED_MAX_STEPS ?? '28');
+const STAGEHAND_OWNED_FIRST = process.env.STAGEHAND_OWNED_FIRST !== 'false';
 const BROWSERBASE_CAPTCHA_WAIT_MS = Number(process.env.BROWSERBASE_CAPTCHA_WAIT_MS ?? '45000');
+const SKYVERN_API_KEY = process.env.SKYVERN_API_KEY ?? '';
+const SKYVERN_BASE_URL = (process.env.SKYVERN_BASE_URL ?? 'https://api.skyvern.com').replace(/\/$/, '');
+const SKYVERN_ENABLED = process.env.SKYVERN_ENABLED !== 'false' && Boolean(SKYVERN_API_KEY);
+const SKYVERN_ENGINE = process.env.SKYVERN_ENGINE ?? 'skyvern-2.0';
+const SKYVERN_MAX_STEPS = Number(process.env.SKYVERN_MAX_STEPS ?? '25');
+const SKYVERN_TIMEOUT_MS = Number(process.env.SKYVERN_TIMEOUT_MS ?? String(8 * 60 * 1000));
+const SKYVERN_POLL_MS = Number(process.env.SKYVERN_POLL_MS ?? '5000');
+const SKYVERN_PROXY_LOCATION = process.env.SKYVERN_PROXY_LOCATION ?? 'RESIDENTIAL';
 
 // Login mode doesn't need the app; the normal worker does.
 if (IS_MAIN && !LOGIN_MODE && (!APP_URL || !WORKER_SECRET)) {
@@ -410,6 +424,9 @@ export interface QueueItem {
   readyToSubmit?: boolean;
   browserHealth?: BrowserHealth[];
   applyAccount?: ApplyAccount;
+  // Personal-info map the user filled in the Profile tab (phone, address, salary, …)
+  // used to fill form fields; grows as the agent requests missing fields.
+  applyProfile?: Record<string, string>;
   // The job owner's DeepSeek key (decrypted server-side) so the local DOM-assist can
   // run on the user's own model without any secret set on the worker.
   stagehandLlm?: { apiKey: string; baseUrl?: string; model?: string } | null;
@@ -449,6 +466,7 @@ function providerForUrl(url: string): string {
 }
 
 function chooseBrowserRuntime(item: QueueItem): BrowserRuntime {
+  if (!useBrowserbase) return 'local';
   if (APPLY_BROWSER_MODE === 'local') return 'local';
   if (APPLY_BROWSER_MODE === 'browserbase' || APPLY_BROWSER_MODE === 'cloud') return 'browserbase';
   // Circuit breaker open (quota/session failures) → local, so retries aren't wasted.
@@ -464,11 +482,24 @@ function chooseBrowserRuntime(item: QueueItem): BrowserRuntime {
 }
 
 function shouldEscalateWithBrowserbase(item: QueueItem, phase: string): boolean {
+  if (!useBrowserbase) return false;
   if (!browserbaseAvailable() || !item.contextId) return false;
   if ((item.phase ?? '').startsWith('ESCALATE_BROWSERBASE')) return false;
   if (phase.startsWith('ESCALATE_BROWSERBASE')) return false;
   if (/CAPTCHA|LOGIN_HANDOFF|MISSING_TRUTHFUL|JOB_CLOSED|BROWSERBASE|EMAIL_|SUBMIT_CONFIRMATION_REQUIRED/.test(phase)) return false;
   return true;
+}
+
+function ensureStagehandChromePath(): void {
+  if (process.env.CHROME_PATH && fs.existsSync(process.env.CHROME_PATH)) return;
+  try {
+    const executablePath = chromium.executablePath();
+    if (executablePath && fs.existsSync(executablePath)) {
+      process.env.CHROME_PATH = executablePath;
+    }
+  } catch {
+    // Stagehand will report the actionable startup error if Playwright has no browser.
+  }
 }
 
 function normalizeApplyUrl(url: string): string {
@@ -566,7 +597,11 @@ async function extractFieldCandidates(
       const style = window.getComputedStyle(e);
       const rect = e.getBoundingClientRect();
       const visible = rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-      if (!visible || ['hidden', 'submit', 'button', 'image', 'reset'].includes(type)) return null;
+      // File upload widgets are often hidden behind custom dropzones (Recman,
+      // Workday, Teamtailor). Keep hidden file inputs so uploadCv() can attach
+      // the CV directly; hide/visibility only disqualifies ordinary fields.
+      if (type !== 'file' && !visible) return null;
+      if (['hidden', 'submit', 'button', 'image', 'reset'].includes(type)) return null;
       const labelledBy = (e.getAttribute('aria-labelledby') || '')
         .split(/\\s+/)
         .map((id) => text(document.getElementById(id)))
@@ -586,6 +621,9 @@ async function extractFieldCandidates(
         e.getAttribute('name') ||
         e.id ||
         '';
+      const meaningfulLabel = label.replace(/[\\s:._-]+/g, '').trim();
+      if ((type === 'checkbox' || type === 'radio') && !e.required && !e.getAttribute('aria-required') && meaningfulLabel.length < 4) return null;
+      if ((type === 'checkbox' || type === 'radio') && /chakra-switch__input|cookie|cookies/i.test([e.className || '', label].join(' ')) && !/villkor|integritet|privacy|gdpr|samtycke|consent|terms/i.test(label)) return null;
       const options =
         tag === 'select'
           ? Array.from(e.options).map((o) => o.text || o.value).filter(Boolean)
@@ -722,9 +760,13 @@ async function findAction(page: Page, labels: string[]): Promise<ElementHandle |
         const rect = e.getBoundingClientRect();
         const disabled = input.disabled || e.getAttribute('aria-disabled') === 'true';
         const visible = rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-        return { label, href, disabled, visible };
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const top = document.elementFromPoint(cx, cy);
+        const occluded = Boolean(top && top !== e && !e.contains(top) && !top.contains(e));
+        return { label, href, disabled, visible, occluded };
       }).catch(() => null);
-      if (!meta || meta.disabled || !meta.visible) continue;
+      if (!meta || meta.disabled || !meta.visible || meta.occluded) continue;
       if (!includesAny(`${meta.label} ${meta.href ?? ''}`, labels)) continue;
       const score = actionScore(meta, labels);
       if (!best || score > best.score) best = { handle: h, score };
@@ -770,19 +812,27 @@ async function waitForAnyFormField(page: Page, timeoutMs: number): Promise<boole
 }
 
 /** Download the user's CV from the app and upload it to every file input. */
-async function uploadCv(jobKey: string, fileHandles: ElementHandle[]): Promise<number> {
-  if (fileHandles.length === 0) return 0;
+async function fetchCvFile(jobKey: string): Promise<{ filename: string; mime: string; buf: Buffer } | null> {
   const res = await fetch(`${APP_URL}/api/worker/cv?jobKey=${encodeURIComponent(jobKey)}`, {
     headers: { Authorization: `Bearer ${WORKER_SECRET}` },
   });
   if (!res.ok) {
-    console.log(`[job ${jobKey}] no CV available to upload (${res.status}).`);
-    return 0;
+    console.log(`[job ${jobKey}] no CV available (${res.status}).`);
+    return null;
   }
   const filename = (res.headers.get('x-filename') || 'CV.pdf').replace(/[^\w.-]+/g, '_');
+  const mime = res.headers.get('content-type') || 'application/pdf';
   const buf = Buffer.from(await res.arrayBuffer());
-  const tmp = path.join(os.tmpdir(), `nexus-cv-${Date.now()}-${filename}`);
-  fs.writeFileSync(tmp, buf);
+  return { filename, mime, buf };
+}
+
+/** Download the user's CV from the app and upload it to every file input. */
+async function uploadCv(jobKey: string, fileHandles: ElementHandle[]): Promise<number> {
+  if (fileHandles.length === 0) return 0;
+  const cv = await fetchCvFile(jobKey);
+  if (!cv) return 0;
+  const tmp = path.join(os.tmpdir(), `nexus-cv-${Date.now()}-${cv.filename}`);
+  fs.writeFileSync(tmp, cv.buf);
   let uploaded = 0;
   for (const h of fileHandles) {
     try {
@@ -794,6 +844,28 @@ async function uploadCv(jobKey: string, fileHandles: ElementHandle[]): Promise<n
   }
   fs.unlinkSync(tmp);
   return uploaded;
+}
+
+async function stabilizeAfterCvUpload(page: Page): Promise<{ radioChecked: number; nextReady: boolean }> {
+  let radioChecked = 0;
+  const deadline = Date.now() + 45_000;
+  while (Date.now() < deadline) {
+    await acceptConsent(page).catch(() => {});
+    for (const root of pageRoots(page)) {
+      radioChecked += await checkAutonomousRadios(root).catch(() => 0);
+    }
+    const next = await findAction(page, NEXT_ACTIONS);
+    if (next) return { radioChecked, nextReady: true };
+    const stillUploading = await page.evaluate(() => {
+      const body = document.body?.innerText || '';
+      const disabledNext = Array.from(document.querySelectorAll('button'))
+        .some((button) => /nästa|next|continue|fortsätt/i.test(button.textContent || '') && (button as HTMLButtonElement).disabled);
+      return /\\b\\d{1,3}%\\b|laddar|uploading|tolkar|parsing/i.test(body) || disabledNext;
+    }).catch(() => false);
+    if (!stillUploading) break;
+    await page.waitForTimeout(1500);
+  }
+  return { radioChecked, nextReady: Boolean(await findAction(page, NEXT_ACTIONS)) };
 }
 
 async function fill(handles: ElementHandle[], fields: RawField[], answers: FieldAnswer[]) {
@@ -1289,6 +1361,7 @@ async function checkAutonomousRadios(root: Page | Frame): Promise<number> {
       else if (/fyllt 18|18 ?år|18 ?ar|över 18|minst 18|myndig|18 ?years|over 18|at least 18|är du 18/.test(groupLabel)) choice = pick([/^ja$|yes|\bja\b/]);
       else if (/arbetstillstånd|arbetstillstand|rätt att arbeta|ratt att arbeta|right to work|eligible to work|legally.*work|arbeta i sverige/.test(groupLabel)) choice = pick([/^ja$|yes|\bja\b/]);
       else if (/införstådd|inforstadd|medveten|aware|acknowledge|förstår du|forstar du|accepterar|kan du arbeta|schemat är förlagt|schemat ar forlagt|dag,? kväll|dag,? kvall/.test(groupLabel)) choice = pick([/^ja$|yes|accept|agree|\bja\b/]);
+      else if (/automatiskt.*(tolka|parse).*cv|tolka.*cv|parse.*resume|information från ditt cv|information from your (cv|resume)/.test(groupLabel)) choice = pick([/^true$|^ja$|yes|\bja\b/]);
       if (!choice) continue;
       choice.checked = true;
       choice.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1356,7 +1429,7 @@ async function fillCommonApplicationAnswers(root: Page | Frame): Promise<number>
  */
 async function fillLabeledText(
   root: Page | Frame,
-  data: { firstName: string; lastName: string; fullName: string; email: string; phone: string },
+  data: { firstName: string; lastName: string; fullName: string; email: string; phone: string; profile: Record<string, string> },
 ): Promise<number> {
   return root
     .evaluate((d) => {
@@ -1394,6 +1467,43 @@ async function fillLabeledText(
         else if (/full ?name|fullständigt|hela namnet|ditt namn/.test(label) || (/\bnamn\b|\bname\b/.test(label) && !/användar|user|company|företag|referen|kontakt.*person/.test(label))) val = d.fullName;
         else if (type === 'email' || /e-?post|e-?mail|email/.test(label)) val = d.email;
         else if (d.phone && (type === 'tel' || /telefon|\bmobil|phone|mobile|\btel\b|contact number|mobilnummer/.test(label))) val = d.phone;
+        // Fill from the user's Application Info map by matching the field label.
+        if (!val) {
+          const KEYMAP: Record<string, RegExp> = {
+            address: /adress|gatuadress|\bstreet\b/,
+            postal_code: /postnummer|postnr|postal|\bzip\b|post ?code/,
+            city: /\bort\b|\bstad\b|\bcity\b|\btown\b|hemort/,
+            municipality: /kommun|municipality/,
+            county: /\blän\b|region|county/,
+            country: /\bland\b|\bcountry\b|nationalitet/,
+            date_of_birth: /födelsedatum|fodelsedatum|birth ?date|date of birth|\bdob\b/,
+            personal_number: /personnummer|personal identity|national id|\bssn\b/,
+            citizenship: /medborgarskap|citizenship/,
+            work_authorization: /arbetstillstånd|rätt att arbeta|work permit|right to work|eligible to work/,
+            salary_expectation: /löneanspråk|\blön\b|\bsalary\b|ersättning|compensation|pay expectation/,
+            availability: /tillgänglig|startdatum|start ?date|available/,
+            notice_period: /uppsägningstid|notice period/,
+            linkedin: /linkedin/,
+            portfolio: /portfolio|hemsida|website|webbsida/,
+            github: /github/,
+            driving_license: /körkort|driving licen|driver.?s licen/,
+            education_level: /utbildningsnivå|education level|highest education/,
+            degree: /examen|\bdegree\b|program/,
+            school: /skola|universitet|university|school/,
+            graduation_year: /examensår|graduation year|year graduated/,
+            experience_years: /år.*erfarenhet|years.*experience|experience.*years/,
+            reference: /referens|\breference\b/,
+          };
+          for (const [k, re] of Object.entries(KEYMAP)) {
+            if (d.profile[k] && re.test(label)) { val = d.profile[k]; break; }
+          }
+          if (!val) {
+            for (const [k, v] of Object.entries(d.profile)) {
+              const words = k.replace(/_/g, ' ');
+              if (v && words.length > 2 && label.includes(words)) { val = v; break; }
+            }
+          }
+        }
         if (val && setValue(el, val)) filled++;
       }
       return filled;
@@ -1445,6 +1555,69 @@ async function clickEligibilityChoices(root: Page | Frame): Promise<number> {
       return clicked;
     })
     .catch(() => 0);
+}
+
+async function selectProfileOptions(root: Page | Frame, profile: Record<string, string>): Promise<number> {
+  return root.evaluate((profileMap) => {
+    const norm = (value: string) => (value || '').toLowerCase().replace(/\s+/g, ' ').trim();
+    const text = (node: Element | null) => node?.textContent?.replace(/\s+/g, ' ').trim() || '';
+    const keyMap: Record<string, RegExp> = {
+      city: /\bort\b|\bstad\b|\bcity\b|\btown\b|hemort/,
+      municipality: /kommun|municipality/,
+      county: /\blän\b|region|county/,
+      country: /\bland\b|\bcountry\b|nationalitet/,
+      citizenship: /medborgarskap|citizenship/,
+      work_authorization: /arbetstillstånd|rätt att arbeta|work permit|right to work|eligible to work/,
+      salary_expectation: /löneanspråk|\blön\b|\bsalary\b|ersättning|compensation|pay expectation/,
+      availability: /tillgänglig|startdatum|start ?date|available/,
+      notice_period: /uppsägningstid|notice period/,
+      driving_license: /körkort|driving licen|driver.?s licen/,
+      education_level: /utbildningsnivå|education level|highest education/,
+      degree: /examen|\bdegree\b|program/,
+      school: /skola|universitet|university|school/,
+      graduation_year: /examensår|graduation year|year graduated/,
+      experience_years: /år.*erfarenhet|years.*experience|experience.*years/,
+    };
+    const profileAnswer = (label: string) => {
+      for (const [key, re] of Object.entries(keyMap)) {
+        const value = profileMap[key];
+        if (value && re.test(label)) return value;
+      }
+      for (const [key, value] of Object.entries(profileMap)) {
+        const words = key.replace(/_/g, ' ');
+        if (value && words.length > 2 && label.includes(words)) return value;
+      }
+      return '';
+    };
+    let selected = 0;
+    for (const select of Array.from(document.querySelectorAll('select')) as HTMLSelectElement[]) {
+      const rect = select.getBoundingClientRect();
+      const style = window.getComputedStyle(select);
+      if (select.disabled || rect.width <= 0 || rect.height <= 0 || style.visibility === 'hidden' || style.display === 'none') continue;
+      if (select.value && !/^(choose|select|välj|--)/i.test(select.selectedOptions[0]?.textContent || '')) continue;
+      const label = norm([
+        select.getAttribute('aria-label') || '',
+        select.id ? text(document.querySelector(`label[for="${CSS.escape(select.id)}"]`)) : '',
+        text(select.closest('label')),
+        text(select.closest('.field, .form-group, .form-field, .form-row, fieldset, div')),
+        select.name || '',
+        select.id || '',
+      ].join(' '));
+      const wanted = norm(profileAnswer(label));
+      if (!wanted) continue;
+      const option = Array.from(select.options).find((o) => {
+        if (!o.value || o.disabled || /^(choose|select|välj|--)/i.test(o.textContent || '')) return false;
+        const haystack = norm(`${o.text} ${o.value}`);
+        return haystack === wanted || haystack.includes(wanted) || wanted.includes(haystack);
+      });
+      if (!option) continue;
+      select.value = option.value;
+      select.dispatchEvent(new Event('input', { bubbles: true }));
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      selected++;
+    }
+    return selected;
+  }, profile).catch(() => 0);
 }
 
 async function autonomousDomSweep(page: Page, item: QueueItem): Promise<number> {
@@ -1499,7 +1672,8 @@ async function autonomousDomSweep(page: Page, item: QueueItem): Promise<number> 
     }
     // Label-based rescue for fields whose attributes don't match (e.g. Oniverse's
     // "EFTERNAMN" with a non-English input name) — grounded in the real candidate.
-    changed += await fillLabeledText(root, { firstName, lastName, fullName, email, phone });
+    changed += await fillLabeledText(root, { firstName, lastName, fullName, email, phone, profile: item.applyProfile ?? {} });
+    changed += await selectProfileOptions(root, item.applyProfile ?? {});
     changed += await checkRequiredAccountBoxes(root);
     changed += await selectAutonomousOptions(root);
     changed += await checkAutonomousRadios(root);
@@ -1513,6 +1687,7 @@ async function autonomousDomSweep(page: Page, item: QueueItem): Promise<number> 
   // rather than fabricated.
   await sleep(1200);
   for (const root of pageRoots(page)) {
+    changed += await selectProfileOptions(root, item.applyProfile ?? {});
     changed += await selectAutonomousOptions(root);
   }
   return changed;
@@ -1883,7 +2058,8 @@ async function createStagehandClient(session: Session | null, item: QueueItem): 
   // DeepSeek key to drive the DOM observe/act layer).
   if (!useCloud && !(stagehandLocalReady && localKey)) return null;
   try {
-    const { Stagehand, AISdkClient } = await import('@browserbasehq/stagehand');
+    ensureStagehandChromePath();
+    const { Stagehand } = await import('@browserbasehq/stagehand');
     const logger = (line: { message?: string; category?: string }) => {
       if (line?.message && /error|warn|captcha|action/i.test(line.message)) {
         console.log(`[job ${item.jobKey}] stagehand: ${line.message}`);
@@ -1896,7 +2072,9 @@ async function createStagehandClient(session: Session | null, item: QueueItem): 
         apiKey: BB_API_KEY,
         projectId: BB_PROJECT_ID || undefined,
         browserbaseSessionID: session!.sessionId,
-        model: STAGEHAND_MODEL,
+        // Prefer the user's DeepSeek key (native "deepseek/<model>" route) over the
+        // env-configured cloud model — see stagehandDeepseekModel for why no llmClient.
+        model: localKey ? stagehandDeepseekModel(item) : STAGEHAND_MODEL,
         selfHeal: true,
         waitForCaptchaSolves: true,
         keepAlive: true,
@@ -1905,17 +2083,11 @@ async function createStagehandClient(session: Session | null, item: QueueItem): 
       };
     } else {
       // LOCAL: attach to the worker's own Chromium via CDP (shared cookies/session)
-      // and drive the DOM observe/act layer with the user's DeepSeek model through
-      // Stagehand's AI SDK client — no vision, no OpenAI/Anthropic.
-      const { createDeepSeek } = await import('@ai-sdk/deepseek');
-      const deepseek = createDeepSeek({
-        apiKey: localKey,
-        baseURL: item.stagehandLlm?.baseUrl || STAGEHAND_LLM_BASE_URL,
-      });
-      const model = deepseek(item.stagehandLlm?.model || STAGEHAND_LOCAL_MODEL);
+      // and drive the DOM observe/act layer with the user's DeepSeek model — native
+      // v3 route, no custom llmClient (root AISdkClient lacks getLanguageModel).
       config = {
         env: 'LOCAL',
-        llmClient: new AISdkClient({ model }),
+        model: stagehandDeepseekModel(item),
         localBrowserLaunchOptions: { cdpUrl: `http://127.0.0.1:${STAGEHAND_CDP_PORT}` },
         selfHeal: true,
         disablePino: true,
@@ -1936,16 +2108,24 @@ function stagehandVariables(item: QueueItem): Record<string, { value: string; de
   const account = item.applyAccount;
   const email = account?.email?.trim() ?? '';
   const password = account?.password?.trim() ?? '';
+  const phone = account?.phone?.trim() || item.applyProfile?.phone?.trim() || '';
   const { fullName, firstName, lastName } = splitName(account?.name, email);
-  return {
+  const variables: Record<string, { value: string; description: string }> = {
     jobTitle: { value: item.title, description: 'Job title being applied for' },
     company: { value: item.company, description: 'Company/employer name' },
     email: { value: email, description: 'Candidate email address to use in application forms and candidate accounts' },
     password: { value: password, description: 'Candidate account password only when a job portal requires login or account creation' },
+    phone: { value: phone, description: 'Candidate phone number' },
     fullName: { value: fullName, description: 'Candidate full name' },
     firstName: { value: firstName, description: 'Candidate first/given name' },
     lastName: { value: lastName, description: 'Candidate last/family name' },
   };
+  for (const [key, raw] of Object.entries(item.applyProfile ?? {})) {
+    const value = String(raw || '').trim();
+    if (!value || variables[key]) continue;
+    variables[key] = { value, description: `Reusable candidate application info: ${key.replace(/_/g, ' ')}` };
+  }
+  return variables;
 }
 
 async function stagehandAssist(args: {
@@ -1994,10 +2174,11 @@ async function stagehandAssist(args: {
   try {
     await args.page.bringToFront().catch(() => {});
     await report(args.item.jobKey, 'Browserbase Playground-assist', `${args.provider} · ${args.purpose}${args.detail ? ` · ${args.detail}` : ''}`);
+    // No model override here: the Stagehand constructor already carries the right
+    // LLM (user's DeepSeek). Overriding with STAGEHAND_MODEL (openai/gpt-5) would
+    // demand an OpenAI key this deployment doesn't have.
     const agent = args.stagehand.agent({
       mode: STAGEHAND_MODE,
-      model: STAGEHAND_MODEL,
-      executionModel: STAGEHAND_MODEL,
       systemPrompt,
     });
     const result = await agent.execute({
@@ -2029,6 +2210,553 @@ async function stagehandAssist(args: {
     const msg = error instanceof Error ? error.message : String(error);
     await report(args.item.jobKey, 'Playground-assist misslyckades', msg);
     return { attempted: true, progressed: false, message: msg };
+  }
+}
+
+type StagehandOwnedPage = {
+  goto: (url: string, opts?: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle'; timeoutMs?: number }) => Promise<unknown>;
+  url: () => string;
+  title: () => Promise<string>;
+  waitForLoadState: (state: 'load' | 'domcontentloaded' | 'networkidle', timeoutMs?: number) => Promise<void>;
+  waitForTimeout: (ms: number) => Promise<void>;
+  evaluate: <R = unknown, Arg = unknown>(fn: string | ((arg: Arg) => R | Promise<R>), arg?: Arg) => Promise<R>;
+  screenshot: (opts?: Record<string, unknown>) => Promise<Buffer>;
+};
+
+type StagehandOwnedResult = {
+  attempted: boolean;
+  submitted: boolean;
+  clickedSubmit?: boolean;
+  reason?: string;
+};
+
+type SkyvernRunStatus = 'created' | 'queued' | 'running' | 'timed_out' | 'failed' | 'terminated' | 'completed' | 'canceled';
+type SkyvernRunResponse = {
+  run_id?: string;
+  status?: SkyvernRunStatus;
+  output?: Record<string, unknown> | null;
+  failure_reason?: string | null;
+  app_url?: string | null;
+  recording_url?: string | null;
+  screenshot_urls?: string[] | null;
+  browser_session_id?: string | null;
+  browser_profile_id?: string | null;
+  step_count?: number | null;
+  errors?: unknown[] | null;
+};
+type SkyvernFallbackResult = {
+  attempted: boolean;
+  submitted: boolean;
+  clickedSubmit?: boolean;
+  reason?: string;
+  runId?: string;
+  appUrl?: string | null;
+};
+
+function localStagehandProfileDir(item: QueueItem): string {
+  return path.join(USER_DATA_DIR, `${safeProfileKey(localProfileKey(item))}-stagehand`);
+}
+
+function stagehandLocalKey(item: QueueItem): string {
+  return item.stagehandLlm?.apiKey || STAGEHAND_LLM_API_KEY;
+}
+
+/**
+ * Stagehand v3 model config for the user's DeepSeek key. IMPORTANT: do NOT pass a
+ * custom llmClient — the package root exports the legacy AISdkClient (only
+ * createChatCompletion), and the v3 agent requires getLanguageModel(), which is why
+ * agent runs died with MissingLLMConfigurationError. The native "deepseek/<model>"
+ * route makes Stagehand build its own v3 client via @ai-sdk/deepseek internally.
+ */
+function stagehandDeepseekModel(item: QueueItem): { modelName: string; apiKey: string; baseURL: string } {
+  const raw = item.stagehandLlm?.model || STAGEHAND_LOCAL_MODEL;
+  return {
+    modelName: raw.includes('/') ? raw : `deepseek/${raw}`,
+    apiKey: stagehandLocalKey(item),
+    baseURL: item.stagehandLlm?.baseUrl || STAGEHAND_LLM_BASE_URL,
+  };
+}
+
+async function visibleValidationErrorsStagehand(page: StagehandOwnedPage): Promise<string[]> {
+  return page.evaluate(() => {
+    const visible = (el: Element) => {
+      const rect = el.getBoundingClientRect();
+      const style = window.getComputedStyle(el);
+      return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+    };
+    const selectors = [
+      '.wpcf7-not-valid-tip',
+      '.wpcf7 form.invalid .wpcf7-response-output',
+      '.elementor-message-danger',
+      '.wpforms-error',
+      '.gfield_validation_message',
+      '.validation_message',
+      '.error',
+      '.invalid-feedback',
+      '[role="alert"]',
+      '[aria-invalid="true"]',
+    ];
+    const errors = new Set<string>();
+    for (const selector of selectors) {
+      for (const node of Array.from(document.querySelectorAll(selector))) {
+        if (!visible(node)) continue;
+        const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
+        if (text && /(required|obligator|måste|saknas|invalid|fel|error|valid|fyll|ange|required field|not valid)/i.test(text)) {
+          errors.add(text.slice(0, 220));
+        }
+      }
+    }
+    for (const el of Array.from(document.querySelectorAll('input, textarea, select')) as Array<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) {
+      if (!visible(el) || !('validationMessage' in el) || !el.validationMessage) continue;
+      errors.add(el.validationMessage.slice(0, 220));
+    }
+    return Array.from(errors).slice(0, 8);
+  }).catch(() => []);
+}
+
+async function countFillableFieldsStagehand(page: StagehandOwnedPage): Promise<number> {
+  return page.evaluate(() => {
+    const visible = (el: Element) => {
+      const rect = el.getBoundingClientRect();
+      const style = window.getComputedStyle(el);
+      return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+    };
+    return Array.from(document.querySelectorAll('input:not([type=hidden]):not([type=submit]):not([type=button]), textarea, select, [contenteditable="true"]'))
+      .filter((el) => visible(el)).length;
+  }).catch(() => 1);
+}
+
+async function verifySubmittedStagehand(page: StagehandOwnedPage, beforeUrl: string): Promise<boolean> {
+  const deadline = Date.now() + 18_000;
+  while (Date.now() < deadline) {
+    const url = page.url();
+    if (url !== beforeUrl && /thank|tack|success|complete|received|confirm|submitted|sent|klar|application/i.test(url)) return true;
+    const text = await page.evaluate(() => document.body?.innerText?.replace(/\s+/g, ' ').slice(0, 6000) || '').catch(() => '');
+    if (/(tack för din ansökan|tack för att du ansökte|tack.*vi (har )?(tagit emot|mottagit)|ansökan (har )?(skickats|mottagits|registrerats|tagits emot)|din ansökan är (skickad|mottagen|registrerad)|vi har (tagit emot|mottagit) din ansökan|bekräftelse.*ansökan|thank you for (your )?appl|thanks for applying|application (was )?(received|submitted|sent|complete)|your application has been|we('|’)ve received your application|we have received your application)/i.test(String(text))) {
+      return true;
+    }
+    const selectorHit = await page.evaluate(() => {
+      const visible = (el: Element) => {
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+      };
+      return [
+        '.wpcf7-mail-sent-ok',
+        '.wpcf7 form.sent .wpcf7-response-output',
+        '.elementor-message-success',
+        '.wpforms-confirmation-container-full',
+        '.wpforms-confirmation-scroll',
+        '.gform_confirmation_message',
+        '.ff-message-success',
+        '.frm_message',
+        '.success',
+        '.submitted',
+        '[data-testid*="success" i]',
+        '[class*="success" i]',
+        '[role="status"]',
+        '[aria-live]',
+      ].some((selector) => Array.from(document.querySelectorAll(selector))
+        .some((node) => visible(node) && /(tack|thank|sent|success|mottag|skick|received|confirmation|klart|done)/i.test(node.textContent || '')));
+    }).catch(() => false);
+    if (selectorHit) return true;
+    await page.waitForTimeout(1000);
+  }
+  return false;
+}
+
+async function softSubmitSuccessStagehand(page: StagehandOwnedPage): Promise<boolean> {
+  if ((await visibleValidationErrorsStagehand(page)).length > 0) return false;
+  return (await countFillableFieldsStagehand(page)) === 0;
+}
+
+async function captureStagehand(page: StagehandOwnedPage, extra?: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const diag: Record<string, unknown> = { ...(extra ?? {}) };
+  try { diag.url = page.url(); } catch { /* ignore */ }
+  try { diag.title = await page.title(); } catch { /* ignore */ }
+  try {
+    const text = await page.evaluate(() => document.body?.innerText || '');
+    diag.domText = String(text).replace(/\s+/g, ' ').slice(0, 3000);
+  } catch { /* ignore */ }
+  try {
+    const buf = await page.screenshot({ type: 'jpeg', quality: 40 });
+    if (buf.length < 400_000) diag.screenshot = `data:image/jpeg;base64,${buf.toString('base64')}`;
+  } catch { /* ignore */ }
+  return diag;
+}
+
+async function markSubmittedByWorker(item: QueueItem, provider: string, stageReport: StageReport[], phase: string, externalRef: string, step: string): Promise<void> {
+  await api('/api/worker/submitted', {
+    method: 'POST',
+    body: JSON.stringify({ jobKey: item.jobKey, externalRef }),
+  });
+  await reportTask(item, 'SUBMITTED_VERIFIED', phase, {
+    provider,
+    stageReport,
+  });
+  await report(item.jobKey, step, externalRef);
+}
+
+async function skyvernFetch<T>(pathPart: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${SKYVERN_BASE_URL}${pathPart}`, {
+    ...init,
+    signal: AbortSignal.timeout(90_000),
+    headers: {
+      ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+      'x-api-key': SKYVERN_API_KEY,
+      ...(init?.headers ?? {}),
+    },
+  });
+  const json = (await res.json().catch(() => ({}))) as T & { detail?: string; message?: string; error?: string };
+  if (!res.ok) {
+    throw new Error(json.error || json.message || json.detail || `Skyvern ${pathPart} failed (${res.status})`);
+  }
+  return json;
+}
+
+async function uploadCvToSkyvern(jobKey: string): Promise<{ s3Uri?: string; presignedUrl?: string; filename?: string } | null> {
+  if (!SKYVERN_ENABLED) return null;
+  const cv = await fetchCvFile(jobKey);
+  if (!cv) return null;
+  const form = new FormData();
+  form.append('file', new Blob([new Uint8Array(cv.buf)], { type: cv.mime }), cv.filename);
+  const uploaded = await skyvernFetch<{ s3_uri?: string; presigned_url?: string }>('/v1/upload_file', {
+    method: 'POST',
+    body: form,
+  });
+  return { s3Uri: uploaded.s3_uri, presignedUrl: uploaded.presigned_url, filename: cv.filename };
+}
+
+function skyvernPrompt(args: {
+  item: QueueItem;
+  provider: string;
+  reason: string;
+  cv?: { s3Uri?: string; presignedUrl?: string; filename?: string } | null;
+}): string {
+  const vars = Object.entries(stagehandVariables(args.item))
+    .map(([key, val]) => `${key}: ${String(val.value ?? '')}`)
+    .filter((line) => !/password:\s*$/i.test(line))
+    .join('\n');
+  const passwordHint = args.item.applyAccount?.password
+    ? 'A candidate account password is provided in the variables as password. Use it only for portal login/signup fields.'
+    : 'No candidate account password is available; do not create an account if a password is required.';
+  const cvHint = args.cv?.presignedUrl || args.cv?.s3Uri
+    ? `If the application asks for a CV/resume upload, use this uploaded CV file (${args.cv.filename ?? 'CV'}): ${args.cv.presignedUrl ?? args.cv.s3Uri}`
+    : 'No CV file reference is available in this fallback. If a CV upload is strictly required and not already present, stop and report cv_required.';
+  return [
+    `You are completing a real job application for "${args.item.title}" at "${args.item.company}".`,
+    `Starting URL: ${normalizeApplyUrl(args.item.applyUrl)}`,
+    `Provider guess: ${args.provider}. Fallback reason from host worker: ${args.reason}.`,
+    '',
+    'Goal:',
+    'Complete the application end-to-end as autonomously as possible: find the real application form, fill all required fields, create/login to candidate accounts when possible, upload the CV when required and available, accept required privacy/terms consent, continue through all steps, and click the final submit/send application button when complete.',
+    '',
+    'Candidate variables and reusable profile facts:',
+    vars || '(none)',
+    passwordHint,
+    cvHint,
+    '',
+    'Important rules:',
+    '- Use only provided candidate facts for identity/profile fields. Do not invent national ID/personnummer, degrees, licenses, references, work history, BankID, 2FA, email codes, or legal facts.',
+    '- It is OK to use conservative standard answers for non-factual workflow fields: availability "omgående/enligt överenskommelse", salary "enligt överenskommelse", source "Arbetsförmedlingen/Platsbanken", required consent yes.',
+    '- If CAPTCHA appears, use Skyvern built-in handling if available. If it cannot be solved, stop and report captcha_blocked.',
+    '- If BankID, 2FA, SMS/email code, or unavailable truthful information is required, stop and report the blocker.',
+    '- Do not stop just because one button/path fails. Try visible alternatives such as Ansök, Skicka ansökan, Apply, Start application, Continue, Next, Fortsätt.',
+    '- After clicking final submit, wait for a thank-you/received/submitted confirmation page or text.',
+    '',
+    'Return structured output matching the schema. Set submitted=true only when a real portal/employer confirmation is visible. Set clicked_submit=true if you clicked a final submit but could not verify confirmation.',
+  ].join('\n');
+}
+
+function skyvernOutputSubmitted(output: Record<string, unknown> | null | undefined): boolean {
+  if (!output) return false;
+  const submitted = output.submitted;
+  const confirmation = String(output.confirmation_text ?? output.confirmation ?? '').trim();
+  return submitted === true && /(tack|thank|received|submitted|skickad|mottagen|registrerad|tagit emot|confirmation|bekräft)/i.test(confirmation);
+}
+
+function skyvernOutputClickedSubmit(output: Record<string, unknown> | null | undefined): boolean {
+  if (!output) return false;
+  return output.clicked_submit === true || output.clickedSubmit === true;
+}
+
+async function runSkyvernFallback(args: {
+  item: QueueItem;
+  provider: string;
+  stageReport: StageReport[];
+  reason: string;
+}): Promise<SkyvernFallbackResult> {
+  if (!SKYVERN_ENABLED) {
+    await report(args.item.jobKey, 'Skyvern fallback ej aktiv', 'SKYVERN_API_KEY saknas eller SKYVERN_ENABLED=false.');
+    return { attempted: false, submitted: false, reason: 'skyvern_api_key_missing_or_disabled' };
+  }
+  const provider = args.provider || providerForUrl(args.item.applyUrl);
+  try {
+    await report(args.item.jobKey, 'Skyvern fallback startar', `${provider} · ${args.reason}`);
+    let cv: { s3Uri?: string; presignedUrl?: string; filename?: string } | null = null;
+    try {
+      cv = await uploadCvToSkyvern(args.item.jobKey);
+      if (cv) await report(args.item.jobKey, 'Skyvern fick CV-fil', cv.filename ?? cv.presignedUrl ?? cv.s3Uri);
+    } catch (error) {
+      await report(args.item.jobKey, 'Skyvern CV-uppladdning hoppades över', error instanceof Error ? error.message : String(error));
+    }
+    const run = await skyvernFetch<SkyvernRunResponse>('/v1/run/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        prompt: skyvernPrompt({ item: args.item, provider, reason: args.reason, cv }),
+        url: normalizeApplyUrl(args.item.applyUrl),
+        engine: SKYVERN_ENGINE,
+        title: `Nexus apply fallback: ${args.item.title} · ${args.item.company}`.slice(0, 180),
+        proxy_location: SKYVERN_PROXY_LOCATION,
+        max_steps: SKYVERN_MAX_STEPS,
+        run_with: 'agent',
+        include_action_history_in_verification: true,
+        max_screenshot_scrolls: 3,
+        data_extraction_schema: {
+          type: 'object',
+          properties: {
+            submitted: { type: 'boolean' },
+            clicked_submit: { type: 'boolean' },
+            confirmation_text: { type: 'string' },
+            final_url: { type: 'string' },
+            blocker: { type: 'string' },
+            fields_filled: { type: 'array', items: { type: 'string' } },
+            files_uploaded: { type: 'array', items: { type: 'string' } },
+            account_created_or_logged_in: { type: 'boolean' },
+            notes: { type: 'string' },
+          },
+          required: ['submitted', 'clicked_submit', 'confirmation_text', 'blocker'],
+        },
+        error_code_mapping: {
+          captcha_blocked: 'CAPTCHA could not be solved by Skyvern',
+          bankid_required: 'BankID is required',
+          verification_code_required: 'SMS/email/2FA verification code is required',
+          missing_truthful_info: 'The form requires truthful candidate information that was not provided',
+          cv_required: 'A CV upload is required but no file was available',
+        },
+      }),
+    });
+    const runId = run.run_id;
+    if (!runId) throw new Error('Skyvern did not return run_id');
+    await report(args.item.jobKey, 'Skyvern run skapad', `${runId}${run.app_url ? ` · ${run.app_url}` : ''}`);
+    let current = run;
+    const terminal = new Set<SkyvernRunStatus>(['completed', 'failed', 'terminated', 'timed_out', 'canceled']);
+    const deadline = Date.now() + SKYVERN_TIMEOUT_MS;
+    while (Date.now() < deadline && current.status && !terminal.has(current.status)) {
+      await sleep(SKYVERN_POLL_MS);
+      current = await skyvernFetch<SkyvernRunResponse>(`/v1/runs/${encodeURIComponent(runId)}`, { method: 'GET' });
+      await reportTask(args.item, 'BROWSER_RUNNING', 'SKYVERN_RUNNING', {
+        provider,
+        stageReport: args.stageReport,
+        lastError: `Skyvern ${current.status ?? 'unknown'}${current.app_url ? ` · ${current.app_url}` : ''}`,
+      });
+    }
+    if (!current.status || !terminal.has(current.status)) {
+      await deadLetter(args.item.jobKey, 'skyvern_timeout', `Skyvern did not finish within ${SKYVERN_TIMEOUT_MS}ms`, {
+        runId,
+        appUrl: current.app_url,
+        status: current.status,
+      });
+      return { attempted: true, submitted: false, runId, appUrl: current.app_url, reason: 'skyvern_timeout' };
+    }
+    const submitted = skyvernOutputSubmitted(current.output);
+    const clickedSubmit = skyvernOutputClickedSubmit(current.output);
+    const externalRef = String(current.output?.final_url || current.app_url || current.recording_url || runId);
+    if (current.status === 'completed' && submitted) {
+      await markSubmittedByWorker(
+        args.item,
+        provider,
+        args.stageReport,
+        'SUBMITTED_VERIFIED_SKYVERN',
+        externalRef,
+        'Skickade ansökan (bekräftad via Skyvern)',
+      );
+      return { attempted: true, submitted: true, clickedSubmit, runId, appUrl: current.app_url };
+    }
+    const reason =
+      String(current.output?.blocker || current.failure_reason || current.errors?.[0] || `Skyvern ${current.status}`).slice(0, 400);
+    await deadLetter(args.item.jobKey, 'skyvern_fallback_not_verified', reason, {
+      runId,
+      appUrl: current.app_url,
+      recordingUrl: current.recording_url,
+      screenshotUrls: current.screenshot_urls,
+      status: current.status,
+      output: current.output,
+      failureReason: current.failure_reason,
+      errors: current.errors,
+      stepCount: current.step_count,
+    });
+    if (clickedSubmit) {
+      await api('/api/worker/unverified-submission', {
+        method: 'POST',
+        body: JSON.stringify({
+          jobKey: args.item.jobKey,
+          externalRef,
+          reason: `Skyvern clicked submit but did not verify portal confirmation: ${reason}`,
+        }),
+      }).catch(() => {});
+      await reportTask(args.item, 'SUBMIT_UNVERIFIED', 'SKYVERN_SUBMIT_UNVERIFIED', {
+        provider,
+        stageReport: args.stageReport,
+        lastError: reason,
+      });
+      await report(args.item.jobKey, 'Skyvern klickade submit men verifierade inte', reason);
+    } else {
+      await report(args.item.jobKey, 'Skyvern kunde inte slutföra', reason);
+    }
+    return { attempted: true, submitted: false, clickedSubmit, runId, appUrl: current.app_url, reason };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    await report(args.item.jobKey, 'Skyvern fallback misslyckades', message);
+    await deadLetter(args.item.jobKey, 'skyvern_fallback_error', message, {
+      applyUrl: args.item.applyUrl,
+      provider,
+      stageReport: args.stageReport,
+    });
+    return { attempted: true, submitted: false, reason: message };
+  }
+}
+
+async function runLocalStagehandOwnedFullApply(args: {
+  item: QueueItem;
+  provider: string;
+  stageReport: StageReport[];
+  reason: string;
+}): Promise<StagehandOwnedResult> {
+  if (!STAGEHAND_ENABLED || !STAGEHAND_LOCAL || !STAGEHAND_LOCAL_OWNED) {
+    await report(args.item.jobKey, 'Lokal Stagehand ej aktiv', 'STAGEHAND_ENABLED/STAGEHAND_LOCAL/STAGEHAND_LOCAL_OWNED är avstängt.');
+    return { attempted: false, submitted: false, reason: 'stagehand_local_owned_disabled' };
+  }
+  const localKey = stagehandLocalKey(args.item);
+  if (!localKey) {
+    await report(args.item.jobKey, 'Lokal Stagehand saknar LLM-nyckel', 'Spara DeepSeek-nyckel i appen eller sätt STAGEHAND_LLM_API_KEY i Railway.');
+    return { attempted: false, submitted: false, reason: 'stagehand_llm_key_missing' };
+  }
+
+  let stagehand: StagehandClient | null = null;
+  let ownedPage: StagehandOwnedPage | null = null;
+  const provider = args.provider || providerForUrl(args.item.applyUrl);
+  const beforeUrl = normalizeApplyUrl(args.item.applyUrl);
+
+  try {
+    ensureStagehandChromePath();
+    const { Stagehand } = await import('@browserbasehq/stagehand');
+    const profileDir = localStagehandProfileDir(args.item);
+    fs.mkdirSync(profileDir, { recursive: true });
+    const logger = (line: { message?: string; category?: string }) => {
+      if (line?.message && /error|warn|captcha|action|agent/i.test(line.message)) {
+        console.log(`[job ${args.item.jobKey}] local-stagehand: ${line.message}`);
+      }
+    };
+    const stagehandConfig = {
+      env: 'LOCAL',
+      model: stagehandDeepseekModel(args.item),
+      localBrowserLaunchOptions: {
+        userDataDir: profileDir,
+        preserveUserDataDir: true,
+        headless: HEADLESS,
+        locale: 'sv-SE',
+        viewport: { width: 1280, height: 900 },
+        acceptDownloads: true,
+        downloadsPath: path.join(os.tmpdir(), 'nexus-stagehand-downloads'),
+        ignoreDefaultArgs: ['--enable-automation'],
+        args: [
+          '--disable-blink-features=AutomationControlled',
+          '--no-sandbox',
+          '--disable-dev-shm-usage',
+        ],
+      },
+      selfHeal: true,
+      disableAPI: true,
+      disablePino: true,
+      logger,
+    };
+    stagehand = new Stagehand(stagehandConfig as unknown as ConstructorParameters<typeof Stagehand>[0]) as unknown as StagehandClient;
+    await stagehand.init();
+    const context = (stagehand as unknown as { context?: { pages?: () => StagehandOwnedPage[]; activePage?: () => StagehandOwnedPage | undefined; newPage?: (url?: string) => Promise<StagehandOwnedPage>; addInitScript?: (fn: () => void) => Promise<void> } }).context;
+    await context?.addInitScript?.(() => {
+      try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch { /* noop */ }
+    }).catch(() => {});
+    ownedPage = context?.activePage?.() ?? context?.pages?.()[0] ?? null;
+    if (!ownedPage && context?.newPage) ownedPage = await context.newPage();
+    if (!ownedPage) throw new Error('Stagehand local browser did not expose a page');
+
+    await report(args.item.jobKey, 'Lokal Stagehand-superagent startar', `${provider} · ${args.reason}`);
+    await ownedPage.goto(beforeUrl, { waitUntil: 'domcontentloaded', timeoutMs: 45_000 });
+    await ownedPage.waitForLoadState('domcontentloaded', 15_000).catch(() => {});
+    await ownedPage.waitForTimeout(1200);
+
+    const systemPrompt = [
+      'You are Nexus Apply Superagent, running in a local persistent browser profile without Browserbase.',
+      'Your goal is to complete Swedish job applications end-to-end from the current page.',
+      'Be autonomous and persistent: if one selector/button/path fails, try another visible path.',
+      'Fill forms with the provided candidate variables and reusable profile facts.',
+      'Create or log in to candidate accounts when email/password fields are visible and credentials are provided.',
+      'Use conservative truthful defaults for generic preferences, consent, availability, salary, and dropdowns when profile facts exist or the answer is non-factual.',
+      'Do not invent unavailable legal/personal facts such as national ID/personnummer, degrees, licenses, references, employment history, BankID, 2FA, or verification codes.',
+      'If the final submit/send application button is available and the application is complete, click it.',
+      'Finish only after a thank-you/confirmation/received/submitted page is visible, or report the exact blocker.',
+    ].join(' ');
+    const instruction = [
+      `Complete this job application for "${args.item.title}" at "${args.item.company}".`,
+      'Navigate from the listing to the real form if needed.',
+      'Fill every visible required field using variables. Fill optional contact/profile fields too when variables match.',
+      'For yes/no eligibility questions, answer yes only for age 18+, work authorization, privacy/terms consent, and basic availability when supported by profile data.',
+      'For account creation/login, use email/password variables if provided; if an email verification code, SMS code, BankID, or CAPTCHA appears, stop and describe it.',
+      'Try buttons labeled Ansök, Skicka, Skicka ansökan, Submit, Send, Continue, Next, Fortsätt, Apply, Start application.',
+      'After submit, wait for confirmation text or URL before finishing.',
+    ].join(' ');
+
+    const agent = stagehand.agent({
+      mode: STAGEHAND_MODE,
+      systemPrompt,
+    });
+    const result = await agent.execute({
+      page: ownedPage,
+      instruction,
+      variables: stagehandVariables(args.item),
+      maxSteps: STAGEHAND_OWNED_MAX_STEPS,
+      toolTimeout: STAGEHAND_TOOL_TIMEOUT_MS,
+      useSearch: false,
+      highlightCursor: false,
+    });
+    await ownedPage.waitForLoadState('networkidle', 20_000).catch(() => {});
+    await ownedPage.waitForTimeout(2000);
+    const actionText = JSON.stringify(result.actions ?? []).slice(0, 5000);
+    const clickedSubmit = /(submit|skicka|send application|skicka ansökan|ansök)/i.test(actionText);
+    const verified = (await verifySubmittedStagehand(ownedPage, beforeUrl)) || (await softSubmitSuccessStagehand(ownedPage));
+    if (verified) {
+      await markSubmittedByWorker(
+        args.item,
+        provider,
+        args.stageReport,
+        'SUBMITTED_VERIFIED_LOCAL_STAGEHAND_OWNED',
+        ownedPage.url(),
+        'Skickade ansökan (bekräftad via lokal Stagehand)',
+      );
+      return { attempted: true, submitted: true, clickedSubmit };
+    }
+    const validationErrors = await visibleValidationErrorsStagehand(ownedPage);
+    const reason = validationErrors.length
+      ? `Stagehand stoppades av validering: ${validationErrors.join(' · ').slice(0, 240)}`
+      : String(result.message || 'Stagehand kunde inte verifiera inskickad ansökan').slice(0, 300);
+    await report(args.item.jobKey, 'Lokal Stagehand kunde inte verifiera submit', reason);
+    await deadLetter(args.item.jobKey, 'local_stagehand_owned_unverified', reason, await captureStagehand(ownedPage, {
+      applyUrl: args.item.applyUrl,
+      provider,
+      stageReport: args.stageReport,
+      clickedSubmit,
+      stagehandMessage: result.message,
+      actions: result.actions?.slice(0, 12),
+      validationErrors,
+    }));
+    return { attempted: true, submitted: false, clickedSubmit, reason };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    await report(args.item.jobKey, 'Lokal Stagehand-superagent misslyckades', message);
+    return { attempted: true, submitted: false, reason: message };
+  } finally {
+    await stagehand?.close({ force: true }).catch(() => {});
   }
 }
 
@@ -2257,6 +2985,35 @@ function requiresHumanTruth(missing: MissingField[]): boolean {
   });
 }
 
+/**
+ * The worker hit REQUIRED fields it couldn't answer from the user's Application
+ * Info. Report them so they surface in the Profile tab for the user to fill once —
+ * that's what makes the profile grow from real encounters. We only forward reusable
+ * personal-info fields (short labels), never per-job free-text like motivation /
+ * cover-letter prompts, and never truth-gated fields (personnummer, BankID, …).
+ */
+async function requestProfileFields(jobKey: string, missing: MissingField[]): Promise<void> {
+  const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 40);
+  const seen = new Set<string>();
+  const fields = missing
+    .filter((m) => !requiresHumanTruth([m]))
+    .map((m) => (m.label || m.name || '')
+      .replace(/\*/g, '')
+      .replace(/\b(obligatorisk[t]?|krävs|required|valfri[tt]?|optional)\b/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim())
+    .filter((label) => label.length >= 2 && label.length <= 60
+      && !/berätta|beskriv|varför|motivera|why|describe|tell us|cover ?letter|personligt ?brev|meddelande|message|fritext|free ?text/i.test(label))
+    .map((label) => ({ key: slug(label), label }))
+    .filter((f) => f.key && !seen.has(f.key) && seen.add(f.key));
+  if (fields.length === 0) return;
+  try {
+    await api('/api/worker/field-request', { method: 'POST', body: JSON.stringify({ jobKey, fields }) });
+  } catch {
+    // Best-effort: never let profile-growth reporting derail the apply run.
+  }
+}
+
 async function softEscalate(args: {
   item: QueueItem;
   phase: string;
@@ -2266,6 +3023,30 @@ async function softEscalate(args: {
   stageReport: StageReport[];
   diagnostics?: Record<string, unknown>;
 }) {
+  if (!/CAPTCHA|BANKID|MISSING_TRUTHFUL|EMAIL_|SUBMIT_CONFIRMATION_REQUIRED/i.test(args.phase)) {
+    const stagehandOwned = await runLocalStagehandOwnedFullApply({
+      item: args.item,
+      provider: args.provider,
+      stageReport: args.stageReport,
+      reason: `${args.phase}: ${args.reason}`,
+    });
+    if (stagehandOwned.submitted) return;
+    if (stagehandOwned.attempted) {
+      await report(
+        args.item.jobKey,
+        'Lokal Stagehand gav tillbaka kontrollen',
+        stagehandOwned.reason ?? 'Fortsätter med normal retry/diagnostik.',
+      );
+    }
+    const skyvern = await runSkyvernFallback({
+      item: args.item,
+      provider: args.provider,
+      stageReport: args.stageReport,
+      reason: `${args.phase}: ${stagehandOwned.reason || args.reason}`,
+    });
+    if (skyvern.submitted) return;
+    if (skyvern.clickedSubmit) return;
+  }
   await deadLetter(args.item.jobKey, args.phase.toLowerCase(), args.reason, await capture(args.page, {
     applyUrl: args.item.applyUrl,
     stageReport: args.stageReport,
@@ -2279,7 +3060,7 @@ async function softEscalate(args: {
     nextPhase.startsWith('ESCALATE_BROWSERBASE') ? 'Autopilot eskalerar' : 'Autopilot går vidare',
     nextPhase.startsWith('ESCALATE_BROWSERBASE')
       ? `${args.phase}: nästa försök kör Browserbase/agent-läge automatiskt`
-      : `${args.phase}: ${args.reason}`,
+      : `${args.phase}: lokal retry/Stagehand-diagnostik sparad (${args.reason})`,
   );
   await reportTask(args.item, 'RETRY_SCHEDULED', nextPhase, {
     provider: args.provider,
@@ -2468,6 +3249,45 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
     }
     await report(item.jobKey, 'Öppnade ansökningssidan');
 
+    if (STAGEHAND_OWNED_FIRST) {
+      const firstProvider = providerForUrl(item.applyUrl);
+      const ownedFirst = await runLocalStagehandOwnedFullApply({
+        item,
+        provider: firstProvider,
+        stageReport: [],
+        reason: 'STAGEHAND_OWNED_FIRST',
+      });
+      if (ownedFirst.submitted) return;
+      const skyvernSecond = await runSkyvernFallback({
+        item,
+        provider: firstProvider,
+        stageReport: [],
+        reason: ownedFirst.reason
+          ? `Stagehand-first did not verify: ${ownedFirst.reason}`
+          : 'Stagehand-first did not produce a verified submit',
+      });
+      if (skyvernSecond.submitted || skyvernSecond.clickedSubmit) return;
+      if (ownedFirst.clickedSubmit) {
+        await report(item.jobKey, 'Lokal Stagehand klickade submit men verifierade inte', ownedFirst.reason ?? 'Fortsätter inte blint för att undvika dubbelansökan.');
+        await api('/api/worker/unverified-submission', {
+          method: 'POST',
+          body: JSON.stringify({
+            jobKey: item.jobKey,
+            externalRef: targetApplyUrl,
+            reason: ownedFirst.reason ?? 'local Stagehand clicked submit but no portal confirmation was detected',
+          }),
+        }).catch(() => {});
+        await reportTask(item, 'SUBMIT_UNVERIFIED', 'LOCAL_STAGEHAND_FIRST_UNVERIFIED', {
+          provider: firstProvider,
+          lastError: ownedFirst.reason ?? 'local Stagehand clicked submit but no portal confirmation was detected',
+        });
+        return;
+      }
+      if (ownedFirst.attempted) {
+        await report(item.jobKey, 'Agentkedjan gav ingen verifierad submit', 'Fortsätter med Playwright-verifiering och provider-specifika fallbacks.');
+      }
+    }
+
     // Multi-step external applications: keep moving through "apply/next" pages,
     // fill each step, and only park when the worker reaches either a human
     // blocker or the final submit gate.
@@ -2477,6 +3297,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
     let provider = 'Generic';
     let zeroFieldApplyClicks = 0;
     let consecutiveEmptyFormSteps = 0;
+    const repeatedStepSignatures = new Map<string, number>();
 
     for (let step = 1; step <= MAX_FORM_STEPS; step++) {
       await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
@@ -2666,6 +3487,80 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
             await report(item.jobKey, 'Inbäddad ansökningslänk svarade inte', e instanceof Error ? e.message : String(e));
           });
           continue;
+        }
+
+        if (await hasAction(page, NEXT_ACTIONS)) {
+          await report(item.jobKey, `Steg ${step} klart — fortsätter`);
+          await clickAction(page, NEXT_ACTIONS);
+          await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
+          await page.waitForTimeout(1200);
+          continue;
+        }
+
+        if (await hasSubmitCandidate(page)) {
+          const canAuto = Boolean(item.autoSubmit) && allMissing.length === 0 && !classification.blockers.length;
+          const submitNow = canAuto || Boolean(item.readyToSubmit);
+          if (submitNow) {
+            const claim = await api<{ ok: boolean; reason?: string }>('/api/worker/claim-submit', {
+              method: 'POST',
+              body: JSON.stringify({ jobKey: item.jobKey, auto: canAuto }),
+            });
+            if (claim.ok) {
+              await report(item.jobKey, canAuto ? 'Skickar ansökan (autopilot)' : 'Skickar ansökan');
+              const beforeSubmitUrl = page.url();
+              const submit = await clickSubmit(page);
+              if (submit.clicked) {
+                await report(item.jobKey, 'Submit klickad', submit.strategy);
+                await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
+                await page.waitForTimeout(2000);
+                const verified = (await verifySubmitted(page, beforeSubmitUrl)) || (await softSubmitSuccess(page));
+                if (verified) {
+                  await api('/api/worker/submitted', {
+                    method: 'POST',
+                    body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
+                  });
+                  await reportTask(item, 'SUBMITTED_VERIFIED', 'SUBMITTED_VERIFIED_NO_FIELD_REVIEW', {
+                    provider,
+                    stageReport,
+                  });
+                  await report(item.jobKey, 'Skickade ansökan (bekräftad)', page.url());
+                  return;
+                }
+                const validationErrors = await visibleValidationErrors(page);
+                await deadLetter(item.jobKey, 'submit_unverified_no_field_review', 'submit clicked but no success signal detected', await capture(page, {
+                  applyUrl: item.applyUrl,
+                  provider,
+                  stageReport,
+                  validationErrors,
+                }));
+                await api('/api/worker/unverified-submission', {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    jobKey: item.jobKey,
+                    externalRef: page.url(),
+                    reason: validationErrors.length > 0
+                      ? `submit validation unresolved: ${validationErrors.join(' · ').slice(0, 240)}`
+                      : 'submit clicked but no success signal detected',
+                  }),
+                }).catch(() => {});
+                await reportTask(item, 'SUBMIT_UNVERIFIED', 'SUBMIT_CLICKED_UNVERIFIED_NO_FIELD_REVIEW', {
+                  provider,
+                  stageReport,
+                  lastError: validationErrors.length > 0
+                    ? `submit validation unresolved: ${validationErrors.join(' · ').slice(0, 240)}`
+                    : 'submit clicked but no success signal detected',
+                });
+                await report(
+                  item.jobKey,
+                  'Submit klickad men inte verifierad',
+                  validationErrors.length > 0
+                    ? `Validering kvar: ${validationErrors.join(' · ').slice(0, 220)}`
+                    : 'Jobbet markerades inte som ansökt. Diagnostik sparad för patch/retry.',
+                );
+                return;
+              }
+            }
+          }
         }
 
         const beforeUrl = page.url();
@@ -2901,6 +3796,12 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
       if (cvUploaded) {
         allFilled.push({ label: `Steg ${step}: CV`, value: 'uppladdat' });
         await report(item.jobKey, 'Laddade upp CV', `${cvUploaded}/${fileHandles.length} fält`);
+        const cvReady = await stabilizeAfterCvUpload(page);
+        await report(
+          item.jobKey,
+          cvReady.nextReady ? 'CV-steg klart — nästa är aktiv' : 'CV uppladdat men nästa blev inte aktiv',
+          `${cvReady.radioChecked} radio/samtycke valt`,
+        );
       }
       if (fileHandles.length > 0 && cvUploaded === 0) {
         allMissing.push({ label: 'CV', reason: 'cv_upload_failed_or_missing', required: true });
@@ -2982,6 +3883,9 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
       if (stepMissing > 0) {
         const reason = `${stepMissing} required field(s) missing`;
         await report(item.jobKey, requiresHumanTruth(allMissing) ? 'Behöver sann information' : 'Obligatoriska fält saknas', reason);
+        // Grow the Profile tab: record reusable fields we couldn't answer so the
+        // user fills them once and future applications reuse the answer.
+        await requestProfileFields(item.jobKey, domMissing);
         if (requiresHumanTruth(allMissing)) {
           await parkWaitpoint({
             item,
@@ -3027,6 +3931,36 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
       }
 
       const hasNext = await hasAction(page, NEXT_ACTIONS);
+      const stepSignature = [
+        page.url(),
+        classification.provider,
+        classification.pageKind,
+        fields.length,
+        fileHandles.length,
+        stepFilledCount,
+        stepMissing,
+        hasNext ? 'next' : 'no-next',
+      ].join('|');
+      const signatureCount = (repeatedStepSignatures.get(stepSignature) ?? 0) + 1;
+      repeatedStepSignatures.set(stepSignature, signatureCount);
+      if (signatureCount >= 3 && stepFilledCount === 0 && stepMissing === 0 && hasNext) {
+        const reason = `same empty form step repeated ${signatureCount} times (${fields.length} visible fields, no required fields filled)`;
+        await report(item.jobKey, 'Tom steg-loop upptäckt', reason);
+        await softEscalate({
+          item,
+          phase: 'EMPTY_FORM_STEP_LOOP',
+          reason,
+          page,
+          provider,
+          stageReport,
+          diagnostics: {
+            currentUrl: page.url(),
+            fields,
+            signatureCount,
+          },
+        });
+        return;
+      }
       if (hasNext) {
         await report(item.jobKey, `Steg ${step} klart — fortsätter`);
         await clickAction(page, NEXT_ACTIONS);
@@ -3119,6 +4053,24 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
                   return;
                 }
               }
+              const localOwned = await runLocalStagehandOwnedFullApply({
+                item,
+                provider,
+                stageReport,
+                reason: validationErrors.length > 0
+                  ? `submit validation unresolved: ${validationErrors.join(' · ').slice(0, 180)}`
+                  : 'submit clicked but no success signal detected',
+              });
+              if (localOwned.submitted) return;
+              const skyvern = await runSkyvernFallback({
+                item,
+                provider,
+                stageReport,
+                reason: localOwned.reason
+                  ? `submit unverified after local Stagehand: ${localOwned.reason}`
+                  : 'submit clicked but no success signal detected',
+              });
+              if (skyvern.submitted || skyvern.clickedSubmit) return;
               const finalValidationErrors = await visibleValidationErrors(page);
               await deadLetter(item.jobKey, 'submit_unverified', 'submit clicked but no success signal detected', await capture(page, {
                 applyUrl: item.applyUrl,
@@ -3203,6 +4155,22 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
                 return;
               }
             }
+            const localOwned = await runLocalStagehandOwnedFullApply({
+              item,
+              provider,
+              stageReport,
+              reason: 'submit button/stagehand submit did not produce a success signal',
+            });
+            if (localOwned.submitted) return;
+            const skyvern = await runSkyvernFallback({
+              item,
+              provider,
+              stageReport,
+              reason: localOwned.reason
+                ? `submit button/stagehand submit did not verify: ${localOwned.reason}`
+                : 'submit button/stagehand submit did not produce a success signal',
+            });
+            if (skyvern.submitted || skyvern.clickedSubmit) return;
             const finalValidationErrors = await visibleValidationErrors(page);
             await deadLetter(item.jobKey, 'stagehand_submit_unverified', 'stagehand submit action ran but no success signal detected', await capture(page, {
               applyUrl: item.applyUrl,

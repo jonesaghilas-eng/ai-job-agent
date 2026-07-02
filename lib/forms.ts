@@ -46,6 +46,47 @@ function chooseOption(options: string[] | undefined, patterns: RegExp[]): string
   return usable.find((option) => patterns.some((pattern) => pattern.test(option))) ?? '';
 }
 
+const APPLY_PROFILE_ALIASES: Array<{ key: string; patterns: RegExp[]; reason: string }> = [
+  { key: 'email', patterns: [/e-?post/i, /e-?mail/i, /email/i, /mailadress/i], reason: 'apply_profile_email' },
+  { key: 'phone', patterns: [/telefon/i, /\btel\b/i, /phone/i, /mobile/i, /mobil/i, /contact number/i], reason: 'apply_profile_phone' },
+  { key: 'address', patterns: [/adress/i, /gatuadress/i, /\bstreet\b/i, /address/i], reason: 'apply_profile_address' },
+  { key: 'postal_code', patterns: [/postnummer/i, /postnr/i, /postal/i, /\bzip\b/i, /post\s*code/i], reason: 'apply_profile_postal_code' },
+  { key: 'city', patterns: [/\bort\b/i, /\bstad\b/i, /\bcity\b/i, /\btown\b/i, /hemort/i], reason: 'apply_profile_city' },
+  { key: 'municipality', patterns: [/kommun/i, /municipality/i], reason: 'apply_profile_municipality' },
+  { key: 'county', patterns: [/\blän\b/i, /region/i, /county/i], reason: 'apply_profile_county' },
+  { key: 'country', patterns: [/\bland\b/i, /\bcountry\b/i], reason: 'apply_profile_country' },
+  { key: 'date_of_birth', patterns: [/födelsedatum/i, /fodelsedatum/i, /birth\s*date/i, /date of birth/i, /\bdob\b/i], reason: 'apply_profile_date_of_birth' },
+  { key: 'personal_number', patterns: [/personnummer/i, /personal identity/i, /national id/i, /\bssn\b/i], reason: 'apply_profile_personal_number' },
+  { key: 'citizenship', patterns: [/medborgarskap/i, /citizenship/i], reason: 'apply_profile_citizenship' },
+  { key: 'work_authorization', patterns: [/arbetstillstånd/i, /arbetstillstand/i, /rätt att arbeta/i, /right to work/i, /eligible to work/i, /work permit/i], reason: 'apply_profile_work_authorization' },
+  { key: 'salary_expectation', patterns: [/löneanspråk/i, /\blön\b/i, /\blon\b/i, /\bsalary\b/i, /ersättning/i, /compensation/i, /pay expectation/i], reason: 'apply_profile_salary' },
+  { key: 'availability', patterns: [/tillgänglig/i, /tillganglig/i, /startdatum/i, /start\s*date/i, /available/i, /börja/i, /borja/i], reason: 'apply_profile_availability' },
+  { key: 'notice_period', patterns: [/uppsägningstid/i, /uppsagningstid/i, /notice period/i], reason: 'apply_profile_notice_period' },
+  { key: 'linkedin', patterns: [/linkedin/i], reason: 'apply_profile_linkedin' },
+  { key: 'portfolio', patterns: [/portfolio/i, /hemsida/i, /website/i, /webbsida/i], reason: 'apply_profile_portfolio' },
+  { key: 'github', patterns: [/github/i], reason: 'apply_profile_github' },
+  { key: 'driving_license', patterns: [/körkort/i, /korkort/i, /driving licen/i, /driver.?s licen/i], reason: 'apply_profile_driving_license' },
+  { key: 'education_level', patterns: [/utbildningsnivå/i, /education level/i, /highest education/i], reason: 'apply_profile_education_level' },
+  { key: 'degree', patterns: [/examen/i, /\bdegree\b/i, /program/i], reason: 'apply_profile_degree' },
+  { key: 'school', patterns: [/skola/i, /universitet/i, /university/i, /school/i], reason: 'apply_profile_school' },
+  { key: 'graduation_year', patterns: [/examensår/i, /graduation year/i, /year graduated/i], reason: 'apply_profile_graduation_year' },
+  { key: 'experience_years', patterns: [/år.*erfarenhet/i, /years.*experience/i, /experience.*years/i], reason: 'apply_profile_experience_years' },
+  { key: 'reference', patterns: [/referens/i, /\breference\b/i], reason: 'apply_profile_reference' },
+];
+
+function applyProfileAnswer(prefs: ReturnType<typeof parsePreferences>, label: string): { value: string; reason: string } | null {
+  for (const alias of APPLY_PROFILE_ALIASES) {
+    const value = prefs.apply_profile[alias.key]?.trim();
+    if (value && includesAny(label, alias.patterns)) return { value, reason: alias.reason };
+  }
+  for (const [key, raw] of Object.entries(prefs.apply_profile)) {
+    const value = raw.trim();
+    const words = key.replace(/_/g, ' ').trim().toLowerCase();
+    if (value && words.length > 2 && label.includes(words)) return { value, reason: `apply_profile_${key}` };
+  }
+  return null;
+}
+
 function deterministicFormAnswers(
   user: User,
   fields: FormField[],
@@ -56,10 +97,11 @@ function deterministicFormAnswers(
   const firstName = nameParts[0] ?? '';
   const lastName = nameParts.slice(1).join(' ');
   const prefs = parsePreferences(user.preferences_json);
-  const contactEmail = prefs.apply_account_email || user.gmail_email || user.email || '';
-  const phone = user.cv_text.match(/(?:\+46|0046|0)\s?(?:\d[\s-]?){7,12}\d/)?.[0]?.replace(/\s+/g, ' ').trim() ?? '';
+  const contactEmail = prefs.apply_account_email || prefs.apply_profile.email || user.gmail_email || user.email || '';
+  const cvPhone = user.cv_text.match(/(?:\+46|0046|0)\s?(?:\d[\s-]?){7,12}\d/)?.[0]?.replace(/\s+/g, ' ').trim() ?? '';
+  const phone = prefs.apply_phone || prefs.apply_profile.phone || cvPhone;
   const links = user.cv_text.match(/https?:\/\/[^\s)]+/gi) ?? [];
-  const linkedin = links.find((link) => /linkedin/i.test(link)) ?? '';
+  const linkedin = prefs.apply_profile.linkedin || (links.find((link) => /linkedin/i.test(link)) ?? '');
 
   return {
     answers: fields.map((field) => {
@@ -72,6 +114,22 @@ function deterministicFormAnswers(
 
       if (contactEmail && (type === 'email' || includesAny(label, [/e-?post/i, /e-?mail/i, /email/i, /mailadress/i]))) {
         return { name: field.name, value: contactEmail, confident: true, reason: 'contact_email' };
+      }
+
+      const profileAnswer = applyProfileAnswer(prefs, label);
+      if (profileAnswer) {
+        if (field.options?.length) {
+          const exact = chooseOption(field.options, [new RegExp(`^${profileAnswer.value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i')]);
+          if (exact) return { name: field.name, value: exact, confident: true, reason: profileAnswer.reason };
+          const partial = field.options.find((option) => {
+            const opt = option.toLowerCase();
+            const val = profileAnswer.value.toLowerCase();
+            return opt.includes(val) || val.includes(opt);
+          });
+          if (partial) return { name: field.name, value: partial, confident: true, reason: profileAnswer.reason };
+        } else {
+          return { name: field.name, value: profileAnswer.value, confident: true, reason: profileAnswer.reason };
+        }
       }
 
       if (
@@ -223,6 +281,7 @@ export async function mapFormFields(
         `Job: ${job.title} @ ${job.company}\n${job.description}\n\n` +
         `Application page context: ${JSON.stringify(pageContext ?? {})}\n\n` +
         `Candidate contact — name: ${user.name || '(unknown)'}, email: ${contactEmail}\n\n` +
+        `Candidate reusable application info (authoritative when relevant):\n${JSON.stringify(prefs.apply_profile)}\n\n` +
         `Candidate profile:\n${profile || user.cv_text}\n\nCV:\n${user.cv_text}\n\n` +
         `Form fields (JSON):\n${JSON.stringify(fields)}`,
       tags: ['form_map'],

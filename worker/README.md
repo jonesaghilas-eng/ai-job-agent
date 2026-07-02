@@ -36,29 +36,37 @@ fresh bot each run. Set on the worker:
 - `BROWSERBASE_PROJECT_ID` is optional compatibility only; current Browserbase sessions can infer the project from the API key
 - `BROWSERBASE_CONTEXT_ID` (after the one-time login below)
 
-When `BROWSERBASE_API_KEY` is set, the worker drives a
-Browserbase cloud browser instead of a local one. Leave them unset to use a local
-persistent profile (`USER_DATA_DIR`).
+The worker is local-first. Browserbase is kept as an explicit opt-in escape
+path, because cloud quota must never stop the apply queue. Set
+`BROWSERBASE_WORKER_ENABLED=true` only when you intentionally want Browserbase
+runtime again. Otherwise the worker uses a local persistent profile
+(`USER_DATA_DIR`).
 
-## Browserbase Playground / Stagehand assist
+## Stagehand + Skyvern escalation
 
-The worker has a Stagehand assist layer that connects to the same Browserbase
-session over CDP. It is used as an escalation path when deterministic Playwright
-logic gets stuck:
+The worker first uses deterministic Playwright, then local Stagehand, then
+Skyvern if configured. This keeps normal forms cheap/fast while still giving hard
+pages a heavier AI-browser fallback.
 
 - `NO_FORM_FOUND`: ask Stagehand to find the actual application form/apply path.
 - Missing required fields: ask Stagehand to fill the remaining safe fields.
 - No next/submit selector: ask Stagehand to advance the current application step.
-- Authorized submit selector missing: ask Stagehand to find and click the final
-  submit button, then the worker performs normal portal-confirmation checks.
+- Authorized submit selector missing or submit unverified: ask Stagehand, then
+  Skyvern, to complete the whole application. The app is marked applied only
+  after portal/employer confirmation is detected.
 
 Tuning:
 
 - `STAGEHAND_ENABLED=false` disables the assist layer.
-- `STAGEHAND_MODEL` defaults to `openai/gpt-5`.
-- `STAGEHAND_MODE` defaults to `hybrid`.
+- `STAGEHAND_LOCAL=false` disables local Stagehand.
+- `STAGEHAND_MODE` defaults to `dom`.
+- `STAGEHAND_LOCAL_OWNED=false` disables the Stagehand-owned local browser fallback.
+- `SKYVERN_API_KEY` enables Skyvern as the third fallback.
+- `SKYVERN_ENGINE` defaults to `skyvern-2.0`.
+- `SKYVERN_MAX_STEPS` defaults to `25`.
+- `SKYVERN_TIMEOUT_MS` defaults to 8 minutes.
 - `BROWSERBASE_CAPTCHA_WAIT_MS` gives Browserbase time to clear supported
-  CAPTCHA challenges before a human handoff is created.
+  CAPTCHA challenges only when Browserbase runtime is explicitly enabled.
 
 ### One-time login (so the agent stays signed in)
 ```bash
