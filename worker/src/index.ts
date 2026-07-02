@@ -124,7 +124,12 @@ async function acquire(headless: boolean, contextId?: string, runtime: BrowserRu
     // present as a normal Chrome instead of advertising Playwright automation, so
     // real job applications aren't needlessly challenged. This is NOT solving or
     // evading a specific CAPTCHA — just not looking like a bot up front.
-    ignoreDefaultArgs: ['--enable-automation'],
+    // Drop --enable-automation (realism). When local Stagehand is on, ALSO drop
+    // Playwright's default --remote-debugging-pipe so Chromium serves the HTTP
+    // /json CDP endpoint on the port — otherwise Stagehand's attach 404s.
+    ignoreDefaultArgs: stagehandLocalReady
+      ? ['--enable-automation', '--remote-debugging-pipe']
+      : ['--enable-automation'],
     args: [
       '--disable-blink-features=AutomationControlled',
       '--no-sandbox',
