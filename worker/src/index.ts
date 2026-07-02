@@ -58,7 +58,10 @@ const STAGEHAND_LLM_API_KEY = process.env.STAGEHAND_LLM_API_KEY ?? '';
 const STAGEHAND_LLM_BASE_URL = process.env.STAGEHAND_LLM_BASE_URL ?? 'https://api.deepseek.com/v1';
 const STAGEHAND_LOCAL_MODEL = process.env.STAGEHAND_LOCAL_MODEL ?? 'deepseek-chat';
 const STAGEHAND_CDP_PORT = Number(process.env.STAGEHAND_CDP_PORT ?? '9222');
-const stagehandLocalReady = STAGEHAND_ENABLED && STAGEHAND_LOCAL && Boolean(STAGEHAND_LLM_API_KEY);
+// Master switch for the local DOM layer (adds the CDP port to the browser). The LLM
+// key is sourced per-job from the user's saved DeepSeek key (plumbed via the queue)
+// or STAGEHAND_LLM_API_KEY — so activating needs only STAGEHAND_LOCAL=true on Railway.
+const stagehandLocalReady = STAGEHAND_ENABLED && STAGEHAND_LOCAL;
 const STAGEHAND_MODE = (process.env.STAGEHAND_MODE ?? 'hybrid') as 'dom' | 'hybrid';
 const STAGEHAND_MAX_STEPS = Number(process.env.STAGEHAND_MAX_STEPS ?? '8');
 const STAGEHAND_TOOL_TIMEOUT_MS = Number(process.env.STAGEHAND_TOOL_TIMEOUT_MS ?? '45000');
@@ -402,6 +405,9 @@ export interface QueueItem {
   readyToSubmit?: boolean;
   browserHealth?: BrowserHealth[];
   applyAccount?: ApplyAccount;
+  // The job owner's DeepSeek key (decrypted server-side) so the local DOM-assist can
+  // run on the user's own model without any secret set on the worker.
+  stagehandLlm?: { apiKey: string; baseUrl?: string; model?: string } | null;
 }
 interface RawField { name: string; label?: string; type?: string; options?: string[]; required?: boolean }
 interface FieldAnswer { name: string; value: string; confident: boolean; reason?: string }
@@ -1804,40 +1810,50 @@ async function stagehandDomAssist(args: {
 async function createStagehandClient(session: Session | null, item: QueueItem): Promise<StagehandClient | null> {
   if (!STAGEHAND_ENABLED) return null;
   const useCloud = Boolean(session?.sessionId && BB_API_KEY);
-  // Cloud (Browserbase) OR local (attach to the worker's own Chromium via CDP).
-  if (!useCloud && !stagehandLocalReady) return null;
+  const localKey = item.stagehandLlm?.apiKey || STAGEHAND_LLM_API_KEY;
+  // Cloud (Browserbase) OR local (attach to the worker's own Chromium via CDP + a
+  // DeepSeek key to drive the DOM observe/act layer).
+  if (!useCloud && !(stagehandLocalReady && localKey)) return null;
   try {
-    const { Stagehand } = await import('@browserbasehq/stagehand');
+    const { Stagehand, AISdkClient } = await import('@browserbasehq/stagehand');
     const logger = (line: { message?: string; category?: string }) => {
       if (line?.message && /error|warn|captcha|action/i.test(line.message)) {
         console.log(`[job ${item.jobKey}] stagehand: ${line.message}`);
       }
     };
-    const config = useCloud
-      ? {
-          env: 'BROWSERBASE' as const,
-          apiKey: BB_API_KEY,
-          projectId: BB_PROJECT_ID || undefined,
-          browserbaseSessionID: session!.sessionId,
-          model: STAGEHAND_MODEL,
-          selfHeal: true,
-          waitForCaptchaSolves: true,
-          keepAlive: true,
-          disablePino: true,
-          logger,
-        }
-      : {
-          // LOCAL: connect to the same Chromium the worker already drives (shared
-          // cookies/session) and run the DOM observe/act layer on DeepSeek via its
-          // OpenAI-compatible endpoint — no vision, no OpenAI/Anthropic.
-          env: 'LOCAL' as const,
-          modelName: STAGEHAND_LOCAL_MODEL,
-          modelClientOptions: { apiKey: STAGEHAND_LLM_API_KEY, baseURL: STAGEHAND_LLM_BASE_URL },
-          localBrowserLaunchOptions: { cdpUrl: `http://127.0.0.1:${STAGEHAND_CDP_PORT}` },
-          selfHeal: true,
-          disablePino: true,
-          logger,
-        };
+    let config: Record<string, unknown>;
+    if (useCloud) {
+      config = {
+        env: 'BROWSERBASE',
+        apiKey: BB_API_KEY,
+        projectId: BB_PROJECT_ID || undefined,
+        browserbaseSessionID: session!.sessionId,
+        model: STAGEHAND_MODEL,
+        selfHeal: true,
+        waitForCaptchaSolves: true,
+        keepAlive: true,
+        disablePino: true,
+        logger,
+      };
+    } else {
+      // LOCAL: attach to the worker's own Chromium via CDP (shared cookies/session)
+      // and drive the DOM observe/act layer with the user's DeepSeek model through
+      // Stagehand's AI SDK client — no vision, no OpenAI/Anthropic.
+      const { createDeepSeek } = await import('@ai-sdk/deepseek');
+      const deepseek = createDeepSeek({
+        apiKey: localKey,
+        baseURL: item.stagehandLlm?.baseUrl || STAGEHAND_LLM_BASE_URL,
+      });
+      const model = deepseek(item.stagehandLlm?.model || STAGEHAND_LOCAL_MODEL);
+      config = {
+        env: 'LOCAL',
+        llmClient: new AISdkClient({ model }),
+        localBrowserLaunchOptions: { cdpUrl: `http://127.0.0.1:${STAGEHAND_CDP_PORT}` },
+        selfHeal: true,
+        disablePino: true,
+        logger,
+      };
+    }
     const stagehand = new Stagehand(config as unknown as ConstructorParameters<typeof Stagehand>[0]) as unknown as StagehandClient;
     await stagehand.init();
     return stagehand;

@@ -6,6 +6,7 @@ import { parsePreferences } from '@/lib/preferences';
 import { ensureApplyAccountCredentials } from '@/lib/apply-account';
 import { ApplyTaskStatus } from '@/lib/apply/run';
 import { ensureBrowserbaseContext } from '@/lib/browser';
+import { resolveLlmForUser } from '@/lib/ai-tasks';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -85,17 +86,32 @@ export async function GET(req: Request) {
   const jobById = new Map(jobs.map((job) => [job.id, job]));
   const owners = await prisma.user.findMany({
     where: { id: { in: [...new Set(jobs.map((j) => j.user_id))] } },
-    select: { id: true, name: true, preferences_json: true, email: true, gmail_email: true },
+    select: {
+      id: true, name: true, preferences_json: true, email: true, gmail_email: true,
+      default_provider: true, default_model: true, premium_model: true,
+    },
   });
   const prefsEntries = await Promise.all(
     owners.map(async (u) => {
       const p = parsePreferences(u.preferences_json);
       const credentials = await ensureApplyAccountCredentials(u).catch(() => null);
       const contextId = await ensureBrowserbaseContext(u).catch(() => p.browserbase_context_id || null);
+      // Hand the worker the user's own DeepSeek key so the local DOM-assist runs on
+      // their model (no secret on the worker). Only DeepSeek keys drive that layer.
+      let stagehandLlm: { apiKey: string; baseUrl: string; model: string } | null = null;
+      try {
+        const llm = await resolveLlmForUser(u as Parameters<typeof resolveLlmForUser>[0]);
+        if (llm && llm.score.provider === 'deepseek' && llm.score.apiKey) {
+          stagehandLlm = { apiKey: llm.score.apiKey, baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' };
+        }
+      } catch {
+        stagehandLlm = null;
+      }
       return [u.id, {
         contextId,
         autoSubmit: true,
         browserHealth: p.browser_health,
+        stagehandLlm,
         applyAccount: {
           name: u.name || null,
           email: credentials?.email || p.apply_account_email || u.gmail_email || u.email || null,
@@ -126,6 +142,7 @@ export async function GET(req: Request) {
         autoSubmit: true,
         readyToSubmit: true,
         browserHealth: prefs?.browserHealth ?? [],
+        stagehandLlm: prefs?.stagehandLlm ?? null,
         applyAccount: prefs?.applyAccount ?? { email: null, password: null, autoCreate: false },
       };
     })
