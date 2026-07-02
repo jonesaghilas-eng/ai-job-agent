@@ -6,6 +6,17 @@ import { recordEvent, JobEventType } from '../events';
 import { WaitpointKind } from '../waitpoint';
 
 /**
+ * Find an APPLICATION-oriented email in free text (the job ad). Strict on purpose:
+ * only addresses that clearly invite applications (jobb/ansök/apply/rekry/hr/…) —
+ * so we don't fire a generic info@ when a real form exists. Skips noise.
+ */
+function discoverApplicationEmail(text: string): string | null {
+  const all = [...text.matchAll(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi)].map((m) => m[0].toLowerCase());
+  const clean = all.filter((e) => !/(no-?reply|noreply|donotreply|example\.|@sentry|@wixpress|\.(png|jpg|gif))/i.test(e));
+  return clean.find((e) => /(jobb|jobs?|ansok|ansök|apply|application|rekry|recruit|\bhr\b|career|karriar|karriär)/i.test(e)) ?? null;
+}
+
+/**
  * Tiered apply for ONE job — pick the best automatable channel:
  *   1. EMAIL  → send via the user's Gmail (else Resend) through the two-phase
  *               boundary, mark APPLIED. (Fully automatic.)
@@ -72,7 +83,30 @@ export async function applyTiered(user: User, jobId: string): Promise<TierResult
     }
   }
 
-  // FORM / EXTERNAL — drafted; the browser agent fills + submits it.
+  // FORM / EXTERNAL — before handing to the (Railway) browser worker, see if the
+  // job ad carries an APPLICATION email. If so, complete it right here on the server
+  // via Gmail: reliable, always-on, and it reaches "färdigskickat" even if the
+  // browser worker is down. Only application-oriented addresses (jobb/ansök/hr/…)
+  // trigger this; a bare info@ with a real form is left to the worker.
+  const applicationEmail = discoverApplicationEmail(`${job.description ?? ''}\n${job.apply_target ?? ''}`);
+  if (applicationEmail) {
+    try {
+      await prisma.job.update({ where: { id: jobId }, data: { apply_method: 'EMAIL', apply_target: applicationEmail } });
+      const res = await autoApplyEmail(user, jobId);
+      if (res.applied) {
+        await recordEvent({ jobKey: jobId, type: JobEventType.SUBMITTED, payload: { method: 'EMAIL', email: applicationEmail, via: 'form_email_fallback' }, source: 'email' });
+        return { status: 'sent', detail: `e-post: ${applicationEmail}` };
+      }
+      // Couldn't send (e.g. Gmail not connected) — restore the form target and let
+      // the browser worker take it instead.
+      await prisma.job.update({ where: { id: jobId }, data: { apply_method: job.apply_method, apply_target: job.apply_target } });
+    } catch (e) {
+      console.error(`applyTiered email-fallback failed for ${jobId}:`, e instanceof Error ? e.message : e);
+      await prisma.job.update({ where: { id: jobId }, data: { apply_method: job.apply_method, apply_target: job.apply_target } }).catch(() => {});
+    }
+  }
+
+  // No application email (or send failed) — drafted; the browser agent fills + submits it.
   await prisma.$transaction(async (tx) => {
     await tx.job.updateMany({
       where: { id: jobId, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED'] } },
