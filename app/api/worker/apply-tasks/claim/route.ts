@@ -23,8 +23,17 @@ export async function GET(req: Request) {
   const limit = Math.min(Math.max(Number(new URL(req.url).searchParams.get('limit') ?? '10'), 1), 10);
 
   await runAsOperator(async () => {
+    // A BROWSER_RUNNING task with a NULL lease is orphaned (lease expired mid-run,
+    // the update route re-set BROWSER_RUNNING without re-arming the lease, then the
+    // worker died) — sweep those too once they're a lease window old, or they hang forever.
     const stale = await prisma.applyTask.findMany({
-      where: { status: ApplyTaskStatus.BROWSER_RUNNING, lease_until: { lt: now } },
+      where: {
+        status: ApplyTaskStatus.BROWSER_RUNNING,
+        OR: [
+          { lease_until: { lt: now } },
+          { lease_until: null, updated_at: { lt: new Date(now.getTime() - LEASE_MS) } },
+        ],
+      },
       select: { id: true, attempt_count: true },
       take: 50,
     });

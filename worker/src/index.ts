@@ -2723,7 +2723,10 @@ async function runLocalStagehandOwnedFullApply(args: {
     await ownedPage.waitForLoadState('networkidle', 20_000).catch(() => {});
     await ownedPage.waitForTimeout(2000);
     const actionText = JSON.stringify(result.actions ?? []).slice(0, 5000);
-    const clickedSubmit = /(submit|skicka|send application|skicka ansökan|ansök)/i.test(actionText);
+    // Only count a REAL final-submit phrase. A bare "Ansök"/"Apply" click usually just
+    // OPENS the form — counting it as a submit would falsely stop the engine chain
+    // (duplicate-apply guard) on jobs where nothing was ever sent.
+    const clickedSubmit = /(skicka (in )?(min |din )?ansökan|submit (my |your |the )?application|send (my |the )?application|slutför ansökan|complete application|skicka ansökan)/i.test(actionText);
     const verified = (await verifySubmittedStagehand(ownedPage, beforeUrl)) || (await softSubmitSuccessStagehand(ownedPage));
     if (verified) {
       await markSubmittedByWorker(
@@ -3031,6 +3034,26 @@ async function softEscalate(args: {
       reason: `${args.phase}: ${args.reason}`,
     });
     if (stagehandOwned.submitted) return;
+    // Duplicate-apply guard: if Stagehand already CLICKED a submit without a
+    // verified failure, the application may have landed — never launch another
+    // full-apply engine on the same job. Mark unverified and stop.
+    if (stagehandOwned.clickedSubmit) {
+      await api('/api/worker/unverified-submission', {
+        method: 'POST',
+        body: JSON.stringify({
+          jobKey: args.item.jobKey,
+          externalRef: normalizeApplyUrl(args.item.applyUrl),
+          reason: stagehandOwned.reason ?? 'local Stagehand clicked submit but no portal confirmation was detected',
+        }),
+      }).catch(() => {});
+      await reportTask(args.item, 'SUBMIT_UNVERIFIED', 'LOCAL_STAGEHAND_SUBMIT_UNVERIFIED', {
+        provider: args.provider,
+        stageReport: args.stageReport,
+        lastError: stagehandOwned.reason ?? 'local Stagehand clicked submit but no portal confirmation was detected',
+      });
+      await report(args.item.jobKey, 'Lokal Stagehand klickade submit men verifierade inte', 'Stoppar agentkedjan för att undvika dubbelansökan.');
+      return;
+    }
     if (stagehandOwned.attempted) {
       await report(
         args.item.jobKey,
@@ -3258,15 +3281,9 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
         reason: 'STAGEHAND_OWNED_FIRST',
       });
       if (ownedFirst.submitted) return;
-      const skyvernSecond = await runSkyvernFallback({
-        item,
-        provider: firstProvider,
-        stageReport: [],
-        reason: ownedFirst.reason
-          ? `Stagehand-first did not verify: ${ownedFirst.reason}`
-          : 'Stagehand-first did not produce a verified submit',
-      });
-      if (skyvernSecond.submitted || skyvernSecond.clickedSubmit) return;
+      // Duplicate-apply guard: a clicked-but-unverified submit means the application
+      // may already be in — Skyvern (a fresh cloud browser re-applying from scratch)
+      // must NOT run after that. Mark unverified and stop the chain here.
       if (ownedFirst.clickedSubmit) {
         await report(item.jobKey, 'Lokal Stagehand klickade submit men verifierade inte', ownedFirst.reason ?? 'Fortsätter inte blint för att undvika dubbelansökan.');
         await api('/api/worker/unverified-submission', {
@@ -3283,6 +3300,15 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
         });
         return;
       }
+      const skyvernSecond = await runSkyvernFallback({
+        item,
+        provider: firstProvider,
+        stageReport: [],
+        reason: ownedFirst.reason
+          ? `Stagehand-first did not verify: ${ownedFirst.reason}`
+          : 'Stagehand-first did not produce a verified submit',
+      });
+      if (skyvernSecond.submitted || skyvernSecond.clickedSubmit) return;
       if (ownedFirst.attempted) {
         await report(item.jobKey, 'Agentkedjan gav ingen verifierad submit', 'Fortsätter med Playwright-verifiering och provider-specifika fallbacks.');
       }
@@ -4053,24 +4079,29 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
                   return;
                 }
               }
-              const localOwned = await runLocalStagehandOwnedFullApply({
-                item,
-                provider,
-                stageReport,
-                reason: validationErrors.length > 0
-                  ? `submit validation unresolved: ${validationErrors.join(' · ').slice(0, 180)}`
-                  : 'submit clicked but no success signal detected',
-              });
-              if (localOwned.submitted) return;
-              const skyvern = await runSkyvernFallback({
-                item,
-                provider,
-                stageReport,
-                reason: localOwned.reason
-                  ? `submit unverified after local Stagehand: ${localOwned.reason}`
-                  : 'submit clicked but no success signal detected',
-              });
-              if (skyvern.submitted || skyvern.clickedSubmit) return;
+              // Re-apply engines are only safe when the submit was DEMONSTRABLY
+              // rejected (visible validation errors). "Clicked but silent" means the
+              // application may already be in — re-applying risks a duplicate.
+              if (validationErrors.length > 0) {
+                const localOwned = await runLocalStagehandOwnedFullApply({
+                  item,
+                  provider,
+                  stageReport,
+                  reason: `submit validation unresolved: ${validationErrors.join(' · ').slice(0, 180)}`,
+                });
+                if (localOwned.submitted) return;
+                if (!localOwned.clickedSubmit) {
+                  const skyvern = await runSkyvernFallback({
+                    item,
+                    provider,
+                    stageReport,
+                    reason: localOwned.reason
+                      ? `submit unverified after local Stagehand: ${localOwned.reason}`
+                      : 'submit validation unresolved',
+                  });
+                  if (skyvern.submitted || skyvern.clickedSubmit) return;
+                }
+              }
               const finalValidationErrors = await visibleValidationErrors(page);
               await deadLetter(item.jobKey, 'submit_unverified', 'submit clicked but no success signal detected', await capture(page, {
                 applyUrl: item.applyUrl,
@@ -4155,22 +4186,29 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
                 return;
               }
             }
-            const localOwned = await runLocalStagehandOwnedFullApply({
-              item,
-              provider,
-              stageReport,
-              reason: 'submit button/stagehand submit did not produce a success signal',
-            });
-            if (localOwned.submitted) return;
-            const skyvern = await runSkyvernFallback({
-              item,
-              provider,
-              stageReport,
-              reason: localOwned.reason
-                ? `submit button/stagehand submit did not verify: ${localOwned.reason}`
-                : 'submit button/stagehand submit did not produce a success signal',
-            });
-            if (skyvern.submitted || skyvern.clickedSubmit) return;
+            // Same duplicate-apply guard: only re-run full-apply engines when the
+            // submit was demonstrably rejected by visible validation errors.
+            const submitRejectionErrors = await visibleValidationErrors(page);
+            if (submitRejectionErrors.length > 0) {
+              const localOwned = await runLocalStagehandOwnedFullApply({
+                item,
+                provider,
+                stageReport,
+                reason: `stagehand submit rejected by validation: ${submitRejectionErrors.join(' · ').slice(0, 180)}`,
+              });
+              if (localOwned.submitted) return;
+              if (!localOwned.clickedSubmit) {
+                const skyvern = await runSkyvernFallback({
+                  item,
+                  provider,
+                  stageReport,
+                  reason: localOwned.reason
+                    ? `submit button/stagehand submit did not verify: ${localOwned.reason}`
+                    : 'submit button/stagehand submit did not produce a success signal',
+                });
+                if (skyvern.submitted || skyvern.clickedSubmit) return;
+              }
+            }
             const finalValidationErrors = await visibleValidationErrors(page);
             await deadLetter(item.jobKey, 'stagehand_submit_unverified', 'stagehand submit action ran but no success signal detected', await capture(page, {
               applyUrl: item.applyUrl,

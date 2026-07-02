@@ -109,7 +109,9 @@ export async function POST(req: Request) {
     live_view_url: body.liveViewUrl ?? task.live_view_url,
     browser_session_id: body.browserSessionId ?? task.browser_session_id,
     last_error: body.lastError ?? task.last_error,
-    lease_until: finalStatus === ApplyTaskStatus.BROWSER_RUNNING ? task.lease_until : null,
+    // Re-arm the lease whenever the worker says it's actively running — a
+    // BROWSER_RUNNING row must never sit with a NULL/expired lease (orphan risk).
+    lease_until: finalStatus === ApplyTaskStatus.BROWSER_RUNNING ? new Date(Date.now() + 15 * 60 * 1000) : null,
     worker_id: finalStatus === ApplyTaskStatus.BROWSER_RUNNING ? task.worker_id : null,
     next_attempt_at: nextAttemptAt,
   };
