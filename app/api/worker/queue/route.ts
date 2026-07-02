@@ -4,7 +4,6 @@ import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { parsePreferences } from '@/lib/preferences';
 import { ensureApplyAccountCredentials } from '@/lib/apply-account';
-import { ensureBrowserbaseContext } from '@/lib/browser';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -75,9 +74,8 @@ export async function GET(req: Request) {
     owners.map(async (u) => {
       const p = parsePreferences(u.preferences_json);
       const credentials = await ensureApplyAccountCredentials(u).catch(() => null);
-      const contextId = await ensureBrowserbaseContext(u).catch(() => p.browserbase_context_id || null);
       return [u.id, {
-        contextId,
+        contextId: p.browserbase_context_id || null,
         autoSubmit: p.auto_submit,
         browserHealth: p.browser_health,
         applyAccount: {

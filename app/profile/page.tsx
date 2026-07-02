@@ -5,7 +5,7 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { toast } from 'sonner';
-import { Save, ArrowLeft, Globe, Loader2, AlertTriangle, RefreshCw, ShieldCheck, Clock, UserPlus, KeyRound } from 'lucide-react';
+import { Save, ArrowLeft, Globe, Loader2, AlertTriangle, RefreshCw, ShieldCheck, Clock, UserPlus, KeyRound, ExternalLink } from 'lucide-react';
 import Link from 'next/link';
 import { PageHeader } from '@/components/ui/page-header';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
@@ -211,6 +211,7 @@ export default function ProfilePage() {
         </form>
       )}
 
+      <div className="mt-6"><ApplicationInfoCard /></div>
       <div className="mt-6"><ApplyAccountCard /></div>
       <div className="mt-6"><ApplyBrowserCard /></div>
 
@@ -225,6 +226,166 @@ type ApplyAccountStatus = {
   passwordConfigured: boolean;
   passwordMasked: string | null;
 };
+
+// Standard fields most application forms ask for. The list can grow — the agent
+// appends any field it hits and can't answer (apply_requests below).
+const APPLICATION_FIELDS: { key: string; label: string; placeholder?: string }[] = [
+  { key: 'phone', label: 'Telefon', placeholder: '+46 70 123 45 67' },
+  { key: 'email', label: 'E-post för formulär', placeholder: 'namn@example.com' },
+  { key: 'address', label: 'Gatuadress' },
+  { key: 'postal_code', label: 'Postnummer' },
+  { key: 'city', label: 'Ort' },
+  { key: 'municipality', label: 'Kommun' },
+  { key: 'county', label: 'Län/region' },
+  { key: 'country', label: 'Land', placeholder: 'Sverige' },
+  { key: 'date_of_birth', label: 'Födelsedatum', placeholder: 'ÅÅÅÅ-MM-DD' },
+  { key: 'personal_number', label: 'Personnummer', placeholder: 'Lämna tomt om du inte vill att agenten fyller det' },
+  { key: 'citizenship', label: 'Medborgarskap' },
+  { key: 'work_authorization', label: 'Rätt att arbeta / arbetstillstånd', placeholder: 'Ja' },
+  { key: 'salary_expectation', label: 'Löneanspråk', placeholder: 'Enligt överenskommelse' },
+  { key: 'availability', label: 'Tillgänglighet / startdatum', placeholder: 'Omgående' },
+  { key: 'notice_period', label: 'Uppsägningstid' },
+  { key: 'linkedin', label: 'LinkedIn-URL' },
+  { key: 'portfolio', label: 'Portfolio/hemsida' },
+  { key: 'github', label: 'GitHub-URL' },
+  { key: 'driving_license', label: 'Körkort', placeholder: 'B' },
+  { key: 'education_level', label: 'Högsta utbildningsnivå' },
+  { key: 'degree', label: 'Examen/program' },
+  { key: 'school', label: 'Skola/universitet' },
+  { key: 'graduation_year', label: 'Examensår' },
+  { key: 'experience_years', label: 'År relevant erfarenhet' },
+  { key: 'reference', label: 'Referens', placeholder: 'Fyll bara om du vill att agenten använder referens' },
+];
+
+function ApplicationInfoCard() {
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [requests, setRequests] = useState<{ key: string; label: string }[]>([]);
+  const [newLabel, setNewLabel] = useState('');
+  const [newVal, setNewVal] = useState('');
+
+  useEffect(() => {
+    fetch('/api/profile')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        const pref = d?.profile?.preferences ?? {};
+        const prof: Record<string, string> = { ...(pref.apply_profile ?? {}) };
+        if (pref.apply_phone && !prof.phone) prof.phone = pref.apply_phone; // adopt legacy phone
+        setValues(prof);
+        setRequests(Array.isArray(pref.apply_requests) ? pref.apply_requests : []);
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, []);
+
+  const set = (k: string, v: string) => setValues((p) => ({ ...p, [k]: v }));
+
+  async function save() {
+    setSaving(true);
+    try {
+      const remaining = requests.filter((r) => !(values[r.key] && values[r.key].trim()));
+      const res = await fetch('/api/profile', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          preferences: { apply_profile: values, apply_requests: remaining, apply_phone: (values.phone ?? '').trim() },
+        }),
+      });
+      const d = await res.json().catch(() => ({ success: false }));
+      if (!res.ok || !d.success) { toast.error(d.error ?? 'Kunde inte spara.'); return; }
+      setRequests(remaining);
+      toast.success('Ansökningsinfo sparad.');
+    } catch {
+      toast.error('Kunde inte spara.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  // Extra keys the user (or agent) added beyond the standard set.
+  const extraKeys = Object.keys(values).filter(
+    (k) => !APPLICATION_FIELDS.some((f) => f.key === k) && !requests.some((r) => r.key === k),
+  );
+
+  function addField() {
+    const label = newLabel.trim();
+    if (!label) return;
+    const key = label.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || `f_${Date.now()}`;
+    setValues((p) => ({ ...p, [key]: newVal.trim() }));
+    setNewLabel('');
+    setNewVal('');
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Ansökningsinfo</CardTitle>
+        <CardDescription>
+          Fyll i personlig information som ansökningsformulär brukar fråga om. Agenten använder den för att
+          fylla i formulär åt dig — och lägger till nya fält här när den stöter på något den saknar svar för.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-5">
+        {loading ? (
+          <Skeleton className="h-40 w-full" />
+        ) : (
+          <>
+            {requests.length > 0 && (
+              <div className="rounded-lg border border-amber-300 bg-amber-50/60 p-4">
+                <p className="mb-2 text-sm font-medium text-amber-900">
+                  Agenten behöver dessa svar ({requests.length}) — den stötte på fälten i riktiga formulär
+                </p>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {requests.map((r) => (
+                    <div key={r.key}>
+                      <Label className="text-xs">{r.label}</Label>
+                      <Input value={values[r.key] ?? ''} onChange={(e) => set(r.key, e.target.value)} />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              {APPLICATION_FIELDS.map((f) => (
+                <div key={f.key}>
+                  <Label className="text-xs">{f.label}</Label>
+                  <Input value={values[f.key] ?? ''} placeholder={f.placeholder} onChange={(e) => set(f.key, e.target.value)} />
+                </div>
+              ))}
+              {extraKeys.map((k) => (
+                <div key={k}>
+                  <Label className="text-xs">{k}</Label>
+                  <Input value={values[k] ?? ''} onChange={(e) => set(k, e.target.value)} />
+                </div>
+              ))}
+            </div>
+
+            <div className="rounded-lg border border-border bg-muted/30 p-3">
+              <p className="mb-2 text-xs font-medium text-muted-foreground">Lägg till eget fält</p>
+              <div className="flex flex-wrap items-end gap-2">
+                <div className="min-w-40 flex-1">
+                  <Label className="text-xs">Fältnamn</Label>
+                  <Input value={newLabel} placeholder="t.ex. Personnummer" onChange={(e) => setNewLabel(e.target.value)} />
+                </div>
+                <div className="min-w-40 flex-1">
+                  <Label className="text-xs">Värde</Label>
+                  <Input value={newVal} onChange={(e) => setNewVal(e.target.value)} />
+                </div>
+                <Button type="button" variant="outline" onClick={addField}>Lägg till</Button>
+              </div>
+            </div>
+
+            <Button type="button" disabled={saving} onClick={save}>
+              <Save aria-hidden="true" /> {saving ? 'Sparar…' : 'Spara ansökningsinfo'}
+            </Button>
+          </>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
 
 function ApplyAccountCard() {
   const [loading, setLoading] = useState(true);
@@ -419,17 +580,21 @@ function ApplyBrowserCard() {
       .catch(() => {});
   }, []);
 
-  async function connect() {
+  async function connect(provider?: string) {
     setBusy('connect');
     try {
-      const res = await fetch('/api/browser', { method: 'POST' });
+      const res = await fetch('/api/browser', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider }),
+      });
       const d = await res.json().catch(() => ({ success: false }));
       if (!res.ok || !d.success) {
         toast.error(d.error ?? 'Kunde inte starta webbläsaren.');
         return;
       }
       window.open(d.liveViewUrl, '_blank', 'noopener,noreferrer');
-      toast.success('Logga in i fliken som öppnades (LinkedIn m.m.), stäng den sen.');
+      toast.success(provider ? `Logga in på ${provider} i fliken som öppnades.` : 'Logga in i fliken som öppnades, stäng den sen.');
       setStatus((s) => (s ? { ...s, connected: true } : s));
     } catch {
       toast.error('Kunde inte starta webbläsaren.');
@@ -497,7 +662,7 @@ function ApplyBrowserCard() {
                   : 'Ingen apply-browser kopplad ännu.'}
               </span>
               <div className="flex flex-wrap gap-2">
-                <Button variant="outline" size="sm" disabled={Boolean(busy)} onClick={connect}>
+                <Button variant="outline" size="sm" disabled={Boolean(busy)} onClick={() => connect()}>
                   {busy === 'connect' ? <Loader2 className="size-4 animate-spin" /> : <Globe className="size-4" />}
                   {status.connected ? 'Refresh login' : 'Open login browser'}
                 </Button>
@@ -527,7 +692,21 @@ function ApplyBrowserCard() {
                   <div key={h.provider} className="rounded-lg border border-border bg-card p-3">
                     <div className="flex items-center justify-between gap-2">
                       <p className="text-sm font-medium">{h.provider}</p>
-                      <span className={`text-xs font-medium ${c.className}`}>{c.label}</span>
+                      <div className="flex items-center gap-2">
+                        <span className={`text-xs font-medium ${c.className}`}>{c.label}</span>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={Boolean(busy)}
+                          onClick={() => connect(h.provider)}
+                          title={`Öppna ${h.provider} i apply-browsern`}
+                          className="h-7 px-2"
+                        >
+                          {busy === 'connect' ? <Loader2 className="size-3.5 animate-spin" /> : <ExternalLink className="size-3.5" />}
+                          <span className="sr-only">Öppna {h.provider}</span>
+                        </Button>
+                      </div>
                     </div>
                     <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{h.detail ?? 'Inte kontrollerad ännu.'}</p>
                   </div>

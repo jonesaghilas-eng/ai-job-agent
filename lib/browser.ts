@@ -91,6 +91,12 @@ export const APPLY_BROWSER_PROVIDERS = [
   },
 ] as const;
 
+function providerByName(provider?: string | null): (typeof APPLY_BROWSER_PROVIDERS)[number] | null {
+  if (!provider) return null;
+  const wanted = provider.toLowerCase();
+  return APPLY_BROWSER_PROVIDERS.find((p) => p.provider.toLowerCase() === wanted) ?? null;
+}
+
 export function browserStatus(user: User): BrowserStatus {
   const prefs = parsePreferences(user.preferences_json);
   const missingEnv = [
@@ -117,14 +123,14 @@ export function browserStatus(user: User): BrowserStatus {
  * session on it, and return a live-view URL the user opens to log in (LinkedIn
  * etc.). The login persists on the context for all future autonomous runs.
  */
-export async function connectBrowser(user: User): Promise<{ liveViewUrl: string; contextId: string }> {
+export async function connectBrowser(user: User, providerName?: string | null): Promise<{ liveViewUrl: string; contextId: string }> {
   if (!browserConfigured()) {
     throw new Error('Apply-browser is not enabled yet (operator must set BROWSERBASE_API_KEY).');
   }
   const contextId = await ensureBrowserbaseContext(user);
   if (!contextId) throw new Error('Apply-browser is not enabled yet (operator must set BROWSERBASE_API_KEY).');
 
-  const session = await bb<{ id: string }>('/sessions', {
+  const session = await bb<{ id: string; connectUrl?: string }>('/sessions', {
     method: 'POST',
     body: JSON.stringify({
       ...projectBody(),
@@ -132,6 +138,20 @@ export async function connectBrowser(user: User): Promise<{ liveViewUrl: string;
       browserSettings: { context: { id: contextId, persist: true } },
     }),
   });
+
+  const provider = providerByName(providerName);
+  if (provider && session.connectUrl) {
+    const { chromium } = await import('playwright');
+    const browser = await chromium.connectOverCDP(session.connectUrl);
+    try {
+      const context = browser.contexts()[0] ?? (await browser.newContext());
+      const page = context.pages()[0] ?? (await context.newPage());
+      await page.goto(provider.loginUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
+    } finally {
+      await browser.close().catch(() => {});
+    }
+  }
+
   const debug = await bb<{ debuggerFullscreenUrl: string }>(`/sessions/${session.id}/debug`);
   return { liveViewUrl: debug.debuggerFullscreenUrl, contextId };
 }

@@ -50,6 +50,12 @@ export interface Preferences {
   apply_account_email: string; // email the worker may use for ATS accounts/forms
   apply_account_auto_create: boolean; // true -> create candidate accounts when a site requires one
   apply_phone: string; // candidate phone number for required "Telefon/Phone" form fields
+  // Self-growing "application info" the user fills in the Profile tab: a flexible
+  // key->answer map (phone, address, city, work permit, salary, …) the worker uses
+  // to fill form fields, plus fields the agent has REQUESTED because it hit a
+  // required field it couldn't answer.
+  apply_profile: Record<string, string>;
+  apply_requests: { key: string; label: string }[];
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
@@ -80,6 +86,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
   apply_account_email: '',
   apply_account_auto_create: false,
   apply_phone: '',
+  apply_profile: {},
+  apply_requests: [],
 };
 
 /** Parse a stored string→string map (e.g. raw intake answers), ignoring junk. */
@@ -94,6 +102,22 @@ const strMap = (v: unknown): Record<string, string> => {
 
 const strArray = (v: unknown): string[] =>
   Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((s) => s.trim()) : [];
+
+/** Parse the agent's "please fill this" requests: [{ key, label }]. Deduped by key. */
+const applyRequests = (v: unknown): { key: string; label: string }[] => {
+  if (!Array.isArray(v)) return [];
+  const seen = new Set<string>();
+  const out: { key: string; label: string }[] = [];
+  for (const item of v) {
+    if (!item || typeof item !== 'object') continue;
+    const key = typeof (item as { key?: unknown }).key === 'string' ? (item as { key: string }).key.trim() : '';
+    const label = typeof (item as { label?: unknown }).label === 'string' ? (item as { label: string }).label.trim() : '';
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push({ key, label: label || key });
+  }
+  return out.slice(0, 50);
+};
 
 const browserHealth = (v: unknown): BrowserProviderHealth[] => {
   if (!Array.isArray(v)) return [];
@@ -154,6 +178,8 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     auto_apply: p.auto_apply === true,
     auto_submit: p.auto_submit === true,
     intake_answers: strMap(p.intake_answers),
+    apply_profile: strMap(p.apply_profile),
+    apply_requests: applyRequests(p.apply_requests),
     browserbase_context_id: typeof p.browserbase_context_id === 'string' ? p.browserbase_context_id : '',
     browser_health: browserHealth(p.browser_health),
     apply_phone: typeof p.apply_phone === 'string' ? p.apply_phone.trim() : '',
@@ -197,6 +223,11 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
       p.intake_answers && typeof p.intake_answers === 'object' && !Array.isArray(p.intake_answers)
         ? strMap(p.intake_answers)
         : current.intake_answers,
+    apply_profile:
+      p.apply_profile && typeof p.apply_profile === 'object' && !Array.isArray(p.apply_profile)
+        ? strMap(p.apply_profile)
+        : current.apply_profile,
+    apply_requests: Array.isArray(p.apply_requests) ? applyRequests(p.apply_requests) : current.apply_requests,
     browserbase_context_id: pick(p.browserbase_context_id, current.browserbase_context_id, (x) => typeof x === 'string'),
     browser_health: Array.isArray(p.browser_health) ? browserHealth(p.browser_health) : current.browser_health,
     apply_phone: pick(p.apply_phone, current.apply_phone, (x) => typeof x === 'string'),

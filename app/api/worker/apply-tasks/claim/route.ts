@@ -5,7 +5,6 @@ import { runAsOperator, setOperator } from '@/lib/tenant';
 import { parsePreferences } from '@/lib/preferences';
 import { ensureApplyAccountCredentials } from '@/lib/apply-account';
 import { ApplyTaskStatus } from '@/lib/apply/run';
-import { ensureBrowserbaseContext } from '@/lib/browser';
 import { resolveLlmForUser } from '@/lib/ai-tasks';
 
 export const runtime = 'nodejs';
@@ -48,12 +47,32 @@ export async function GET(req: Request) {
     orderBy: [{ updated_at: 'asc' }],
     take: 30,
   });
+  const taskJobs = await prisma.job.findMany({
+    where: { id: { in: [...new Set(tasks.map((task) => task.job_id))] } },
+    select: { id: true, status: true },
+  });
+  const taskJobById = new Map(taskJobs.map((job) => [job.id, job]));
 
   const claimed: typeof tasks = [];
   const usedProviders = new Set<string>();
   const usedUsers = new Set<string>();
   for (const task of tasks) {
     if (claimed.length >= limit) break;
+    const taskJob = taskJobById.get(task.job_id);
+    if (!taskJob || ['APPLIED', 'REJECTED', 'DISCARDED'].includes(taskJob.status)) {
+      await prisma.applyTask.update({
+        where: { id: task.id },
+        data: {
+          status: taskJob?.status === 'APPLIED' ? ApplyTaskStatus.SUBMITTED_VERIFIED : ApplyTaskStatus.SKIPPED,
+          phase: taskJob?.status === 'APPLIED' ? 'JOB_ALREADY_APPLIED' : 'JOB_NOT_RUNNABLE',
+          lease_until: null,
+          worker_id: null,
+          next_attempt_at: null,
+          last_error: null,
+        },
+      }).catch(() => {});
+      continue;
+    }
     const provider = task.provider || 'Generic';
     if (usedProviders.has(provider)) continue;
     if (task.user_id && usedUsers.has(task.user_id)) continue;
@@ -95,7 +114,6 @@ export async function GET(req: Request) {
     owners.map(async (u) => {
       const p = parsePreferences(u.preferences_json);
       const credentials = await ensureApplyAccountCredentials(u).catch(() => null);
-      const contextId = await ensureBrowserbaseContext(u).catch(() => p.browserbase_context_id || null);
       // Hand the worker the user's own DeepSeek key so the local DOM-assist runs on
       // their model (no secret on the worker). Only DeepSeek keys drive that layer.
       let stagehandLlm: { apiKey: string; baseUrl: string; model: string } | null = null;
@@ -108,9 +126,10 @@ export async function GET(req: Request) {
         stagehandLlm = null;
       }
       return [u.id, {
-        contextId,
+        contextId: p.browserbase_context_id || null,
         autoSubmit: true,
         browserHealth: p.browser_health,
+        applyProfile: p.apply_profile,
         stagehandLlm,
         applyAccount: {
           name: u.name || null,
@@ -143,6 +162,7 @@ export async function GET(req: Request) {
         autoSubmit: true,
         readyToSubmit: true,
         browserHealth: prefs?.browserHealth ?? [],
+        applyProfile: prefs?.applyProfile ?? {},
         stagehandLlm: prefs?.stagehandLlm ?? null,
         applyAccount: prefs?.applyAccount ?? { email: null, password: null, autoCreate: false },
       };
