@@ -53,6 +53,10 @@ const STAGEHAND_MODEL = process.env.STAGEHAND_MODEL ?? 'openai/gpt-5';
 // worker behaves exactly as before (deterministic fill only) — additive, safe.
 const STAGEHAND_LOCAL = process.env.STAGEHAND_LOCAL === 'true';
 const STAGEHAND_LLM_API_KEY = process.env.STAGEHAND_LLM_API_KEY ?? '';
+// DeepSeek is OpenAI-compatible — point Stagehand's LLM client at its endpoint so the
+// DOM observe/act layer runs on DeepSeek (no OpenAI/Anthropic, no vision needed).
+const STAGEHAND_LLM_BASE_URL = process.env.STAGEHAND_LLM_BASE_URL ?? 'https://api.deepseek.com/v1';
+const STAGEHAND_LOCAL_MODEL = process.env.STAGEHAND_LOCAL_MODEL ?? 'deepseek-chat';
 const STAGEHAND_CDP_PORT = Number(process.env.STAGEHAND_CDP_PORT ?? '9222');
 const stagehandLocalReady = STAGEHAND_ENABLED && STAGEHAND_LOCAL && Boolean(STAGEHAND_LLM_API_KEY);
 const STAGEHAND_MODE = (process.env.STAGEHAND_MODE ?? 'hybrid') as 'dom' | 'hybrid';
@@ -1722,6 +1726,7 @@ function splitName(name?: string | null, email?: string | null): { fullName: str
   return { fullName, firstName: parts[0] ?? '', lastName: parts.slice(1).join(' ') };
 }
 
+type StagehandObserveResult = { selector?: string; description?: string; method?: string; arguments?: string[] };
 type StagehandClient = {
   init: () => Promise<void>;
   close: (opts?: { force?: boolean }) => Promise<void>;
@@ -1733,7 +1738,68 @@ type StagehandClient = {
       actions?: Array<Record<string, unknown>>;
     }>;
   };
+  // DOM layer (works with any text LLM incl. DeepSeek — no vision/CUA needed).
+  page?: {
+    observe: (instruction: string) => Promise<StagehandObserveResult[]>;
+    act: (action: string | StagehandObserveResult) => Promise<{ success?: boolean }>;
+    goto?: (url: string, opts?: Record<string, unknown>) => Promise<unknown>;
+    url?: () => string;
+  };
 };
+
+/**
+ * DeepSeek-powered DOM assist: no vision, no CUA agent. Stagehand's observe/act run
+ * over the page's accessibility tree (text) via DeepSeek to fill remaining required
+ * fields and submit. Best-effort and additive — any failure just returns not-progressed
+ * and the deterministic path/human handoff continues. (Single-page forms; multi-step
+ * progress on the worker's own tab isn't shared with Stagehand's tab.)
+ */
+async function stagehandDomAssist(args: {
+  stagehand: StagehandClient;
+  page: Page;
+  item: QueueItem;
+  purpose: string;
+}): Promise<{ attempted: boolean; progressed: boolean }> {
+  const sh = args.stagehand;
+  if (!sh.page) return { attempted: false, progressed: false };
+  const v = stagehandVariables(args.item);
+  const vars =
+    `Kandidat: namn="${v.fullName?.value ?? ''}", förnamn="${v.firstName?.value ?? ''}", ` +
+    `efternamn="${v.lastName?.value ?? ''}", e-post="${v.email?.value ?? ''}".`;
+  const beforeUrl = args.page.url();
+  try {
+    await report(args.item.jobKey, 'DeepSeek DOM-assist', args.purpose);
+    // Land Stagehand's tab on the same form (shared browser session/cookies).
+    if (sh.page.goto) await sh.page.goto(args.page.url(), { waitUntil: 'domcontentloaded' }).catch(() => {});
+    if (args.purpose !== 'submit') {
+      const targets = await sh.page
+        .observe(
+          `Hitta ALLA tomma obligatoriska fält i jobbansökningsformuläret som ska fyllas i. ${vars} ` +
+            'Svara Ja på frågor om man fyllt 18 år, har rätt att arbeta, och är införstådd i schemat. ' +
+            'Kryssa obligatoriska samtyckes-/villkorsrutor. Gissa ALDRIG personnummer, referenser, betyg, ' +
+            'datum, löneanspråk eller andra fakta som inte finns i variablerna.',
+        )
+        .catch(() => [] as StagehandObserveResult[]);
+      for (const t of targets.slice(0, 25)) {
+        await sh.page.act(t).catch(() => ({}));
+      }
+    }
+    if (args.purpose === 'submit' || args.purpose === 'full_apply') {
+      const submit = await sh.page
+        .observe('Hitta knappen som skickar in jobbansökan (Skicka ansökan / Submit application / Send).')
+        .catch(() => [] as StagehandObserveResult[]);
+      if (submit[0]) await sh.page.act(submit[0]).catch(() => ({}));
+    }
+    await args.page.waitForTimeout(1500).catch(() => {});
+    const nowUrl = sh.page.url ? sh.page.url() : beforeUrl;
+    const progressed = nowUrl !== beforeUrl;
+    await report(args.item.jobKey, progressed ? 'DeepSeek DOM-assist gick vidare' : 'DeepSeek DOM-assist klar');
+    return { attempted: true, progressed };
+  } catch (e) {
+    await report(args.item.jobKey, 'DeepSeek DOM-assist fel', e instanceof Error ? e.message : String(e));
+    return { attempted: true, progressed: false };
+  }
+}
 
 async function createStagehandClient(session: Session | null, item: QueueItem): Promise<StagehandClient | null> {
   if (!STAGEHAND_ENABLED) return null;
@@ -1762,10 +1828,11 @@ async function createStagehandClient(session: Session | null, item: QueueItem): 
         }
       : {
           // LOCAL: connect to the same Chromium the worker already drives (shared
-          // cookies/session) so agent.execute({ page }) acts on the real form.
+          // cookies/session) and run the DOM observe/act layer on DeepSeek via its
+          // OpenAI-compatible endpoint — no vision, no OpenAI/Anthropic.
           env: 'LOCAL' as const,
-          modelName: STAGEHAND_MODEL,
-          modelClientOptions: { apiKey: STAGEHAND_LLM_API_KEY },
+          modelName: STAGEHAND_LOCAL_MODEL,
+          modelClientOptions: { apiKey: STAGEHAND_LLM_API_KEY, baseURL: STAGEHAND_LLM_BASE_URL },
           localBrowserLaunchOptions: { cdpUrl: `http://127.0.0.1:${STAGEHAND_CDP_PORT}` },
           selfHeal: true,
           disablePino: true,
@@ -1806,6 +1873,10 @@ async function stagehandAssist(args: {
   detail?: string;
 }): Promise<{ attempted: boolean; progressed: boolean; message?: string; actions?: number }> {
   if (!args.stagehand) return { attempted: false, progressed: false };
+  // Local DeepSeek: no vision CUA agent — route to the DOM observe/act layer.
+  if (stagehandLocalReady && args.stagehand.page) {
+    return stagehandDomAssist({ stagehand: args.stagehand, page: args.page, item: args.item, purpose: args.purpose });
+  }
   const beforeUrl = args.page.url();
   const beforeFields = await args.page
     .locator('input:not([type=hidden]):not([type=submit]):not([type=button]), textarea, select, [contenteditable="true"]')
