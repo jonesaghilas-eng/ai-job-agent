@@ -13,7 +13,13 @@ import { WaitpointKind } from '../waitpoint';
 function discoverApplicationEmail(text: string): string | null {
   const all = [...text.matchAll(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi)].map((m) => m[0].toLowerCase());
   const clean = all.filter((e) => !/(no-?reply|noreply|donotreply|example\.|@sentry|@wixpress|\.(png|jpg|gif))/i.test(e));
-  return clean.find((e) => /(jobb|jobs?|ansok|ansök|apply|application|rekry|recruit|\bhr\b|career|karriar|karriär)/i.test(e)) ?? null;
+  if (clean.length === 0) return null;
+  // 1) an explicitly application-oriented address.
+  const keyworded = clean.find((e) => /(jobb|jobs?|ansok|ansök|apply|application|rekry|recruit|\bhr\b|career|karriar|karriär|kontakt)/i.test(e));
+  if (keyworded) return keyworded;
+  // 2) else a company-domain address (not free webmail). In Swedish ads
+  //    "skicka din ansökan till Namn@företag.se" IS the application contact.
+  return clean.find((e) => !/@(gmail|hotmail|outlook|live|yahoo|icloud|me|msn)\./i.test(e)) ?? null;
 }
 
 /**
