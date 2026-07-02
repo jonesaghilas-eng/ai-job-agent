@@ -68,12 +68,24 @@ export async function GET(req: Request) {
   for (const task of tasks) {
     if (claimed.length >= limit) break;
     const taskJob = taskJobById.get(task.job_id);
-    if (!taskJob || ['APPLIED', 'REJECTED', 'DISCARDED'].includes(taskJob.status)) {
+    // SUBMIT_UNVERIFIED jobs are also non-claimable: a submit was clicked without
+    // confirmation, so an automatic re-run risks a duplicate application. A human
+    // force-resume resets the job to APPROVED first, which re-enables claiming.
+    if (!taskJob || ['APPLIED', 'REJECTED', 'DISCARDED', 'SUBMIT_UNVERIFIED'].includes(taskJob.status)) {
+      const parkStatus = taskJob?.status === 'APPLIED'
+        ? ApplyTaskStatus.SUBMITTED_VERIFIED
+        : taskJob?.status === 'SUBMIT_UNVERIFIED'
+          ? ApplyTaskStatus.SUBMIT_UNVERIFIED
+          : ApplyTaskStatus.SKIPPED;
       await prisma.applyTask.update({
         where: { id: task.id },
         data: {
-          status: taskJob?.status === 'APPLIED' ? ApplyTaskStatus.SUBMITTED_VERIFIED : ApplyTaskStatus.SKIPPED,
-          phase: taskJob?.status === 'APPLIED' ? 'JOB_ALREADY_APPLIED' : 'JOB_NOT_RUNNABLE',
+          status: parkStatus,
+          phase: taskJob?.status === 'APPLIED'
+            ? 'JOB_ALREADY_APPLIED'
+            : taskJob?.status === 'SUBMIT_UNVERIFIED'
+              ? 'JOB_SUBMIT_UNVERIFIED_PARKED'
+              : 'JOB_NOT_RUNNABLE',
           lease_until: null,
           worker_id: null,
           next_attempt_at: null,
