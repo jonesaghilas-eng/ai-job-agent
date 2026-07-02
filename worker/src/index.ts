@@ -81,7 +81,10 @@ const SKYVERN_BASE_URL = (process.env.SKYVERN_BASE_URL ?? 'https://api.skyvern.c
 const SKYVERN_ENABLED = process.env.SKYVERN_ENABLED !== 'false' && Boolean(SKYVERN_API_KEY);
 const SKYVERN_ENGINE = process.env.SKYVERN_ENGINE ?? 'skyvern-2.0';
 const SKYVERN_MAX_STEPS = Number(process.env.SKYVERN_MAX_STEPS ?? '25');
-const SKYVERN_TIMEOUT_MS = Number(process.env.SKYVERN_TIMEOUT_MS ?? String(8 * 60 * 1000));
+// Trial-tier Skyvern runs queue + reason slowly; 8 min gave up mid-run and the
+// chain fell through to Playwright on the SAME form (duplicate hazard). Wait
+// longer, and on timeout CANCEL the cloud run before anything else may touch the job.
+const SKYVERN_TIMEOUT_MS = Number(process.env.SKYVERN_TIMEOUT_MS ?? String(20 * 60 * 1000));
 const SKYVERN_POLL_MS = Number(process.env.SKYVERN_POLL_MS ?? '5000');
 const SKYVERN_PROXY_LOCATION = process.env.SKYVERN_PROXY_LOCATION ?? 'RESIDENTIAL';
 
@@ -2556,12 +2559,43 @@ async function runSkyvernFallback(args: {
       });
     }
     if (!current.status || !terminal.has(current.status)) {
-      await deadLetter(args.item.jobKey, 'skyvern_timeout', `Skyvern did not finish within ${SKYVERN_TIMEOUT_MS}ms`, {
+      // Duplicate-apply guard: the cloud run is still driving the same form. CANCEL
+      // it and confirm before returning — otherwise the local chain and Skyvern's
+      // browser would both submit this application.
+      let cancelConfirmed = false;
+      try {
+        await skyvernFetch(`/v1/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' });
+        for (let i = 0; i < 6 && !cancelConfirmed; i++) {
+          await sleep(2000);
+          current = await skyvernFetch<SkyvernRunResponse>(`/v1/runs/${encodeURIComponent(runId)}`, { method: 'GET' });
+          cancelConfirmed = Boolean(current.status && terminal.has(current.status));
+        }
+      } catch {
+        cancelConfirmed = false;
+      }
+      // If the cancel landed on a run that actually finished submitting, honor it.
+      if (current.status === 'completed' && skyvernOutputSubmitted(current.output)) {
+        const ref = String(current.output?.final_url || current.app_url || runId);
+        await markSubmittedByWorker(args.item, provider, args.stageReport, 'SUBMITTED_VERIFIED_SKYVERN', ref, 'Skickade ansökan (bekräftad via Skyvern)');
+        return { attempted: true, submitted: true, runId, appUrl: current.app_url };
+      }
+      await deadLetter(args.item.jobKey, 'skyvern_timeout', `Skyvern did not finish within ${SKYVERN_TIMEOUT_MS}ms (cancel ${cancelConfirmed ? 'confirmed' : 'UNCONFIRMED'})`, {
         runId,
         appUrl: current.app_url,
         status: current.status,
       });
-      return { attempted: true, submitted: false, runId, appUrl: current.app_url, reason: 'skyvern_timeout' };
+      if (!cancelConfirmed) {
+        // Could not prove the cloud run stopped — park the task instead of letting
+        // the caller fall through to a local re-apply on the same form.
+        await reportTask(args.item, 'SUBMIT_UNVERIFIED', 'SKYVERN_TIMEOUT_CANCEL_UNCONFIRMED', {
+          provider,
+          stageReport: args.stageReport,
+          lastError: `Skyvern run ${runId} still in flight; parked to avoid a duplicate application`,
+        });
+        await report(args.item.jobKey, 'Skyvern-run kunde inte bekräftas stoppad', 'Jobbet parkeras för att undvika dubbelansökan.');
+        return { attempted: true, submitted: false, clickedSubmit: true, runId, appUrl: current.app_url, reason: 'skyvern_cancel_unconfirmed' };
+      }
+      return { attempted: true, submitted: false, runId, appUrl: current.app_url, reason: 'skyvern_timeout_canceled' };
     }
     const submitted = skyvernOutputSubmitted(current.output);
     const clickedSubmit = skyvernOutputClickedSubmit(current.output);
