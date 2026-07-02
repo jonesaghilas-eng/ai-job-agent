@@ -82,15 +82,25 @@ function relTime(iso: string): string {
 export function LiveActivity({ className = '' }: { className?: string }) {
   const queryClient = useQueryClient();
   const [resolving, setResolving] = useState<string | null>(null);
+  // Adaptive polling to avoid hammering the DB (Supabase flagged extreme usage from
+  // a constant 2s poll running on every open tab). Poll briskly ONLY while there's
+  // live work; back off to 30s when idle; and never poll while the tab is hidden
+  // (refetchIntervalInBackground: false). Idle load drops ~15x.
   const { data, isLoading } = useQuery<ActivityData>({
     queryKey: ['activity'],
     queryFn: () => fetch('/api/activity').then((r) => r.json()),
-    refetchInterval: 2000,
+    refetchIntervalInBackground: false,
+    refetchInterval: (query) => {
+      const d = query.state.data;
+      const busy = !!d?.activeRun || (d?.worker?.active ?? 0) > 0 || (d?.worker?.queued ?? 0) > 0;
+      return busy ? 5000 : 30000;
+    },
   });
   const { data: waitpointData } = useQuery<{ waitpoints: Waitpoint[] }>({
     queryKey: ['waitpoints'],
     queryFn: () => fetch('/api/waitpoints').then((r) => r.json()),
-    refetchInterval: 3000,
+    refetchIntervalInBackground: false,
+    refetchInterval: (query) => ((query.state.data?.waitpoints?.length ?? 0) > 0 ? 10000 : 30000),
   });
 
   const run = data?.activeRun ?? null;
