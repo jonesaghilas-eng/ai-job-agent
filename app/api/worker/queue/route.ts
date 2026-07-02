@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { parsePreferences } from '@/lib/preferences';
 import { ensureApplyAccountCredentials } from '@/lib/apply-account';
+import { resolveLlmForUser } from '@/lib/ai-tasks';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -68,19 +69,36 @@ export async function GET(req: Request) {
   // THAT user's logged-in browser. (User isn't a tenant model — safe under operator.)
   const owners = await prisma.user.findMany({
     where: { id: { in: [...new Set(ready.map((c) => c.user_id))] } },
-    select: { id: true, name: true, preferences_json: true, email: true, gmail_email: true },
+    select: {
+      id: true, name: true, preferences_json: true, email: true, gmail_email: true,
+      default_provider: true, default_model: true, premium_model: true,
+    },
   });
   const prefsEntries = await Promise.all(
     owners.map(async (u) => {
       const p = parsePreferences(u.preferences_json);
       const credentials = await ensureApplyAccountCredentials(u).catch(() => null);
+      // Same LLM/profile plumbing as apply-tasks/claim — jobs served through THIS
+      // legacy route must not silently lose the Stagehand layer or profile facts.
+      let stagehandLlm: { apiKey: string; baseUrl: string; model: string } | null = null;
+      try {
+        const llm = await resolveLlmForUser(u as Parameters<typeof resolveLlmForUser>[0]);
+        if (llm && llm.score.provider === 'deepseek' && llm.score.apiKey) {
+          stagehandLlm = { apiKey: llm.score.apiKey, baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' };
+        }
+      } catch {
+        stagehandLlm = null;
+      }
       return [u.id, {
         contextId: p.browserbase_context_id || null,
         autoSubmit: p.auto_submit,
         browserHealth: p.browser_health,
+        applyProfile: p.apply_profile,
+        stagehandLlm,
         applyAccount: {
           name: u.name || null,
           email: credentials?.email || p.apply_account_email || u.gmail_email || u.email || null,
+          phone: p.apply_phone || null,
           password: credentials?.password ?? null,
           autoCreate: credentials?.autoCreate ?? p.apply_account_auto_create,
         },
@@ -98,6 +116,8 @@ export async function GET(req: Request) {
     contextId: prefsByUser.get(c.user_id)?.contextId ?? null,
     autoSubmit: prefsByUser.get(c.user_id)?.autoSubmit ?? false,
     browserHealth: prefsByUser.get(c.user_id)?.browserHealth ?? [],
+    applyProfile: prefsByUser.get(c.user_id)?.applyProfile ?? {},
+    stagehandLlm: prefsByUser.get(c.user_id)?.stagehandLlm ?? null,
     applyAccount: prefsByUser.get(c.user_id)?.applyAccount ?? { email: null, password: null, autoCreate: false },
     readyToSubmit: confirmed.has(c.id),
   }));
