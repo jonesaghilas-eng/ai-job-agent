@@ -2672,6 +2672,9 @@ async function runLocalStagehandOwnedFullApply(args: {
       },
       selfHeal: true,
       disableAPI: true,
+      // Required for agent excludeTools (we drop the screenshot tool — DeepSeek
+      // is text-only). Stagehand gates that option behind the experimental flag.
+      experimental: true,
       disablePino: true,
       logger,
     };
