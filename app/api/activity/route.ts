@@ -17,7 +17,8 @@ export const dynamic = 'force-dynamic';
 export async function GET() {
   try {
     return await withUser(async () => {
-      const [run, events, openWaitpoints, approvedForms, inFlightSubmissions, deadLetters] = await Promise.all([
+      const now = new Date();
+      const [run, events, openWaitpoints, approvedForms, inFlightSubmissions, deadLetters, liveLeases] = await Promise.all([
         prisma.agentRun.findFirst({
           where: { status: 'RUNNING' },
           orderBy: { started_at: 'desc' },
@@ -40,6 +41,10 @@ export async function GET() {
         }),
         prisma.submissionIntent.count({ where: { status: { in: ['IN_FLIGHT', 'RECOVERING'] } } }),
         prisma.deadLetter.count({ where: { resolved_at: null } }),
+        // "Actually working RIGHT NOW" = a task a worker holds with a LIVE lease.
+        // A stale/expired lease means the worker died mid-job, not that it's busy —
+        // this is what stops the "Webb-agent arbetar" spinner from running forever.
+        prisma.applyTask.count({ where: { status: 'BROWSER_RUNNING', lease_until: { gt: now } } }),
       ]);
 
       const jobIds = [...new Set(events.map((e) => e.job_key))];
@@ -78,6 +83,9 @@ export async function GET() {
         worker: {
           queued: approvedForms,
           active: inFlightSubmissions,
+          // busy = a worker is genuinely processing a job right now (live lease).
+          // The UI's "arbetar" spinner keys on THIS, not on backlog/stale counts.
+          busy: liveLeases > 0,
           waiting: openWaitpoints.filter(isHardHumanWaitpoint).length,
           failed: deadLetters,
         },
