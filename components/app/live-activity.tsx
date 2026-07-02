@@ -20,7 +20,7 @@ interface FeedItem {
 interface ActivityData {
   success: boolean;
   activeRun: { phase: string | null; note: string | null; fetched: number; scored: number; ranked: number; startedAt: string } | null;
-  worker?: { queued: number; active: number; waiting: number; failed: number };
+  worker?: { queued: number; active: number; busy?: boolean; waiting: number; failed: number };
   feed: FeedItem[];
 }
 interface Waitpoint {
@@ -107,9 +107,11 @@ export function LiveActivity({ className = '' }: { className?: string }) {
   const feed = data?.feed ?? [];
   const sourcingFeed = feed.filter((e) => SOURCING_EVENTS.has(e.type));
   const applyFeed = feed.filter((e) => APPLY_EVENTS.has(e.type));
-  const worker = data?.worker ?? { queued: 0, active: 0, waiting: 0, failed: 0 };
+  const worker = data?.worker ?? { queued: 0, active: 0, busy: false, waiting: 0, failed: 0 };
   const waitpoints = waitpointData?.waitpoints ?? [];
-  const workerWorking = worker.active > 0 || worker.queued > 0;
+  // Only spin when a worker is ACTUALLY processing right now (live lease) — not when
+  // there's merely a backlog or a stale in-flight record (that spun forever).
+  const workerWorking = worker.busy === true;
 
   async function resolveWaitpoint(id: string) {
     setResolving(id);
