@@ -210,7 +210,7 @@ export default function SessionPage() {
       } catch {
         // ignore transient poll errors
       }
-    }, 1500);
+    }, 3000);
 
     const deadline = nowMs() + (minutes === 0 ? 55_000 : minutes * 60_000);
     setDeadlineMs(deadline);
