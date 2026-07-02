@@ -49,6 +49,7 @@ export interface Preferences {
   browser_health: BrowserProviderHealth[];
   apply_account_email: string; // email the worker may use for ATS accounts/forms
   apply_account_auto_create: boolean; // true -> create candidate accounts when a site requires one
+  apply_phone: string; // candidate phone number for required "Telefon/Phone" form fields
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
@@ -78,6 +79,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   browser_health: [],
   apply_account_email: '',
   apply_account_auto_create: false,
+  apply_phone: '',
 };
 
 /** Parse a stored string→string map (e.g. raw intake answers), ignoring junk. */
@@ -154,6 +156,7 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     intake_answers: strMap(p.intake_answers),
     browserbase_context_id: typeof p.browserbase_context_id === 'string' ? p.browserbase_context_id : '',
     browser_health: browserHealth(p.browser_health),
+    apply_phone: typeof p.apply_phone === 'string' ? p.apply_phone.trim() : '',
     apply_account_email: typeof p.apply_account_email === 'string' ? p.apply_account_email.trim() : '',
     apply_account_auto_create: p.apply_account_auto_create === true,
   };
@@ -196,6 +199,7 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
         : current.intake_answers,
     browserbase_context_id: pick(p.browserbase_context_id, current.browserbase_context_id, (x) => typeof x === 'string'),
     browser_health: Array.isArray(p.browser_health) ? browserHealth(p.browser_health) : current.browser_health,
+    apply_phone: pick(p.apply_phone, current.apply_phone, (x) => typeof x === 'string'),
     apply_account_email: pick(p.apply_account_email, current.apply_account_email, (x) => typeof x === 'string'),
     apply_account_auto_create: typeof p.apply_account_auto_create === 'boolean' ? p.apply_account_auto_create : current.apply_account_auto_create,
   };

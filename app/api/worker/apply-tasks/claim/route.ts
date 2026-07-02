@@ -115,6 +115,7 @@ export async function GET(req: Request) {
         applyAccount: {
           name: u.name || null,
           email: credentials?.email || p.apply_account_email || u.gmail_email || u.email || null,
+          phone: p.apply_phone || null,
           password: credentials?.password ?? null,
           autoCreate: credentials?.autoCreate ?? p.apply_account_auto_create,
         },

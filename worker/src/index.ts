@@ -394,7 +394,7 @@ async function visibleValidationErrors(page: Page): Promise<string[]> {
 }
 
 interface BrowserHealth { provider: string; status: 'unknown' | 'logged_in' | 'logged_out' | 'blocked'; loginUrl: string; lastCheckedAt?: string | null; detail?: string | null }
-export interface ApplyAccount { name?: string | null; email?: string | null; password?: string | null; autoCreate?: boolean }
+export interface ApplyAccount { name?: string | null; email?: string | null; phone?: string | null; password?: string | null; autoCreate?: boolean }
 export interface QueueItem {
   applyTaskId?: string;
   applyRunId?: string;
@@ -1356,7 +1356,7 @@ async function fillCommonApplicationAnswers(root: Page | Frame): Promise<number>
  */
 async function fillLabeledText(
   root: Page | Frame,
-  data: { firstName: string; lastName: string; fullName: string; email: string },
+  data: { firstName: string; lastName: string; fullName: string; email: string; phone: string },
 ): Promise<number> {
   return root
     .evaluate((d) => {
@@ -1393,6 +1393,7 @@ async function fillLabeledText(
         else if (/förnamn|fornamn|first ?name|given ?name|\bnome\b|vorname|nombre/.test(label)) val = d.firstName;
         else if (/full ?name|fullständigt|hela namnet|ditt namn/.test(label) || (/\bnamn\b|\bname\b/.test(label) && !/användar|user|company|företag|referen|kontakt.*person/.test(label))) val = d.fullName;
         else if (type === 'email' || /e-?post|e-?mail|email/.test(label)) val = d.email;
+        else if (d.phone && (type === 'tel' || /telefon|\bmobil|phone|mobile|\btel\b|contact number|mobilnummer/.test(label))) val = d.phone;
         if (val && setValue(el, val)) filled++;
       }
       return filled;
@@ -1400,8 +1401,55 @@ async function fillLabeledText(
     .catch(() => 0);
 }
 
+/**
+ * Answer eligibility Yes/No questions rendered as CUSTOM widgets (Teamtailor et al
+ * render "Ja/Nej" as buttons/labels, not native radios — that's why the radio pass
+ * misses "Har du fyllt 18 år?" and submit is blocked by "Boolean måste anges").
+ * Finds a question container with an eligibility keyword and clicks its "Ja"/"Yes"
+ * clickable. Grounded, known-safe affirmatives only.
+ */
+async function clickEligibilityChoices(root: Page | Frame): Promise<number> {
+  return root
+    .evaluate(() => {
+      const norm = (v: string) => (v || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      const visible = (el: Element) => {
+        const r = el.getBoundingClientRect();
+        const s = window.getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+      };
+      const ELIGIBLE = /fyllt 18|18 ?år|över 18|minst 18|myndig|arbetstillstånd|rätt att arbeta|right to work|18 ?years|införstådd|schemat är förlagd|schemat är förlagt|dag,? kväll|kan du arbeta (dag|kväll|helg)/;
+      const yes = /^(ja|yes)$/;
+      let clicked = 0;
+      // Look at plausible question groups (fieldset / .field / form-row).
+      const groups = Array.from(document.querySelectorAll('fieldset, .field, .form-group, .form-field, .form-row, [role="group"], li, div'));
+      const seen = new Set<Element>();
+      for (const g of groups) {
+        const gtext = norm(g.textContent || '');
+        if (!ELIGIBLE.test(gtext) || gtext.length > 400) continue;
+        // Already answered? (a checked radio or aria-pressed/aria-checked yes)
+        const answered = g.querySelector('input[type=radio]:checked, [aria-checked="true"], [aria-pressed="true"]');
+        if (answered) continue;
+        // Find the "Ja"/"Yes" clickable inside this group.
+        const candidates = Array.from(g.querySelectorAll('button, [role="radio"], [role="button"], label, a, input[type=radio]'));
+        const yesEl = candidates.find((c) => {
+          if (!visible(c)) return false;
+          const t = norm(c.getAttribute('aria-label') || c.getAttribute('value') || c.textContent || '');
+          return yes.test(t);
+        });
+        if (yesEl && !seen.has(yesEl)) {
+          seen.add(yesEl);
+          (yesEl as HTMLElement).click();
+          clicked++;
+        }
+      }
+      return clicked;
+    })
+    .catch(() => 0);
+}
+
 async function autonomousDomSweep(page: Page, item: QueueItem): Promise<number> {
   const account = item.applyAccount;
+  const phone = account?.phone?.trim() ?? '';
   const email = account?.email?.trim() ?? '';
   const { fullName, firstName, lastName } = splitName(account?.name, email);
   let changed = 0;
@@ -1435,12 +1483,27 @@ async function autonomousDomSweep(page: Page, item: QueueItem): Promise<number> 
       'input[placeholder*="efternamn" i]',
       'input[placeholder*="last" i]',
     ], lastName, { all: true });
+    // Phone by attribute (many forms mark it required).
+    if (phone) {
+      changed += await fillVisible(root, [
+        'input[type=tel]',
+        'input[autocomplete=tel]',
+        'input[name*="phone" i]',
+        'input[id*="phone" i]',
+        'input[name*="telefon" i]',
+        'input[id*="telefon" i]',
+        'input[name*="mobil" i]',
+        'input[placeholder*="telefon" i]',
+        'input[placeholder*="phone" i]',
+      ], phone, { all: true });
+    }
     // Label-based rescue for fields whose attributes don't match (e.g. Oniverse's
     // "EFTERNAMN" with a non-English input name) — grounded in the real candidate.
-    changed += await fillLabeledText(root, { firstName, lastName, fullName, email });
+    changed += await fillLabeledText(root, { firstName, lastName, fullName, email, phone });
     changed += await checkRequiredAccountBoxes(root);
     changed += await selectAutonomousOptions(root);
     changed += await checkAutonomousRadios(root);
+    changed += await clickEligibilityChoices(root);
     changed += await fillCommonApplicationAnswers(root);
   }
   // Cascading dropdowns (Hemort: land -> stad -> kommun) populate their dependent
