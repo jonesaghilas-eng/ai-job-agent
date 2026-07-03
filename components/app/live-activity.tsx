@@ -59,6 +59,7 @@ interface WaitpointPrompt {
   applyUrl?: string | null;
   liveViewUrl?: string | null;
   provider?: string | null;
+  missing?: Array<{ label?: string; reason?: string; required?: boolean }>;
 }
 
 // Human-readable Swedish label + icon per event type.
@@ -411,48 +412,121 @@ function WaitpointAction({
   resolving: boolean;
   onResolve: () => void;
 }) {
+  const queryClient = useQueryClient();
   const prompt = parsePrompt(waitpoint.prompt);
   const copy = waitpointCopy(waitpoint.kind);
   const detail = prompt.provider || prompt.summary || waitpoint.job_key;
   const liveUrl = prompt.liveViewUrl || '';
   const applyUrl = prompt.applyUrl || '';
+  // Real answers instead of a blind confirm: the questions the worker couldn't
+  // answer become inputs; saved answers land in Ansökningsinfo and the job requeues.
+  const questions = (prompt.missing ?? [])
+    .map((m) => (m.label ?? '').trim())
+    .filter((label, i, arr) => label && label.length <= 120 && arr.indexOf(label) === i)
+    .filter((label) => !/^captcha$|^login\/konto$/i.test(label))
+    .slice(0, 8);
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const answerable = waitpoint.kind === 'ANSWER_QUESTION' && questions.length > 0;
+  const filledAnswers = questions.map((q) => ({ label: q, value: (values[q] ?? '').trim() })).filter((a) => a.value);
+
+  async function saveAnswers() {
+    if (filledAnswers.length === 0) return;
+    setSaving(true);
+    try {
+      const res = await fetch('/api/waitpoints/answer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: waitpoint.id, answers: filledAnswers }),
+      });
+      if (res.ok) {
+        setSaved(true);
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['waitpoints'] }),
+          queryClient.invalidateQueries({ queryKey: ['activity'] }),
+          queryClient.invalidateQueries({ queryKey: ['worklist'] }),
+        ]);
+      }
+    } finally {
+      setSaving(false);
+    }
+  }
+
   return (
-    <li className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-card px-3 py-2 text-sm">
-      <span className="min-w-0 flex-1 truncate">
-        <span className="font-medium">{copy.title}</span>
-        <span className="text-muted-foreground"> · {detail}</span>
-      </span>
-      <span className="flex shrink-0 gap-2">
-        {liveUrl && (
-          <button
-            type="button"
-            onClick={() => window.open(liveUrl, '_blank', 'noopener,noreferrer')}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border px-2.5 text-xs font-medium hover:bg-muted"
-          >
-            <ExternalLink className="size-3.5" aria-hidden="true" />
-            Live browser
-          </button>
-        )}
-        {!liveUrl && applyUrl && (
-          <button
-            type="button"
-            onClick={() => window.open(applyUrl, '_blank', 'noopener,noreferrer')}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border px-2.5 text-xs font-medium hover:bg-muted"
-          >
-            <ExternalLink className="size-3.5" aria-hidden="true" />
-            Öppna ansökan
-          </button>
-        )}
-        <button
-          type="button"
-          disabled={resolving}
-          onClick={onResolve}
-          className="inline-flex h-8 items-center gap-1.5 rounded-md bg-foreground px-2.5 text-xs font-medium text-background disabled:opacity-60"
-        >
-          {resolving ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : <Check className="size-3.5" aria-hidden="true" />}
-          {copy.action}
-        </button>
-      </span>
+    <li className="rounded-lg border border-amber-200 bg-card px-3 py-2 text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="min-w-0 flex-1 truncate">
+          <span className="font-medium">{copy.title}</span>
+          <span className="text-muted-foreground"> · {detail}</span>
+        </span>
+        <span className="flex shrink-0 gap-2">
+          {liveUrl && (
+            <button
+              type="button"
+              onClick={() => window.open(liveUrl, '_blank', 'noopener,noreferrer')}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border px-2.5 text-xs font-medium hover:bg-muted"
+            >
+              <ExternalLink className="size-3.5" aria-hidden="true" />
+              Live browser
+            </button>
+          )}
+          {!liveUrl && applyUrl && (
+            <button
+              type="button"
+              onClick={() => window.open(applyUrl, '_blank', 'noopener,noreferrer')}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border px-2.5 text-xs font-medium hover:bg-muted"
+            >
+              <ExternalLink className="size-3.5" aria-hidden="true" />
+              Öppna ansökan
+            </button>
+          )}
+          {!answerable && (
+            <button
+              type="button"
+              disabled={resolving}
+              onClick={onResolve}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-foreground px-2.5 text-xs font-medium text-background disabled:opacity-60"
+            >
+              {resolving ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : <Check className="size-3.5" aria-hidden="true" />}
+              {copy.action}
+            </button>
+          )}
+        </span>
+      </div>
+      {answerable && !saved && (
+        <div className="mt-2 space-y-1.5 rounded-md bg-amber-50 p-2">
+          {questions.map((q) => (
+            <label key={q} className="block">
+              <span className="mb-0.5 block truncate text-xs font-medium text-amber-950" title={q}>{q}</span>
+              <input
+                type="text"
+                value={values[q] ?? ''}
+                onChange={(e) => setValues((v) => ({ ...v, [q]: e.target.value }))}
+                placeholder="Skriv ditt sanna svar…"
+                className="h-8 w-full rounded-md border border-amber-200 bg-white px-2 text-sm outline-none focus:border-amber-400"
+              />
+            </label>
+          ))}
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <p className="text-[11px] text-amber-800">Svaren sparas i din Ansökningsinfo och återanvänds i alla framtida ansökningar.</p>
+            <button
+              type="button"
+              disabled={saving || filledAnswers.length === 0}
+              onClick={() => void saveAnswers()}
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-foreground px-2.5 text-xs font-medium text-background disabled:opacity-50"
+            >
+              {saving ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : <Check className="size-3.5" aria-hidden="true" />}
+              Spara svar & försök igen
+            </button>
+          </div>
+        </div>
+      )}
+      {saved && (
+        <p className="mt-2 rounded-md bg-emerald-50 p-2 text-xs text-emerald-800">
+          Svar sparade — jobbet är återköat och körs om med den nya informationen.
+        </p>
+      )}
     </li>
   );
 }
