@@ -9,7 +9,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
   ArrowUpDown, Briefcase, MapPin, FileText, Target, Send, Check, X, ArrowUpRight, ListChecks,
-  Copy, ExternalLink, PenLine, Loader2, RotateCcw, AlertTriangle, Activity, ShieldCheck,
+  Copy, ExternalLink, PenLine, Loader2, RotateCcw, AlertTriangle, ShieldCheck,
   MailCheck,
 } from 'lucide-react';
 import {
@@ -742,38 +742,6 @@ export default function ApplicationsPage() {
   );
 }
 
-function ApplyMissionBoard({ worklist }: { worklist?: { running: WorkItem[]; waiting: WorkItem[]; blocked: WorkItem[]; finished: WorkItem[] } }) {
-  const running = worklist?.running ?? [];
-  const waiting = worklist?.waiting ?? [];
-  const blocked = worklist?.blocked ?? [];
-  const finished = worklist?.finished ?? [];
-  const next = waiting.slice(0, 4);
-  return (
-    <div className="mb-6 rounded-xl border border-border bg-card p-4">
-      <div className="mb-3 flex items-center justify-between gap-3">
-        <div>
-          <p className="flex items-center gap-2 text-sm font-medium">
-            <Target className="size-4 text-brand" aria-hidden="true" />
-            Uppdrag & turordning
-          </p>
-          <p className="mt-1 text-xs text-muted-foreground">
-            Workern tar ett jobb i taget enligt kön: öppna sida, hitta formulär, fyll, verifiera, eskalera vid hinder och fortsätt till nästa.
-          </p>
-        </div>
-        <Badge variant={running.length ? 'default' : waiting.length ? 'secondary' : 'outline'}>
-          {running.length ? 'Arbetar nu' : waiting.length ? 'Kö väntar' : 'Ingen aktiv kö'}
-        </Badge>
-      </div>
-      <div className="grid gap-3 md:grid-cols-4">
-        <MissionColumn title="Nu" items={running} empty="Ingen browser-task aktiv." tone="active" />
-        <MissionColumn title="Nästa" items={next} empty="Ingen kö." />
-        <MissionColumn title="Behöver lösas" items={blocked.slice(0, 4)} empty="Inga blockers." tone="blocked" />
-        <MissionColumn title="Senaste klart" items={finished.slice(0, 4)} empty="Inget avslutat senaste dygnet." tone="done" />
-      </div>
-    </div>
-  );
-}
-
 function ApplyReportsPanel({ finished }: { finished: WorkItem[] }) {
   const reports = finished.filter((item) => item.report || item.answers.length > 0).slice(0, 8);
   if (reports.length === 0) return null;
@@ -819,47 +787,6 @@ function ApplyReportsPanel({ finished }: { finished: WorkItem[] }) {
             )}
           </li>
         ))}
-      </ul>
-    </section>
-  );
-}
-
-function MissionColumn({ title, items, empty, tone = 'normal' }: { title: string; items: WorkItem[]; empty: string; tone?: 'normal' | 'active' | 'blocked' | 'done' }) {
-  const toneClass =
-    tone === 'active' ? 'border-brand/30 bg-brand/5'
-    : tone === 'blocked' ? 'border-amber-300 bg-amber-50/60'
-    : tone === 'done' ? 'border-emerald-200 bg-emerald-50/50'
-    : 'border-border bg-muted/20';
-  return (
-    <section className={`rounded-lg border p-3 ${toneClass}`}>
-      <p className="mb-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">{title}</p>
-      <ul className="space-y-2">
-        {items.map((item) => (
-          <li key={item.taskId} className="min-w-0">
-            <p className="truncate text-sm font-medium">{item.title ?? item.jobKey}</p>
-            <p className="truncate text-xs text-muted-foreground">{item.company ?? 'Okänt företag'} · {taskStatusLabel(item.status, item.phase)}</p>
-            {item.report && (
-              <details className="mt-1 text-xs text-muted-foreground">
-                <summary className="max-h-9 cursor-pointer overflow-hidden">{item.report.slice(0, 90)}{item.report.length > 90 ? '…' : ''}</summary>
-                <p className="mt-1 whitespace-normal">{item.report}</p>
-              </details>
-            )}
-            {(item.answers?.length ?? 0) > 0 && (
-              <details className="mt-1 text-xs">
-                <summary className="cursor-pointer font-medium text-brand">Vad som fylldes i ({item.answers!.length})</summary>
-                <dl className="mt-1 space-y-0.5 rounded-md bg-background/70 p-1.5">
-                  {item.answers!.map((qa, i) => (
-                    <div key={i} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)] gap-1.5">
-                      <dt className="truncate text-muted-foreground" title={qa.q}>{qa.q}</dt>
-                      <dd className="break-words font-medium">{qa.a}</dd>
-                    </div>
-                  ))}
-                </dl>
-              </details>
-            )}
-          </li>
-        ))}
-        {items.length === 0 && <li className="text-xs text-muted-foreground">{empty}</li>}
       </ul>
     </section>
   );

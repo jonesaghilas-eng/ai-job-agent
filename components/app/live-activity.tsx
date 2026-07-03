@@ -1,11 +1,11 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   Activity, Search, Gauge, ListOrdered, PenLine, Globe, Check, Clock, AlertTriangle, CheckCircle2, MousePointerClick,
-  FileText, ShieldAlert, ExternalLink, Loader2,
+  FileText, ShieldAlert, ExternalLink, Loader2, Radio, Route, ClipboardList, CircleDot, ArrowRight,
 } from 'lucide-react';
 
 interface FeedItem {
@@ -212,6 +212,14 @@ export function LiveActivity({ className = '' }: { className?: string }) {
           </div>
         )}
 
+        <ScriptTracker
+          run={run}
+          worker={worker}
+          worklist={worklist}
+          feed={applyFeedAll.length > 0 ? applyFeedAll : feed}
+          isLoading={isLoading}
+        />
+
         <MissionPanel run={run} worker={worker} waitpointCount={waitpoints.length} />
 
         {waitpoints.length > 0 && (
@@ -313,6 +321,174 @@ function statusLabel(status: string | null | undefined): string {
     SKIPPED: 'hoppad',
   };
   return labels[status] ?? status.toLowerCase().replaceAll('_', ' ');
+}
+
+function feedSummary(e: FeedItem): { main: string; sub: string; Icon: typeof Activity; isReport: boolean } {
+  const meta = EVENT[e.type] ?? { label: e.type, Icon: Activity };
+  const p = (e.payload && typeof e.payload === 'object' ? e.payload : {}) as Record<string, unknown>;
+  const score = e.type === 'SCORED' && 'score' in p ? Math.round(Number(p.score) * 100) : null;
+  const main =
+    e.type === 'WORKER_STEP' && typeof p.step === 'string' ? p.step
+    : `${meta.label}${score !== null ? ` (${score}%)` : ''}`;
+  const detail =
+    typeof p.detail === 'string' ? p.detail
+    : typeof p.error === 'string' ? p.error
+    : typeof p.angle === 'string' ? p.angle
+    : null;
+  const jobLine = e.title ? `${e.title}${e.company ? ` · ${e.company}` : ''}` : '';
+  return {
+    main,
+    sub: [jobLine, detail].filter(Boolean).join(' — '),
+    Icon: meta.Icon,
+    isReport: main === 'Slutrapport',
+  };
+}
+
+function ScriptTracker({
+  run,
+  worker,
+  worklist,
+  feed,
+  isLoading,
+}: {
+  run: ActivityData['activeRun'];
+  worker: NonNullable<ActivityData['worker']>;
+  worklist?: { running: WorkItem[]; waiting: WorkItem[]; blocked: WorkItem[]; finished: WorkItem[] };
+  feed: FeedItem[];
+  isLoading: boolean;
+}) {
+  const running = worklist?.running ?? [];
+  const waiting = worklist?.waiting ?? [];
+  const blocked = worklist?.blocked ?? [];
+  const finished = worklist?.finished ?? [];
+  const task = worker.currentTask ?? null;
+  const currentTitle = task?.job
+    ? `${task.job.title} · ${task.job.company}`
+    : running[0]
+      ? `${running[0].title ?? running[0].jobKey}${running[0].company ? ` · ${running[0].company}` : ''}`
+      : run
+        ? (run.phase ? (PHASE[run.phase] ?? run.phase) : 'Sökning pågår')
+        : null;
+  const currentPhase = task
+    ? phaseLabel(task.phase)
+    : running[0]
+      ? phaseLabel(running[0].phase)
+      : run
+        ? `${run.fetched} hämtade · ${run.scored} poängsatta · ${run.ranked} utkast`
+        : 'Ingen aktiv browser-task.';
+  const next = waiting[0] ?? null;
+  const queueCount = running.length + waiting.length + blocked.length;
+  const live = worker.busy === true || Boolean(run);
+  const latest = feed.slice(0, 7);
+
+  return (
+    <section className="border-b border-border bg-[linear-gradient(180deg,hsl(var(--muted)/0.55),hsl(var(--card)))] px-4 py-4">
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(320px,0.75fr)]">
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="flex items-center gap-2 text-sm font-semibold">
+                <Radio className={`size-4 ${live ? 'text-emerald-600' : 'text-muted-foreground'}`} aria-hidden="true" />
+                Agentens manus
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Läs detta som arbetsordern: vad agenten gör nu, vad som kommer efteråt och när uppdraget räknas som klart.
+              </p>
+            </div>
+            <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${live ? 'bg-emerald-100 text-emerald-800' : queueCount > 0 ? 'bg-sky-100 text-sky-800' : 'bg-muted text-muted-foreground'}`}>
+              {live ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : <CircleDot className="size-3.5" aria-hidden="true" />}
+              {live ? 'Live' : queueCount > 0 ? 'Kö redo' : 'Väntar på uppdrag'}
+            </span>
+          </div>
+
+          <div className="grid gap-2 md:grid-cols-3">
+            <ScriptCard
+              icon={MousePointerClick}
+              label="Nu"
+              title={currentTitle ?? 'Ingen aktiv task'}
+              body={currentPhase}
+              active={live || running.length > 0}
+            />
+            <ScriptCard
+              icon={ArrowRight}
+              label="Nästa"
+              title={next ? `${next.title ?? next.jobKey}${next.company ? ` · ${next.company}` : ''}` : blocked.length > 0 ? 'Blocker behöver tydlig åtgärd' : 'Ingen kö'}
+              body={next ? `${statusLabel(next.status)} · ${phaseLabel(next.phase)}` : blocked.length > 0 ? `${blocked.length} stopp ligger i blocker-kolumnen.` : 'När du väljer jobb hamnar turordningen här.'}
+            />
+            <ScriptCard
+              icon={CheckCircle2}
+              label="Klart när"
+              title={finished.length > 0 ? `${finished.length} färdiga senaste dygnet` : 'Verifiering saknas ännu'}
+              body="Verifierad submit räknas bara via portalstatus, tack-sida eller arbetsgivar-/Gmail-kvitto. Osäkra submits hålls separerade."
+            />
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-border bg-background/80">
+          <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
+            <p className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              <ClipboardList className="size-3.5" aria-hidden="true" />
+              Live-spår
+            </p>
+            <span className="text-xs text-muted-foreground">{latest.length} steg</span>
+          </div>
+          <ol className="max-h-64 space-y-0 overflow-auto p-2">
+            {isLoading ? (
+              <li className="px-2 py-6 text-center text-sm text-muted-foreground">Laddar live-spår…</li>
+            ) : latest.length === 0 ? (
+              <li className="px-2 py-6 text-center text-sm text-muted-foreground">
+                När agenten börjar arbeta visas varje viktig handling här i ordning.
+              </li>
+            ) : (
+              latest.map((event, index) => {
+                const { main, sub, Icon, isReport } = feedSummary(event);
+                return (
+                  <li key={event.id} className="grid grid-cols-[18px_minmax(0,1fr)_auto] gap-2 px-2 py-1.5 text-sm">
+                    <span className="relative mt-0.5 flex justify-center">
+                      <span className={`flex size-4 items-center justify-center rounded-full border ${index === 0 ? 'border-emerald-500 bg-emerald-50 text-emerald-700' : 'border-border bg-card text-muted-foreground'}`}>
+                        <Icon className="size-2.5" aria-hidden="true" />
+                      </span>
+                      {index < latest.length - 1 && <span className="absolute top-4 h-5 w-px bg-border" aria-hidden="true" />}
+                    </span>
+                    <span className="min-w-0">
+                      <span className={`block truncate font-medium ${isReport ? 'text-brand' : 'text-foreground'}`} title={main}>{main}</span>
+                      {sub && <span className="block truncate text-xs text-muted-foreground" title={sub}>{sub}</span>}
+                    </span>
+                    <span className="pt-0.5 text-xs text-muted-foreground">{relTime(event.at)}</span>
+                  </li>
+                );
+              })
+            )}
+          </ol>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function ScriptCard({
+  icon: Icon,
+  label,
+  title,
+  body,
+  active = false,
+}: {
+  icon: typeof Activity;
+  label: string;
+  title: string;
+  body: string;
+  active?: boolean;
+}) {
+  return (
+    <div className={`rounded-lg border px-3 py-3 ${active ? 'border-emerald-200 bg-emerald-50/60' : 'border-border bg-background/80'}`}>
+      <p className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+        <Icon className={`size-3.5 ${active ? 'text-emerald-700' : ''}`} aria-hidden="true" />
+        {label}
+      </p>
+      <p className="mt-1 truncate text-sm font-medium" title={title}>{title}</p>
+      <p className="mt-1 line-clamp-3 text-xs leading-relaxed text-muted-foreground">{body}</p>
+    </div>
+  );
 }
 
 function MissionPanel({
@@ -654,9 +830,7 @@ const WORK_STATUS: Record<string, { label: string; tone: string }> = {
  * what needs the user, and what finished with its quality report.
  */
 function Worklist({ data }: { data?: { running: WorkItem[]; waiting: WorkItem[]; blocked: WorkItem[]; finished: WorkItem[] } }) {
-  if (!data) return null;
-  const { running = [], waiting = [], blocked = [], finished = [] } = data;
-  if (running.length + waiting.length + blocked.length + finished.length === 0) return null;
+  const { running = [], waiting = [], blocked = [], finished = [] } = data ?? {};
   const Row = ({ item, index }: { item: WorkItem; index?: number }) => {
     const isActive = item.status === 'BROWSER_RUNNING' || item.status === 'QUEUED' || item.status === 'RETRY_SCHEDULED';
     // A running task whose last DB touch is >16 min old has lost its lease —
@@ -703,34 +877,69 @@ function Worklist({ data }: { data?: { running: WorkItem[]; waiting: WorkItem[];
     );
   };
   return (
-    <div className="border-b border-border">
-      <div className="grid gap-4 p-4 md:grid-cols-2">
-        <section>
-          <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            Arbetslista — turordning ({running.length + waiting.length + blocked.length})
-          </p>
-          <ul className="space-y-1.5">
-            {running.map((t) => <Row key={t.taskId} item={t} />)}
-            {waiting.map((t, i) => <Row key={t.taskId} item={t} index={i} />)}
-            {blocked.map((t) => <Row key={t.taskId} item={t} />)}
-            {running.length + waiting.length + blocked.length === 0 && (
-              <li className="rounded-lg border border-dashed border-border px-3 py-3 text-center text-xs text-muted-foreground">Inget i kön just nu.</li>
-            )}
-          </ul>
-        </section>
-        <section>
-          <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            Klart senaste dygnet ({finished.length})
-          </p>
-          <ul className="max-h-72 space-y-1.5 overflow-auto">
-            {finished.map((t) => <Row key={t.taskId} item={t} />)}
-            {finished.length === 0 && (
-              <li className="rounded-lg border border-dashed border-border px-3 py-3 text-center text-xs text-muted-foreground">Inga avslutade ansökningar ännu.</li>
-            )}
-          </ul>
-        </section>
+    <div className="border-b border-border bg-card">
+      <div className="border-b border-border px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="flex items-center gap-2 text-sm font-semibold">
+              <Route className="size-4 text-brand" aria-hidden="true" />
+              Arbetskö
+            </p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Ett jobb i taget: aktiv task, turordning, blockers och slutrapporter. Kön ligger kvar även när workern vilar.
+            </p>
+          </div>
+          <div className="grid grid-cols-4 gap-1.5 text-center text-xs">
+            <QueueMetric label="Nu" value={running.length} tone="emerald" />
+            <QueueMetric label="Nästa" value={waiting.length} tone="sky" />
+            <QueueMetric label="Blockers" value={blocked.length} tone="amber" />
+            <QueueMetric label="Klart" value={finished.length} tone="muted" />
+          </div>
+        </div>
+      </div>
+      <div className="grid gap-3 p-4 lg:grid-cols-4">
+        <QueueColumn title="Nu" empty="Ingen browser-task aktiv.">
+          {running.map((t) => <Row key={t.taskId} item={t} />)}
+        </QueueColumn>
+        <QueueColumn title="Nästa i tur" empty={data ? 'Ingen väntande kö.' : 'Laddar arbetskö…'}>
+          {waiting.map((t, i) => <Row key={t.taskId} item={t} index={i} />)}
+        </QueueColumn>
+        <QueueColumn title="Behöver lösas" empty="Inga hårda blockers.">
+          {blocked.map((t) => <Row key={t.taskId} item={t} />)}
+        </QueueColumn>
+        <QueueColumn title="Slutrapporter" empty="Inga avslutade ansökningar senaste dygnet.">
+          {finished.map((t) => <Row key={t.taskId} item={t} />)}
+        </QueueColumn>
       </div>
     </div>
+  );
+}
+
+function QueueMetric({ label, value, tone }: { label: string; value: number; tone: 'emerald' | 'sky' | 'amber' | 'muted' }) {
+  const toneClass =
+    tone === 'emerald' ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+    : tone === 'sky' ? 'border-sky-200 bg-sky-50 text-sky-800'
+    : tone === 'amber' ? 'border-amber-200 bg-amber-50 text-amber-900'
+    : 'border-border bg-muted text-muted-foreground';
+  return (
+    <div className={`min-w-14 rounded-md border px-2 py-1 ${toneClass}`}>
+      <p className="font-semibold tabular-nums">{value}</p>
+      <p className="text-[10px]">{label}</p>
+    </div>
+  );
+}
+
+function QueueColumn({ title, empty, children }: { title: string; empty: string; children: ReactNode }) {
+  const hasChildren = Array.isArray(children) ? children.length > 0 : Boolean(children);
+  return (
+    <section className="min-w-0 rounded-lg border border-border bg-background/70 p-3">
+      <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{title}</p>
+      <ul className="max-h-80 space-y-1.5 overflow-auto">
+        {hasChildren ? children : (
+          <li className="rounded-lg border border-dashed border-border px-3 py-3 text-center text-xs text-muted-foreground">{empty}</li>
+        )}
+      </ul>
+    </section>
   );
 }
 
