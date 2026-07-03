@@ -580,6 +580,34 @@ async function softSubmitSuccess(page: Page): Promise<boolean> {
   return remaining === 0;
 }
 
+/**
+ * Secondary page-based proof (privacy-first — no inbox access): when the portal
+ * has a candidate account, its "Mina ansökningar / My applications" list is a
+ * first-party receipt. Navigate there in the SAME session and look for the job
+ * title. Read-only: navigates and returns; never clicks actions in the list.
+ */
+async function verifyViaApplicationsList(page: Page, jobTitle: string): Promise<boolean> {
+  try {
+    const link = await findAction(page, ['mina ansökningar', 'my applications', 'mina sidor', 'application status', 'ansökningsstatus', 'candidate home']);
+    if (!link) return false;
+    const beforeUrl = page.url();
+    await link.click({ timeout: 5000 }).catch(() => {});
+    await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
+    await page.waitForTimeout(1500);
+    const text = await page.locator('body').innerText({ timeout: 5000 }).catch(() => '');
+    // Match on a meaningful prefix of the title (lists truncate long titles).
+    const needle = jobTitle.trim().slice(0, 24).toLowerCase();
+    const found = needle.length >= 6 && text.toLowerCase().includes(needle)
+      && /(skickad|inskickad|mottagen|under granskning|received|submitted|in review|applied)/i.test(text);
+    if (found) return true;
+    // Not found — go back so the caller's page state is untouched.
+    await page.goto(beforeUrl, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 async function visibleValidationErrors(page: Page): Promise<string[]> {
   return page.evaluate(() => {
     const visible = (el: Element) => {
@@ -2084,7 +2112,11 @@ async function aggressiveAutofillRequired(page: Page): Promise<FilledField[]> {
       if (/work authorization|right to work|arbetstillstånd|arbetstillstand|rätt att arbeta|ratt att arbeta/.test(l)) return 'Ja';
       if (/city|stad|ort|location|plats/.test(l)) return 'Stockholm';
       if (tag === 'textarea') return 'Se bifogat CV och personligt brev. Jag är intresserad av rollen och kan bidra med servicekänsla, ansvarstagande och snabb inlärning.';
-      return 'Ej angivet';
+      // Unknown question → NO junk answer ('Ej angivet' looked sloppy to employers
+      // and hid the gap). Leave empty: it surfaces as required-missing, the worker
+      // posts it to the user's Application Info tab, and the next attempt has a
+      // real answer. Honest gap > fabricated filler.
+      return '';
     };
     const filled: Array<{ label: string; value: string }> = [];
 
@@ -2134,6 +2166,7 @@ async function aggressiveAutofillRequired(page: Page): Promise<FilledField[]> {
       const value = String((el as HTMLInputElement | HTMLTextAreaElement).value || '').trim();
       if (value) continue;
       const answer = genericAnswer(label, el.tagName.toLowerCase());
+      if (!answer) continue; // unknown question — leave honestly empty (grows the profile)
       if ((el as HTMLElement).getAttribute('contenteditable') === 'true') {
         (el as HTMLElement).textContent = answer;
       } else {
@@ -4592,16 +4625,23 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
             if (!verified) {
               softVerified = await softSubmitSuccess(page);
             }
-            if (verified || softVerified) {
+            // Secondary first-party proof (privacy-first, no inbox): the portal's
+            // own "Mina ansökningar" list in the same logged-in session.
+            let listVerified = false;
+            if (!verified && !softVerified && (await visibleValidationErrors(page)).length === 0) {
+              listVerified = await verifyViaApplicationsList(page, item.title);
+              if (listVerified) await report(item.jobKey, 'Verifierad via portalens ansökningslista', 'Jobbet syns under Mina ansökningar.');
+            }
+            if (verified || softVerified || listVerified) {
               await api('/api/worker/submitted', {
                 method: 'POST',
                 body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
               });
-              await reportTask(item, 'SUBMITTED_VERIFIED', softVerified ? 'SUBMITTED_FORM_CONSUMED' : 'SUBMITTED_VERIFIED', {
+              await reportTask(item, 'SUBMITTED_VERIFIED', listVerified ? 'SUBMITTED_VERIFIED_APPLICATIONS_LIST' : softVerified ? 'SUBMITTED_FORM_CONSUMED' : 'SUBMITTED_VERIFIED', {
                 provider,
                 stageReport,
               });
-              await report(item.jobKey, softVerified ? 'Skickade ansökan (formuläret försvann — klart)' : 'Skickade ansökan (bekräftad)', page.url());
+              await report(item.jobKey, listVerified ? 'Skickade ansökan (bekräftad i ansökningslistan)' : softVerified ? 'Skickade ansökan (formuläret försvann — klart)' : 'Skickade ansökan (bekräftad)', page.url());
             } else {
               const validationErrors = await visibleValidationErrors(page);
               if (validationErrors.length > 0) {
