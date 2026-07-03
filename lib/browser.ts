@@ -123,7 +123,7 @@ export function browserStatus(user: User): BrowserStatus {
  * session on it, and return a live-view URL the user opens to log in (LinkedIn
  * etc.). The login persists on the context for all future autonomous runs.
  */
-export async function connectBrowser(user: User, providerName?: string | null): Promise<{ liveViewUrl: string; contextId: string }> {
+export async function connectBrowser(user: User, providerName?: string | null): Promise<{ liveViewUrl: string; contextId: string; sessionId: string; connectUrl: string | null }> {
   if (!browserConfigured()) {
     throw new Error('Apply-browser is not enabled yet (operator must set BROWSERBASE_API_KEY).');
   }
@@ -153,7 +153,35 @@ export async function connectBrowser(user: User, providerName?: string | null): 
   }
 
   const debug = await bb<{ debuggerFullscreenUrl: string }>(`/sessions/${session.id}/debug`);
-  return { liveViewUrl: debug.debuggerFullscreenUrl, contextId };
+  return { liveViewUrl: debug.debuggerFullscreenUrl, contextId, sessionId: session.id, connectUrl: session.connectUrl ?? null };
+}
+
+/**
+ * After the user logged in inside the live view: read her REAL cookies from that
+ * live Browserbase session so we can reuse them for FREE local applies. Reads the
+ * whole browser context (all domains touched during login/SSO).
+ */
+export async function harvestSessionCookies(connectUrl: string): Promise<import('./apply-session').StoredCookie[]> {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.connectOverCDP(connectUrl);
+  try {
+    const context = browser.contexts()[0];
+    if (!context) return [];
+    const cookies = await context.cookies();
+    return cookies.map((c) => ({
+      name: c.name, value: c.value, domain: c.domain, path: c.path,
+      expires: c.expires > 0 ? c.expires : undefined,
+      httpOnly: c.httpOnly, secure: c.secure,
+      sameSite: c.sameSite as 'Strict' | 'Lax' | 'None' | undefined,
+    }));
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
+/** Release a keepAlive Browserbase session so it stops billing once login is done. */
+export async function releaseBrowserSession(sessionId: string): Promise<void> {
+  await bb(`/sessions/${sessionId}`, { method: 'POST', body: JSON.stringify({ status: 'REQUEST_RELEASE' }) }).catch(() => {});
 }
 
 export async function ensureBrowserbaseContext(user: Pick<User, 'id' | 'preferences_json'>): Promise<string | null> {

@@ -834,6 +834,7 @@ async function visibleValidationErrors(page: Page): Promise<string[]> {
 }
 
 interface BrowserHealth { provider: string; status: 'unknown' | 'logged_in' | 'logged_out' | 'blocked'; loginUrl: string; lastCheckedAt?: string | null; detail?: string | null }
+interface BrowserCookie { name: string; value: string; domain: string; path?: string; expires?: number; httpOnly?: boolean; secure?: boolean; sameSite?: 'Strict' | 'Lax' | 'None' }
 export interface ApplyAccount { name?: string | null; email?: string | null; phone?: string | null; password?: string | null; autoCreate?: boolean }
 export interface QueueItem {
   applyTaskId?: string;
@@ -4285,6 +4286,20 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
     }
 
     const targetApplyUrl = normalizeApplyUrl(item.applyUrl);
+    // Natural session: inject the candidate's OWN cookies (she logged in once in a
+    // live window) so the worker applies as her, already logged in — free, local,
+    // no password automation. Best-effort; a bad cookie never blocks the apply.
+    try {
+      const sessionProvider = providerForUrl(item.applyUrl);
+      const resp = await api<{ cookies: BrowserCookie[] }>(`/api/worker/apply-session?jobKey=${encodeURIComponent(item.jobKey)}&provider=${encodeURIComponent(sessionProvider)}`, { method: 'GET' });
+      const cookies = (resp.cookies ?? []).filter((c) => c && c.name && c.domain);
+      if (cookies.length > 0) {
+        await page.context().addCookies(cookies as Parameters<BrowserContext['addCookies']>[0]);
+        await report(item.jobKey, 'Använder din inloggade session', `${cookies.length} cookies (${sessionProvider}) — ansöker som dig`);
+      }
+    } catch {
+      // no stored session for this portal, or cookie shape rejected — carry on.
+    }
     await report(item.jobKey, `Öppnade webbläsaren (${browserRuntime === 'browserbase' && perJob?.sessionId ? 'Browserbase' : 'lokal Chromium'})`, targetApplyUrl);
     // Fail-safe: retry transient page loads with backoff before giving up.
     let loaded = false;
