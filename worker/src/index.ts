@@ -2998,6 +2998,12 @@ function skyvernOutputClickedSubmit(output: Record<string, unknown> | null | und
   return output.clicked_submit === true || output.clickedSubmit === true;
 }
 
+// Credit guard: task retries re-enter the chain and were creating a fresh Skyvern
+// cloud run per attempt (×5 per job). One run per job per window is enough — the
+// outcome of the first run doesn't change because we ask again 20 minutes later.
+const skyvernRunsByJob = new Map<string, number>();
+const SKYVERN_MIN_RERUN_MS = Number(process.env.SKYVERN_MIN_RERUN_MS ?? String(6 * 60 * 60 * 1000));
+
 async function runSkyvernFallback(args: {
   item: QueueItem;
   provider: string;
@@ -3008,6 +3014,12 @@ async function runSkyvernFallback(args: {
     await report(args.item.jobKey, 'Skyvern fallback ej aktiv', 'SKYVERN_API_KEY saknas eller SKYVERN_ENABLED=false.');
     return { attempted: false, submitted: false, reason: 'skyvern_api_key_missing_or_disabled' };
   }
+  const lastRun = skyvernRunsByJob.get(args.item.jobKey);
+  if (lastRun && Date.now() - lastRun < SKYVERN_MIN_RERUN_MS) {
+    await report(args.item.jobKey, 'Skyvern hoppas över', `Kördes redan för ${Math.round((Date.now() - lastRun) / 60000)} min sedan — sparar krediter, ingen ny molnkörning för samma jobb.`);
+    return { attempted: false, submitted: false, reason: 'skyvern_recent_run_skipped' };
+  }
+  skyvernRunsByJob.set(args.item.jobKey, Date.now());
   const provider = args.provider || providerForUrl(args.item.applyUrl);
   try {
     await report(args.item.jobKey, 'Skyvern fallback startar', `${provider} · ${args.reason}`);
