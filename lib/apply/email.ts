@@ -26,11 +26,17 @@ export interface EmailPackage {
 export function composeApplicationEmail(args: {
   to: string;
   jobTitle: string;
+  company?: string | null;
   applicantName: string;
   coverLetter: string;
   attachment?: EmailAttachment | null;
 }): EmailPackage {
-  const subject = `Ansökan: ${args.jobTitle} – ${args.applicantName}`;
+  const clean = (value: string | null | undefined) => (value ?? '').replace(/\s+/g, ' ').trim();
+  const jobTitle = clean(args.jobTitle);
+  const company = clean(args.company);
+  const applicantName = clean(args.applicantName);
+  const role = company ? `${jobTitle} hos ${company}` : jobTitle;
+  const subject = `Ansökan - ${role} - ${applicantName}`.slice(0, 160);
   const body = `${args.coverLetter.trim()}\n\nMed vänliga hälsningar,\n${args.applicantName}`;
   return {
     to: args.to,

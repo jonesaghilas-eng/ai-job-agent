@@ -30,6 +30,7 @@ export function buildApplyPlan(args: {
     const email = composeApplicationEmail({
       to: job.apply_target,
       jobTitle: job.title,
+      company: job.company,
       applicantName: args.applicantName,
       coverLetter: args.coverLetter,
       attachment: args.cvAttachment ?? null,

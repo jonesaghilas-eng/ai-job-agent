@@ -5,6 +5,7 @@ import { buildApplyPlan } from './index';
 import { sendViaResend } from './email';
 import { GmailSendError, sendViaGmail, gmailConfigured, userHasGmail } from './gmail';
 import { submitWithBoundary } from './submission';
+import { recordEvent, JobEventType } from '../events';
 
 export type AutoApplyResult =
   | { applied: true }
@@ -74,6 +75,20 @@ export async function autoApplyEmail(user: User, jobId: string): Promise<AutoApp
     if (application) {
       await tx.application.update({ where: { id: application.id }, data: { status: 'SUBMITTED' } });
     }
+  });
+  await recordEvent({
+    jobKey: job.id,
+    type: JobEventType.WORKER_STEP,
+    payload: {
+      step: 'E-postansökan skickad',
+      detail: `${plan.email.subject} · till ${plan.email.to}`,
+      method: useGmail ? 'GMAIL' : 'RESEND',
+      subject: plan.email.subject,
+      to: plan.email.to,
+      externalRef: outcome.intent.external_ref ?? null,
+      employerConfirmation: false,
+    },
+    source: 'email',
   });
   return { applied: true };
 }

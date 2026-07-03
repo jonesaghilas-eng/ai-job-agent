@@ -2,7 +2,7 @@ import type { User } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { recordEvent, JobEventType } from '@/lib/events';
 import { runAsOperator, runWithTenant } from '@/lib/tenant';
-import { GmailSendError, getGmailMessageSummary, searchGmailMessages } from './gmail';
+import { GmailSendError, getGmailMessageSummary, getGmailMessageText, searchGmailMessages } from './gmail';
 import { confirmSubmittedFromExternal } from './submission';
 import { ApplyTaskStatus, refreshApplyRunCounts } from './run';
 
@@ -93,12 +93,13 @@ function queriesFor(job: CandidateJob): string[] {
   ].filter(Boolean);
 }
 
-function scoreMessage(job: CandidateJob, message: { headers: Record<string, string>; snippet?: string }): GmailConfirmationMatch | null {
+function scoreMessage(job: CandidateJob, message: { headers: Record<string, string>; snippet?: string; text?: string }): GmailConfirmationMatch | null {
   const subject = message.headers.subject ?? '';
   const from = message.headers.from ?? '';
   const snippet = message.snippet ?? '';
-  const haystack = normalize(`${subject} ${from} ${snippet}`);
-  const raw = `${subject} ${from} ${snippet}`;
+  const text = message.text ?? '';
+  const haystack = normalize(`${subject} ${from} ${snippet} ${text.slice(0, 4000)}`);
+  const raw = `${subject} ${from} ${snippet} ${text.slice(0, 4000)}`;
   const signals: string[] = [];
   if (CONFIRMATION_RE.test(raw)) signals.push('confirmation_phrase');
 
@@ -111,13 +112,18 @@ function scoreMessage(job: CandidateJob, message: { headers: Record<string, stri
   const providerMatches = providerTokens(job).filter((t) => haystack.includes(normalize(t)));
   if (providerMatches.length > 0) signals.push(`provider:${providerMatches.join(',')}`);
 
-  const hasIdentity = companyMatches.length > 0 || titleMatches.length >= 2 || providerMatches.length > 0;
+  const isLikelyDirectReply = /(re:|sv:|angående|gällande|regarding|ansökan|application)/i.test(subject)
+    && /(tack|mottag|återkommer|aterkommer|received|application|ansökan)/i.test(raw);
+  if (isLikelyDirectReply) signals.push('direct_reply_like');
+
+  const hasIdentity = companyMatches.length > 0 || titleMatches.length >= 2 || providerMatches.length > 0 || isLikelyDirectReply;
   if (!signals.includes('confirmation_phrase') || !hasIdentity) return null;
 
   let confidence = 0.55;
   if (companyMatches.length > 0) confidence += 0.2;
   if (titleMatches.length >= 2) confidence += 0.15;
   if (providerMatches.length > 0) confidence += 0.1;
+  if (isLikelyDirectReply) confidence += 0.08;
   return {
     messageId: '',
     subject,
@@ -139,7 +145,8 @@ export async function findGmailConfirmationForJob(
     for (const hit of hits) {
       if (seen.has(hit.id)) continue;
       seen.add(hit.id);
-      const message = await getGmailMessageSummary(user, hit.id);
+      const summary = await getGmailMessageSummary(user, hit.id);
+      const message = await getGmailMessageText(user, hit.id).catch(() => ({ ...summary, text: summary.snippet ?? '' }));
       const scored = scoreMessage(job, message);
       if (!scored) continue;
       const match = { ...scored, messageId: message.id, threadId: message.threadId };
@@ -215,6 +222,7 @@ export async function sweepGmailConfirmations(args: {
   dryRun?: boolean;
 } = {}): Promise<GmailConfirmationSweepResult> {
   const limit = Math.min(Math.max(args.limit ?? 25, 1), 100);
+  const recentWindow = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000);
   const result: GmailConfirmationSweepResult = {
     checked: 0,
     matched: 0,
@@ -231,7 +239,13 @@ export async function sweepGmailConfirmations(args: {
         ...(args.userId ? { user_id: args.userId } : {}),
         ...(args.jobKey ? { id: args.jobKey } : {}),
         user_id: args.userId ?? { not: '' },
-        status: 'SUBMIT_UNVERIFIED',
+        OR: [
+          { status: 'SUBMIT_UNVERIFIED' },
+          // Email applications are "sent" once Gmail accepts the message, but the
+          // employer/portal receipt can arrive later. Keep sweeping recent email
+          // applications so the UI can distinguish "sent" from "employer confirmed".
+          { status: 'APPLIED', apply_method: 'EMAIL', updated_at: { gte: recentWindow } },
+        ],
       },
       orderBy: { updated_at: 'desc' },
       take: limit,
@@ -247,16 +261,29 @@ export async function sweepGmailConfirmations(args: {
     }),
   );
 
+  const alreadyConfirmed = await runAsOperator(async () =>
+    await prisma.jobEvent.findMany({
+      where: {
+        job_key: { in: jobs.map((job) => job.id) },
+        type: JobEventType.WORKER_STEP,
+        source: 'gmail-confirmation',
+      },
+      select: { job_key: true },
+    }),
+  );
+  const alreadyConfirmedJobs = new Set(alreadyConfirmed.map((event) => event.job_key));
+  const candidates = jobs.filter((job) => !alreadyConfirmedJobs.has(job.id));
+
   const users = await runAsOperator(async () =>
     await prisma.user.findMany({
-      where: { id: { in: [...new Set(jobs.map((job) => job.user_id))] } },
+      where: { id: { in: [...new Set(candidates.map((job) => job.user_id))] } },
       select: { id: true, email: true, gmail_email: true, gmail_refresh_token: true },
     }),
   );
   const byUser = new Map(users.map((user) => [user.id, user]));
   const reconnectReported = new Set<string>();
 
-  for (const job of jobs) {
+  for (const job of candidates) {
     result.checked += 1;
     const user = byUser.get(job.user_id);
     if (!user?.gmail_refresh_token) {
