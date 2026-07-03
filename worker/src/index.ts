@@ -3818,6 +3818,30 @@ export async function attemptAccountAutomation(page: Page, item: QueueItem): Pro
     return { status: 'needs_human', reason: created.detail };
   }
 
+  // CREATE-FIRST on portals where we have never had a working session: submitting
+  // a login with credentials that don't exist there just paints an error banner
+  // (the exact failure the user reported). Only login-first when this provider is
+  // already known logged_in from an earlier run.
+  const authProvider = providerForUrl(item.applyUrl);
+  const knownGoodLogin = (item.browserHealth ?? []).some((h) => h.provider === authProvider && h.status === 'logged_in');
+  if (account.autoCreate && !knownGoodLogin) {
+    const openedCreateFirst = await clickAction(page, CREATE_ACCOUNT_LINKS);
+    if (openedCreateFirst) {
+      await report(item.jobKey, 'Skapar konto först', `${authProvider} · ingen tidigare inloggning känd på portalen`);
+      await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
+      await page.waitForTimeout(1200);
+      const createdFirst = await submitAuthForm(page, item, 'create');
+      if (createdFirst.ok) return { status: 'continued', reason: createdFirst.detail };
+      if (createdFirst.detail === 'account_already_exists') {
+        const relogged = await submitAuthForm(page, item, 'login');
+        if (relogged.ok) return { status: 'continued', reason: 'existing_account_login_submitted' };
+        return { status: 'needs_human', reason: relogged.detail };
+      }
+      if (createdFirst.detail === 'email_or_2fa_verification_required') return { status: 'needs_human', reason: createdFirst.detail };
+      // Other create failure → fall through and try plain login below.
+    }
+  }
+
   const loggedIn = await submitAuthForm(page, item, 'login');
   if (loggedIn.ok) return { status: 'continued', reason: loggedIn.detail };
   if (loggedIn.detail === 'email_or_2fa_verification_required') return { status: 'needs_human', reason: loggedIn.detail };
