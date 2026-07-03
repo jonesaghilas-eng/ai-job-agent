@@ -382,7 +382,10 @@ function buildRunReport(jobKey: string, status: string, phase: string): string {
     .filter((label, i, arr) => label && arr.indexOf(label) === i)
     .slice(0, 12);
   const agentFilled = j.some((e) => /fillForm|Lokal Stagehand efterreparation/.test(`${e.step} ${e.detail ?? ''}`));
-  const cv = j.some((e) => /Laddade upp CV|CV återbifogat/.test(e.step)) ? 'CV uppladdat' : 'inget CV-fält';
+  // CV truth: journal events OR the DOM snapshot (agent uploads leave no journal
+  // line, which mislabeled verified applications as "inget CV-fält").
+  const snapshotHasFile = (answerSnapshots.get(jobKey) ?? []).some((qa) => /Fil bifogad/i.test(qa.a));
+  const cv = j.some((e) => /Laddade upp CV|CV återbifogat/.test(e.step)) || snapshotHasFile ? 'CV uppladdat' : 'inget CV-fält sett';
   const verifyEvent = j.find((e) => /Skickade ansökan \(bekräftad/.test(e.step) || /Verifierad via portalens ansökningslista/.test(e.step));
   const verification = verifyEvent
     ? /ansökningslista/.test(verifyEvent.step) ? 'verifierad i portalens ansökningslista'

@@ -76,14 +76,26 @@ export async function GET() {
         answers: answersByJob.get(t.job_id) ?? [],
       });
 
-      const running = tasks.filter((t) => t.status === ApplyTaskStatus.BROWSER_RUNNING).map(enrich);
-      const waiting = tasks
-        .filter((t) => t.status === ApplyTaskStatus.QUEUED || t.status === ApplyTaskStatus.RETRY_SCHEDULED)
+      // ONE row per job everywhere — retries/recycled tasks made the same job show
+      // up three times, which read as chaos. Keep the most recently updated task.
+      const dedupeByJob = (list: typeof tasks) => {
+        const byJob = new Map<string, (typeof tasks)[number]>();
+        for (const t of list) {
+          const prev = byJob.get(t.job_id);
+          if (!prev || t.updated_at > prev.updated_at) byJob.set(t.job_id, t);
+        }
+        return [...byJob.values()];
+      };
+      const running = dedupeByJob(tasks.filter((t) => t.status === ApplyTaskStatus.BROWSER_RUNNING)).map(enrich);
+      const activeJobIds = new Set(running.map((r) => r.jobKey));
+      const waiting = dedupeByJob(tasks.filter((t) => t.status === ApplyTaskStatus.QUEUED || t.status === ApplyTaskStatus.RETRY_SCHEDULED))
+        .filter((t) => !activeJobIds.has(t.job_id))
         .map(enrich);
-      const blocked = tasks.filter((t) => t.status === ApplyTaskStatus.BLOCKED_HUMAN).map(enrich);
+      const blocked = dedupeByJob(tasks.filter((t) => t.status === ApplyTaskStatus.BLOCKED_HUMAN)).map(enrich);
       const terminal: string[] = [ApplyTaskStatus.SUBMITTED_VERIFIED, ApplyTaskStatus.SUBMIT_UNVERIFIED, ApplyTaskStatus.FAILED, ApplyTaskStatus.SKIPPED];
-      const finished = tasks
-        .filter((t) => terminal.includes(t.status))
+      const finished = dedupeByJob(tasks.filter((t) => terminal.includes(t.status)))
+        // A job that's running/queued again should not ALSO appear as finished.
+        .filter((t) => !activeJobIds.has(t.job_id) && !waiting.some((w) => w.jobKey === t.job_id))
         .sort((a, b) => b.updated_at.getTime() - a.updated_at.getTime())
         .map(enrich);
 

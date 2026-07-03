@@ -148,6 +148,7 @@ export type Waitpoint = {
   status: string;
   created_at: string;
   expires_at: string | null;
+  job?: { id: string; title: string; company: string; status: string; apply_target?: string | null; url?: string | null } | null;
 };
 
 export const useWaitpoints = () =>

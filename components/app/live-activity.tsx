@@ -53,6 +53,7 @@ interface Waitpoint {
   kind: string;
   prompt: unknown;
   created_at: string;
+  job?: { id: string; title: string; company: string; status: string; apply_target?: string | null; url?: string | null } | null;
 }
 interface WaitpointPrompt {
   summary?: string;
@@ -364,6 +365,17 @@ function MissionPanel({
       ? 'Sökflödet är klart när sessionens tidsbudget är slut och resultatet är sparat i pipeline.'
       : 'Färdigstatus visas här när en run finns.';
 
+  // IDLE = one calm line, not four near-empty cards eating half the screen.
+  const idle = !run && !hasApplyWork && !task && waitpointCount === 0;
+  if (idle) {
+    return (
+      <div className="border-b border-border bg-muted/25 px-4 py-2">
+        <p className="text-xs text-muted-foreground">
+          <span className="font-medium text-foreground">Vilar.</span> Välj jobb i listan nedan och tryck Ansök — eller starta en sökning — så visas uppdraget här.
+        </p>
+      </div>
+    );
+  }
   return (
     <div className="border-b border-border bg-muted/25 px-4 py-3">
       <div className="grid gap-2 md:grid-cols-4">
@@ -415,9 +427,10 @@ function WaitpointAction({
   const queryClient = useQueryClient();
   const prompt = parsePrompt(waitpoint.prompt);
   const copy = waitpointCopy(waitpoint.kind);
-  const detail = prompt.provider || prompt.summary || waitpoint.job_key;
+  const title = waitpoint.job ? `${waitpoint.job.title} · ${waitpoint.job.company}` : (prompt.summary || 'Ansökan behöver åtgärd');
+  const detail = [prompt.provider, prompt.summary && waitpoint.job ? prompt.summary : null].filter(Boolean).join(' · ');
   const liveUrl = prompt.liveViewUrl || '';
-  const applyUrl = prompt.applyUrl || '';
+  const applyUrl = prompt.applyUrl || waitpoint.job?.apply_target || waitpoint.job?.url || '';
   // Real answers instead of a blind confirm: the questions the worker couldn't
   // answer become inputs; saved answers land in Ansökningsinfo and the job requeues.
   const questions = (prompt.missing ?? [])
@@ -456,9 +469,9 @@ function WaitpointAction({
   return (
     <li className="rounded-lg border border-amber-200 bg-card px-3 py-2 text-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="min-w-0 flex-1 truncate">
-          <span className="font-medium">{copy.title}</span>
-          <span className="text-muted-foreground"> · {detail}</span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate font-medium">{copy.title}: {title}</span>
+          {detail && <span className="block truncate text-xs text-muted-foreground">{detail}</span>}
         </span>
         <span className="flex shrink-0 gap-2">
           {liveUrl && (

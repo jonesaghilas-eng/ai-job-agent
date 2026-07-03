@@ -51,7 +51,18 @@ export async function GET() {
         }
       }
       const waitpoints = await listOpenWaitpoints();
-      return NextResponse.json({ success: true, waitpoints });
+      const jobs = await prisma.job.findMany({
+        where: { id: { in: [...new Set(waitpoints.map((wp) => wp.job_key))] } },
+        select: { id: true, title: true, company: true, status: true, apply_target: true, url: true },
+      });
+      const jobById = new Map(jobs.map((job) => [job.id, job]));
+      return NextResponse.json({
+        success: true,
+        waitpoints: waitpoints.map((wp) => ({
+          ...wp,
+          job: jobById.get(wp.job_key) ?? null,
+        })),
+      });
     });
   } catch (error) {
     console.error('List waitpoints failed:', error);

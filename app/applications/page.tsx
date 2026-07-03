@@ -52,9 +52,21 @@ function statusLabel(status: string): string {
   return labels[status] ?? status.toLowerCase().replaceAll('_', ' ');
 }
 
-function waitpointPrompt(prompt: unknown): { liveViewUrl?: string | null; provider?: string | null; summary?: string | null; applyUrl?: string | null } {
+function waitpointPrompt(prompt: unknown): {
+  liveViewUrl?: string | null;
+  provider?: string | null;
+  summary?: string | null;
+  applyUrl?: string | null;
+  missing?: { label?: string; reason?: string; required?: boolean }[];
+} {
   return prompt && typeof prompt === 'object'
-    ? (prompt as { liveViewUrl?: string | null; provider?: string | null; summary?: string | null; applyUrl?: string | null })
+    ? (prompt as {
+        liveViewUrl?: string | null;
+        provider?: string | null;
+        summary?: string | null;
+        applyUrl?: string | null;
+        missing?: { label?: string; reason?: string; required?: boolean }[];
+      })
     : {};
 }
 
@@ -172,6 +184,8 @@ export default function ApplicationsPage() {
   } | undefined;
   const profileRequests = profile?.preferences?.apply_requests ?? [];
   const [confirming, setConfirming] = useState<string | null>(null);
+  const [answeringWaitpoint, setAnsweringWaitpoint] = useState<string | null>(null);
+  const [waitpointAnswers, setWaitpointAnswers] = useState<Record<string, Record<string, string>>>({});
 
   async function confirmWaitpoint(wp: Waitpoint) {
     setConfirming(wp.id);
@@ -197,6 +211,39 @@ export default function ApplicationsPage() {
       toast.error('Kunde inte godkänna.', { id });
     } finally {
       setConfirming(null);
+    }
+  }
+
+  async function answerWaitpoint(wp: Waitpoint, questions: string[]) {
+    const answers = questions
+      .map((q) => ({ label: q, value: (waitpointAnswers[wp.id]?.[q] ?? '').trim() }))
+      .filter((a) => a.value.length > 0);
+    if (answers.length === 0) return;
+    setAnsweringWaitpoint(wp.id);
+    const id = toast.loading('Sparar svar och återköar jobbet…');
+    try {
+      const res = await fetch('/api/waitpoints/answer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: wp.id, answers }),
+      });
+      const json = await res.json().catch(() => ({ success: false }));
+      if (res.ok && json.success) {
+        toast.success('Svar sparade — workern försöker igen med ny information.', { id });
+      } else {
+        toast.error(json.error ?? 'Kunde inte spara svar.', { id });
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['waitpoints'] }),
+        queryClient.invalidateQueries({ queryKey: ['activity'] }),
+        queryClient.invalidateQueries({ queryKey: ['worklist'] }),
+        queryClient.invalidateQueries({ queryKey: ['jobs'] }),
+        queryClient.invalidateQueries({ queryKey: ['apply-runs'] }),
+      ]);
+    } catch {
+      toast.error('Kunde inte spara svar.', { id });
+    } finally {
+      setAnsweringWaitpoint(null);
     }
   }
   const [sorting, setSorting] = useState<SortingState>([{ id: 'score', desc: true }]);
@@ -513,25 +560,80 @@ export default function ApplicationsPage() {
           <p className="mb-2 text-sm font-medium text-amber-900">Väntar på din bekräftelse ({waitpoints.length})</p>
           <ul className="space-y-2">
             {waitpoints.map((wp) => {
-              const j = jobs.find((x) => x.id === wp.job_key);
+              const j = jobs.find((x) => x.id === wp.job_key) ?? wp.job ?? null;
               const p = waitpointPrompt(wp.prompt);
               const copy = waitpointCopy(wp.kind);
               const fallbackTitle = p.summary || [p.provider, p.applyUrl].filter(Boolean).join(' · ') || 'Ansökan behöver åtgärd';
+              const questions = (p.missing ?? [])
+                .map((m) => (m.label ?? '').trim())
+                .filter((label, index, arr) => label && label.length <= 120 && arr.indexOf(label) === index)
+                .filter((label) => !/^captcha$|^login\/konto$/i.test(label))
+                .slice(0, 6);
+              const hasAnswers = questions.some((q) => (waitpointAnswers[wp.id]?.[q] ?? '').trim().length > 0);
               return (
-                <li key={wp.id} className="flex items-center justify-between gap-3 rounded-lg bg-card px-3 py-2 text-sm">
-                  <span className="min-w-0 truncate">
-                    {j ? `${j.title} · ${j.company}` : fallbackTitle} — {copy.text}
-                  </span>
-                  <div className="flex shrink-0 gap-2">
-                    {p.liveViewUrl && (
-                      <Button size="sm" variant="outline" onClick={() => window.open(p.liveViewUrl ?? '', '_blank', 'noopener,noreferrer')}>
-                        <ExternalLink className="size-4" /> Live browser
-                      </Button>
-                    )}
-                    <Button size="sm" disabled={confirming === wp.id} onClick={() => confirmWaitpoint(wp)}>
-                      {confirming === wp.id ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />} {copy.action}
-                    </Button>
+                <li key={wp.id} className="rounded-lg bg-card px-3 py-3 text-sm">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="truncate font-medium">{j ? `${j.title} · ${j.company}` : fallbackTitle}</p>
+                      <p className="mt-0.5 text-xs text-amber-800">{copy.text}</p>
+                      {(p.provider || p.summary) && (
+                        <p className="mt-1 truncate text-xs text-muted-foreground">
+                          {[p.provider, p.summary && j ? p.summary : null].filter(Boolean).join(' · ')}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 gap-2">
+                      {p.liveViewUrl && (
+                        <Button size="sm" variant="outline" onClick={() => window.open(p.liveViewUrl ?? '', '_blank', 'noopener,noreferrer')}>
+                          <ExternalLink className="size-4" /> Live browser
+                        </Button>
+                      )}
+                      {!p.liveViewUrl && (p.applyUrl || j?.apply_target || j?.url) && (
+                        <Button size="sm" variant="outline" onClick={() => window.open(p.applyUrl ?? j?.apply_target ?? j?.url ?? '', '_blank', 'noopener,noreferrer')}>
+                          <ExternalLink className="size-4" /> Öppna ansökan
+                        </Button>
+                      )}
+                      {questions.length === 0 && (
+                        <Button size="sm" disabled={confirming === wp.id} onClick={() => confirmWaitpoint(wp)}>
+                          {confirming === wp.id ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />} {copy.action}
+                        </Button>
+                      )}
+                    </div>
                   </div>
+                  {questions.length > 0 && (
+                    <div className="mt-3 space-y-2 rounded-lg bg-amber-50 p-3">
+                      <p className="text-xs text-amber-900">
+                        Fyll bara det som är sant. Svaren sparas i Ansökningsinfo och återanvänds automatiskt nästa gång.
+                      </p>
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        {questions.map((q) => (
+                          <label key={q} className="block">
+                            <span className="mb-1 block truncate text-xs font-medium text-amber-950" title={q}>{q}</span>
+                            <Input
+                              value={waitpointAnswers[wp.id]?.[q] ?? ''}
+                              onChange={(e) => setWaitpointAnswers((current) => ({
+                                ...current,
+                                [wp.id]: { ...(current[wp.id] ?? {}), [q]: e.target.value },
+                              }))}
+                              placeholder="Skriv ditt svar…"
+                              className="h-8 bg-white"
+                            />
+                          </label>
+                        ))}
+                      </div>
+                      <div className="flex justify-end">
+                        <Button size="sm" disabled={answeringWaitpoint === wp.id || !hasAnswers} onClick={() => answerWaitpoint(wp, questions)}>
+                          {answeringWaitpoint === wp.id ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />}
+                          Spara svar & försök igen
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                  {questions.length === 0 && wp.kind === 'ANSWER_QUESTION' && (
+                    <p className="mt-2 rounded-md bg-muted px-2 py-1.5 text-xs text-muted-foreground">
+                      Den här blockern saknar specifika fält i loggen. Öppna ansökan för kontroll eller tryck fortsätt så workern återköar med senaste patchlogik.
+                    </p>
+                  )}
                 </li>
               );
             })}
