@@ -198,3 +198,19 @@ export async function confirmSubmitted(jobKey: string, externalRef?: string): Pr
   if (intent.status === 'VERIFIED') return intent;
   return finalizeVerified(intent, externalRef);
 }
+
+/**
+ * Verifiering som kommer efteråt från en extern sanningskälla, t.ex. Gmail-kvitto
+ * från portal/arbetsgivare. Den får skapa intent om en äldre worker hann klicka
+ * submit innan boundary-raden skrevs, men markerar fortfarande bara VERIFIED när
+ * den externa bekräftelsen faktiskt finns.
+ */
+export async function confirmSubmittedFromExternal(
+  jobKey: string,
+  externalRef?: string,
+  mode: SubmissionMode = 'BROWSER_ASSISTED',
+): Promise<SubmissionIntent> {
+  const intent = await ensureIntent(jobKey, mode);
+  if (intent.status === 'VERIFIED') return intent;
+  return finalizeVerified(intent, externalRef);
+}

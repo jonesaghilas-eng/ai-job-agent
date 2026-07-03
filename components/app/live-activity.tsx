@@ -20,7 +20,31 @@ interface FeedItem {
 interface ActivityData {
   success: boolean;
   activeRun: { phase: string | null; note: string | null; fetched: number; scored: number; ranked: number; startedAt: string } | null;
-  worker?: { queued: number; active: number; busy?: boolean; waiting: number; failed: number };
+  worker?: {
+    queued: number;
+    active: number;
+    busy?: boolean;
+    waiting: number;
+    failed: number;
+    tasks?: {
+      queued: number;
+      running: number;
+      retrying: number;
+      blocked: number;
+      unverified: number;
+      verified: number;
+      failed: number;
+    };
+    currentTask?: {
+      id: string;
+      status: string;
+      phase: string | null;
+      provider: string | null;
+      attemptCount: number;
+      updatedAt: string;
+      job: { id: string; title: string; company: string; status: string } | null;
+    } | null;
+  };
   feed: FeedItem[];
 }
 interface Waitpoint {
@@ -170,6 +194,8 @@ export function LiveActivity({ className = '' }: { className?: string }) {
           </div>
         )}
 
+        <MissionPanel run={run} worker={worker} waitpointCount={waitpoints.length} />
+
         {waitpoints.length > 0 && (
           <div className="border-b border-amber-200 bg-amber-50/80 px-4 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -221,6 +247,119 @@ export function LiveActivity({ className = '' }: { className?: string }) {
           />
         </div>
       </div>
+    </div>
+  );
+}
+
+function phaseLabel(phase: string | null | undefined): string {
+  if (!phase) return 'Väntar på nästa steg';
+  const labels: Record<string, string> = {
+    CLAIMED: 'Workern har claimat jobbet',
+    STARTING: 'Öppnar browser',
+    CHECKING_BROWSER_HEALTH: 'Kontrollerar browser-session',
+    LOCAL_STAGEHAND_OWNED_RUNNING: 'Stagehand fyller/fortsätter formuläret',
+    SKYVERN_RUNNING: 'Skyvern fallback arbetar',
+    SUBMITTED_VERIFIED: 'Verifierad submit',
+    VERIFIED_BY_GMAIL_CONFIRMATION: 'Verifierad via Gmail-kvitto',
+    SUBMIT_UNVERIFIED: 'Submit klickad men ej verifierad',
+    EMAIL_OR_HUMAN_VERIFICATION_REQUIRED: 'Verifieringskod/2FA krävs',
+    CAPTCHA_HANDOFF: 'CAPTCHA kräver handoff',
+    LOGIN_HANDOFF: 'Login kräver handoff',
+    MAINTENANCE_LEASE_EXPIRED_RETRY: 'Återköad efter utgången lease',
+  };
+  return labels[phase] ?? phase.toLowerCase().replaceAll('_', ' ');
+}
+
+function statusLabel(status: string | null | undefined): string {
+  if (!status) return 'idle';
+  const labels: Record<string, string> = {
+    QUEUED: 'köad',
+    PREPARING: 'förbereder',
+    BROWSER_RUNNING: 'arbetar i browser',
+    RETRY_SCHEDULED: 'retry schemalagd',
+    BLOCKED_HUMAN: 'hård blocker',
+    SUBMIT_UNVERIFIED: 'osäker submit',
+    SUBMITTED_VERIFIED: 'verifierad',
+    FAILED: 'patchkö',
+    SKIPPED: 'hoppad',
+  };
+  return labels[status] ?? status.toLowerCase().replaceAll('_', ' ');
+}
+
+function MissionPanel({
+  run,
+  worker,
+  waitpointCount,
+}: {
+  run: ActivityData['activeRun'];
+  worker: NonNullable<ActivityData['worker']>;
+  waitpointCount: number;
+}) {
+  const task = worker.currentTask ?? null;
+  const taskCounts = worker.tasks ?? {
+    queued: worker.queued,
+    running: worker.busy ? 1 : 0,
+    retrying: 0,
+    blocked: worker.waiting,
+    unverified: 0,
+    verified: 0,
+    failed: worker.failed,
+  };
+  const jobName = task?.job ? `${task.job.title} · ${task.job.company}` : null;
+  const hasApplyWork = taskCounts.queued + taskCounts.running + taskCounts.retrying + taskCounts.blocked + taskCounts.unverified > 0;
+
+  const mission = run
+    ? 'Hitta relevanta jobb, poängsätta dem mot profilen och skapa ansökningsunderlag.'
+    : hasApplyWork
+      ? 'Färdigställa valda ansökningar: fylla formulär, ladda upp CV, skapa/logga in konto vid behov, skicka och verifiera.'
+      : 'Ingen aktiv körning. Välj jobb i Ansökningar eller starta en sökning för att ge agenten ett uppdrag.';
+
+  const now = worker.busy && task
+    ? `${statusLabel(task.status)}: ${jobName ?? 'valt jobb'} · ${phaseLabel(task.phase)}`
+    : task
+      ? `${statusLabel(task.status)}: ${jobName ?? 'jobb i pipeline'} · ${phaseLabel(task.phase)}`
+      : run
+        ? `${run.phase ? (PHASE[run.phase] ?? run.phase) : 'Arbetar'} · ${run.fetched} hämtade, ${run.scored} poängsatta`
+        : waitpointCount > 0
+          ? `${waitpointCount} hård blocker väntar på åtgärd`
+          : 'Idle';
+
+  const continuation = hasApplyWork
+    ? 'Fortföljer med lease + retry: mjuka fel återköas, Stagehand/Skyvern används som fallback, maintenance städar fastnade tasks.'
+    : run
+      ? 'Fortföljer tills tidsbudgeten är slut: hämta fler jobb, poängsätt, ranka och skriv utkast.'
+      : 'När ett uppdrag startas visas nästa handling här innan worker-events börjar rulla.';
+
+  const done = hasApplyWork
+    ? 'Klar först när varje task är verifierad submit, osäker submit, hård blocker, patchkö eller hoppad. APPLIED sätts bara vid portal/Gmail-bekräftelse.'
+    : run
+      ? 'Sökflödet är klart när sessionens tidsbudget är slut och resultatet är sparat i pipeline.'
+      : 'Färdigstatus visas här när en run finns.';
+
+  return (
+    <div className="border-b border-border bg-muted/25 px-4 py-3">
+      <div className="grid gap-2 md:grid-cols-4">
+        <MissionItem label="Uppdrag" value={mission} />
+        <MissionItem label="Nu" value={now} strong={worker.busy === true || Boolean(run)} />
+        <MissionItem label="Fortföljer så här" value={continuation} />
+        <MissionItem label="Klar när" value={done} />
+      </div>
+      {task && (
+        <div className="mt-2 flex flex-wrap gap-2 text-xs text-muted-foreground">
+          <span className="rounded-full border border-border bg-background px-2 py-1">Provider: {task.provider ?? 'Generic'}</span>
+          <span className="rounded-full border border-border bg-background px-2 py-1">Försök: {task.attemptCount}</span>
+          <span className="rounded-full border border-border bg-background px-2 py-1">Uppdaterad: {relTime(task.updatedAt)}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MissionItem({ label, value, strong = false }: { label: string; value: string; strong?: boolean }) {
+  return (
+    <div className="rounded-lg border border-border bg-background px-3 py-2">
+      <p className="text-[11px] font-medium uppercase tracking-[0.12em] text-muted-foreground">{label}</p>
+      <p className={`mt-1 text-xs leading-relaxed ${strong ? 'font-medium text-foreground' : 'text-muted-foreground'}`}>{value}</p>
     </div>
   );
 }

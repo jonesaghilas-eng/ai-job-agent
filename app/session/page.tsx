@@ -16,7 +16,7 @@ import { cn } from '@/lib/utils';
 import { createClient } from '@/lib/supabase/client';
 import { LiveActivity } from '@/components/app/live-activity';
 
-const GMAIL_SCOPES = 'email profile https://www.googleapis.com/auth/gmail.send';
+const GMAIL_SCOPES = 'email profile https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.readonly';
 
 interface ModelOption {
   id: string;
@@ -533,14 +533,19 @@ export default function SessionPage() {
                 {autoApply && (
                   <div className="flex items-center justify-between gap-3 border-t border-border pt-3">
                     {plan?.gmailConnected ? (
-                      <p className="flex items-center gap-1.5 text-xs text-emerald-700">
-                        <CheckCircle2 className="size-3.5" /> Gmail anslutet — mejl skickas från din e-post.
-                      </p>
+                      <>
+                        <p className="flex items-center gap-1.5 text-xs text-emerald-700">
+                          <CheckCircle2 className="size-3.5" /> Gmail anslutet — skickar mejl och verifierar arbetsgivarkvitton.
+                        </p>
+                        <Button size="sm" variant="outline" onClick={() => void connectGmail()} className="shrink-0">
+                          Koppla om Gmail
+                        </Button>
+                      </>
                     ) : (
                       <>
                         <p className="text-xs text-muted-foreground">
-                          Anslut din Gmail så skickas mejl från din egen adress (svar går till dig). Annars skickas de
-                          från plattformens adress.
+                          Anslut din Gmail så skickas mejl från din egen adress och kvitton från arbetsgivare kan verifiera osäkra submits.
+                          Annars skickas de från plattformens adress.
                         </p>
                         <Button size="sm" variant="outline" onClick={() => void connectGmail()} className="shrink-0">
                           Anslut Gmail

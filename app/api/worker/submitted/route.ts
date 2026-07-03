@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
-import { confirmSubmitted } from '@/lib/apply/submission';
+import { confirmSubmittedFromExternal } from '@/lib/apply/submission';
 import { ApplyTaskStatus, refreshApplyRunCounts } from '@/lib/apply/run';
 
 export const runtime = 'nodejs';
@@ -28,7 +28,10 @@ export async function POST(req: Request) {
   let out: boolean | null;
   try {
     out = await withJobOwner(body.jobKey, async () => {
-      await confirmSubmitted(body.jobKey!, body.externalRef);
+      // Worker-verified portal confirmation IS external truth. If the agent path
+      // never pre-claimed an intent, create it here instead of throwing away a
+      // verified submission ("No submission intent to confirm" dropped real sends).
+      await confirmSubmittedFromExternal(body.jobKey!, body.externalRef);
       // Mark applied (idempotent, status-guarded) + the latest application.
       const newlyApplied = await prisma.$transaction(async (tx) => {
         const upd = await tx.job.updateMany({

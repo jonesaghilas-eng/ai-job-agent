@@ -1,0 +1,292 @@
+import type { User } from '@prisma/client';
+import { prisma } from '@/lib/db';
+import { recordEvent, JobEventType } from '@/lib/events';
+import { runAsOperator, runWithTenant } from '@/lib/tenant';
+import { GmailSendError, getGmailMessageSummary, searchGmailMessages } from './gmail';
+import { confirmSubmittedFromExternal } from './submission';
+import { ApplyTaskStatus, refreshApplyRunCounts } from './run';
+
+type CandidateJob = {
+  id: string;
+  user_id: string;
+  title: string;
+  company: string;
+  apply_target: string | null;
+  url: string;
+  updated_at: Date;
+};
+
+export type GmailConfirmationMatch = {
+  messageId: string;
+  threadId?: string;
+  subject: string;
+  from: string;
+  snippet: string;
+  confidence: number;
+  signals: string[];
+};
+
+export type GmailConfirmationSweepResult = {
+  checked: number;
+  matched: number;
+  verified: number;
+  skippedNoGmail: number;
+  needsReconnect: { userId: string; email: string | null; reason: string }[];
+  errors: { jobKey?: string; message: string }[];
+  matches: { jobKey: string; title: string; company: string; match: GmailConfirmationMatch; dryRun: boolean }[];
+};
+
+const CONFIRMATION_RE =
+  /(tack för din ansökan|tack för att du ansökte|vi har (tagit emot|mottagit) din ansökan|din ansökan (är|har blivit) (mottagen|registrerad|skickad)|ansökan (har )?(mottagits|registrerats|skickats|tagits emot)|thank you for (your )?(application|applying)|thanks for applying|we (have |'ve |’ve )received your application|application (received|submitted|sent|complete))/i;
+
+const LEGAL_SUFFIX_RE =
+  /\b(ab|aktiebolag|sverige|sweden|as|asa|oy|gmbh|ltd|limited|inc|llc|group|stores|store)\b/gi;
+
+function normalize(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/&amp;/g, '&')
+    .replace(/[^a-zåäö0-9]+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function tokens(value: string, min = 4): string[] {
+  return [...new Set(normalize(value).replace(LEGAL_SUFFIX_RE, ' ').split(' ').filter((t) => t.length >= min))];
+}
+
+function companyStem(company: string): string {
+  const t = tokens(company, 3);
+  return t.slice(0, 3).join(' ') || normalize(company);
+}
+
+function providerTokens(job: CandidateJob): string[] {
+  const url = `${job.apply_target ?? ''} ${job.url}`.toLowerCase();
+  const providers: string[] = [];
+  if (url.includes('teamtailor')) providers.push('teamtailor');
+  if (url.includes('recman')) providers.push('recman');
+  if (url.includes('workday')) providers.push('workday');
+  if (url.includes('greenhouse')) providers.push('greenhouse');
+  if (url.includes('lever.co')) providers.push('lever');
+  if (url.includes('smartrecruiters')) providers.push('smartrecruiters');
+  if (url.includes('arbetsformedlingen') || url.includes('platsbanken')) providers.push('platsbanken', 'arbetsförmedlingen');
+  return providers;
+}
+
+function gmailQuote(value: string): string {
+  return `"${value.replace(/"/g, ' ').replace(/\s+/g, ' ').trim()}"`;
+}
+
+function queriesFor(job: CandidateJob): string[] {
+  const company = companyStem(job.company);
+  const titleWords = tokens(job.title, 5).slice(0, 4).join(' ');
+  const providers = providerTokens(job);
+  const baseAge = 'newer_than:45d';
+  return [
+    `${gmailQuote(company)} ansökan ${baseAge}`,
+    `${gmailQuote(company)} application ${baseAge}`,
+    titleWords ? `${gmailQuote(titleWords)} ansökan ${baseAge}` : '',
+    titleWords ? `${gmailQuote(titleWords)} application ${baseAge}` : '',
+    ...providers.flatMap((p) => [`${p} ${gmailQuote(company)} ${baseAge}`, `${p} application ${baseAge}`]),
+    `${gmailQuote('tack för din ansökan')} ${gmailQuote(company)} ${baseAge}`,
+    `${gmailQuote('thank you for applying')} ${gmailQuote(company)} ${baseAge}`,
+  ].filter(Boolean);
+}
+
+function scoreMessage(job: CandidateJob, message: { headers: Record<string, string>; snippet?: string }): GmailConfirmationMatch | null {
+  const subject = message.headers.subject ?? '';
+  const from = message.headers.from ?? '';
+  const snippet = message.snippet ?? '';
+  const haystack = normalize(`${subject} ${from} ${snippet}`);
+  const raw = `${subject} ${from} ${snippet}`;
+  const signals: string[] = [];
+  if (CONFIRMATION_RE.test(raw)) signals.push('confirmation_phrase');
+
+  const companyMatches = tokens(job.company, 4).filter((t) => haystack.includes(t));
+  if (companyMatches.length > 0) signals.push(`company:${companyMatches.slice(0, 3).join(',')}`);
+
+  const titleMatches = tokens(job.title, 5).filter((t) => haystack.includes(t));
+  if (titleMatches.length >= 1) signals.push(`title:${titleMatches.slice(0, 3).join(',')}`);
+
+  const providerMatches = providerTokens(job).filter((t) => haystack.includes(normalize(t)));
+  if (providerMatches.length > 0) signals.push(`provider:${providerMatches.join(',')}`);
+
+  const hasIdentity = companyMatches.length > 0 || titleMatches.length >= 2 || providerMatches.length > 0;
+  if (!signals.includes('confirmation_phrase') || !hasIdentity) return null;
+
+  let confidence = 0.55;
+  if (companyMatches.length > 0) confidence += 0.2;
+  if (titleMatches.length >= 2) confidence += 0.15;
+  if (providerMatches.length > 0) confidence += 0.1;
+  return {
+    messageId: '',
+    subject,
+    from,
+    snippet,
+    confidence: Math.min(confidence, 0.98),
+    signals,
+  };
+}
+
+export async function findGmailConfirmationForJob(
+  user: Pick<User, 'gmail_refresh_token'>,
+  job: CandidateJob,
+): Promise<GmailConfirmationMatch | null> {
+  const seen = new Set<string>();
+  let best: GmailConfirmationMatch | null = null;
+  for (const query of queriesFor(job)) {
+    const hits = await searchGmailMessages(user, query, 8);
+    for (const hit of hits) {
+      if (seen.has(hit.id)) continue;
+      seen.add(hit.id);
+      const message = await getGmailMessageSummary(user, hit.id);
+      const scored = scoreMessage(job, message);
+      if (!scored) continue;
+      const match = { ...scored, messageId: message.id, threadId: message.threadId };
+      if (!best || match.confidence > best.confidence) best = match;
+    }
+    if (best && best.confidence >= 0.85) break;
+  }
+  return best;
+}
+
+async function markVerifiedFromGmail(job: CandidateJob, match: GmailConfirmationMatch): Promise<void> {
+  await runWithTenant(job.user_id, async () => {
+    await confirmSubmittedFromExternal(job.id, `gmail-confirmation:${match.messageId}`);
+    const tasks = await prisma.applyTask.findMany({
+      where: { job_id: job.id, status: { notIn: [ApplyTaskStatus.SUBMITTED_VERIFIED, ApplyTaskStatus.SKIPPED] } },
+      select: { id: true, apply_run_id: true },
+    });
+    await prisma.$transaction(async (tx) => {
+      await tx.job.updateMany({
+        where: { id: job.id, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED'] } },
+        data: { status: 'APPLIED', last_error: null, retry_count: 0, next_retry_at: null },
+      });
+      const application = await tx.application.findFirst({
+        where: { job_id: job.id },
+        orderBy: { timestamp: 'desc' },
+        select: { id: true },
+      });
+      if (application) {
+        await tx.application.update({ where: { id: application.id }, data: { status: 'SUBMITTED' } });
+      }
+      if (tasks.length > 0) {
+        await tx.applyTask.updateMany({
+          where: { id: { in: tasks.map((task) => task.id) } },
+          data: {
+            status: ApplyTaskStatus.SUBMITTED_VERIFIED,
+            phase: 'VERIFIED_BY_GMAIL_CONFIRMATION',
+            lease_until: null,
+            worker_id: null,
+            next_attempt_at: null,
+            last_error: null,
+            stage_report: {
+              verifier: 'gmail_confirmation',
+              messageId: match.messageId,
+              subject: match.subject,
+              from: match.from,
+              confidence: match.confidence,
+              signals: match.signals,
+            },
+          },
+        });
+      }
+    });
+    await Promise.all([...new Set(tasks.map((task) => task.apply_run_id))].map((runId) => refreshApplyRunCounts(runId)));
+    await recordEvent({
+      jobKey: job.id,
+      type: JobEventType.WORKER_STEP,
+      payload: {
+        step: 'Verifierad via Gmail-kvitto',
+        detail: `${match.subject || 'Bekräftelsemejl'} · ${match.from || 'okänd avsändare'}`,
+        confidence: match.confidence,
+        signals: match.signals,
+        messageId: match.messageId,
+      },
+      source: 'gmail-confirmation',
+    });
+  });
+}
+
+export async function sweepGmailConfirmations(args: {
+  userId?: string;
+  jobKey?: string;
+  limit?: number;
+  dryRun?: boolean;
+} = {}): Promise<GmailConfirmationSweepResult> {
+  const limit = Math.min(Math.max(args.limit ?? 25, 1), 100);
+  const result: GmailConfirmationSweepResult = {
+    checked: 0,
+    matched: 0,
+    verified: 0,
+    skippedNoGmail: 0,
+    needsReconnect: [],
+    errors: [],
+    matches: [],
+  };
+
+  const jobs = await runAsOperator(async () =>
+    await prisma.job.findMany({
+      where: {
+        ...(args.userId ? { user_id: args.userId } : {}),
+        ...(args.jobKey ? { id: args.jobKey } : {}),
+        user_id: args.userId ?? { not: '' },
+        status: 'SUBMIT_UNVERIFIED',
+      },
+      orderBy: { updated_at: 'desc' },
+      take: limit,
+      select: {
+        id: true,
+        user_id: true,
+        title: true,
+        company: true,
+        apply_target: true,
+        url: true,
+        updated_at: true,
+      },
+    }),
+  );
+
+  const users = await runAsOperator(async () =>
+    await prisma.user.findMany({
+      where: { id: { in: [...new Set(jobs.map((job) => job.user_id))] } },
+      select: { id: true, email: true, gmail_email: true, gmail_refresh_token: true },
+    }),
+  );
+  const byUser = new Map(users.map((user) => [user.id, user]));
+  const reconnectReported = new Set<string>();
+
+  for (const job of jobs) {
+    result.checked += 1;
+    const user = byUser.get(job.user_id);
+    if (!user?.gmail_refresh_token) {
+      result.skippedNoGmail += 1;
+      continue;
+    }
+    try {
+      const match = await findGmailConfirmationForJob(user, job);
+      if (!match) continue;
+      result.matched += 1;
+      result.matches.push({ jobKey: job.id, title: job.title, company: job.company, match, dryRun: Boolean(args.dryRun) });
+      if (!args.dryRun) {
+        await markVerifiedFromGmail(job, match);
+        result.verified += 1;
+      }
+    } catch (error) {
+      if (error instanceof GmailSendError && error.reason === 'permission_denied') {
+        if (!reconnectReported.has(user.id)) {
+          reconnectReported.add(user.id);
+          result.needsReconnect.push({ userId: user.id, email: user.email ?? user.gmail_email ?? null, reason: error.message });
+        }
+        continue;
+      }
+      if (error instanceof GmailSendError && error.reason === 'service_disabled') {
+        result.errors.push({ jobKey: job.id, message: error.message });
+        continue;
+      }
+      result.errors.push({ jobKey: job.id, message: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  return result;
+}

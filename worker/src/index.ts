@@ -16,6 +16,8 @@ import { pathToFileURL } from 'node:url';
 const APP_URL = (process.env.APP_URL ?? '').replace(/\/$/, '');
 const WORKER_SECRET = process.env.WORKER_SECRET ?? '';
 const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS ?? '60000');
+const GMAIL_CONFIRMATION_SWEEP_MS = Number(process.env.GMAIL_CONFIRMATION_SWEEP_MS ?? String(5 * 60 * 1000));
+const MAINTENANCE_SWEEP_MS = Number(process.env.MAINTENANCE_SWEEP_MS ?? String(60 * 1000));
 const HEADLESS = process.env.HEADLESS !== 'false';
 const USER_AGENT =
   process.env.USER_AGENT ??
@@ -74,7 +76,11 @@ const STAGEHAND_OWNED_MAX_STEPS = Number(process.env.STAGEHAND_OWNED_MAX_STEPS ?
 // 90s × 28 steps) and hard-cap the whole owned run so the chain reaches Skyvern.
 const STAGEHAND_OWNED_TOOL_TIMEOUT_MS = Number(process.env.STAGEHAND_OWNED_TOOL_TIMEOUT_MS ?? '30000');
 const STAGEHAND_OWNED_DEADLINE_MS = Number(process.env.STAGEHAND_OWNED_DEADLINE_MS ?? String(6 * 60 * 1000));
-const STAGEHAND_OWNED_FIRST = process.env.STAGEHAND_OWNED_FIRST !== 'false';
+// Production default: deterministic Playwright first, Stagehand as assist/fallback.
+// Stagehand-first is powerful but less predictable around login/reset-code flows.
+const STAGEHAND_OWNED_FIRST = process.env.STAGEHAND_OWNED_FIRST === 'true';
+const INBOX_VERIFICATION_TIMEOUT_MS = Number(process.env.INBOX_VERIFICATION_TIMEOUT_MS ?? String(90 * 1000));
+const INBOX_VERIFICATION_POLL_MS = Number(process.env.INBOX_VERIFICATION_POLL_MS ?? '7000');
 const BROWSERBASE_CAPTCHA_WAIT_MS = Number(process.env.BROWSERBASE_CAPTCHA_WAIT_MS ?? '45000');
 const SKYVERN_API_KEY = process.env.SKYVERN_API_KEY ?? '';
 const SKYVERN_BASE_URL = (process.env.SKYVERN_BASE_URL ?? 'https://api.skyvern.com').replace(/\/$/, '');
@@ -239,6 +245,75 @@ async function reportSkipped(jobKey: string, reason: string, detail?: string): P
   }
 }
 
+let lastGmailConfirmationSweepAt = 0;
+let nextGmailConfirmationSweepAt = 0;
+let gmailConfirmationSweepRunning = false;
+
+async function sweepGmailConfirmationsIfDue(): Promise<void> {
+  if (GMAIL_CONFIRMATION_SWEEP_MS <= 0) return;
+  if (gmailConfirmationSweepRunning) return;
+  const now = Date.now();
+  if (now < nextGmailConfirmationSweepAt) return;
+  if (now - lastGmailConfirmationSweepAt < GMAIL_CONFIRMATION_SWEEP_MS) return;
+  lastGmailConfirmationSweepAt = now;
+  gmailConfirmationSweepRunning = true;
+  try {
+    const res = await api<{
+      sweep?: { checked: number; matched: number; verified: number; skippedNoGmail: number; needsReconnect?: unknown[]; errors?: unknown[] };
+    }>('/api/worker/gmail-confirmations', {
+      method: 'POST',
+      body: JSON.stringify({ limit: 50 }),
+    });
+    const sweep = res.sweep;
+    if (sweep && (sweep.checked > 0 || sweep.verified > 0 || (sweep.errors?.length ?? 0) > 0)) {
+      console.log(
+        `Gmail confirmation sweep: checked=${sweep.checked}, matched=${sweep.matched}, ` +
+        `verified=${sweep.verified}, noGmail=${sweep.skippedNoGmail}, reconnect=${sweep.needsReconnect?.length ?? 0}, ` +
+        `errors=${sweep.errors?.length ?? 0}`,
+      );
+    }
+    if (sweep && sweep.verified === 0 && (sweep.needsReconnect?.length ?? 0) > 0) {
+      // Until the user reconnects Gmail with gmail.readonly, repeated sweeps only
+      // burn calls and log noise. The manual UI button still works immediately.
+      nextGmailConfirmationSweepAt = Date.now() + 60 * 60 * 1000;
+    } else {
+      nextGmailConfirmationSweepAt = 0;
+    }
+  } catch (e) {
+    console.error('gmail confirmation sweep failed:', e instanceof Error ? e.message : e);
+  } finally {
+    gmailConfirmationSweepRunning = false;
+  }
+}
+
+let lastMaintenanceSweepAt = 0;
+let maintenanceSweepRunning = false;
+
+async function maintenanceSweepIfDue(): Promise<void> {
+  if (MAINTENANCE_SWEEP_MS <= 0) return;
+  if (maintenanceSweepRunning) return;
+  const now = Date.now();
+  if (now - lastMaintenanceSweepAt < MAINTENANCE_SWEEP_MS) return;
+  lastMaintenanceSweepAt = now;
+  maintenanceSweepRunning = true;
+  try {
+    const res = await api<{ staleTasks?: number; staleSubmissionIntents?: number; refreshedRuns?: number }>('/api/worker/maintenance', {
+      method: 'POST',
+      body: JSON.stringify({ limit: 100 }),
+    });
+    if ((res.staleTasks ?? 0) > 0 || (res.staleSubmissionIntents ?? 0) > 0) {
+      console.log(
+        `Maintenance sweep: staleTasks=${res.staleTasks ?? 0}, ` +
+        `staleSubmissionIntents=${res.staleSubmissionIntents ?? 0}, refreshedRuns=${res.refreshedRuns ?? 0}`,
+      );
+    }
+  } catch (e) {
+    console.error('maintenance sweep failed:', e instanceof Error ? e.message : e);
+  } finally {
+    maintenanceSweepRunning = false;
+  }
+}
+
 /** Stream one human-readable step to the live visualizer. Best-effort telemetry. */
 async function report(jobKey: string, step: string, detail?: string): Promise<void> {
   console.log(`[job ${jobKey}] ${step}${detail ? ` — ${detail}` : ''}`);
@@ -280,6 +355,120 @@ async function reportTask(
   } catch (e) {
     console.error(`[job ${item.jobKey}] apply task update failed:`, e instanceof Error ? e.message : e);
   }
+}
+
+type InboxVerification =
+  | { found: false; reason?: string; detail?: string }
+  | {
+      found: true;
+      kind: 'code' | 'magic_link';
+      code?: string;
+      magicLink?: string;
+      subject?: string;
+      from?: string;
+    };
+
+async function fetchInboxVerification(item: QueueItem, provider: string): Promise<InboxVerification> {
+  const res = await api<{ verification: InboxVerification }>('/api/worker/inbox-verification', {
+    method: 'POST',
+    body: JSON.stringify({
+      jobKey: item.jobKey,
+      provider,
+      applyUrl: item.applyUrl,
+      expectedEmail: item.applyAccount?.email ?? null,
+    }),
+  });
+  return res.verification;
+}
+
+async function fillSplitCodeInputs(page: Page, code: string): Promise<boolean> {
+  const digits = code.trim().split('');
+  if (digits.length < 4) return false;
+  for (const root of pageRoots(page)) {
+    const ok = await root.evaluate((value) => {
+      const visible = (el: Element) => {
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none' && !(el as HTMLInputElement).disabled;
+      };
+      const inputs = Array.from(document.querySelectorAll('input'))
+        .filter((el) => {
+          const input = el as HTMLInputElement;
+          const type = (input.type || 'text').toLowerCase();
+          if (!['text', 'tel', 'number', ''].includes(type)) return false;
+          if (!visible(input)) return false;
+          const label = `${input.name} ${input.id} ${input.placeholder} ${input.autocomplete}`.toLowerCase();
+          return input.maxLength <= 1 || /otp|code|kod|token|verification|bekräft/.test(label);
+        }) as HTMLInputElement[];
+      const oneChar = inputs.filter((input) => input.maxLength === 1 || input.clientWidth < 80);
+      if (oneChar.length < value.length || value.length < 4) return false;
+      oneChar.slice(0, value.length).forEach((input, idx) => {
+        input.focus();
+        input.value = value[idx] ?? '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      return true;
+    }, digits).catch(() => false);
+    if (ok) return true;
+  }
+  return false;
+}
+
+async function fillInboxCode(page: Page, code: string): Promise<boolean> {
+  const filled = await fillVisibleEverywhere(page, [
+    'input[autocomplete="one-time-code"]',
+    'input[name*="code" i]',
+    'input[id*="code" i]',
+    'input[placeholder*="code" i]',
+    'input[name*="kod" i]',
+    'input[id*="kod" i]',
+    'input[placeholder*="kod" i]',
+    'input[name*="token" i]',
+    'input[id*="token" i]',
+    'input[type="tel"]',
+  ], code);
+  if (filled > 0) return true;
+  return await fillSplitCodeInputs(page, code);
+}
+
+async function continueWithInboxVerification(page: Page, item: QueueItem, beforeUrl: string, provider: string): Promise<boolean> {
+  const deadline = Date.now() + INBOX_VERIFICATION_TIMEOUT_MS;
+  let lastReason = 'no_code_yet';
+  while (Date.now() < deadline) {
+    await report(item.jobKey, 'Söker verifieringskod i Gmail', `${Math.ceil((deadline - Date.now()) / 1000)}s kvar`);
+    const verification = await fetchInboxVerification(item, provider).catch((error) => ({
+      found: false as const,
+      reason: error instanceof Error ? error.message : String(error),
+    }));
+    if (verification.found && verification.kind === 'magic_link' && verification.magicLink) {
+      await report(item.jobKey, 'Öppnar magic-link från Gmail', verification.subject ?? verification.from ?? 'inbox');
+      await page.goto(verification.magicLink, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+      await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => {});
+      await page.waitForTimeout(1500);
+      return page.url() !== beforeUrl || !isHardVerificationBlockerText(await bodyText(page));
+    }
+    if (verification.found && verification.kind === 'code' && verification.code) {
+      await report(item.jobKey, 'Fyller verifieringskod från Gmail', verification.subject ?? verification.from ?? 'inbox');
+      const filled = await fillInboxCode(page, verification.code);
+      if (!filled) {
+        lastReason = 'code_found_but_field_not_found';
+      } else {
+        await clickAction(page, ['Verifiera', 'Bekräfta', 'Fortsätt', 'Skicka', 'Logga in', 'Verify', 'Confirm', 'Continue', 'Submit']);
+        await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
+        await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => {});
+        await page.waitForTimeout(1500);
+        const text = await bodyText(page);
+        if (page.url() !== beforeUrl || !isHardVerificationBlockerText(text)) return true;
+        lastReason = 'code_filled_but_verification_still_visible';
+      }
+    } else if (!verification.found) {
+      lastReason = verification.reason ?? 'no_code_yet';
+    }
+    await sleep(INBOX_VERIFICATION_POLL_MS);
+  }
+  await report(item.jobKey, 'Ingen användbar verifieringskod hittades', lastReason);
+  return false;
 }
 
 /** Persist a rich failure to the patch queue (DeadLetter) after we've tried hard. */
@@ -325,7 +514,9 @@ export async function verifySubmitted(page: Page, beforeUrl: string): Promise<bo
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
     const url = page.url();
-    if (url !== beforeUrl && /thank|tack|success|complete|received|confirm|submitted|sent|klar|application/i.test(url)) return true;
+    // URL tokens must be CONFIRMATION-specific. "application"/"klar"/"complete" match
+    // plain form URLs (ApplicationForm.aspx marked BILIA applied without submitting).
+    if (url !== beforeUrl && /thank|tack\b|success|received|confirmation|submitted/i.test(url)) return true;
     let text = '';
     try { text = await page.locator('body').innerText({ timeout: 3000 }); } catch { /* ignore */ }
     if (/(tack för din ansökan|tack för att du ansökte|tack för ditt meddelande|tack.*vi (har )?(tagit emot|mottagit)|ansökan (har )?(skickats|mottagits|registrerats|tagits emot)|din ansökan är (skickad|mottagen|registrerad)|vi har (tagit emot|mottagit) din ansökan|bekräftelse.*ansökan|vi (hör|återkommer|kontaktar) (av oss|dig)|thank you for (your )?appl|thanks for applying|thank you.*message|thanks.*we('|’)ll be in touch|form (was )?sent successfully|message (was )?(sent|received)|application (was )?(received|submitted|sent|complete)|your application has been|we('|’)ve received your application|we have received your application)/i.test(text)) {
@@ -616,15 +807,17 @@ async function extractFieldCandidates(
         .join(' ');
       const idLabel = e.id ? text(document.querySelector('label[for="' + CSS.escape(e.id) + '"]')) : '';
       const parentText = text(e.closest('label') || e.closest('[data-testid], .field, .form-group, .form-field, .form-row, .row, p, div'));
+      const placeholder = e.getAttribute('placeholder') || '';
+      const placeholderLooksLikeExample = /(@|https?:\/\/|\b\d{2,}[-\s]?\d{2,}|\bxxx+\b|example|exempel)/i.test(placeholder);
       const label =
         labelledBy ||
         e.getAttribute('aria-label') ||
-        e.getAttribute('placeholder') ||
         e.getAttribute('title') ||
         e.getAttribute('autocomplete') ||
         (e.labels && e.labels[0]?.textContent?.trim()) ||
         idLabel ||
         parentText.slice(0, 180) ||
+        (placeholderLooksLikeExample ? '' : placeholder) ||
         e.getAttribute('name') ||
         e.id ||
         '';
@@ -655,6 +848,13 @@ async function extractFields(
       const h = handles[i];
       const meta = metas[i];
       if (!meta) continue;
+      // Save-job / job-alert widgets are NOT the application form. easyapply pages
+      // put a "Spara jobb"/"bevaka" email-signup next to the ad; filling + submitting
+      // it looked like an application ("Fyllde 3 av 3 — Spara jobb …") but only
+      // subscribed to alerts. Never treat those fields as apply fields.
+      if (/spara jobb|bevaka (jobb|annons)|jobbevakning|jobbagent|job ?alert|prenumerera|subscribe|nyhetsbrev|newsletter/i.test(meta.label)) {
+        continue;
+      }
       if (meta.type === 'file') {
         const label = meta.label.toLowerCase();
         const looksCv = !label || /cv|resume|résumé|curriculum|attachment|bifoga|ladda upp|upload/.test(label);
@@ -774,6 +974,9 @@ async function findAction(page: Page, labels: string[]): Promise<ElementHandle |
         return { label, href, disabled, visible, occluded };
       }).catch(() => null);
       if (!meta || meta.disabled || !meta.visible || meta.occluded) continue;
+      // Never treat save-job / job-alert / newsletter buttons as apply actions —
+      // "Spara"-widget clicks masqueraded as submits on easyapply pages.
+      if (/spara jobb|bevaka|jobbevakning|jobbagent|job ?alert|prenumerera|subscribe|nyhetsbrev|newsletter/i.test(meta.label)) continue;
       if (!includesAny(`${meta.label} ${meta.href ?? ''}`, labels)) continue;
       const score = actionScore(meta, labels);
       if (!best || score > best.score) best = { handle: h, score };
@@ -1977,8 +2180,16 @@ async function checkRequiredAccountBoxes(root: Page | Frame): Promise<number> {
 
 function splitName(name?: string | null, email?: string | null): { fullName: string; firstName: string; lastName: string } {
   const fallback = email?.split('@')[0]?.replace(/[._-]+/g, ' ') ?? '';
-  const fullName = (name || fallback).trim();
-  const parts = fullName.split(/\s+/).filter(Boolean);
+  const supplied = (name || '').trim();
+  let parts = supplied.split(/\s+/).filter(Boolean);
+  const fallbackParts = fallback.split(/\s+/).filter(Boolean);
+  // If the profile only contains one token ("Jones") but the apply email carries a
+  // clear first/last pattern ("jones.aghilas@…"), use that as a truthful fallback.
+  // This fixes portals that require last name without inventing an unrelated value.
+  if (parts.length < 2 && fallbackParts.length >= 2) parts = fallbackParts;
+  const title = (value: string) => value ? value[0].toUpperCase() + value.slice(1) : value;
+  parts = parts.map((part) => /^[a-zåäö]+$/i.test(part) ? title(part.toLowerCase()) : part);
+  const fullName = parts.join(' ');
   return { fullName, firstName: parts[0] ?? '', lastName: parts.slice(1).join(' ') };
 }
 
@@ -2133,6 +2344,21 @@ function stagehandVariables(item: QueueItem): Record<string, { value: string; de
     variables[key] = { value, description: `Reusable candidate application info: ${key.replace(/_/g, ' ')}` };
   }
   return variables;
+}
+
+/**
+ * Literal candidate facts for the agent instruction. Everything here is
+ * NON-secret (name/email/phone/profile answers) — inlining the real values
+ * sidesteps %variable% substitution entirely, which live runs showed failing
+ * ("Efternamn måste anges" while %lastName% never resolved). The password stays
+ * a %password% variable so it never appears in prompts or logs.
+ */
+function stagehandFactsBlock(item: QueueItem): string {
+  const lines = Object.entries(stagehandVariables(item))
+    .filter(([key, v]) => key !== 'password' && String(v.value ?? '').trim())
+    .map(([key, v]) => `- ${v.description || key}: ${String(v.value).trim()}`);
+  if (lines.length === 0) return '';
+  return `\nCandidate facts (use these EXACT literal values when filling fields — do not use %placeholders% for them):\n${lines.join('\n')}`;
 }
 
 async function stagehandAssist(args: {
@@ -2337,7 +2563,9 @@ async function verifySubmittedStagehand(page: StagehandOwnedPage, beforeUrl: str
   const deadline = Date.now() + 18_000;
   while (Date.now() < deadline) {
     const url = page.url();
-    if (url !== beforeUrl && /thank|tack|success|complete|received|confirm|submitted|sent|klar|application/i.test(url)) return true;
+    // URL tokens must be CONFIRMATION-specific. "application"/"klar"/"complete" match
+    // plain form URLs (ApplicationForm.aspx marked BILIA applied without submitting).
+    if (url !== beforeUrl && /thank|tack\b|success|received|confirmation|submitted/i.test(url)) return true;
     const text = await page.evaluate(() => document.body?.innerText?.replace(/\s+/g, ' ').slice(0, 6000) || '').catch(() => '');
     if (/(tack för din ansökan|tack för att du ansökte|tack.*vi (har )?(tagit emot|mottagit)|ansökan (har )?(skickats|mottagits|registrerats|tagits emot)|din ansökan är (skickad|mottagen|registrerad)|vi har (tagit emot|mottagit) din ansökan|bekräftelse.*ansökan|thank you for (your )?appl|thanks for applying|application (was )?(received|submitted|sent|complete)|your application has been|we('|’)ve received your application|we have received your application)/i.test(String(text))) {
       return true;
@@ -2375,6 +2603,124 @@ async function verifySubmittedStagehand(page: StagehandOwnedPage, beforeUrl: str
 async function softSubmitSuccessStagehand(page: StagehandOwnedPage): Promise<boolean> {
   if ((await visibleValidationErrorsStagehand(page)).length > 0) return false;
   return (await countFillableFieldsStagehand(page)) === 0;
+}
+
+async function repairAndSubmitStagehandPage(page: StagehandOwnedPage, item: QueueItem): Promise<{ changed: number; clickedSubmit: boolean }> {
+  const account = item.applyAccount;
+  const email = account?.email?.trim() ?? '';
+  const phoneRaw = account?.phone?.trim() || item.applyProfile?.phone?.trim() || '';
+  const phone = phoneRaw.replace(/^\+46/, '0').replace(/[^\d+]/g, '');
+  const { fullName, firstName, lastName } = splitName(account?.name, email);
+  const profile = item.applyProfile ?? {};
+  return page.evaluate((data) => {
+    const norm = (value: string) => (value || '').toLowerCase().replace(/\s+/g, ' ').trim();
+    const visible = (el: Element) => {
+      const rect = el.getBoundingClientRect();
+      const style = window.getComputedStyle(el);
+      return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+    };
+    const text = (node: Element | null) => node?.textContent?.replace(/\s+/g, ' ').trim() || '';
+    const labelFor = (el: Element) => {
+      const e = el as HTMLInputElement;
+      return [
+        e.getAttribute('aria-label') || '',
+        e.getAttribute('placeholder') || '',
+        e.getAttribute('title') || '',
+        e.id ? text(document.querySelector(`label[for="${CSS.escape(e.id)}"]`)) : '',
+        text(e.closest('label')),
+        text(e.closest('.field, .form-group, .form-field, .form-row, fieldset, div')),
+        e.name || e.id || '',
+      ].filter(Boolean).join(' ').slice(0, 220);
+    };
+    const setValue = (el: Element, value: string) => {
+      if (!value) return false;
+      const editable = el as HTMLElement;
+      if (editable.getAttribute('contenteditable') === 'true') {
+        if (editable.textContent?.trim() === value) return false;
+        editable.focus();
+        editable.textContent = value;
+      } else {
+        const input = el as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+        if ('value' in input && String(input.value || '').trim() === value) return false;
+        const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter && !(input instanceof HTMLSelectElement)) setter.call(input, value);
+        else input.value = value;
+        (input as HTMLElement).focus?.();
+      }
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      el.dispatchEvent(new Event('blur', { bubbles: true }));
+      return true;
+    };
+    const answerFor = (label: string, tag: string, type: string) => {
+      const l = norm(label);
+      if (data.email && (type === 'email' || /e-?post|email|mailadress|mail\b/.test(l))) return data.email;
+      if (data.firstName && /förnamn|fornamn|first name|given name/.test(l)) return data.firstName;
+      if (data.lastName && /efternamn|last name|surname|family name/.test(l)) return data.lastName;
+      if (data.fullName && /(^|\b)(namn|name|fullständigt namn|fullstandigt namn|full name)\b/.test(l) && !/förnamn|fornamn|efternamn|first|last|surname/.test(l)) return data.fullName;
+      if (data.phone && (type === 'tel' || /telefon|phone|mobil/.test(l))) return data.phone;
+      for (const [key, value] of Object.entries(data.profile)) {
+        if (!value) continue;
+        const words = norm(key.replace(/_/g, ' '));
+        if (words.length > 2 && l.includes(words)) return String(value);
+      }
+      if (/salary|lön|lon|ersättning|compensation|pay expectation/.test(l)) return 'Enligt kollektivavtal eller enligt överenskommelse';
+      if (/start|available|availability|tillgänglig|tillganglig|börja|borja|notice|uppsägning|uppsagning/.test(l)) return 'Omgående eller enligt överenskommelse';
+      if (/source|heard|hittade|kanal|referrer|var såg|var sag/.test(l)) return 'Arbetsförmedlingen / Platsbanken';
+      if (/language|språk|sprak/.test(l)) return 'Svenska och engelska';
+      if (/work authorization|right to work|arbetstillstånd|arbetstillstand|rätt att arbeta|ratt att arbeta/.test(l)) return 'Ja';
+      if (tag === 'textarea' && /motivation|cover letter|personligt brev|why|varför|varfor|beskriv|describe|summary/.test(l)) {
+        return 'Jag är intresserad av rollen och kan bidra med servicekänsla, ansvarstagande och snabb inlärning. Se även bifogat CV och personligt brev.';
+      }
+      return '';
+    };
+    let changed = 0;
+    for (const el of Array.from(document.querySelectorAll('input, textarea, [contenteditable="true"]')) as Element[]) {
+      if (!visible(el)) continue;
+      const input = el as HTMLInputElement;
+      const type = (input.type || el.tagName).toLowerCase();
+      if (['hidden', 'submit', 'button', 'image', 'reset', 'file', 'checkbox', 'radio', 'password'].includes(type)) continue;
+      const answer = answerFor(labelFor(el), el.tagName.toLowerCase(), type);
+      if (answer && setValue(el, answer)) changed++;
+    }
+    for (const select of Array.from(document.querySelectorAll('select')) as HTMLSelectElement[]) {
+      if (!visible(select) || select.disabled) continue;
+      if (select.value && !/^(choose|select|välj|--)/i.test(select.selectedOptions[0]?.textContent || '')) continue;
+      const label = norm(labelFor(select));
+      const options = Array.from(select.options).filter((o) => o.value && !o.disabled && !/^(choose|select|välj|--)/i.test(o.text || o.value));
+      const option =
+        options.find((o) => /sverige|sweden|svenska|swedish|arbetsförmedlingen|arbetsformedlingen|platsbanken/i.test(`${o.text} ${o.value}`)) ||
+        (/(hänvisats|referred|anställd|employee|körkort|driver|license|criminal|belastning|record)/.test(label)
+          ? options.find((o) => /nej|no|not|saknar/i.test(`${o.text} ${o.value}`))
+          : options.find((o) => /ja|yes|accept|agree|godkänner|0|omgående/i.test(`${o.text} ${o.value}`))) ||
+        options.find((o) => /other|annat|övrigt/i.test(`${o.text} ${o.value}`));
+      if (!option) continue;
+      select.value = option.value;
+      select.dispatchEvent(new Event('input', { bubbles: true }));
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      changed++;
+    }
+    for (const box of Array.from(document.querySelectorAll('input[type="checkbox"]')) as HTMLInputElement[]) {
+      if (!visible(box) || box.disabled || box.checked) continue;
+      const label = norm(labelFor(box));
+      if (/newsletter|nyhetsbrev|marketing|erbjudanden|kampanj/.test(label)) continue;
+      if (box.required || box.getAttribute('aria-required') === 'true' || /terms|privacy|gdpr|consent|villkor|integritet|personuppgift|samtycke|policy/.test(label)) {
+        box.checked = true;
+        box.dispatchEvent(new Event('input', { bubbles: true }));
+        box.dispatchEvent(new Event('change', { bubbles: true }));
+        changed++;
+      }
+    }
+    const buttons = Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"]')) as HTMLElement[];
+    const submit = buttons.find((button) => visible(button) && /(skicka in|skicka ansökan|submit application|send application|slutför ansökan|complete application|send)$/i.test(norm(button.textContent || button.getAttribute('value') || button.getAttribute('aria-label') || '')));
+    if (submit) {
+      submit.scrollIntoView({ block: 'center', inline: 'center' });
+      submit.click();
+      return { changed, clickedSubmit: true };
+    }
+    return { changed, clickedSubmit: false };
+  }, { email, phone, fullName, firstName, lastName, profile }).catch(() => ({ changed: 0, clickedSubmit: false }));
 }
 
 async function captureStagehand(page: StagehandOwnedPage, extra?: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -2673,6 +3019,10 @@ async function runLocalStagehandOwnedFullApply(args: {
 
   let stagehand: StagehandClient | null = null;
   let ownedPage: StagehandOwnedPage | null = null;
+  // Function-scoped submit evidence: if anything throws AFTER a submit may have been
+  // clicked, the catch must still return clickedSubmit=true, or the caller's
+  // duplicate-apply guard is blind and launches another engine on a sent form.
+  let sawSubmitEvidence = false;
   const provider = args.provider || providerForUrl(args.item.applyUrl);
   const beforeUrl = normalizeApplyUrl(args.item.applyUrl);
 
@@ -2731,9 +3081,10 @@ async function runLocalStagehandOwnedFullApply(args: {
       'You are Nexus Apply Superagent, running in a local persistent browser profile without Browserbase.',
       'Your goal is to complete Swedish job applications end-to-end from the current page.',
       'Be autonomous and persistent: if one selector/button/path fails, try another visible path.',
-      'Fill forms with the provided candidate variables and reusable profile facts.',
+      'Fill forms with the candidate facts given in the instruction and the reusable profile facts.',
+      'CRITICAL DATA RULE: A field\'s placeholder / greyed-out example text (e.g. "201-555-0123", "namn@exempel.se", "https://www.linkedin.com/in/XXX") is NOT data — it is a hint. NEVER type placeholder or example text into a field. Only ever type a real candidate fact you were given. If you do not have a real value for a required field, LEAVE IT EMPTY and report it as missing rather than inventing or copying the example.',
       'Create or log in to candidate accounts when email/password fields are visible and credentials are provided.',
-      'Use conservative truthful defaults for generic preferences, consent, availability, salary, and dropdowns when profile facts exist or the answer is non-factual.',
+      'Use conservative truthful defaults for generic preferences, consent, availability, salary, and dropdowns when the answer is non-factual.',
       'Do not invent unavailable legal/personal facts such as national ID/personnummer, degrees, licenses, references, employment history, BankID, 2FA, or verification codes.',
       'If the final submit/send application button is available and the application is complete, click it.',
       'Finish only after a thank-you/confirmation/received/submitted page is visible, or report the exact blocker.',
@@ -2741,11 +3092,13 @@ async function runLocalStagehandOwnedFullApply(args: {
     const instruction = [
       `Complete this job application for "${args.item.title}" at "${args.item.company}".`,
       'Navigate from the listing to the real form if needed.',
-      'Fill every visible required field using variables. Fill optional contact/profile fields too when variables match.',
-      'For yes/no eligibility questions, answer yes only for age 18+, work authorization, privacy/terms consent, and basic availability when supported by profile data.',
-      'For account creation/login, use email/password variables if provided; if an email verification code, SMS code, BankID, or CAPTCHA appears, stop and describe it.',
+      'Fill every visible required field with the candidate facts below. Fill optional contact/profile fields too when you have a matching real fact.',
+      'Do NOT type a field\'s example/placeholder text — if you lack a real value, leave the field empty.',
+      'For yes/no eligibility questions, answer yes only for age 18+, work authorization, privacy/terms consent, and basic availability when supported by the facts.',
+      'For account creation/login, use the email plus the %password% variable if provided; if an email verification code, SMS code, BankID, or CAPTCHA appears, stop and describe it.',
       'Try buttons labeled Ansök, Skicka, Skicka ansökan, Submit, Send, Continue, Next, Fortsätt, Apply, Start application.',
       'After submit, wait for confirmation text or URL before finishing.',
+      stagehandFactsBlock(args.item),
     ].join(' ');
 
     const agent = stagehand.agent({
@@ -2787,9 +3140,28 @@ async function runLocalStagehandOwnedFullApply(args: {
     // Only count a REAL final-submit phrase. A bare "Ansök"/"Apply" click usually just
     // OPENS the form — counting it as a submit would falsely stop the engine chain
     // (duplicate-apply guard) on jobs where nothing was ever sent.
-    const clickedSubmit = /(skicka (in )?(min |din )?ansökan|submit (my |your |the )?application|send (my |the )?application|slutför ansökan|complete application|skicka ansökan)/i.test(actionText);
-    const verified = (await verifySubmittedStagehand(ownedPage, beforeUrl)) || (await softSubmitSuccessStagehand(ownedPage));
+    let clickedSubmit = /(skicka (in )?(min |din )?ansökan|submit (my |your |the )?application|send (my |the )?application|slutför ansökan|complete application|skicka ansökan)/i.test(actionText);
+    sawSubmitEvidence = clickedSubmit;
+    let verified = (await verifySubmittedStagehand(ownedPage, beforeUrl)) || (await softSubmitSuccessStagehand(ownedPage));
+    if (!verified) {
+      const repaired = await repairAndSubmitStagehandPage(ownedPage, args.item);
+      if (repaired.changed || repaired.clickedSubmit) {
+        clickedSubmit = clickedSubmit || repaired.clickedSubmit;
+        sawSubmitEvidence = clickedSubmit;
+        await report(
+          args.item.jobKey,
+          'Lokal Stagehand efterreparation',
+          `${repaired.changed} fält/val korrigerade${repaired.clickedSubmit ? ' · submit klickad' : ''}`,
+        );
+        await ownedPage.waitForLoadState('networkidle', 20_000).catch(() => {});
+        await ownedPage.waitForTimeout(2500);
+        verified = (await verifySubmittedStagehand(ownedPage, beforeUrl)) || (await softSubmitSuccessStagehand(ownedPage));
+      }
+    }
     if (verified) {
+      // Portal confirmation seen — from here on this counts as a clicked submit even
+      // if recording throws, so no fallback engine may re-apply.
+      sawSubmitEvidence = true;
       await markSubmittedByWorker(
         args.item,
         provider,
@@ -2818,7 +3190,8 @@ async function runLocalStagehandOwnedFullApply(args: {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     await report(args.item.jobKey, 'Lokal Stagehand-superagent misslyckades', message);
-    return { attempted: true, submitted: false, reason: message };
+    // Preserve submit evidence through the error path — see sawSubmitEvidence above.
+    return { attempted: true, submitted: false, clickedSubmit: sawSubmitEvidence, reason: message };
   } finally {
     await stagehand?.close({ force: true }).catch(() => {});
   }
@@ -2879,6 +3252,8 @@ export async function submitAuthForm(page: Page, item: QueueItem, mode: 'login' 
 
   let text = `${page.url()} ${await bodyText(page)}`;
   if (/verify|verification|confirm.*email|bekräfta.*e-?post|kod|code|two.?factor|2fa|bankid|magic link/i.test(text)) {
+    const continued = await continueWithInboxVerification(page, item, beforeUrl, providerForUrl(item.applyUrl));
+    if (continued) return { ok: true, detail: 'inbox_verification_completed' };
     return { ok: false, detail: 'email_or_2fa_verification_required' };
   }
   let stillPassword = (await visiblePasswordCount(page)) > 0;
@@ -2908,6 +3283,8 @@ export async function submitAuthForm(page: Page, item: QueueItem, mode: 'login' 
     await page.waitForTimeout(1000);
     text = `${page.url()} ${await bodyText(page)}`;
     if (/verify|verification|confirm.*email|bekräfta.*e-?post|kod|code|two.?factor|2fa|bankid|magic link/i.test(text)) {
+      const continued = await continueWithInboxVerification(page, item, beforeUrl, providerForUrl(item.applyUrl));
+      if (continued) return { ok: true, detail: 'inbox_verification_completed_native_submit' };
       return { ok: false, detail: 'email_or_2fa_verification_required' };
     }
     stillPassword = (await visiblePasswordCount(page)) > 0;
@@ -2921,8 +3298,13 @@ export async function attemptAccountAutomation(page: Page, item: QueueItem): Pro
   if (!account?.email || !account.password) return { status: 'needs_human', reason: 'apply_account_credentials_missing' };
 
   const text = `${page.url()} ${await bodyText(page)}`.toLowerCase();
-  if (/captcha|robot|verify you are human|bankid|two.?factor|2fa|verification code|magic link|bekräftelsekod/.test(text)) {
-    return { status: 'needs_human', reason: 'human_verification_required' };
+  if (/captcha|robot|verify you are human/.test(text)) {
+    return { status: 'needs_human', reason: 'captcha_or_robot_check' };
+  }
+  if (isHardVerificationBlockerText(text)) {
+    const continued = await continueWithInboxVerification(page, item, page.url(), providerForUrl(item.applyUrl));
+    if (continued) return { status: 'continued', reason: 'inbox_verification_completed' };
+    return { status: 'needs_human', reason: 'email_or_2fa_verification_required' };
   }
 
   const looksCreate = /create account|sign up|register|skapa konto|registrera|new account|candidate account/.test(text) || await looksLikeCreateAccountForm(page);
@@ -3049,6 +3431,45 @@ function requiresHumanTruth(missing: MissingField[]): boolean {
   });
 }
 
+function isHardVerificationBlockerText(value: string | null | undefined): boolean {
+  const text = String(value ?? '').toLowerCase();
+  // CAPTCHA is intentionally NOT here: Skyvern is the second-layer handler for
+  // CAPTCHA-like pages. This hard stop is for account/email verification flows
+  // that require inbox/SMS/BankID continuation.
+  return /bankid|two.?factor|2fa|mfa|verification code|email code|sms code|e-?postkod|sms-kod|bekräftelsekod|engångskod|one[-\s]?time code|magic link|skicka kod|send code|reset code|password reset|glömt lösenord|forgot password/.test(text);
+}
+
+async function stopForHardVerificationBlocker(args: {
+  item: QueueItem;
+  page: Page;
+  provider: string;
+  stageReport: StageReport[];
+  reason: string;
+  phase?: string;
+}): Promise<void> {
+  const phase = args.phase ?? 'EMAIL_OR_HUMAN_VERIFICATION_REQUIRED';
+  await report(args.item.jobKey, 'Stoppad av verifieringssteg', args.reason);
+  await parkWaitpoint({
+    item: args.item,
+    kind: 'ANSWER_QUESTION',
+    summary: `Ansökningsflödet kräver verifieringskod, reset-länk, BankID eller 2FA. Workern stoppar här för att inte skapa loopar eller dubbla kontoförsök. Det här blir automatiserbart när inbox-/kodläsning är kopplad och tillåten.`,
+    filled: [],
+    missing: [{ label: 'Verifieringssteg', reason: args.reason, required: true }],
+    provider: args.provider,
+    stageReport: args.stageReport,
+  }).catch(() => null);
+  await deadLetter(args.item.jobKey, phase.toLowerCase(), args.reason, await capture(args.page, {
+    applyUrl: args.item.applyUrl,
+    provider: args.provider,
+    stageReport: args.stageReport,
+  }));
+  await reportTask(args.item, 'BLOCKED_HUMAN', phase, {
+    provider: args.provider,
+    stageReport: args.stageReport,
+    lastError: args.reason,
+  });
+}
+
 /**
  * The worker hit REQUIRED fields it couldn't answer from the user's Application
  * Info. Report them so they surface in the Profile tab for the user to fill once —
@@ -3087,6 +3508,17 @@ async function softEscalate(args: {
   stageReport: StageReport[];
   diagnostics?: Record<string, unknown>;
 }) {
+  if (isHardVerificationBlockerText(`${args.phase} ${args.reason}`)) {
+    await stopForHardVerificationBlocker({
+      item: args.item,
+      page: args.page,
+      provider: args.provider,
+      stageReport: args.stageReport,
+      reason: args.reason,
+      phase: args.phase.includes('EMAIL') ? args.phase : 'EMAIL_OR_HUMAN_VERIFICATION_REQUIRED',
+    });
+    return;
+  }
   if (!/CAPTCHA|BANKID|MISSING_TRUTHFUL|EMAIL_|SUBMIT_CONFIRMATION_REQUIRED/i.test(args.phase)) {
     const stagehandOwned = await runLocalStagehandOwnedFullApply({
       item: args.item,
@@ -3121,6 +3553,17 @@ async function softEscalate(args: {
         'Lokal Stagehand gav tillbaka kontrollen',
         stagehandOwned.reason ?? 'Fortsätter med normal retry/diagnostik.',
       );
+    }
+    if (isHardVerificationBlockerText(stagehandOwned.reason)) {
+      await stopForHardVerificationBlocker({
+        item: args.item,
+        page: args.page,
+        provider: args.provider,
+        stageReport: args.stageReport,
+        reason: stagehandOwned.reason ?? args.reason,
+        phase: 'EMAIL_OR_HUMAN_VERIFICATION_REQUIRED',
+      });
+      return;
     }
     const skyvern = await runSkyvernFallback({
       item: args.item,
@@ -3361,6 +3804,17 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
         });
         return;
       }
+      if (ownedFirst.attempted && isHardVerificationBlockerText(ownedFirst.reason)) {
+        await stopForHardVerificationBlocker({
+          item,
+          page,
+          provider: firstProvider,
+          stageReport: [],
+          reason: ownedFirst.reason ?? 'email_or_human_verification_required',
+          phase: 'EMAIL_OR_HUMAN_VERIFICATION_REQUIRED',
+        });
+        return;
+      }
       const skyvernSecond = await runSkyvernFallback({
         item,
         provider: firstProvider,
@@ -3432,6 +3886,23 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
           }
         }
         if (captchaCleared) continue;
+        if (captcha) {
+          await report(item.jobKey, 'CAPTCHA upptäckt — eskalerar till Skyvern', `${provider} · andra automationslagret`);
+          const skyvern = await runSkyvernFallback({
+            item,
+            provider,
+            stageReport,
+            reason: 'CAPTCHA detected by page classifier',
+          });
+          if (skyvern.submitted || skyvern.clickedSubmit) return;
+          await report(item.jobKey, 'Skyvern löste inte CAPTCHA-flödet', skyvern.reason ?? 'ingen verifierad submit');
+          await reportTask(item, 'RETRY_SCHEDULED', 'CAPTCHA_SKYVERN_RETRY', {
+            provider,
+            stageReport,
+            lastError: skyvern.reason ?? 'Skyvern did not verify CAPTCHA flow',
+          });
+          return;
+        }
         let authReason = '';
         if (!captcha) {
           await report(item.jobKey, 'Försöker login/konto automatiskt', `${provider} · ${item.applyAccount?.autoCreate ? 'konto-skapande tillåtet' : 'login först'}`);
@@ -3452,7 +3923,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
           // Hidden auth widgets often leave password inputs in the DOM. They are
           // not a real blocker; continue to extract fields/apply actions below.
         } else {
-        const hardAuth = /human_verification_required|verification|verifiering|2fa|mfa|bankid|magic link|code|kod|captcha|robot/i.test(authReason);
+        const hardAuth = /human_verification_required|verification|verifiering|2fa|mfa|bankid|magic link|code|kod|robot/i.test(authReason);
         if (!captcha && !hardAuth) {
           const reason = `login/account automation did not progress (${authReason || 'auth_needs_retry'})`;
           await report(item.jobKey, 'Login/konto kunde inte slutföras autonomt', reason);
@@ -3534,13 +4005,13 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
       }
 
       if (fields.length === 0 && fileHandles.length === 0) {
-        if (consecutiveEmptyFormSteps >= 3 && classification.provider === 'Teamtailor') {
-          const reason = `Teamtailor showed ${consecutiveEmptyFormSteps} consecutive empty form steps`;
-          await report(item.jobKey, 'Teamtailor-formulär laddade inte fält', reason);
-          if (await tryEmailFallback(item, page, provider, stageReport)) return;
+        if (consecutiveEmptyFormSteps >= 3) {
+          const reason = `${classification.provider} showed ${consecutiveEmptyFormSteps} consecutive empty form steps`;
+          await report(item.jobKey, classification.provider === 'Teamtailor' ? 'Teamtailor-formulär laddade inte fält' : 'Tomt formulär upprepat — eskalerar', reason);
+          if (classification.provider === 'Teamtailor' && await tryEmailFallback(item, page, provider, stageReport)) return;
           await softEscalate({
             item,
-            phase: 'TEAMTAILOR_EMPTY_FORM_LOOP',
+            phase: classification.provider === 'Teamtailor' ? 'TEAMTAILOR_EMPTY_FORM_LOOP' : 'GENERIC_EMPTY_FORM_LOOP',
             reason,
             page,
             provider,
@@ -3582,72 +4053,6 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
           await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
           await page.waitForTimeout(1200);
           continue;
-        }
-
-        if (await hasSubmitCandidate(page)) {
-          const canAuto = Boolean(item.autoSubmit) && allMissing.length === 0 && !classification.blockers.length;
-          const submitNow = canAuto || Boolean(item.readyToSubmit);
-          if (submitNow) {
-            const claim = await api<{ ok: boolean; reason?: string }>('/api/worker/claim-submit', {
-              method: 'POST',
-              body: JSON.stringify({ jobKey: item.jobKey, auto: canAuto }),
-            });
-            if (claim.ok) {
-              await report(item.jobKey, canAuto ? 'Skickar ansökan (autopilot)' : 'Skickar ansökan');
-              const beforeSubmitUrl = page.url();
-              const submit = await clickSubmit(page);
-              if (submit.clicked) {
-                await report(item.jobKey, 'Submit klickad', submit.strategy);
-                await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
-                await page.waitForTimeout(2000);
-                const verified = (await verifySubmitted(page, beforeSubmitUrl)) || (await softSubmitSuccess(page));
-                if (verified) {
-                  await api('/api/worker/submitted', {
-                    method: 'POST',
-                    body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
-                  });
-                  await reportTask(item, 'SUBMITTED_VERIFIED', 'SUBMITTED_VERIFIED_NO_FIELD_REVIEW', {
-                    provider,
-                    stageReport,
-                  });
-                  await report(item.jobKey, 'Skickade ansökan (bekräftad)', page.url());
-                  return;
-                }
-                const validationErrors = await visibleValidationErrors(page);
-                await deadLetter(item.jobKey, 'submit_unverified_no_field_review', 'submit clicked but no success signal detected', await capture(page, {
-                  applyUrl: item.applyUrl,
-                  provider,
-                  stageReport,
-                  validationErrors,
-                }));
-                await api('/api/worker/unverified-submission', {
-                  method: 'POST',
-                  body: JSON.stringify({
-                    jobKey: item.jobKey,
-                    externalRef: page.url(),
-                    reason: validationErrors.length > 0
-                      ? `submit validation unresolved: ${validationErrors.join(' · ').slice(0, 240)}`
-                      : 'submit clicked but no success signal detected',
-                  }),
-                }).catch(() => {});
-                await reportTask(item, 'SUBMIT_UNVERIFIED', 'SUBMIT_CLICKED_UNVERIFIED_NO_FIELD_REVIEW', {
-                  provider,
-                  stageReport,
-                  lastError: validationErrors.length > 0
-                    ? `submit validation unresolved: ${validationErrors.join(' · ').slice(0, 240)}`
-                    : 'submit clicked but no success signal detected',
-                });
-                await report(
-                  item.jobKey,
-                  'Submit klickad men inte verifierad',
-                  validationErrors.length > 0
-                    ? `Validering kvar: ${validationErrors.join(' · ').slice(0, 220)}`
-                    : 'Jobbet markerades inte som ansökt. Diagnostik sparad för patch/retry.',
-                );
-                return;
-              }
-            }
-          }
         }
 
         const beforeUrl = page.url();
@@ -4383,6 +4788,8 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
 
 async function tick(shared: BrowserContext | null): Promise<void> {
   try {
+    await maintenanceSweepIfDue();
+    await sweepGmailConfirmationsIfDue();
     let queue: QueueItem[] = [];
     try {
       const claimed = await api<{ queue: QueueItem[] }>(`/api/worker/apply-tasks/claim?limit=${WORKER_CONCURRENCY}`, {

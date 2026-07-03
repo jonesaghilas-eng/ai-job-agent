@@ -119,7 +119,9 @@ export async function POST(req: Request) {
     data.stage_report = body.stageReport as Prisma.InputJsonValue;
   }
 
-  await runAsOperator(() => prisma.applyTask.update({ where: { id: task.id }, data }));
+  await runAsOperator(async () => {
+    await prisma.applyTask.update({ where: { id: task.id }, data });
+  });
   const run = await refreshApplyRunCounts(task.apply_run_id);
   return NextResponse.json({ success: true, run });
 }

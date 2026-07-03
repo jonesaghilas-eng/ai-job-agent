@@ -10,6 +10,7 @@ import { toast } from 'sonner';
 import {
   ArrowUpDown, Briefcase, MapPin, FileText, Target, Send, Check, X, ArrowUpRight, ListChecks,
   Copy, ExternalLink, PenLine, Loader2, RotateCcw, AlertTriangle, Activity, ShieldCheck,
+  MailCheck,
 } from 'lucide-react';
 import { useApplyRuns, useJobs, useProfile, useWaitpoints, parseStrategy, type Job, type Waitpoint } from '@/lib/api';
 import { PageHeader } from '@/components/ui/page-header';
@@ -142,9 +143,11 @@ export default function ApplicationsPage() {
   // Scoring the FETCHED backlog (jobs the run never got to — they show "—").
   const [scoring, setScoring] = useState(false);
   const [scoreMsg, setScoreMsg] = useState<string | null>(null);
+  const [verifyingGmail, setVerifyingGmail] = useState(false);
 
   const jobById = useMemo(() => new Map(jobs.map((j) => [j.id, j])), [jobs]);
   const unscoredCount = useMemo(() => jobs.filter((j) => j.score === null || j.score === undefined).length, [jobs]);
+  const unverifiedCount = useMemo(() => jobs.filter((j) => j.status === 'SUBMIT_UNVERIFIED').length, [jobs]);
 
   // Drain the unscored backlog: call /api/score/backlog repeatedly (25/batch) until
   // nothing is left, showing a live count. This is why jobs stop showing "—".
@@ -172,6 +175,39 @@ export default function ApplicationsPage() {
       setScoreMsg('Kunde inte poängsätta (nätverksfel).');
     } finally {
       setScoring(false);
+    }
+  }
+
+  async function verifyGmailConfirmations() {
+    if (verifyingGmail) return;
+    setVerifyingGmail(true);
+    const id = toast.loading('Söker arbetsgivar-/portalkvitton i Gmail…');
+    try {
+      const res = await fetch('/api/apply/verify-gmail', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ limit: 50 }),
+      });
+      const json = await res.json().catch(() => ({ success: false }));
+      if (!res.ok || !json.success) throw new Error(json.error ?? 'Gmail-verifiering misslyckades.');
+      const sweep = json.sweep ?? {};
+      const reconnect = Array.isArray(sweep.needsReconnect) ? sweep.needsReconnect.length : 0;
+      if ((sweep.verified ?? 0) > 0) {
+        toast.success(`Verifierade ${sweep.verified} ansökan/ansökningar via Gmail-kvitto.`, { id });
+      } else if (reconnect > 0) {
+        toast.warning('Gmail behöver kopplas om med läsbehörighet för kvittoverifiering.', { id });
+      } else {
+        toast.info(`Inga nya kvitton hittades (${sweep.checked ?? 0} osäkra kontrollerade).`, { id });
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['activity'] }),
+        queryClient.invalidateQueries({ queryKey: ['jobs'] }),
+        queryClient.invalidateQueries({ queryKey: ['apply-runs'] }),
+      ]);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Gmail-verifiering misslyckades.', { id });
+    } finally {
+      setVerifyingGmail(false);
     }
   }
 
@@ -317,6 +353,12 @@ export default function ApplicationsPage() {
               <Button size="sm" variant="outline" disabled={scoring} onClick={scoreAll}>
                 {scoring ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <Target className="size-4" aria-hidden="true" />}
                 Poängsätt alla ({unscoredCount})
+              </Button>
+            )}
+            {unverifiedCount > 0 && (
+              <Button size="sm" variant="outline" disabled={verifyingGmail} onClick={verifyGmailConfirmations}>
+                {verifyingGmail ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <MailCheck className="size-4" aria-hidden="true" />}
+                Verifiera via Gmail ({unverifiedCount})
               </Button>
             )}
             <Button

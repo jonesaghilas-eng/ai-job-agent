@@ -21,7 +21,7 @@ export function userHasGmail(user: Pick<User, 'gmail_refresh_token'>): boolean {
 export class GmailSendError extends Error {
   constructor(
     message: string,
-    public readonly reason: 'service_disabled' | 'permission_denied' | 'send_failed',
+    public readonly reason: 'service_disabled' | 'permission_denied' | 'send_failed' | 'read_failed',
     public readonly status?: number,
   ) {
     super(message);
@@ -35,13 +35,13 @@ export function gmailErrorMessage(error: unknown): string {
       return 'Gmail API är inte aktiverat i Google Cloud-projektet. Aktivera Gmail API och försök igen om några minuter.';
     }
     if (error.reason === 'permission_denied') {
-      return 'Gmail saknar behörighet att skicka. Koppla Gmail igen och kontrollera att gmail.send-scope är godkänd.';
+      return 'Gmail saknar behörighet att skicka/läsa kvitton. Koppla Gmail igen och kontrollera att gmail.send + gmail.readonly är godkända.';
     }
   }
   return error instanceof Error ? error.message : 'Gmail send failed';
 }
 
-async function accessTokenFor(refreshTokenCipher: string): Promise<string> {
+export async function accessTokenFor(refreshTokenCipher: string): Promise<string> {
   const refresh_token = decryptSecret(refreshTokenCipher);
   const res = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
@@ -59,6 +59,15 @@ async function accessTokenFor(refreshTokenCipher: string): Promise<string> {
   const json = (await res.json()) as { access_token?: string };
   if (!json.access_token) throw new Error('Gmail token refresh returned no access_token');
   return json.access_token;
+}
+
+function gmailFailure(detail: string, fallback: GmailSendError['reason'], status: number): GmailSendError {
+  let reason = fallback;
+  if (/SERVICE_DISABLED|accessNotConfigured|has not been used|disabled/i.test(detail)) reason = 'service_disabled';
+  else if (/PERMISSION_DENIED|insufficient|forbidden|Request had insufficient authentication scopes/i.test(detail)) {
+    reason = 'permission_denied';
+  }
+  return new GmailSendError(gmailErrorMessage(new GmailSendError('', reason, status)), reason, status);
 }
 
 function base64url(buf: Buffer): string {
@@ -114,11 +123,107 @@ export async function sendViaGmail(
   });
   if (!res.ok) {
     const detail = await res.text();
-    let reason: GmailSendError['reason'] = 'send_failed';
-    if (/SERVICE_DISABLED|accessNotConfigured|has not been used|disabled/i.test(detail)) reason = 'service_disabled';
-    else if (/PERMISSION_DENIED|insufficient|forbidden/i.test(detail)) reason = 'permission_denied';
-    throw new GmailSendError(gmailErrorMessage(new GmailSendError('', reason, res.status)), reason, res.status);
+    throw gmailFailure(detail, 'send_failed', res.status);
   }
   const json = (await res.json()) as { id?: string };
   return { id: json.id || 'sent' };
+}
+
+export interface GmailMessageSummary {
+  id: string;
+  threadId?: string;
+  snippet?: string;
+  internalDate?: string;
+  headers: Record<string, string>;
+}
+
+type GmailPayloadPart = {
+  mimeType?: string;
+  body?: { data?: string };
+  parts?: GmailPayloadPart[];
+};
+
+async function gmailGet<T>(
+  user: Pick<User, 'gmail_refresh_token'>,
+  path: string,
+  params?: URLSearchParams,
+): Promise<T> {
+  if (!user.gmail_refresh_token) throw new Error('No Gmail connection for this user');
+  const accessToken = await accessTokenFor(user.gmail_refresh_token);
+  const url = new URL(`https://gmail.googleapis.com/gmail/v1/users/me/${path}`);
+  if (params) {
+    for (const [key, value] of params.entries()) url.searchParams.append(key, value);
+  }
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${accessToken}` } });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw gmailFailure(detail, 'read_failed', res.status);
+  }
+  return (await res.json()) as T;
+}
+
+export async function searchGmailMessages(
+  user: Pick<User, 'gmail_refresh_token'>,
+  query: string,
+  maxResults = 10,
+): Promise<{ id: string; threadId?: string }[]> {
+  const params = new URLSearchParams({ q: query, maxResults: String(Math.min(Math.max(maxResults, 1), 25)) });
+  const json = await gmailGet<{ messages?: { id: string; threadId?: string }[] }>(user, 'messages', params);
+  return json.messages ?? [];
+}
+
+export async function getGmailMessageSummary(
+  user: Pick<User, 'gmail_refresh_token'>,
+  id: string,
+): Promise<GmailMessageSummary> {
+  const params = new URLSearchParams({ format: 'metadata' });
+  for (const header of ['Subject', 'From', 'To', 'Date']) params.append('metadataHeaders', header);
+  const json = await gmailGet<{
+    id: string;
+    threadId?: string;
+    snippet?: string;
+    internalDate?: string;
+    payload?: { headers?: { name: string; value: string }[] };
+  }>(user, `messages/${encodeURIComponent(id)}`, params);
+  const headers: Record<string, string> = {};
+  for (const header of json.payload?.headers ?? []) headers[header.name.toLowerCase()] = header.value;
+  return { id: json.id, threadId: json.threadId, snippet: json.snippet, internalDate: json.internalDate, headers };
+}
+
+function decodeGmailBody(data: string): string {
+  return Buffer.from(data.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+}
+
+function collectTextParts(part: GmailPayloadPart | undefined, out: string[] = []): string[] {
+  if (!part) return out;
+  if (part.body?.data && /text\/(plain|html)/i.test(part.mimeType ?? '')) {
+    out.push(decodeGmailBody(part.body.data));
+  }
+  for (const child of part.parts ?? []) collectTextParts(child, out);
+  return out;
+}
+
+export async function getGmailMessageText(
+  user: Pick<User, 'gmail_refresh_token'>,
+  id: string,
+): Promise<GmailMessageSummary & { text: string }> {
+  const params = new URLSearchParams({ format: 'full' });
+  const json = await gmailGet<{
+    id: string;
+    threadId?: string;
+    snippet?: string;
+    internalDate?: string;
+    payload?: GmailPayloadPart & { headers?: { name: string; value: string }[] };
+  }>(user, `messages/${encodeURIComponent(id)}`, params);
+  const headers: Record<string, string> = {};
+  for (const header of json.payload?.headers ?? []) headers[header.name.toLowerCase()] = header.value;
+  const text = collectTextParts(json.payload).join('\n\n');
+  return {
+    id: json.id,
+    threadId: json.threadId,
+    snippet: json.snippet,
+    internalDate: json.internalDate,
+    headers,
+    text: text || json.snippet || '',
+  };
 }

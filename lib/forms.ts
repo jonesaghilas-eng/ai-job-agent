@@ -87,17 +87,24 @@ function applyProfileAnswer(prefs: ReturnType<typeof parsePreferences>, label: s
   return null;
 }
 
+function splitCandidateName(name?: string | null, email?: string | null): { fullName: string; firstName: string; lastName: string } {
+  const fallback = email?.split('@')[0]?.replace(/[._-]+/g, ' ') ?? '';
+  let parts = (name || '').trim().split(/\s+/).filter(Boolean);
+  const fallbackParts = fallback.split(/\s+/).filter(Boolean);
+  if (parts.length < 2 && fallbackParts.length >= 2) parts = fallbackParts;
+  const title = (value: string) => value ? value[0].toUpperCase() + value.slice(1) : value;
+  parts = parts.map((part) => /^[a-zåäö]+$/i.test(part) ? title(part.toLowerCase()) : part);
+  return { fullName: parts.join(' '), firstName: parts[0] ?? '', lastName: parts.slice(1).join(' ') };
+}
+
 function deterministicFormAnswers(
   user: User,
   fields: FormField[],
   opts: { applyAccountPassword?: string | null; failureReason?: string } = {},
 ): FormAnswers {
-  const fullName = (user.name ?? '').trim();
-  const nameParts = fullName.split(/\s+/).filter(Boolean);
-  const firstName = nameParts[0] ?? '';
-  const lastName = nameParts.slice(1).join(' ');
   const prefs = parsePreferences(user.preferences_json);
   const contactEmail = prefs.apply_account_email || prefs.apply_profile.email || user.gmail_email || user.email || '';
+  const { fullName, firstName, lastName } = splitCandidateName(user.name, contactEmail);
   const cvPhone = user.cv_text.match(/(?:\+46|0046|0)\s?(?:\d[\s-]?){7,12}\d/)?.[0]?.replace(/\s+/g, ' ').trim() ?? '';
   const phone = prefs.apply_phone || prefs.apply_profile.phone || cvPhone;
   const links = user.cv_text.match(/https?:\/\/[^\s)]+/gi) ?? [];

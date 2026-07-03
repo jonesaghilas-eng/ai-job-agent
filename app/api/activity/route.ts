@@ -18,7 +18,7 @@ export async function GET() {
   try {
     return await withUser(async () => {
       const now = new Date();
-      const [run, events, openWaitpoints, approvedForms, inFlightSubmissions, deadLetters, liveLeases] = await Promise.all([
+      const [run, events, openWaitpoints, approvedForms, inFlightSubmissions, deadLetters, liveLeases, taskCounts, currentTasks] = await Promise.all([
         prisma.agentRun.findFirst({
           where: { status: 'RUNNING' },
           orderBy: { started_at: 'desc' },
@@ -45,13 +45,39 @@ export async function GET() {
         // A stale/expired lease means the worker died mid-job, not that it's busy —
         // this is what stops the "Webb-agent arbetar" spinner from running forever.
         prisma.applyTask.count({ where: { status: 'BROWSER_RUNNING', lease_until: { gt: now } } }),
+        prisma.applyTask.groupBy({ by: ['status'], _count: { _all: true } }).catch(() => []),
+        prisma.applyTask.findMany({
+          where: { status: { in: ['BROWSER_RUNNING', 'QUEUED', 'RETRY_SCHEDULED', 'BLOCKED_HUMAN', 'SUBMIT_UNVERIFIED'] } },
+          orderBy: { updated_at: 'desc' },
+          take: 20,
+          select: {
+            id: true,
+            job_id: true,
+            status: true,
+            phase: true,
+            provider: true,
+            attempt_count: true,
+            updated_at: true,
+          },
+        }).catch(() => null),
       ]);
 
       const jobIds = [...new Set(events.map((e) => e.job_key))];
+      const taskPriority = ['BROWSER_RUNNING', 'RETRY_SCHEDULED', 'QUEUED', 'SUBMIT_UNVERIFIED', 'BLOCKED_HUMAN'];
+      const currentTask = [...(currentTasks ?? [])].sort(
+        (a, b) => taskPriority.indexOf(a.status) - taskPriority.indexOf(b.status) || b.updated_at.getTime() - a.updated_at.getTime(),
+      )[0] ?? null;
       const jobs = jobIds.length
         ? await prisma.job.findMany({ where: { id: { in: jobIds } }, select: { id: true, title: true, company: true } })
         : [];
       const jmap = new Map(jobs.map((j) => [j.id, j]));
+      const currentTaskJob = currentTask
+        ? await prisma.job.findUnique({
+            where: { id: currentTask.job_id },
+            select: { id: true, title: true, company: true, status: true },
+          }).catch(() => null)
+        : null;
+      const counts = Object.fromEntries(taskCounts.map((r) => [r.status, r._count._all])) as Record<string, number | undefined>;
 
       const feed = events.map((e) => ({
         id: e.id,
@@ -88,6 +114,26 @@ export async function GET() {
           busy: liveLeases > 0,
           waiting: openWaitpoints.filter(isHardHumanWaitpoint).length,
           failed: deadLetters,
+          tasks: {
+            queued: (counts.QUEUED ?? 0) + (counts.RETRY_SCHEDULED ?? 0),
+            running: counts.BROWSER_RUNNING ?? 0,
+            retrying: counts.RETRY_SCHEDULED ?? 0,
+            blocked: counts.BLOCKED_HUMAN ?? 0,
+            unverified: counts.SUBMIT_UNVERIFIED ?? 0,
+            verified: counts.SUBMITTED_VERIFIED ?? 0,
+            failed: counts.FAILED ?? 0,
+          },
+          currentTask: currentTask
+            ? {
+                id: currentTask.id,
+                status: currentTask.status,
+                phase: currentTask.phase,
+                provider: currentTask.provider,
+                attemptCount: currentTask.attempt_count,
+                updatedAt: currentTask.updated_at,
+                job: currentTaskJob,
+              }
+            : null,
         },
         feed,
       });
