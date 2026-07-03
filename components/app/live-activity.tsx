@@ -527,6 +527,7 @@ type WorkItem = {
   updatedAt: string;
   lastError: string | null;
   report: string | null;
+  answers?: Array<{ q: string; a: string }>;
 };
 
 const WORK_STATUS: Record<string, { label: string; tone: string }> = {
@@ -550,6 +551,7 @@ function Worklist({ data }: { data?: { running: WorkItem[]; waiting: WorkItem[];
   if (running.length + waiting.length + blocked.length + finished.length === 0) return null;
   const Row = ({ item, index }: { item: WorkItem; index?: number }) => {
     const s = WORK_STATUS[item.status] ?? { label: item.status, tone: 'bg-muted text-muted-foreground' };
+    const answers = item.answers ?? [];
     return (
       <li className="flex flex-col gap-1 rounded-lg border border-border/60 px-3 py-2">
         <div className="flex items-center gap-2 text-sm">
@@ -562,6 +564,21 @@ function Worklist({ data }: { data?: { running: WorkItem[]; waiting: WorkItem[];
         ) : item.lastError ? (
           <p className="truncate text-xs text-muted-foreground" title={item.lastError}>{item.lastError}</p>
         ) : null}
+        {answers.length > 0 && (
+          <details className="text-xs">
+            <summary className="cursor-pointer font-medium text-brand">
+              Vad som fylldes i ({answers.length} fält)
+            </summary>
+            <dl className="mt-1.5 space-y-1 rounded-md bg-muted/40 p-2">
+              {answers.map((qa, i) => (
+                <div key={i} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)] gap-2">
+                  <dt className="truncate text-muted-foreground" title={qa.q}>{qa.q}</dt>
+                  <dd className="whitespace-normal break-words font-medium">{qa.a}</dd>
+                </div>
+              ))}
+            </dl>
+          </details>
+        )}
       </li>
     );
   };

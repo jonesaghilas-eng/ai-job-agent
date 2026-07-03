@@ -43,10 +43,21 @@ export async function GET() {
         select: { job_key: true, payload: true, occurred_at: true },
       });
       const reportByJob = new Map<string, string>();
+      const answersByJob = new Map<string, Array<{ q: string; a: string }>>();
       for (const r of reports) {
         if (reportByJob.has(r.job_key)) continue;
-        const detail = (r.payload as Record<string, unknown> | null)?.detail;
+        const payload = r.payload as Record<string, unknown> | null;
+        const detail = payload?.detail;
         if (typeof detail === 'string') reportByJob.set(r.job_key, detail);
+        const answers = (payload?.data as Record<string, unknown> | undefined)?.answers;
+        if (Array.isArray(answers)) {
+          answersByJob.set(
+            r.job_key,
+            answers
+              .filter((x): x is { q: string; a: string } => Boolean(x && typeof x === 'object' && typeof (x as { q?: unknown }).q === 'string' && typeof (x as { a?: unknown }).a === 'string'))
+              .slice(0, 40),
+          );
+        }
       }
 
       const enrich = (t: (typeof tasks)[number]) => ({
@@ -62,6 +73,7 @@ export async function GET() {
         updatedAt: t.updated_at,
         lastError: t.last_error,
         report: reportByJob.get(t.job_id) ?? null,
+        answers: answersByJob.get(t.job_id) ?? [],
       });
 
       const running = tasks.filter((t) => t.status === ApplyTaskStatus.BROWSER_RUNNING).map(enrich);

@@ -419,11 +419,13 @@ async function reportTask(
   // user evaluates the agent's work by.
   if (['SUBMITTED_VERIFIED', 'SUBMIT_UNVERIFIED', 'BLOCKED_HUMAN', 'FAILED', 'SKIPPED'].includes(status)) {
     const summary = buildRunReport(item.jobKey, status, phase);
+    const answers = answerSnapshots.get(item.jobKey) ?? [];
     runJournals.delete(item.jobKey);
+    answerSnapshots.delete(item.jobKey);
     try {
       await api('/api/worker/event', {
         method: 'POST',
-        body: JSON.stringify({ jobKey: item.jobKey, step: 'Slutrapport', detail: summary }),
+        body: JSON.stringify({ jobKey: item.jobKey, step: 'Slutrapport', detail: summary, data: { answers, status, phase } }),
       });
     } catch { /* telemetry must never break the worker */ }
     // Self-improvement: record which engine produced this outcome on this provider
@@ -651,6 +653,71 @@ async function softSubmitSuccess(page: Page): Promise<boolean> {
   const remaining = await countFillableFields(page).catch(() => 1);
   return remaining === 0;
 }
+
+/**
+ * Ground-truth Q&A snapshot of the form AS THE PAGE SEES IT (works for every
+ * engine — this reads the DOM, not what an engine believes it typed). Captured
+ * right before submit and attached to the Slutrapport so the user can audit
+ * exactly which questions were answered with what. Passwords/hidden excluded.
+ */
+async function snapshotFormAnswers(page: { evaluate: <R>(fn: () => R) => Promise<R> }): Promise<Array<{ q: string; a: string }>> {
+  try {
+    return await page.evaluate(() => {
+      const text = (n: Element | null) => n?.textContent?.replace(/\s+/g, ' ').trim() || '';
+      const visible = (el: Element) => {
+        const r = el.getBoundingClientRect();
+        const s = window.getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+      };
+      const labelFor = (el: Element) => {
+        const e = el as HTMLInputElement;
+        return (
+          (e.id ? text(document.querySelector(`label[for="${CSS.escape(e.id)}"]`)) : '') ||
+          text(e.closest('label')) ||
+          e.getAttribute('aria-label') ||
+          text(e.closest('.field, .form-group, .form-field, fieldset, div')?.querySelector('label, legend, .label') ?? null) ||
+          e.getAttribute('placeholder') ||
+          e.name || e.id || ''
+        ).slice(0, 110);
+      };
+      const out: Array<{ q: string; a: string }> = [];
+      const seen = new Set<string>();
+      for (const el of Array.from(document.querySelectorAll('input, textarea, select')) as Array<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) {
+        const type = ((el as HTMLInputElement).type || el.tagName).toLowerCase();
+        if (['hidden', 'password', 'submit', 'button', 'image', 'reset'].includes(type)) continue;
+        if (!visible(el)) continue;
+        const q = labelFor(el);
+        if (!q) continue;
+        let a = '';
+        if (type === 'checkbox' || type === 'radio') {
+          if (!(el as HTMLInputElement).checked) continue;
+          a = (el as HTMLInputElement).value && (el as HTMLInputElement).value !== 'on'
+            ? (el as HTMLInputElement).value
+            : 'Ja (ikryssad)';
+        } else if (el.tagName.toLowerCase() === 'select') {
+          a = text((el as HTMLSelectElement).selectedOptions?.[0] ?? null) || (el as HTMLSelectElement).value;
+        } else if (type === 'file') {
+          a = (el as HTMLInputElement).files?.length ? `Fil bifogad: ${(el as HTMLInputElement).files![0].name}` : '';
+        } else {
+          a = String((el as HTMLInputElement | HTMLTextAreaElement).value || '');
+        }
+        a = a.replace(/\s+/g, ' ').trim().slice(0, 140);
+        if (!a) continue;
+        const key = `${q}|${a}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ q, a });
+        if (out.length >= 40) break;
+      }
+      return out;
+    });
+  } catch {
+    return [];
+  }
+}
+
+// Latest pre-submit snapshot per job, attached to the terminal Slutrapport.
+const answerSnapshots = new Map<string, Array<{ q: string; a: string }>>();
 
 /**
  * Secondary page-based proof (privacy-first — no inbox access): when the portal
@@ -3373,6 +3440,9 @@ async function runLocalStagehandOwnedFullApply(args: {
     // (duplicate-apply guard) on jobs where nothing was ever sent.
     let clickedSubmit = /(skicka (in )?(min |din )?ansökan|submit (my |your |the )?application|send (my |the )?application|slutför ansökan|complete application|skicka ansökan)/i.test(actionText);
     sawSubmitEvidence = clickedSubmit;
+    // Audit snapshot from the agent's page too — the DOM is engine-agnostic truth.
+    const agentAnswers = await snapshotFormAnswers(ownedPage as { evaluate: <R>(fn: () => R) => Promise<R> });
+    if (agentAnswers.length) answerSnapshots.set(args.item.jobKey, agentAnswers);
     let verified = (await verifySubmittedStagehand(ownedPage, beforeUrl)) || (await softSubmitSuccessStagehand(ownedPage));
     if (!verified) {
       const repaired = await repairAndSubmitStagehandPage(ownedPage, args.item);
@@ -4748,6 +4818,10 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
         });
         if (claim.ok) {
           await report(item.jobKey, canAuto ? 'Skickar ansökan (autopilot)' : 'Skickar ansökan');
+          // Audit snapshot: exactly which questions carry which answers at the
+          // moment of submit — the quality receipt for the Slutrapport.
+          const answers = await snapshotFormAnswers(page);
+          if (answers.length) answerSnapshots.set(item.jobKey, answers);
           const beforeUrl = page.url();
           const submit = await clickSubmit(page);
           if (submit.clicked) {

@@ -16,7 +16,7 @@ export async function POST(req: Request) {
   const unauthorized = checkWorkerAuth(req);
   if (unauthorized) return unauthorized;
 
-  let body: { jobKey?: string; step?: string; detail?: string; level?: string };
+  let body: { jobKey?: string; step?: string; detail?: string; level?: string; data?: unknown };
   try {
     body = await req.json();
   } catch {
@@ -25,13 +25,15 @@ export async function POST(req: Request) {
   if (!body.jobKey || !body.step) {
     return NextResponse.json({ success: false, error: 'Missing jobKey or step' }, { status: 400 });
   }
+  // Optional structured payload (e.g. Slutrapport Q&A answers), size-capped.
+  const data = body.data && typeof body.data === 'object' && JSON.stringify(body.data).length <= 20_000 ? body.data : undefined;
 
   try {
     await withJobOwner(body.jobKey, () =>
       recordEvent({
         jobKey: body.jobKey!,
         type: body.level === 'error' ? JobEventType.ERROR : JobEventType.WORKER_STEP,
-        payload: { step: body.step, detail: body.detail ?? null },
+        payload: { step: body.step, detail: body.detail ?? null, ...(data ? { data } : {}) },
         source: 'worker',
       }),
     );
