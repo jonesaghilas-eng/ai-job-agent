@@ -506,9 +506,9 @@ export default function ApplicationsPage() {
         }
       />
 
-      {/* ONE operations panel (Uppdrag & turordning). The full live event log is
-          intentionally tucked behind a toggle at the bottom of the page. */}
-      <ApplyMissionBoard worklist={worklist} />
+      {/* THE operations view: the manus-style live visualizer with the numbered
+          work queue, blockers with inline answers, and quality reports — one card. */}
+      <LiveActivity className="mb-6" />
 
       {profileRequests.length > 0 && (
         <div className="mb-6 rounded-xl border border-amber-300 bg-amber-50/70 p-4">
@@ -730,15 +730,6 @@ export default function ApplicationsPage() {
           </Table>
         </div>
       )}
-
-      {/* Full live event log — deliberately tucked away; the mission board above
-          is the primary view. Open only when you want the raw stream. */}
-      <details className="mt-6">
-        <summary className="cursor-pointer text-sm font-medium text-muted-foreground hover:text-foreground">
-          Visa full händelselogg & livevisualisering
-        </summary>
-        <LiveActivity className="mt-3" />
-      </details>
 
       <JobDrawer
         key={selected?.id ?? 'empty'}
