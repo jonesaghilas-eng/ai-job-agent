@@ -2988,6 +2988,24 @@ async function countFillableFieldsStagehand(page: StagehandOwnedPage): Promise<n
   }).catch(() => 1);
 }
 
+async function stagehandPageStillNeedsWork(page: StagehandOwnedPage): Promise<boolean> {
+  return page.evaluate(() => {
+    const visible = (el: Element) => {
+      const rect = el.getBoundingClientRect();
+      const style = window.getComputedStyle(el);
+      return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+    };
+    const fields = Array.from(document.querySelectorAll('input:not([type=hidden]):not([type=submit]):not([type=button]), textarea, select, [contenteditable="true"]'))
+      .filter((el) => visible(el));
+    const actions = Array.from(document.querySelectorAll('button, a, input[type=submit], input[type=button], [role=button]'))
+      .filter((el) => visible(el))
+      .map((el) => `${el.textContent || ''} ${(el as HTMLInputElement).value || ''} ${el.getAttribute('aria-label') || ''}`.replace(/\s+/g, ' ').trim())
+      .filter((label) => /(skapa|registrera|logga in|sign in|login|create|continue|fortsätt|nästa|next|skicka|submit|ansök|apply|spara profil)/i.test(label))
+      .filter((label) => !/(avbryt|cancel|tillbaka|back|withdraw)/i.test(label));
+    return fields.length > 0 || actions.length > 0;
+  }).catch(() => false);
+}
+
 async function verifySubmittedStagehand(page: StagehandOwnedPage, beforeUrl: string): Promise<boolean> {
   const deadline = Date.now() + 18_000;
   while (Date.now() < deadline) {
@@ -3648,6 +3666,43 @@ async function runLocalStagehandOwnedFullApply(args: {
         await ownedPage.waitForTimeout(2500);
         verified = (await verifySubmittedStagehand(ownedPage, beforeUrl)) || (await softSubmitSuccessStagehand(ownedPage));
       }
+    }
+    if (!verified && await stagehandPageStillNeedsWork(ownedPage)) {
+      await report(args.item.jobKey, 'Stagehand fortsätter efter tidigt stopp', 'Sidan har fortfarande formulär eller ansökningsknappar.');
+      const continuation = await Promise.race([
+        agent.execute({
+          page: ownedPage,
+          instruction: [
+            'You stopped before the application was confirmed. Continue from the current page in the SAME browser.',
+            'Do not call done while a profile/signup/login/application form or submit/continue button is still visible.',
+            'Fix visible validation errors, finish account/profile creation if required, upload the CV file if needed, then continue to the real job application submit.',
+            'Stop only when a thank-you/received/submitted confirmation is visible, or when a hard blocker appears: email/SMS verification code, BankID, CAPTCHA, or a missing truthful fact.',
+            agentCv ? `CV file path: ${agentCv.path}` : 'No CV file path is available.',
+            stagehandFactsBlock(args.item),
+          ].join(' '),
+          variables: stagehandVariables(args.item),
+          maxSteps: Math.min(14, STAGEHAND_OWNED_MAX_STEPS),
+          toolTimeout: STAGEHAND_OWNED_TOOL_TIMEOUT_MS,
+          excludeTools: ['screenshot'],
+          useSearch: false,
+          highlightCursor: false,
+        }),
+        (async () => {
+          await sleep(Math.min(180_000, Math.max(60_000, Math.floor(STAGEHAND_OWNED_DEADLINE_MS / 2))));
+          throw new Error('local Stagehand continuation deadline reached');
+        })(),
+      ]);
+      result = {
+        ...continuation,
+        actions: [...(result.actions ?? []), ...(continuation.actions ?? [])],
+        message: continuation.message ?? result.message,
+      };
+      const continuationText = JSON.stringify(continuation.actions ?? []).slice(0, 4000);
+      clickedSubmit = clickedSubmit || /(skicka (in )?(min |din )?ansökan|submit (my |your |the )?application|send (my |the )?application|slutför ansökan|complete application|skicka ansökan)/i.test(continuationText);
+      sawSubmitEvidence = sawSubmitEvidence || clickedSubmit;
+      await ownedPage.waitForLoadState('networkidle', 20_000).catch(() => {});
+      await ownedPage.waitForTimeout(2500);
+      verified = (await verifySubmittedStagehand(ownedPage, beforeUrl)) || (await softSubmitSuccessStagehand(ownedPage));
     }
     if (verified) {
       // Portal confirmation seen — from here on this counts as a clicked submit even
