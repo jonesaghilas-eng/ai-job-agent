@@ -2059,6 +2059,10 @@ async function fillLabeledText(
             portfolio: /portfolio|hemsida|website|webbsida/,
             github: /github/,
             driving_license: /körkort|driving licen|driver.?s licen/,
+            previously_employed: /arbetat (här|hos oss) tidigare|tidigare anställd|previously (worked|employed)/,
+            criminal_record: /belastningsregist|brottsregist|criminal record|felony|dömd för/,
+            background_check: /bakgrundskontroll|background check/,
+            sponsorship: /sponsring|sponsorship|visa sponsor/,
             education_level: /utbildningsnivå|education level|highest education/,
             degree: /examen|\bdegree\b|program/,
             school: /skola|universitet|university|school/,
@@ -2391,6 +2395,7 @@ async function aggressiveAutofillRequired(page: Page): Promise<FilledField[]> {
       if (/salary|lön|lon|ersättning|compensation|pay expectation/.test(l)) return 'Enligt kollektivavtal eller enligt överenskommelse';
       if (/start|available|availability|tillgänglig|tillganglig|börja|borja|notice|uppsägning|uppsagning/.test(l)) return 'Omgående eller enligt överenskommelse';
       if (/source|heard|hittade|kanal|referrer|var såg|var sag/.test(l)) return 'Arbetsförmedlingen / Platsbanken';
+      if (/bakgrundskontroll|background check/.test(l)) return 'Ja';
       if (/language|språk|sprak/.test(l)) return 'Svenska och engelska';
       if (/work authorization|right to work|arbetstillstånd|arbetstillstand|rätt att arbeta|ratt att arbeta/.test(l)) return 'Ja';
       if (/city|stad|ort|location|plats/.test(l)) return 'Stockholm';
@@ -3526,7 +3531,8 @@ async function runLocalStagehandOwnedFullApply(args: {
       'Fill forms with the candidate facts given in the instruction and the reusable profile facts.',
       'CRITICAL DATA RULE: A field\'s placeholder / greyed-out example text (e.g. "201-555-0123", "namn@exempel.se", "https://www.linkedin.com/in/XXX") is NOT data — it is a hint. NEVER type placeholder or example text into a field. Only ever type a real candidate fact you were given. If you do not have a real value for a required field, LEAVE IT EMPTY and report it as missing rather than inventing or copying the example.',
       'Create or log in to candidate accounts when email/password fields are visible and credentials are provided.',
-      'Use conservative truthful defaults for generic preferences, consent, availability, salary, and dropdowns when the answer is non-factual.',
+      'SCREENING STRATEGY (three tiers): (1) HARD FACTS — work authorization, citizenship, licenses, criminal record, previous employment at the company: answer ONLY from the provided candidate facts, never guess. (2) SKILLS/EXPERIENCE — answer confidently within the candidate\'s actual domain from the CV; do not undersell adjacent tools in the same field, but never claim certifications or licenses not listed. (3) OPEN-ENDED (why this role / tell us about yourself): write 2-3 specific sentences referencing THIS job and the candidate\'s real background — no generic filler. Demographics/EEO questions: always choose "Vill ej uppge"/"Decline to answer". Salary with a posted range: answer the midpoint; otherwise "Enligt överenskommelse".',
+      'Use conservative truthful defaults for generic preferences, consent, availability, and dropdowns when the answer is non-factual.',
       'Do not invent unavailable legal/personal facts such as national ID/personnummer, degrees, licenses, references, employment history, BankID, 2FA, or verification codes.',
       'If the final submit/send application button is available and the application is complete, click it.',
       'Finish only after a thank-you/confirmation/received/submitted page is visible, or report the exact blocker.',
