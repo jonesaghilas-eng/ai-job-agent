@@ -91,7 +91,7 @@ const SKYVERN_MAX_STEPS = Number(process.env.SKYVERN_MAX_STEPS ?? '25');
 // chain fell through to Playwright on the SAME form (duplicate hazard). Wait
 // longer, and on timeout CANCEL the cloud run before anything else may touch the job.
 const SKYVERN_TIMEOUT_MS = Number(process.env.SKYVERN_TIMEOUT_MS ?? String(20 * 60 * 1000));
-const SKYVERN_POLL_MS = Number(process.env.SKYVERN_POLL_MS ?? '5000');
+const SKYVERN_POLL_MS = Number(process.env.SKYVERN_POLL_MS ?? '10000');
 const SKYVERN_PROXY_LOCATION = process.env.SKYVERN_PROXY_LOCATION ?? 'RESIDENTIAL';
 
 // Login mode doesn't need the app; the normal worker does.
@@ -315,8 +315,20 @@ async function maintenanceSweepIfDue(): Promise<void> {
 }
 
 /** Stream one human-readable step to the live visualizer. Best-effort telemetry. */
+// Resource frugality: each report() is a Vercel invocation + a JobEvent row.
+// Repeated identical events within a short window (agent retry loops emit the
+// same line many times) are logged locally but not re-sent.
+const recentReports = new Map<string, number>();
 async function report(jobKey: string, step: string, detail?: string): Promise<void> {
   console.log(`[job ${jobKey}] ${step}${detail ? ` — ${detail}` : ''}`);
+  const key = `${jobKey}|${step}|${detail ?? ''}`;
+  const now = Date.now();
+  const last = recentReports.get(key);
+  if (last && now - last < 45_000) return;
+  recentReports.set(key, now);
+  if (recentReports.size > 500) {
+    for (const [k, t] of recentReports) { if (now - t > 120_000) recentReports.delete(k); }
+  }
   try {
     await api('/api/worker/event', { method: 'POST', body: JSON.stringify({ jobKey, step, detail }) });
   } catch {
@@ -1036,23 +1048,81 @@ async function fetchCvFile(jobKey: string): Promise<{ filename: string; mime: st
   return { filename, mime, buf };
 }
 
-/** Download the user's CV from the app and upload it to every file input. */
-async function uploadCv(jobKey: string, fileHandles: ElementHandle[]): Promise<number> {
-  if (fileHandles.length === 0) return 0;
+/**
+ * Bulletproof CV upload: attach → VERIFY → fall back → verify again.
+ * "Uploaded" only counts when the browser can PROVE the file is attached
+ * (input.files populated, or the filename visible in the DOM). Three layers:
+ *   1. setInputFiles on the detected handles.
+ *   2. Fresh sweep of ALL file inputs (incl. hidden ones behind custom widgets).
+ *   3. Click an upload/attach button and feed the native file chooser.
+ */
+async function uploadCv(jobKey: string, fileHandles: ElementHandle[], page?: Page): Promise<number> {
+  if (fileHandles.length === 0 && !page) return 0;
   const cv = await fetchCvFile(jobKey);
   if (!cv) return 0;
   const tmp = path.join(os.tmpdir(), `nexus-cv-${Date.now()}-${cv.filename}`);
   fs.writeFileSync(tmp, cv.buf);
+
+  const verifyAttached = async (root: Page | Frame): Promise<boolean> => root.evaluate((fname) => {
+    const inputs = Array.from(document.querySelectorAll('input[type=file]')) as HTMLInputElement[];
+    if (inputs.some((i) => i.files && i.files.length > 0)) return true;
+    // Custom widgets clear the input after grabbing the file — accept the visible
+    // filename (or an uploaded/attached marker next to a file area) as proof.
+    const base = fname.replace(/\.[a-z0-9]+$/i, '').slice(0, 18);
+    const text = document.body?.innerText || '';
+    return text.includes(base) || /uppladdad|bifogad|har laddats upp|uploaded successfully|file attached/i.test(text);
+  }, cv.filename).catch(() => false);
+
   let uploaded = 0;
-  for (const h of fileHandles) {
-    try {
-      await h.setInputFiles(tmp);
-      uploaded++;
-    } catch {
-      // some file inputs are hidden behind custom widgets; the human attaches it
+  try {
+    // Layer 1: the handles we already detected.
+    for (const h of fileHandles) {
+      try {
+        await h.setInputFiles(tmp);
+        uploaded++;
+      } catch { /* try the fresh sweep below */ }
     }
+    // Layer 2: nothing verified yet → fresh sweep of every file input on every root
+    // (custom widgets hide theirs; setInputFiles works on hidden inputs too).
+    if (page && uploaded > 0) await page.waitForTimeout(1200);
+    if (page && !(await Promise.all(pageRoots(page).map(verifyAttached))).some(Boolean)) {
+      for (const root of pageRoots(page)) {
+        const fresh = await root.$$('input[type=file]').catch(() => [] as ElementHandle[]);
+        for (const h of fresh) {
+          try {
+            await h.setInputFiles(tmp);
+            uploaded++;
+          } catch { /* keep trying remaining inputs */ }
+        }
+      }
+      await page.waitForTimeout(1200);
+      // Layer 3: still no proof → click an upload/attach control and feed the
+      // native file chooser (drag-drop-only zones usually open one on click).
+      if (!(await Promise.all(pageRoots(page).map(verifyAttached))).some(Boolean)) {
+        const trigger = await findAction(page, ['ladda upp', 'bifoga', 'välj fil', 'upload', 'attach', 'browse', 'choose file', 'add file', 'lägg till fil']);
+        if (trigger) {
+          const chooser = page.waitForEvent('filechooser', { timeout: 8000 }).catch(() => null);
+          await trigger.click({ timeout: 5000 }).catch(() => {});
+          const fc = await chooser;
+          if (fc) {
+            await fc.setFiles(tmp).catch(() => {});
+            uploaded++;
+            await page.waitForTimeout(1500);
+          }
+        }
+      }
+    }
+    // Final truth: only report what the page can prove.
+    if (page) {
+      const proven = (await Promise.all(pageRoots(page).map(verifyAttached))).some(Boolean);
+      if (!proven) {
+        console.log(`[job ${jobKey}] CV attach not verifiable on page — reporting 0 so the required-CV gate holds.`);
+        return 0;
+      }
+    }
+  } finally {
+    fs.unlinkSync(tmp);
   }
-  fs.unlinkSync(tmp);
   return uploaded;
 }
 
@@ -2895,14 +2965,23 @@ async function runSkyvernFallback(args: {
     let current = run;
     const terminal = new Set<SkyvernRunStatus>(['completed', 'failed', 'terminated', 'timed_out', 'canceled']);
     const deadline = Date.now() + SKYVERN_TIMEOUT_MS;
+    // Resource frugality: a 20-min run at 5s polls was ~240 Vercel calls + DB writes
+    // per job. Report ONLY on status change, plus a 3-min heartbeat for the lease.
+    let lastReported = '';
+    let lastHeartbeat = Date.now();
     while (Date.now() < deadline && current.status && !terminal.has(current.status)) {
       await sleep(SKYVERN_POLL_MS);
       current = await skyvernFetch<SkyvernRunResponse>(`/v1/runs/${encodeURIComponent(runId)}`, { method: 'GET' });
-      await reportTask(args.item, 'BROWSER_RUNNING', 'SKYVERN_RUNNING', {
-        provider,
-        stageReport: args.stageReport,
-        lastError: `Skyvern ${current.status ?? 'unknown'}${current.app_url ? ` · ${current.app_url}` : ''}`,
-      });
+      const statusNow = String(current.status ?? 'unknown');
+      if (statusNow !== lastReported || Date.now() - lastHeartbeat > 3 * 60 * 1000) {
+        lastReported = statusNow;
+        lastHeartbeat = Date.now();
+        await reportTask(args.item, 'BROWSER_RUNNING', 'SKYVERN_RUNNING', {
+          provider,
+          stageReport: args.stageReport,
+          lastError: `Skyvern ${statusNow}${current.app_url ? ` · ${current.app_url}` : ''}`,
+        });
+      }
     }
     if (!current.status || !terminal.has(current.status)) {
       // Duplicate-apply guard: the cloud run is still driving the same form. CANCEL
@@ -4284,7 +4363,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
         }
       }
 
-      const cvUploaded = await uploadCv(item.jobKey, fileHandles).catch(() => 0);
+      const cvUploaded = await uploadCv(item.jobKey, fileHandles, page).catch(() => 0);
       if (cvUploaded) {
         allFilled.push({ label: `Steg ${step}: CV`, value: 'uppladdat' });
         await report(item.jobKey, 'Laddade upp CV', `${cvUploaded}/${fileHandles.length} fält`);
@@ -4464,6 +4543,39 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
       const canAuto = Boolean(item.autoSubmit) && allMissing.length === 0 && !classification.blockers.length;
       const submitNow = canAuto || Boolean(item.readyToSubmit);
       if (submitNow) {
+        // Goal gate: never submit while a REQUIRED file field sits empty — re-run
+        // the bulletproof CV attach (fresh sweep + native chooser) first, and if it
+        // still can't be proven attached, treat CV as a missing required field.
+        const requiredFileEmpty = await page.evaluate(() => {
+          const visible = (el: Element) => {
+            const r = el.getBoundingClientRect();
+            const s = window.getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+          };
+          return (Array.from(document.querySelectorAll('input[type=file]')) as HTMLInputElement[])
+            .some((i) => (i.required || i.getAttribute('aria-required') === 'true' || /\*/.test(i.closest('label,div')?.textContent || ''))
+              && (!i.files || i.files.length === 0)
+              && (visible(i) || visible(i.closest('label,div,fieldset') ?? i)));
+        }).catch(() => false);
+        if (requiredFileEmpty) {
+          const reattached = await uploadCv(item.jobKey, [], page).catch(() => 0);
+          if (reattached > 0) {
+            await report(item.jobKey, 'CV återbifogat före submit', 'Obligatoriskt filfält var tomt — löst innan ansökan skickas.');
+          } else {
+            allMissing.push({ label: 'CV (obligatorisk fil)', reason: 'required_file_not_attached', required: true });
+            await report(item.jobKey, 'Obligatoriskt CV-fält kunde inte bevisas bifogat', 'Skickar inte halvfärdig ansökan — eskalerar istället.');
+            await softEscalate({
+              item,
+              phase: 'REQUIRED_CV_NOT_ATTACHED',
+              reason: 'required file input still empty after bulletproof re-attach',
+              page,
+              provider,
+              stageReport,
+              diagnostics: { missing: allMissing },
+            });
+            return;
+          }
+        }
         const claim = await api<{ ok: boolean; reason?: string }>('/api/worker/claim-submit', {
           method: 'POST',
           body: JSON.stringify({ jobKey: item.jobKey, auto: canAuto }),
