@@ -29,6 +29,8 @@ function startServer() {
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', BASE);
     if (req.method === 'POST' && url.pathname === '/signup') return redirect(res, '/apply?account=created');
+    if (req.method === 'POST' && url.pathname === '/email-start') return redirect(res, '/email-signup-step2');
+    if (req.method === 'POST' && url.pathname === '/email-signup-step2') return redirect(res, '/apply?account=created-multistep');
     if (req.method === 'POST' && url.pathname === '/login') return redirect(res, '/apply?account=logged-in');
     if (req.method === 'POST' && url.pathname === '/apply') return redirect(res, '/thanks');
 
@@ -54,6 +56,30 @@ function startServer() {
           <div class="field"><span>Din e-post</span><input id="login-mail" required></div>
           <div class="field"><span>Ditt lösenord</span><input id="login-pass" type="password" required></div>
           <button type="submit">Logga in</button>
+        </form>
+      `));
+      return;
+    }
+    if (url.pathname === '/email-start') {
+      res.end(page('Skapa konto med e-post', `
+        <h1>Skapa konto</h1>
+        <form method="post" action="/email-start">
+          <label>E-post <input name="candidate_email" autocomplete="email" required></label>
+          <button type="submit">Fortsätt med e-post</button>
+        </form>
+      `));
+      return;
+    }
+    if (url.pathname === '/email-signup-step2') {
+      res.end(page('Slutför konto', `
+        <h1>Slutför kandidatkonto</h1>
+        <form method="post" action="/email-signup-step2">
+          <label>Fullständigt namn <input name="name" autocomplete="name" required></label>
+          <label>Mobilnummer <input name="mobile" autocomplete="tel" required></label>
+          <label>Lösenord <input name="new_password" type="password" autocomplete="new-password" required></label>
+          <label>Bekräfta lösenord <input name="new_password_confirm" type="password" autocomplete="new-password" required></label>
+          <label><input type="checkbox" required> Jag godkänner villkoren</label>
+          <button type="submit">Skapa konto</button>
         </form>
       `));
       return;
@@ -102,6 +128,7 @@ function queueItem(applyUrl: string): QueueItem {
     applyAccount: {
       name: 'Zina Dabbab',
       email: 'zina.dabbab@example.test',
+      phone: '0701234567',
       password: 'Nexus-Smoke-Password-26!',
       autoCreate: true,
     },
@@ -126,6 +153,11 @@ async function run() {
     await assert(signup.status === 'continued', `signup did not continue: ${signup.reason}`);
     await assert(page.url().includes('/apply'), `signup did not reach apply page: ${page.url()}`);
 
+    await page.goto(`${BASE}/email-start`, { waitUntil: 'domcontentloaded' });
+    const multistep = await attemptAccountAutomation(page, queueItem(`${BASE}/email-start`));
+    await assert(multistep.status === 'continued', `multistep signup did not continue: ${multistep.reason}`);
+    await assert(page.url().includes('/apply'), `multistep signup did not reach apply page: ${page.url()}`);
+
     await page.goto(`${BASE}/login`, { waitUntil: 'domcontentloaded' });
     const login = await attemptAccountAutomation(page, queueItem(`${BASE}/login`));
     await assert(login.status === 'continued', `login did not continue: ${login.reason}`);
@@ -139,7 +171,7 @@ async function run() {
     await page.waitForLoadState('domcontentloaded', { timeout: 10_000 }).catch(() => {});
     await assert(await verifySubmitted(page, beforeSubmit), 'submit was not verified on thank-you page');
 
-    console.log('auth-smoke ok: signup, login, apply submit, and verification passed');
+    console.log('auth-smoke ok: signup, multistep signup, login, apply submit, and verification passed');
   } finally {
     await context.close().catch(() => {});
     await browser.close().catch(() => {});

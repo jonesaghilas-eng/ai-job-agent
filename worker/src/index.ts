@@ -1464,9 +1464,21 @@ const INITIAL_APPLY_ACTIONS = [
   'send cv',
   'ladda upp cv',
 ];
-const LOGIN_ACTIONS = ['log in', 'login', 'sign in', 'continue', 'fortsätt', 'nästa', 'logga in', 'signa in'];
-const CREATE_ACCOUNT_ACTIONS = ['create account', 'sign up', 'register', 'registrera', 'skapa konto', 'create profile', 'new account', 'continue'];
-const CREATE_ACCOUNT_LINKS = ['create account', 'sign up', 'register', 'registrera', 'skapa konto', 'new account', 'don’t have an account', "don't have an account"];
+const LOGIN_ACTIONS = [
+  'log in', 'login', 'sign in', 'continue', 'fortsätt', 'nästa', 'logga in', 'signa in',
+  'continue with email', 'fortsätt med e-post', 'e-post', 'email', 'mail', 'use email',
+];
+const CREATE_ACCOUNT_ACTIONS = [
+  'create account', 'sign up', 'register', 'registrera', 'skapa konto', 'create profile',
+  'new account', 'nytt konto', 'continue', 'fortsätt', 'nästa', 'continue with email',
+  'fortsätt med e-post', 'use email', 'email', 'e-post',
+];
+const CREATE_ACCOUNT_LINKS = [
+  'create account', 'sign up', 'register', 'registrera', 'skapa konto', 'skapa profil',
+  'new account', 'nytt konto', 'don’t have an account', "don't have an account",
+  'no account', 'inget konto', 'har inget konto', 'ny kandidat', 'create candidate profile',
+  'fortsätt med e-post', 'continue with email', 'use email', 'email',
+];
 const SUBMIT_ACTIONS = [
   'submit application',
   'submit',
@@ -1544,6 +1556,7 @@ async function fillVisibleEverywhere(page: Page, selectors: string[], value: str
 async function fillAuthBySemanticLabel(page: Page, args: {
   email: string;
   password: string;
+  phone: string;
   fullName: string;
   firstName: string;
   lastName: string;
@@ -1591,6 +1604,8 @@ async function fillAuthBySemanticLabel(page: Page, args: {
         if (setValue(el, data.lastName)) filled++;
       } else if (/full.?name|namn|name/.test(label)) {
         if (setValue(el, data.fullName)) filled++;
+      } else if (type === 'tel' || /telefon|\bmobil|phone|mobile|\btel\b|contact number|mobilnummer/.test(label)) {
+        if (setValue(el, data.phone)) filled++;
       }
     }
     return filled;
@@ -1603,6 +1618,42 @@ async function visiblePasswordCount(page: Page): Promise<number> {
     root.locator('input[type=password]:visible').count().catch(() => 0),
   ));
   return counts.reduce((sum, count) => sum + count, 0);
+}
+
+async function visibleAuthFieldSnapshot(page: Page): Promise<{ email: number; password: number; total: number }> {
+  const snapshots = await Promise.all(pageRoots(page).map((root) =>
+    root.evaluate(() => {
+      const visible = (el: Element) => {
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+      };
+      let email = 0;
+      let password = 0;
+      let total = 0;
+      for (const el of Array.from(document.querySelectorAll('input, textarea')) as Array<HTMLInputElement | HTMLTextAreaElement>) {
+        if (!visible(el) || el.disabled) continue;
+        const type = ((el as HTMLInputElement).type || el.tagName).toLowerCase();
+        if (['hidden', 'submit', 'button', 'image', 'reset', 'file', 'checkbox', 'radio'].includes(type)) continue;
+        total++;
+        const label = [
+          el.getAttribute('aria-label') || '',
+          el.getAttribute('placeholder') || '',
+          el.getAttribute('name') || '',
+          el.id || '',
+          el.getAttribute('autocomplete') || '',
+        ].join(' ').toLowerCase();
+        if (type === 'email' || /e-?post|email|mail/.test(label)) email++;
+        if (type === 'password' || /lösenord|losenord|password/.test(label)) password++;
+      }
+      return { email, password, total };
+    }).catch(() => ({ email: 0, password: 0, total: 0 })),
+  ));
+  return snapshots.reduce((sum, item) => ({
+    email: sum.email + item.email,
+    password: sum.password + item.password,
+    total: sum.total + item.total,
+  }), { email: 0, password: 0, total: 0 });
 }
 
 async function looksLikeCreateAccountForm(page: Page): Promise<boolean> {
@@ -1626,7 +1677,7 @@ async function looksLikeCreateAccountForm(page: Page): Promise<boolean> {
   return counts.some((count) => count > 0);
 }
 
-async function fillRemainingAuthFields(page: Page, args: { email: string; fullName: string }): Promise<number> {
+async function fillRemainingAuthFields(page: Page, args: { email: string; fullName: string; phone: string }): Promise<number> {
   let filled = 0;
   let genericText = 0;
   for (const root of pageRoots(page)) {
@@ -1678,6 +1729,8 @@ async function fillRemainingAuthFields(page: Page, args: { email: string; fullNa
       if (meta.value || !meta.required) continue;
       const value = /e-?post|email|mail/.test(meta.label)
         ? args.email
+        : /telefon|\bmobil|phone|mobile|\btel\b|contact number|mobilnummer/.test(meta.label)
+          ? args.phone
         : /namn|name/.test(meta.label)
           ? args.fullName
           : genericText++ === 0
@@ -1696,7 +1749,7 @@ async function fillRemainingAuthFields(page: Page, args: { email: string; fullNa
   return filled;
 }
 
-async function forceFillRequiredAuthDom(page: Page, args: { email: string; fullName: string }): Promise<number> {
+async function forceFillRequiredAuthDom(page: Page, args: { email: string; fullName: string; phone: string }): Promise<number> {
   const all = await Promise.all(pageRoots(page).map((root) => root.evaluate((data) => {
     let filled = 0;
     let textIndex = 0;
@@ -1718,7 +1771,20 @@ async function forceFillRequiredAuthDom(page: Page, args: { email: string; fullN
         continue;
       }
       if (!(el.required || el.getAttribute('aria-required') === 'true') || String(el.value || '').trim()) continue;
-      el.value = textIndex++ === 0 ? data.fullName : data.email;
+      const label = [
+        el.getAttribute('aria-label') || '',
+        el.getAttribute('placeholder') || '',
+        el.getAttribute('name') || '',
+        el.id || '',
+        el.getAttribute('autocomplete') || '',
+      ].join(' ').toLowerCase();
+      el.value = /e-?post|email|mail/.test(label)
+        ? data.email
+        : /telefon|\bmobil|phone|mobile|\btel\b|contact number|mobilnummer/.test(label)
+          ? data.phone
+          : /namn|name/.test(label)
+            ? data.fullName
+            : textIndex++ === 0 ? data.fullName : data.email;
       fire(el);
       filled++;
     }
@@ -1727,7 +1793,7 @@ async function forceFillRequiredAuthDom(page: Page, args: { email: string; fullN
   return all.reduce((sum, count) => sum + count, 0);
 }
 
-async function fillRequiredAuthByLocator(page: Page, args: { email: string; fullName: string }): Promise<number> {
+async function fillRequiredAuthByLocator(page: Page, args: { email: string; fullName: string; phone: string }): Promise<number> {
   let filled = 0;
   let textIndex = 0;
   for (const root of pageRoots(page)) {
@@ -1752,6 +1818,8 @@ async function fillRequiredAuthByLocator(page: Page, args: { email: string; full
       }).catch(() => '');
       const value = /e-?post|email|mail/.test(meta)
         ? args.email
+        : /telefon|\bmobil|phone|mobile|\btel\b|contact number|mobilnummer/.test(meta)
+          ? args.phone
         : /namn|name/.test(meta)
           ? args.fullName
           : textIndex++ === 0
@@ -3582,63 +3650,96 @@ export async function submitAuthForm(page: Page, item: QueueItem, mode: 'login' 
 
   const beforeUrl = page.url();
   const { fullName, firstName, lastName } = splitName(account?.name, email);
-  let emailFilled = await fillVisibleEverywhere(page, [
-    'input[type=email]',
-    'input[autocomplete=email]',
-    'input[name*="email" i]',
-    'input[id*="email" i]',
-    'input[placeholder*="email" i]',
-    'input[placeholder*="e-post" i]',
-    'input[name*="mail" i]',
-    'input[id*="mail" i]',
-  ], email);
-  let passwordFilled = await fillVisibleEverywhere(page, ['input[type=password]'], password, { all: mode === 'create' });
-  const semanticFilled = await fillAuthBySemanticLabel(page, { email, password, fullName, firstName, lastName });
-  const remainingFilled = await fillRemainingAuthFields(page, { email, fullName });
-  if (semanticFilled) {
-    emailFilled = Math.max(emailFilled, 1);
-    passwordFilled = Math.max(passwordFilled, 1);
-  }
-  if (remainingFilled) emailFilled = Math.max(emailFilled, 1);
+  const phone = account?.phone?.trim() || item.applyProfile?.phone?.trim() || '';
+  let lastDetail = 'auth_did_not_progress';
+  let sawAnyField = false;
 
-  if (mode === 'create') {
-    await fillVisibleEverywhere(page, ['input[autocomplete=name]', 'input[name*="full" i][name*="name" i]', 'input[id*="full" i][id*="name" i]', 'input[placeholder*="name" i]', 'input[placeholder*="namn" i]'], fullName);
-    await fillVisibleEverywhere(page, ['input[autocomplete=given-name]', 'input[name*="first" i]', 'input[id*="first" i]', 'input[placeholder*="förnamn" i]'], firstName);
-    await fillVisibleEverywhere(page, ['input[autocomplete=family-name]', 'input[name*="last" i]', 'input[id*="last" i]', 'input[placeholder*="efternamn" i]'], lastName);
-    await fillRemainingAuthFields(page, { email, fullName });
-    await forceFillRequiredAuthDom(page, { email, fullName });
-    await fillRequiredAuthByLocator(page, { email, fullName });
-    for (const root of pageRoots(page)) await checkRequiredAccountBoxes(root);
-  }
+  for (let pass = 1; pass <= 4; pass++) {
+    const snapshot = await visibleAuthFieldSnapshot(page);
+    sawAnyField = sawAnyField || snapshot.total > 0;
 
-  if (emailFilled === 0 && passwordFilled === 0) return { ok: false, detail: 'auth_fields_not_found' };
-  const clicked = await clickAction(page, mode === 'create' ? CREATE_ACCOUNT_ACTIONS : LOGIN_ACTIONS);
-  if (!clicked) {
-    const submit = await page.locator('form button[type=submit], form input[type=submit], button[type=submit], input[type=submit]').first();
-    if ((await submit.count().catch(() => 0)) > 0) {
-      await submit.click({ timeout: 8000 }).catch(async () => {
-        await submit.evaluate((el) => (el as HTMLElement).click()).catch(() => {});
-      });
-    } else {
-      return { ok: false, detail: 'auth_submit_not_found' };
+    let emailFilled = await fillVisibleEverywhere(page, [
+      'input[type=email]',
+      'input[autocomplete=email]',
+      'input[name*="email" i]',
+      'input[id*="email" i]',
+      'input[placeholder*="email" i]',
+      'input[placeholder*="e-post" i]',
+      'input[name*="mail" i]',
+      'input[id*="mail" i]',
+    ], email);
+    let passwordFilled = await fillVisibleEverywhere(page, ['input[type=password]'], password, { all: mode === 'create' });
+    const semanticFilled = await fillAuthBySemanticLabel(page, { email, password, phone, fullName, firstName, lastName });
+    const remainingFilled = await fillRemainingAuthFields(page, { email, fullName, phone });
+    if (semanticFilled) {
+      emailFilled = Math.max(emailFilled, 1);
+      passwordFilled = Math.max(passwordFilled, snapshot.password > 0 ? 1 : passwordFilled);
+    }
+    if (remainingFilled) emailFilled = Math.max(emailFilled, 1);
+
+    if (mode === 'create') {
+      await fillVisibleEverywhere(page, ['input[autocomplete=name]', 'input[name*="full" i][name*="name" i]', 'input[id*="full" i][id*="name" i]', 'input[placeholder*="name" i]', 'input[placeholder*="namn" i]'], fullName);
+      await fillVisibleEverywhere(page, ['input[autocomplete=given-name]', 'input[name*="first" i]', 'input[id*="first" i]', 'input[placeholder*="förnamn" i]'], firstName);
+      await fillVisibleEverywhere(page, ['input[autocomplete=family-name]', 'input[name*="last" i]', 'input[id*="last" i]', 'input[placeholder*="efternamn" i]'], lastName);
+      if (phone) await fillVisibleEverywhere(page, ['input[type=tel]', 'input[autocomplete=tel]', 'input[name*="phone" i]', 'input[id*="phone" i]', 'input[placeholder*="telefon" i]', 'input[placeholder*="mobil" i]'], phone);
+      await fillRemainingAuthFields(page, { email, fullName, phone });
+      await forceFillRequiredAuthDom(page, { email, fullName, phone });
+      await fillRequiredAuthByLocator(page, { email, fullName, phone });
+      for (const root of pageRoots(page)) await checkRequiredAccountBoxes(root);
+    }
+
+    const filledSomething = emailFilled + passwordFilled + semanticFilled + remainingFilled > 0;
+    if (!filledSomething && snapshot.total === 0) {
+      const opened = mode === 'create'
+        ? await clickAction(page, CREATE_ACCOUNT_LINKS)
+        : await clickAction(page, LOGIN_ACTIONS);
+      if (opened) {
+        await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
+        await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => {});
+        await page.waitForTimeout(1200);
+        continue;
+      }
+      return { ok: false, detail: 'auth_fields_not_found' };
+    }
+
+    const clicked = await clickAction(page, mode === 'create' ? CREATE_ACCOUNT_ACTIONS : LOGIN_ACTIONS);
+    if (!clicked) {
+      const submit = page.locator('form button[type=submit], form input[type=submit], button[type=submit], input[type=submit]').first();
+      if ((await submit.count().catch(() => 0)) > 0) {
+        await submit.click({ timeout: 8000 }).catch(async () => {
+          await submit.evaluate((el) => (el as HTMLElement).click()).catch(() => {});
+        });
+      } else if (pass < 4) {
+        lastDetail = 'auth_submit_not_found';
+        continue;
+      } else {
+        return { ok: false, detail: 'auth_submit_not_found' };
+      }
+    }
+    await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
+    await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => {});
+    await page.waitForTimeout(1500);
+
+    const text = `${page.url()} ${await bodyText(page)}`;
+    if (/captcha|robot|verify you are human/i.test(text)) return { ok: false, detail: 'captcha_or_robot_check' };
+    if (/verify|verification|confirm.*email|bekräfta.*e-?post|kod|code|two.?factor|2fa|bankid|magic link/i.test(text)) {
+      const continued = await continueWithInboxVerification(page, item, beforeUrl, providerForUrl(item.applyUrl));
+      if (continued) return { ok: true, detail: 'inbox_verification_completed_native_submit' };
+      return { ok: false, detail: 'email_or_2fa_verification_required' };
+    }
+    const authError = /invalid|incorrect|wrong password|fel lösenord|kunde inte logga in|no account|not found/i.test(text);
+    if (mode === 'create' && /already exists|redan registrerad|finns redan|account exists|email.*taken|e-?post.*används/i.test(text)) {
+      return { ok: false, detail: 'account_already_exists' };
+    }
+    const after = await visibleAuthFieldSnapshot(page);
+    const stillPassword = after.password > 0 || (await visiblePasswordCount(page)) > 0;
+    if (!stillPassword && (page.url() !== beforeUrl || !authError)) return { ok: true, detail: `${mode}_submitted_pass_${pass}` };
+    if (authError) return { ok: false, detail: 'auth_rejected' };
+    if (pass < 4 && (after.total > 0 || page.url() !== beforeUrl)) {
+      lastDetail = 'auth_multistep_continues';
+      continue;
     }
   }
-  await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
-  await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => {});
-  await page.waitForTimeout(1500);
-
-  let text = `${page.url()} ${await bodyText(page)}`;
-  if (/verify|verification|confirm.*email|bekräfta.*e-?post|kod|code|two.?factor|2fa|bankid|magic link/i.test(text)) {
-    const continued = await continueWithInboxVerification(page, item, beforeUrl, providerForUrl(item.applyUrl));
-    if (continued) return { ok: true, detail: 'inbox_verification_completed' };
-    return { ok: false, detail: 'email_or_2fa_verification_required' };
-  }
-  let stillPassword = (await visiblePasswordCount(page)) > 0;
-  const authError = /invalid|incorrect|wrong password|fel lösenord|kunde inte logga in|no account|not found/i.test(text);
-  if (mode === 'create' && /already exists|redan registrerad|finns redan|account exists|email.*taken|e-?post.*används/i.test(text)) {
-    return { ok: false, detail: 'account_already_exists' };
-  }
-  if (!stillPassword && (page.url() !== beforeUrl || !authError)) return { ok: true, detail: `${mode}_submitted` };
 
   const requested = await page.evaluate(() => {
     const visible = (el: Element) => {
@@ -3658,16 +3759,9 @@ export async function submitAuthForm(page: Page, item: QueueItem, mode: 'login' 
     await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
     await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => {});
     await page.waitForTimeout(1000);
-    text = `${page.url()} ${await bodyText(page)}`;
-    if (/verify|verification|confirm.*email|bekräfta.*e-?post|kod|code|two.?factor|2fa|bankid|magic link/i.test(text)) {
-      const continued = await continueWithInboxVerification(page, item, beforeUrl, providerForUrl(item.applyUrl));
-      if (continued) return { ok: true, detail: 'inbox_verification_completed_native_submit' };
-      return { ok: false, detail: 'email_or_2fa_verification_required' };
-    }
-    stillPassword = (await visiblePasswordCount(page)) > 0;
-    if (!stillPassword && page.url() !== beforeUrl) return { ok: true, detail: `${mode}_submitted_native` };
+    if ((await visiblePasswordCount(page)) === 0 && page.url() !== beforeUrl) return { ok: true, detail: `${mode}_submitted_native` };
   }
-  return { ok: false, detail: authError ? 'auth_rejected' : 'auth_did_not_progress' };
+  return { ok: false, detail: sawAnyField ? lastDetail : 'auth_fields_not_found' };
 }
 
 export async function attemptAccountAutomation(page: Page, item: QueueItem): Promise<{ status: 'continued' | 'needs_human' | 'failed'; reason: string }> {
@@ -4342,6 +4436,24 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
           // Hidden auth widgets often leave password inputs in the DOM. They are
           // not a real blocker; continue to extract fields/apply actions below.
         } else {
+        const authNeedsCaptchaSolver = /captcha|robot|verify you are human|human_verification_required/i.test(authReason);
+        if (!captcha && authNeedsCaptchaSolver) {
+          await report(item.jobKey, 'Login/konto träffade CAPTCHA — eskalerar till Skyvern', `${provider} · ${authReason || 'captcha_or_robot_check'}`);
+          const skyvern = await runSkyvernFallback({
+            item,
+            provider,
+            stageReport,
+            reason: `Auth flow CAPTCHA/robot check: ${authReason || 'captcha_or_robot_check'}`,
+          });
+          if (skyvern.submitted || skyvern.clickedSubmit) return;
+          await report(item.jobKey, 'Skyvern löste inte auth/CAPTCHA-flödet', skyvern.reason ?? 'ingen verifierad submit');
+          await reportTask(item, 'RETRY_SCHEDULED', 'AUTH_CAPTCHA_SKYVERN_RETRY', {
+            provider,
+            stageReport,
+            lastError: skyvern.reason ?? 'Skyvern did not verify auth CAPTCHA flow',
+          });
+          return;
+        }
         const hardAuth = /human_verification_required|verification|verifiering|2fa|mfa|bankid|magic link|code|kod|robot/i.test(authReason);
         if (!captcha && !hardAuth) {
           const reason = `login/account automation did not progress (${authReason || 'auth_needs_retry'})`;
