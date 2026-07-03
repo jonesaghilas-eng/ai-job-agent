@@ -16,7 +16,7 @@ export async function GET() {
       });
 
       const jobKeys = jobs.map((job) => job.id);
-      const [latestErrors, recentEvents] = await Promise.all([
+      const [latestErrors, recentEvents, latestReports] = await Promise.all([
         prisma.jobEvent.findMany({
           where: { user_id: user.id, job_key: { in: jobKeys }, type: 'ERROR' },
           orderBy: { occurred_at: 'desc' },
@@ -25,16 +25,31 @@ export async function GET() {
         prisma.jobEvent.findMany({
           where: { user_id: user.id, job_key: { in: jobKeys }, type: { in: ['QUEUED', 'WORKER_STEP', 'WAITPOINT_CREATED', 'WAITPOINT_RESOLVED', 'SUBMITTED', 'ERROR'] } },
           orderBy: { occurred_at: 'desc' },
-          take: 240,
+          take: 500,
+          select: { job_key: true, type: true, payload: true, occurred_at: true, source: true },
+        }),
+        prisma.jobEvent.findMany({
+          where: { user_id: user.id, job_key: { in: jobKeys }, type: 'WORKER_STEP', payload: { path: ['step'], equals: 'Slutrapport' } },
+          orderBy: { occurred_at: 'desc' },
+          take: 200,
           select: { job_key: true, type: true, payload: true, occurred_at: true, source: true },
         }),
       ]);
       const recentByJob = new Map<string, typeof recentEvents>();
       for (const event of recentEvents) {
         const list = recentByJob.get(event.job_key) ?? [];
-        if (list.length < 10) {
+        if (list.length < 20) {
           list.push(event);
           recentByJob.set(event.job_key, list);
+        }
+      }
+      for (const report of latestReports) {
+        const list = recentByJob.get(report.job_key) ?? [];
+        const exists = list.some((event) => event.occurred_at.getTime() === report.occurred_at.getTime() && event.type === report.type);
+        if (!exists) {
+          list.push(report);
+          list.sort((a, b) => b.occurred_at.getTime() - a.occurred_at.getTime());
+          recentByJob.set(report.job_key, list.slice(0, 21));
         }
       }
       const latestErrorByJob = new Map<string, (typeof latestErrors)[number]>();

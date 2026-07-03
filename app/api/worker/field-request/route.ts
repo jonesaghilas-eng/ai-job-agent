@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
 import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
+import { recordEvent, JobEventType } from '@/lib/events';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -49,6 +50,16 @@ export async function POST(req: Request) {
       }
       const next = sanitizePreferences({ apply_requests: merged.slice(0, 50) }, prefs);
       await prisma.user.update({ where: { id: userId }, data: { preferences_json: JSON.stringify(next) } });
+      await recordEvent({
+        jobKey: body.jobKey!,
+        type: JobEventType.WORKER_STEP,
+        payload: {
+          step: 'Behöver mer profilinfo',
+          detail: additions.map((a) => a.label).join(' · '),
+          data: { fields: additions },
+        },
+        source: 'worker',
+      });
     });
   } catch (e) {
     console.error('worker/field-request failed:', e instanceof Error ? e.message : e);

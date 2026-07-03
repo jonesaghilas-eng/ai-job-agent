@@ -550,7 +550,13 @@ function Worklist({ data }: { data?: { running: WorkItem[]; waiting: WorkItem[];
   const { running = [], waiting = [], blocked = [], finished = [] } = data;
   if (running.length + waiting.length + blocked.length + finished.length === 0) return null;
   const Row = ({ item, index }: { item: WorkItem; index?: number }) => {
-    const s = WORK_STATUS[item.status] ?? { label: item.status, tone: 'bg-muted text-muted-foreground' };
+    const isActive = item.status === 'BROWSER_RUNNING' || item.status === 'QUEUED' || item.status === 'RETRY_SCHEDULED';
+    // A running task whose last DB touch is >16 min old has lost its lease —
+    // honest label instead of a misleading eternal "Kör nu".
+    const stale = item.status === 'BROWSER_RUNNING' && Date.now() - new Date(item.updatedAt).getTime() > 16 * 60 * 1000;
+    const s = stale
+      ? { label: 'Fastnat — städas automatiskt', tone: 'bg-amber-100 text-amber-900' }
+      : WORK_STATUS[item.status] ?? { label: item.status, tone: 'bg-muted text-muted-foreground' };
     const answers = item.answers ?? [];
     return (
       <li className="flex flex-col gap-1 rounded-lg border border-border/60 px-3 py-2">
@@ -559,12 +565,18 @@ function Worklist({ data }: { data?: { running: WorkItem[]; waiting: WorkItem[];
           <span className="min-w-0 flex-1 truncate font-medium">{item.title ?? item.jobKey}{item.company ? <span className="font-normal text-muted-foreground"> · {item.company}</span> : null}</span>
           <span className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-medium ${s.tone}`}>{s.label}</span>
         </div>
-        {item.report ? (
+        {isActive ? (
+          // Live rows show what happens NOW — never a stale report from an earlier
+          // attempt (that juxtaposition made "Kör nu" + old outcome unreadable).
+          <p className="truncate text-xs text-muted-foreground" title={item.phase ?? undefined}>
+            {phaseLabel(item.phase)} · försök {item.attempts} · uppdaterad {relTime(item.updatedAt)}
+          </p>
+        ) : item.report ? (
           <p className="whitespace-normal text-xs text-muted-foreground">{item.report}</p>
         ) : item.lastError ? (
           <p className="truncate text-xs text-muted-foreground" title={item.lastError}>{item.lastError}</p>
         ) : null}
-        {answers.length > 0 && (
+        {!isActive && answers.length > 0 && (
           <details className="text-xs">
             <summary className="cursor-pointer font-medium text-brand">
               Vad som fylldes i ({answers.length} fält)

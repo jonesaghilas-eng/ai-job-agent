@@ -76,6 +76,29 @@ export type ApplyRun = {
   tasks: ApplyTask[];
 };
 
+export type WorkItem = {
+  taskId: string;
+  jobKey: string;
+  title: string | null;
+  company: string | null;
+  jobStatus: string | null;
+  status: string;
+  phase: string | null;
+  attempts: number;
+  nextAttemptAt: string | null;
+  updatedAt: string;
+  lastError: string | null;
+  report: string | null;
+  answers: { q: string; a: string }[];
+};
+
+export type ApplyWorklist = {
+  running: WorkItem[];
+  waiting: WorkItem[];
+  blocked: WorkItem[];
+  finished: WorkItem[];
+};
+
 export type ApiKeyInfo = { id: string; provider: string; label: string | null; masked: string; is_active: boolean };
 
 export type Insights = {
@@ -104,6 +127,9 @@ export const useRuns = () =>
 
 export const useApplyRuns = () =>
   useQuery({ queryKey: ['apply-runs'], queryFn: () => getJSON<{ runs: ApplyRun[] }>('/api/apply/runs') });
+
+export const useApplyWorklist = () =>
+  useQuery({ queryKey: ['worklist'], queryFn: () => getJSON<ApplyWorklist>('/api/apply/worklist') });
 
 export const useKeys = () =>
   useQuery({ queryKey: ['keys'], queryFn: () => getJSON<{ keys: ApiKeyInfo[] }>('/api/keys') });

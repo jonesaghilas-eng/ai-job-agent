@@ -325,6 +325,49 @@ function journalFor(jobKey: string): Array<{ t: number; step: string; detail?: s
   return j;
 }
 
+/**
+ * Failure diagnosis: WHY it failed and WHAT fixes it. A bare "misslyckades"
+ * teaches nothing — every non-success names its root cause and the next step,
+ * so the user (or the system) can remove the obstacle instead of re-rolling.
+ */
+function diagnoseOutcome(phase: string, lastEvents: Array<{ step: string; detail?: string }>): { varfor: string; atgard: string } | null {
+  const hay = `${phase} ${lastEvents.slice(-12).map((e) => `${e.step} ${e.detail ?? ''}`).join(' | ')}`;
+  const RULES: Array<{ re: RegExp; varfor: string; atgard: string }> = [
+    { re: /EMPTY_FORM_LOOP|Formuläret tomt.*Formuläret tomt/i,
+      varfor: 'Portalen renderade aldrig några formulärfält — tungt JS-flöde, bot-skydd eller så är annonsen stängd/tillsatt.',
+      atgard: 'Systemet provar e-postansökan om adress finns; annars kontrollera om annonsen fortfarande är öppen.' },
+    { re: /NO_FORM_FOUND/i,
+      varfor: 'Ingen ansökningsväg hittades på sidan (extern vidarelänk, endast e-post, eller stängd annons).',
+      atgard: 'E-postansökan används när en adress finns i annonsen; annars är jobbet sannolikt inte sökbart online.' },
+    { re: /PAGE_LOAD/i,
+      varfor: 'Ansökningssidan gick inte att ladda (nere, långsam eller blockerar datacenter-IP).',
+      atgard: 'Återförsöks automatiskt; kvarstår det behövs Browserbase (residential IP).' },
+    { re: /CAPTCHA/i,
+      varfor: 'CAPTCHA/bot-skydd stoppade flödet och Skyvern löste den inte denna gång.',
+      atgard: 'Nytt Skyvern-försök nästa fönster, eller lös den manuellt via live-vyn.' },
+    { re: /LOGIN|AUTH|verifieringskod|magic.?link/i,
+      varfor: 'Portalen kräver konto/inloggning med verifieringssteg som inte kunde slutföras automatiskt.',
+      atgard: 'Logga in en gång via live-vyn — sessionen sparas i browserprofilen och återanvänds för alla framtida jobb på portalen.' },
+    { re: /REQUIRED_CV|CV.*inte bevisas/i,
+      varfor: 'Ett obligatoriskt CV-fält kunde inte bevisas bifogat (custom uppladdningswidget).',
+      atgard: 'Widgeten behöver en portal-specifik hanterare — diagnostik sparad i patchkön.' },
+    { re: /MISSING_TRUTHFUL|Behöver sann information|required field.*missing|Obligatoriska fält saknas/i,
+      varfor: 'Formuläret kräver uppgifter som saknas i din profil (fabriceras aldrig).',
+      atgard: 'Fälten har lagts till i Profil → Ansökningsinfo — fyll i dem så klarar nästa försök hela vägen.' },
+    { re: /LEASE_EXPIRED/i,
+      varfor: 'Körningen avbröts av en omstart/deploy mitt i arbetet.',
+      atgard: 'Återupptas automatiskt av nästa ledig worker.' },
+    { re: /SUBMIT.*UNVERIFIED|unverified/i,
+      varfor: 'Submit klickades men portalen visade ingen läsbar bekräftelse (vissa visar bara ett mejl).',
+      atgard: 'Kolla om du fått bekräftelsemejl — då är den skickad. Jobbet omkörs inte automatiskt (dubbelspärr).' },
+    { re: /skyvern_recent_run_skipped|Skyvern (terminated|canceled|timed)/i,
+      varfor: 'Skyvern-molnkörningen nådde inte verifierad submit inom fönstret.',
+      atgard: 'Ny körning tillåts efter kreditfönstret; sidan kan kräva manuell inloggning första gången.' },
+  ];
+  for (const r of RULES) if (r.re.test(hay)) return { varfor: r.varfor, atgard: r.atgard };
+  return null;
+}
+
 /** Compile a compact human-readable quality report from the run journal. */
 function buildRunReport(jobKey: string, status: string, phase: string): string {
   const j = runJournals.get(jobKey) ?? [];
@@ -347,6 +390,7 @@ function buildRunReport(jobKey: string, status: string, phase: string): string {
         : /Skyvern/.test(verifyEvent.step) ? 'verifierad via Skyvern' : 'verifierad på kvittosidan'
     : status === 'SUBMITTED_VERIFIED' ? 'verifierad' : 'ingen portalbekräftelse sedd';
   const blockers = j.filter((e) => /Pausad|parkeras|Behöver sann information|kunde inte bevisas/.test(e.step)).map((e) => e.step).slice(0, 3);
+  const diagnosis = status !== 'SUBMITTED_VERIFIED' ? diagnoseOutcome(phase, j) : null;
   const parts = [
     status === 'SUBMITTED_VERIFIED' ? '✅ Skickad och verifierad' : status === 'SUBMIT_UNVERIFIED' ? '⚠️ Skickad men obekräftad' : status === 'BLOCKED_HUMAN' ? '⏸ Väntar på dig' : status === 'FAILED' ? '❌ Misslyckades' : status,
     verification,
@@ -354,9 +398,11 @@ function buildRunReport(jobKey: string, status: string, phase: string): string {
     filled.length ? `fält: ${filled.join(', ')}` : agentFilled ? 'fält ifyllda av AI-agenten' : '',
     cv,
     blockers.length ? `hinder: ${blockers.join('; ')}` : '',
+    diagnosis ? `VARFÖR: ${diagnosis.varfor}` : '',
+    diagnosis ? `NÄSTA STEG: ${diagnosis.atgard}` : '',
     `${minutes} min`,
   ].filter(Boolean);
-  return parts.join(' · ').slice(0, 900);
+  return parts.join(' · ').slice(0, 1200);
 }
 
 // Resource frugality: each report() is a Vercel invocation + a JobEvent row.

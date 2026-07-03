@@ -12,7 +12,10 @@ import {
   Copy, ExternalLink, PenLine, Loader2, RotateCcw, AlertTriangle, Activity, ShieldCheck,
   MailCheck,
 } from 'lucide-react';
-import { useApplyRuns, useJobs, useProfile, useWaitpoints, parseStrategy, type Job, type Waitpoint } from '@/lib/api';
+import {
+  useApplyRuns, useApplyWorklist, useJobs, useProfile, useWaitpoints, parseStrategy,
+  type ApplyTask, type Job, type Waitpoint, type WorkItem,
+} from '@/lib/api';
 import { PageHeader } from '@/components/ui/page-header';
 import { ScoreRing } from '@/components/ui/score-ring';
 import { EmptyState } from '@/components/ui/empty-state';
@@ -95,16 +98,79 @@ function eventDetail(event: NonNullable<Job['recent_events']>[number]): string {
   return [payload.detail, payload.reason, payload.externalRef].filter((v): v is string => typeof v === 'string' && v.length > 0).join(' · ');
 }
 
+function eventPayload(event: NonNullable<Job['recent_events']>[number]): Record<string, unknown> {
+  return event.payload && typeof event.payload === 'object' ? event.payload as Record<string, unknown> : {};
+}
+
+function latestWorkerReport(job: Job | null): { summary: string; answers: { q: string; a: string }[]; at: string } | null {
+  const event = job?.recent_events?.find((e) => {
+    const payload = eventPayload(e);
+    return e.type === 'WORKER_STEP' && payload.step === 'Slutrapport';
+  });
+  if (!event) return null;
+  const payload = eventPayload(event);
+  const data = payload.data && typeof payload.data === 'object' ? payload.data as Record<string, unknown> : {};
+  const answers = Array.isArray(data.answers)
+    ? data.answers
+        .filter((x): x is { q: string; a: string } => Boolean(x && typeof x === 'object' && typeof (x as { q?: unknown }).q === 'string' && typeof (x as { a?: unknown }).a === 'string'))
+        .slice(0, 30)
+    : [];
+  return {
+    summary: typeof payload.detail === 'string' ? payload.detail : 'Slutrapport skapad.',
+    answers,
+    at: event.occurred_at,
+  };
+}
+
+function missingInfoEvents(job: Job | null): { label: string; fields: { key: string; label: string }[]; at: string }[] {
+  return (job?.recent_events ?? [])
+    .filter((e) => eventPayload(e).step === 'Behöver mer profilinfo')
+    .map((e) => {
+      const payload = eventPayload(e);
+      const data = payload.data && typeof payload.data === 'object' ? payload.data as Record<string, unknown> : {};
+      const fields = Array.isArray(data.fields)
+        ? data.fields.filter((x): x is { key: string; label: string } => Boolean(x && typeof x === 'object' && typeof (x as { key?: unknown }).key === 'string' && typeof (x as { label?: unknown }).label === 'string'))
+        : [];
+      return {
+        label: typeof payload.detail === 'string' ? payload.detail : fields.map((f) => f.label).join(' · '),
+        fields,
+        at: e.occurred_at,
+      };
+    });
+}
+
+function taskStatusLabel(status: string, phase?: string | null): string {
+  const labels: Record<string, string> = {
+    QUEUED: 'Väntar i kö',
+    PREPARING: 'Förbereder',
+    BROWSER_RUNNING: 'Arbetar i browser',
+    RETRY_SCHEDULED: 'Retry planerad',
+    BLOCKED_HUMAN: 'Behöver info/verifiering',
+    SUBMIT_UNVERIFIED: 'Submit osäker',
+    SUBMITTED_VERIFIED: 'Verifierat skickad',
+    FAILED: 'Misslyckades',
+    SKIPPED: 'Hoppad',
+  };
+  return `${labels[status] ?? status}${phase ? ` · ${phase.replaceAll('_', ' ').toLowerCase()}` : ''}`;
+}
+
 export default function ApplicationsPage() {
   const { data, isLoading, isError } = useJobs();
   const { data: wpData } = useWaitpoints();
   const { data: applyRunsData } = useApplyRuns();
+  const { data: worklist } = useApplyWorklist();
   const { data: profileData } = useProfile();
   const queryClient = useQueryClient();
   const jobs = useMemo(() => data?.jobs ?? [], [data]);
   const waitpoints = wpData?.waitpoints ?? [];
   const latestRun = applyRunsData?.runs?.[0] ?? null;
-  const profile = profileData?.profile as { email?: string | null; gmail_email?: string | null; counts?: { jobs?: number; applications?: number; openWaitpoints?: number; applyRuns?: number } } | undefined;
+  const profile = profileData?.profile as {
+    email?: string | null;
+    gmail_email?: string | null;
+    counts?: { jobs?: number; applications?: number; openWaitpoints?: number; applyRuns?: number };
+    preferences?: { apply_requests?: { key: string; label: string }[] };
+  } | undefined;
+  const profileRequests = profile?.preferences?.apply_requests ?? [];
   const [confirming, setConfirming] = useState<string | null>(null);
 
   async function confirmWaitpoint(wp: Waitpoint) {
@@ -146,6 +212,7 @@ export default function ApplicationsPage() {
   const [verifyingGmail, setVerifyingGmail] = useState(false);
 
   const jobById = useMemo(() => new Map(jobs.map((j) => [j.id, j])), [jobs]);
+  const taskByJobId = useMemo(() => new Map((latestRun?.tasks ?? []).map((t) => [t.job_id, t])), [latestRun]);
   const unscoredCount = useMemo(() => jobs.filter((j) => j.score === null || j.score === undefined).length, [jobs]);
   const unverifiedCount = useMemo(() => jobs.filter((j) => j.status === 'SUBMIT_UNVERIFIED').length, [jobs]);
 
@@ -378,6 +445,27 @@ export default function ApplicationsPage() {
       {/* Live visualizer — what the agent + web-worker are doing, in real time. */}
       <LiveActivity className="mb-6" />
 
+      <ApplyMissionBoard worklist={worklist} />
+
+      {profileRequests.length > 0 && (
+        <div className="mb-6 rounded-xl border border-amber-300 bg-amber-50/70 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="text-sm font-medium text-amber-950">Agenten behöver mer profilinfo ({profileRequests.length})</p>
+              <p className="mt-1 text-xs text-amber-800">
+                Dessa fält kom från riktiga formulär. Fyll dem i Profilen så kommande ansökningar går smidigare automatiskt.
+              </p>
+            </div>
+            <Button size="sm" variant="outline" render={<a href="/profile" />}>
+              Öppna profil <ArrowUpRight className="size-4" aria-hidden="true" />
+            </Button>
+          </div>
+          <div className="mt-3 flex flex-wrap gap-1.5">
+            {profileRequests.slice(0, 10).map((field) => <Badge key={field.key} variant="outline">{field.label}</Badge>)}
+          </div>
+        </div>
+      )}
+
       <div className="mb-6 grid gap-3 md:grid-cols-4">
         <div className="rounded-lg border border-border bg-card p-4">
           <div className="mb-1 flex items-center gap-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
@@ -554,12 +642,73 @@ export default function ApplicationsPage() {
         </div>
       )}
 
-      <JobDrawer key={selected?.id ?? 'empty'} job={selected} onClose={() => setSelected(null)} />
+      <JobDrawer
+        key={selected?.id ?? 'empty'}
+        job={selected}
+        task={selected ? taskByJobId.get(selected.id) ?? null : null}
+        profileRequests={profileRequests}
+        onClose={() => setSelected(null)}
+      />
     </div>
   );
 }
 
-function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
+function ApplyMissionBoard({ worklist }: { worklist?: { running: WorkItem[]; waiting: WorkItem[]; blocked: WorkItem[]; finished: WorkItem[] } }) {
+  const running = worklist?.running ?? [];
+  const waiting = worklist?.waiting ?? [];
+  const blocked = worklist?.blocked ?? [];
+  const finished = worklist?.finished ?? [];
+  const next = waiting.slice(0, 4);
+  return (
+    <div className="mb-6 rounded-xl border border-border bg-card p-4">
+      <div className="mb-3 flex items-center justify-between gap-3">
+        <div>
+          <p className="flex items-center gap-2 text-sm font-medium">
+            <Target className="size-4 text-brand" aria-hidden="true" />
+            Uppdrag & turordning
+          </p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Workern tar ett jobb i taget enligt kön: öppna sida, hitta formulär, fyll, verifiera, eskalera vid hinder och fortsätt till nästa.
+          </p>
+        </div>
+        <Badge variant={running.length ? 'default' : waiting.length ? 'secondary' : 'outline'}>
+          {running.length ? 'Arbetar nu' : waiting.length ? 'Kö väntar' : 'Ingen aktiv kö'}
+        </Badge>
+      </div>
+      <div className="grid gap-3 md:grid-cols-4">
+        <MissionColumn title="Nu" items={running} empty="Ingen browser-task aktiv." tone="active" />
+        <MissionColumn title="Nästa" items={next} empty="Ingen kö." />
+        <MissionColumn title="Behöver lösas" items={blocked.slice(0, 4)} empty="Inga blockers." tone="blocked" />
+        <MissionColumn title="Senaste klart" items={finished.slice(0, 4)} empty="Inget avslutat senaste dygnet." tone="done" />
+      </div>
+    </div>
+  );
+}
+
+function MissionColumn({ title, items, empty, tone = 'normal' }: { title: string; items: WorkItem[]; empty: string; tone?: 'normal' | 'active' | 'blocked' | 'done' }) {
+  const toneClass =
+    tone === 'active' ? 'border-brand/30 bg-brand/5'
+    : tone === 'blocked' ? 'border-amber-300 bg-amber-50/60'
+    : tone === 'done' ? 'border-emerald-200 bg-emerald-50/50'
+    : 'border-border bg-muted/20';
+  return (
+    <section className={`rounded-lg border p-3 ${toneClass}`}>
+      <p className="mb-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">{title}</p>
+      <ul className="space-y-2">
+        {items.map((item) => (
+          <li key={item.taskId} className="min-w-0">
+            <p className="truncate text-sm font-medium">{item.title ?? item.jobKey}</p>
+            <p className="truncate text-xs text-muted-foreground">{item.company ?? 'Okänt företag'} · {taskStatusLabel(item.status, item.phase)}</p>
+            {item.report && <p className="mt-1 max-h-9 overflow-hidden text-xs text-muted-foreground">{item.report}</p>}
+          </li>
+        ))}
+        {items.length === 0 && <li className="text-xs text-muted-foreground">{empty}</li>}
+      </ul>
+    </section>
+  );
+}
+
+function JobDrawer({ job, task, profileRequests, onClose }: { job: Job | null; task: ApplyTask | null; profileRequests: { key: string; label: string }[]; onClose: () => void }) {
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [drafting, setDrafting] = useState(false);
@@ -576,6 +725,9 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
   const hasWorkerProblem = Boolean(job?.latest_error) || job?.status === 'FAILED';
   const submitUnverified = job?.status === 'SUBMIT_UNVERIFIED';
   const canRetryWorker = Boolean(job && !['APPLIED', 'REJECTED', 'DISCARDED'].includes(job.status) && (hasWorkerProblem || job.status === 'APPROVED'));
+  const report = latestWorkerReport(job);
+  const infoRequestsForJob = missingInfoEvents(job);
+  const globalRequestLabels = profileRequests.map((r) => r.label);
 
   const saveLetter = async () => {
     if (!app) return;
@@ -750,6 +902,85 @@ function JobDrawer({ job, onClose }: { job: Job | null; onClose: () => void }) {
             </SheetHeader>
 
             <div className="flex-1 space-y-6 overflow-y-auto px-6 py-5">
+              <section className="rounded-lg border border-border bg-muted/30 p-4 text-sm">
+                <div className="mb-2 flex items-center justify-between gap-3">
+                  <h3 className="flex items-center gap-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+                    <Target className="size-4" aria-hidden="true" /> Uppdrag
+                  </h3>
+                  <Badge variant={statusVariant(job.status)}>{statusLabel(job.status)}</Badge>
+                </div>
+                <p className="font-medium">Mål: fyll formuläret, bifoga CV, skicka och verifiera mottagning.</p>
+                <div className="mt-3 grid gap-2 sm:grid-cols-3">
+                  <div>
+                    <p className="text-xs text-muted-foreground">Worker-status</p>
+                    <p className="truncate">{task ? taskStatusLabel(task.status, task.phase) : 'Ingen aktiv task'}</p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-muted-foreground">Försök</p>
+                    <p>{task?.attempt_count ?? 0}</p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-muted-foreground">Provider</p>
+                    <p>{task?.provider ?? job.apply_method ?? 'Generic'}</p>
+                  </div>
+                </div>
+                {task?.last_error && <p className="mt-2 text-xs text-muted-foreground">Senaste hinder: {task.last_error}</p>}
+              </section>
+
+              {(infoRequestsForJob.length > 0 || globalRequestLabels.length > 0) && (
+                <section className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm">
+                  <div className="mb-1 flex items-center gap-2 font-medium text-amber-950">
+                    <AlertTriangle className="size-4" aria-hidden="true" />
+                    Information som gör agenten bättre
+                  </div>
+                  {infoRequestsForJob.length > 0 ? (
+                    <div className="space-y-2 text-amber-900">
+                      {infoRequestsForJob.map((request) => (
+                        <p key={`${request.at}-${request.label}`}>{request.label}</p>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-amber-900">Det finns öppna profilfrågor som kan hjälpa kommande ansökningar.</p>
+                  )}
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    {(infoRequestsForJob.flatMap((r) => r.fields.map((f) => f.label)).length
+                      ? infoRequestsForJob.flatMap((r) => r.fields.map((f) => f.label))
+                      : globalRequestLabels
+                    ).slice(0, 10).map((label) => <Badge key={label} variant="outline">{label}</Badge>)}
+                  </div>
+                  <Button className="mt-3" size="sm" variant="outline" render={<a href="/profile" />}>
+                    Fyll i i profilen <ArrowUpRight className="size-4" aria-hidden="true" />
+                  </Button>
+                </section>
+              )}
+
+              {report && (
+                <section className="rounded-lg border border-brand/25 bg-brand/5 p-4 text-sm">
+                  <div className="mb-2 flex items-center justify-between gap-3">
+                    <h3 className="flex items-center gap-2 text-xs font-medium uppercase tracking-[0.12em] text-brand">
+                      <ShieldCheck className="size-4" aria-hidden="true" /> Slutrapport
+                    </h3>
+                    <span className="text-xs text-muted-foreground">
+                      {new Date(report.at).toLocaleString('sv-SE', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                    </span>
+                  </div>
+                  <p className="leading-relaxed">{report.summary}</p>
+                  {report.answers.length > 0 && (
+                    <div className="mt-3 overflow-hidden rounded-lg border border-border bg-card">
+                      <div className="border-b border-border px-3 py-2 text-xs font-medium text-muted-foreground">Fält som faktiskt var ifyllda vid submit</div>
+                      <ul className="max-h-80 divide-y divide-border overflow-auto">
+                        {report.answers.map((answer, index) => (
+                          <li key={`${answer.q}-${index}`} className="grid gap-1 px-3 py-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+                            <span className="min-w-0 truncate text-muted-foreground" title={answer.q}>{answer.q}</span>
+                            <span className="min-w-0 truncate font-medium" title={answer.a}>{answer.a}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </section>
+              )}
+
               {submitUnverified && (
                 <section className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm">
                   <div className="mb-1 flex items-center gap-2 font-medium text-amber-950">
