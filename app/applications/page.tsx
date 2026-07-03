@@ -224,6 +224,7 @@ export default function ApplicationsPage() {
   const profileRequests = profile?.preferences?.apply_requests ?? [];
   const [confirming, setConfirming] = useState<string | null>(null);
   const [answeringWaitpoint, setAnsweringWaitpoint] = useState<string | null>(null);
+  const [checkingInboxWaitpoint, setCheckingInboxWaitpoint] = useState<string | null>(null);
   const [waitpointAnswers, setWaitpointAnswers] = useState<Record<string, Record<string, string>>>({});
 
   async function confirmWaitpoint(wp: Waitpoint) {
@@ -283,6 +284,43 @@ export default function ApplicationsPage() {
       toast.error('Kunde inte spara svar.', { id });
     } finally {
       setAnsweringWaitpoint(null);
+    }
+  }
+
+  async function checkInboxVerification(wp: Waitpoint) {
+    if (checkingInboxWaitpoint) return;
+    setCheckingInboxWaitpoint(wp.id);
+    const id = toast.loading('Letar efter verifieringskod eller magic link i Gmail…');
+    try {
+      const res = await fetch('/api/waitpoints/inbox-verification', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: wp.id }),
+      });
+      const json = await res.json().catch(() => ({ success: false }));
+      if (!res.ok || !json.success) throw new Error(json.error ?? 'Kunde inte kontrollera Gmail.');
+
+      if (json.found) {
+        toast.success('Hittade verifieringen i Gmail — workern försöker igen automatiskt.', { id });
+      } else if (json.needsReconnect || json.verification?.reason === 'gmail_not_connected' || json.verification?.reason === 'permission_denied') {
+        toast.warning('Gmail behöver kopplas om med läsbehörighet. Öppna Session och välj Koppla om Gmail.', { id });
+      } else if (json.alreadyResolved) {
+        toast.info('Den här blockern är redan löst. Workern fortsätter från kön.', { id });
+      } else {
+        toast.info('Ingen kod eller magic link hittades ännu. Vänta några sekunder och försök igen, eller klistra in den här.', { id });
+      }
+
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['waitpoints'] }),
+        queryClient.invalidateQueries({ queryKey: ['activity'] }),
+        queryClient.invalidateQueries({ queryKey: ['worklist'] }),
+        queryClient.invalidateQueries({ queryKey: ['jobs'] }),
+        queryClient.invalidateQueries({ queryKey: ['apply-runs'] }),
+      ]);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Kunde inte kontrollera Gmail.', { id });
+    } finally {
+      setCheckingInboxWaitpoint(null);
     }
   }
   const [sorting, setSorting] = useState<SortingState>([{ id: 'score', desc: true }]);
@@ -629,17 +667,30 @@ export default function ApplicationsPage() {
                           </label>
                         ))}
                       </div>
-                      <div className="flex justify-end">
+                      <div className="flex flex-wrap justify-end gap-2">
                         {questionDefs.some((q) => q.transient) && (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={confirming === wp.id}
-                            onClick={() => confirmWaitpoint(wp)}
-                          >
-                            {confirming === wp.id ? <Loader2 className="size-4 animate-spin" /> : <RotateCcw className="size-4" />}
-                            Försök automatiskt igen
-                          </Button>
+                          <>
+                            {waitpointNeedsEmailVerification(p) && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={checkingInboxWaitpoint === wp.id}
+                                onClick={() => checkInboxVerification(wp)}
+                              >
+                                {checkingInboxWaitpoint === wp.id ? <Loader2 className="size-4 animate-spin" /> : <MailCheck className="size-4" />}
+                                Kolla Gmail nu
+                              </Button>
+                            )}
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={confirming === wp.id}
+                              onClick={() => confirmWaitpoint(wp)}
+                            >
+                              {confirming === wp.id ? <Loader2 className="size-4 animate-spin" /> : <RotateCcw className="size-4" />}
+                              Försök automatiskt igen
+                            </Button>
+                          </>
                         )}
                         <Button size="sm" disabled={answeringWaitpoint === wp.id || !hasAnswers} onClick={() => answerWaitpoint(wp, questions)}>
                           {answeringWaitpoint === wp.id ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />}

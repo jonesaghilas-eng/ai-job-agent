@@ -297,14 +297,33 @@ async function maintenanceSweepIfDue(): Promise<void> {
   lastMaintenanceSweepAt = now;
   maintenanceSweepRunning = true;
   try {
-    const res = await api<{ staleTasks?: number; staleSubmissionIntents?: number; refreshedRuns?: number }>('/api/worker/maintenance', {
+    const res = await api<{
+      staleTasks?: number;
+      staleSubmissionIntents?: number;
+      refreshedRuns?: number;
+      inboxVerification?: {
+        checked: number;
+        found: number;
+        requeued: number;
+        skippedNoGmail: number;
+        needsReconnect?: unknown[];
+        errors?: unknown[];
+      };
+    }>('/api/worker/maintenance', {
       method: 'POST',
       body: JSON.stringify({ limit: 100 }),
     });
-    if ((res.staleTasks ?? 0) > 0 || (res.staleSubmissionIntents ?? 0) > 0) {
+    const inbox = res.inboxVerification;
+    if (
+      (res.staleTasks ?? 0) > 0 ||
+      (res.staleSubmissionIntents ?? 0) > 0 ||
+      (inbox && (inbox.checked > 0 || inbox.found > 0 || (inbox.needsReconnect?.length ?? 0) > 0 || (inbox.errors?.length ?? 0) > 0))
+    ) {
       console.log(
         `Maintenance sweep: staleTasks=${res.staleTasks ?? 0}, ` +
-        `staleSubmissionIntents=${res.staleSubmissionIntents ?? 0}, refreshedRuns=${res.refreshedRuns ?? 0}`,
+        `staleSubmissionIntents=${res.staleSubmissionIntents ?? 0}, refreshedRuns=${res.refreshedRuns ?? 0}, ` +
+        `inboxChecked=${inbox?.checked ?? 0}, inboxFound=${inbox?.found ?? 0}, inboxRequeued=${inbox?.requeued ?? 0}, ` +
+        `inboxNoGmail=${inbox?.skippedNoGmail ?? 0}, inboxReconnect=${inbox?.needsReconnect?.length ?? 0}, inboxErrors=${inbox?.errors?.length ?? 0}`,
       );
     }
   } catch (e) {
