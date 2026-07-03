@@ -138,6 +138,31 @@ export async function GET(req: Request) {
   for (const e of skyvernEvents) {
     if (!skyvernLastByJob.has(e.job_key)) skyvernLastByJob.set(e.job_key, e.occurred_at.toISOString());
   }
+  const resolvedAnswers = await prisma.waitpoint.findMany({
+    where: {
+      job_key: { in: jobs.map((j) => j.id) },
+      status: 'RESOLVED',
+      kind: 'ANSWER_QUESTION',
+    },
+    orderBy: { resolved_at: 'desc' },
+    select: { job_key: true, resolution: true },
+    take: 100,
+  });
+  const transientAnswersByJob = new Map<string, Record<string, string>>();
+  for (const wp of resolvedAnswers) {
+    if (transientAnswersByJob.has(wp.job_key)) continue;
+    const resolution = wp.resolution && typeof wp.resolution === 'object' ? wp.resolution as Record<string, unknown> : {};
+    const answers = Array.isArray(resolution.answers) ? resolution.answers : [];
+    const values: Record<string, string> = {};
+    for (const item of answers) {
+      if (!item || typeof item !== 'object') continue;
+      const answer = item as { label?: unknown; value?: unknown; transient?: unknown };
+      if (answer.transient !== true || typeof answer.label !== 'string' || typeof answer.value !== 'string') continue;
+      const key = answer.label.toLowerCase().replace(/[^a-z0-9åäö]+/g, '_').replace(/^_|_$/g, '').slice(0, 60);
+      if (key && answer.value.trim()) values[key] = answer.value.trim();
+    }
+    if (Object.keys(values).length > 0) transientAnswersByJob.set(wp.job_key, values);
+  }
   const jobById = new Map(jobs.map((job) => [job.id, job]));
   const owners = await prisma.user.findMany({
     where: { id: { in: [...new Set(jobs.map((j) => j.user_id))] } },
@@ -200,6 +225,7 @@ export async function GET(req: Request) {
         readyToSubmit: true,
         browserHealth: prefs?.browserHealth ?? [],
         applyProfile: prefs?.applyProfile ?? {},
+        transientAnswers: transientAnswersByJob.get(job.id) ?? {},
         engineStats: prefs?.engineStats ?? {},
         skyvernLastRunAt: skyvernLastByJob.get(job.id) ?? null,
         stagehandLlm: prefs?.stagehandLlm ?? null,

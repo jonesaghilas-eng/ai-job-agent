@@ -83,6 +83,23 @@ function waitpointCopy(kind: string) {
   return { text: 'Hård blocker', action: 'Fortsätt' };
 }
 
+function derivedWaitpointQuestions(prompt: ReturnType<typeof waitpointPrompt>): { label: string; transient: boolean }[] {
+  const missing = prompt.missing ?? [];
+  const explicit = missing
+    .map((m) => ({ label: (m.label ?? '').trim(), transient: /kod|code|2fa|mfa|verifier|bekräft|login|konto|magic link|bankid/i.test(`${m.label ?? ''} ${m.reason ?? ''}`) }))
+    .filter((q, index, arr) => q.label && q.label.length <= 120 && arr.findIndex((x) => x.label === q.label) === index)
+    .filter((q) => !/^captcha$/i.test(q.label));
+  if (explicit.length > 0) return explicit.slice(0, 6);
+  const text = `${prompt.summary ?? ''} ${prompt.provider ?? ''}`.toLowerCase();
+  if (/email_or_2fa|2fa|mfa|verification|verifier|bekräft|e-?post|sms|kod|code|magic link/.test(text)) {
+    return [{ label: 'Verifieringskod eller magic link från e-post/SMS', transient: true }];
+  }
+  if (/login|konto|account|sign in|logga in/.test(text)) {
+    return [{ label: 'Vad saknas för login/konto på sidan?', transient: true }];
+  }
+  return [];
+}
+
 function errorDetail(error: Job['latest_error']): string {
   if (!error) return '';
   const payload = error.payload;
@@ -216,7 +233,7 @@ export default function ApplicationsPage() {
 
   async function answerWaitpoint(wp: Waitpoint, questions: string[]) {
     const answers = questions
-      .map((q) => ({ label: q, value: (waitpointAnswers[wp.id]?.[q] ?? '').trim() }))
+      .map((q) => ({ label: q, value: (waitpointAnswers[wp.id]?.[q] ?? '').trim(), transient: /kod|code|2fa|mfa|verifier|bekräft|login|konto|magic link|bankid/i.test(q) }))
       .filter((a) => a.value.length > 0);
     if (answers.length === 0) return;
     setAnsweringWaitpoint(wp.id);
@@ -489,9 +506,8 @@ export default function ApplicationsPage() {
         }
       />
 
-      {/* Live visualizer — what the agent + web-worker are doing, in real time. */}
-      <LiveActivity className="mb-6" />
-
+      {/* ONE operations panel (Uppdrag & turordning). The full live event log is
+          intentionally tucked behind a toggle at the bottom of the page. */}
       <ApplyMissionBoard worklist={worklist} />
 
       {profileRequests.length > 0 && (
@@ -513,38 +529,8 @@ export default function ApplicationsPage() {
         </div>
       )}
 
-      <div className="mb-6 grid gap-3 md:grid-cols-4">
-        <div className="rounded-lg border border-border bg-card p-4">
-          <div className="mb-1 flex items-center gap-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
-            <Activity className="size-4" aria-hidden="true" /> Autopilot
-          </div>
-          <p className="text-2xl font-semibold">{latestRun?.status?.toLowerCase().replaceAll('_', ' ') ?? 'idle'}</p>
-          <p className="mt-1 text-xs text-muted-foreground">
-            {latestRun ? `${latestRun.tasks.filter((t) => ['QUEUED', 'BROWSER_RUNNING', 'RETRY_SCHEDULED'].includes(t.status)).length} aktiva · ${latestRun.total} totalt` : 'Ingen körning startad än'}
-          </p>
-        </div>
-        <div className="rounded-lg border border-border bg-card p-4">
-          <div className="mb-1 flex items-center gap-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
-            <ShieldCheck className="size-4" aria-hidden="true" /> Verifierade
-          </div>
-          <p className="text-2xl font-semibold">{latestRun?.submitted_count ?? 0}</p>
-          <p className="mt-1 text-xs text-muted-foreground">Endast portal/arbetsgivare-bekräftade submits räknas.</p>
-        </div>
-        <div className="rounded-lg border border-border bg-card p-4">
-          <div className="mb-1 flex items-center gap-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
-            <AlertTriangle className="size-4" aria-hidden="true" /> Blockers
-          </div>
-          <p className="text-2xl font-semibold">{latestRun?.blocked_count ?? waitpoints.length}</p>
-          <p className="mt-1 text-xs text-muted-foreground">CAPTCHA, BankID, 2FA, login eller saknad sann info.</p>
-        </div>
-        <div className="rounded-lg border border-border bg-card p-4">
-          <div className="mb-1 flex items-center gap-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
-            <Send className="size-4" aria-hidden="true" /> Osäker submit
-          </div>
-          <p className="text-2xl font-semibold">{latestRun?.unverified_count ?? jobs.filter((j) => j.status === 'SUBMIT_UNVERIFIED').length}</p>
-          <p className="mt-1 text-xs text-muted-foreground">Klickad men ingen bekräftelse hittades.</p>
-        </div>
-      </div>
+      {/* Stat cards removed: everything they said is already in Uppdrag & turordning
+          (one panel, one truth). Minimal UI per user request. */}
 
       {/* Scoring backlog progress. */}
       {scoreMsg && (
@@ -564,11 +550,8 @@ export default function ApplicationsPage() {
               const p = waitpointPrompt(wp.prompt);
               const copy = waitpointCopy(wp.kind);
               const fallbackTitle = p.summary || [p.provider, p.applyUrl].filter(Boolean).join(' · ') || 'Ansökan behöver åtgärd';
-              const questions = (p.missing ?? [])
-                .map((m) => (m.label ?? '').trim())
-                .filter((label, index, arr) => label && label.length <= 120 && arr.indexOf(label) === index)
-                .filter((label) => !/^captcha$|^login\/konto$/i.test(label))
-                .slice(0, 6);
+              const questionDefs = derivedWaitpointQuestions(p);
+              const questions = questionDefs.map((q) => q.label);
               const hasAnswers = questions.some((q) => (waitpointAnswers[wp.id]?.[q] ?? '').trim().length > 0);
               return (
                 <li key={wp.id} className="rounded-lg bg-card px-3 py-3 text-sm">
@@ -603,7 +586,9 @@ export default function ApplicationsPage() {
                   {questions.length > 0 && (
                     <div className="mt-3 space-y-2 rounded-lg bg-amber-50 p-3">
                       <p className="text-xs text-amber-900">
-                        Fyll bara det som är sant. Svaren sparas i Ansökningsinfo och återanvänds automatiskt nästa gång.
+                        {questionDefs.some((q) => q.transient)
+                          ? 'Fyll verifieringskod/länk eller vad som saknas för just den här ansökan. Det sparas inte som återanvändbar profilinfo.'
+                          : 'Fyll bara det som är sant. Svaren sparas i Ansökningsinfo och återanvänds automatiskt nästa gång.'}
                       </p>
                       <div className="grid gap-2 sm:grid-cols-2">
                         {questions.map((q) => (
@@ -615,7 +600,7 @@ export default function ApplicationsPage() {
                                 ...current,
                                 [wp.id]: { ...(current[wp.id] ?? {}), [q]: e.target.value },
                               }))}
-                              placeholder="Skriv ditt svar…"
+                              placeholder={questionDefs.find((item) => item.label === q)?.transient ? 'Kod, magic link eller kort förklaring…' : 'Skriv ditt svar…'}
                               className="h-8 bg-white"
                             />
                           </label>
@@ -640,6 +625,8 @@ export default function ApplicationsPage() {
           </ul>
         </div>
       )}
+
+      <ApplyReportsPanel finished={worklist?.finished ?? []} />
 
       {/* Live apply visualizer — see exactly what the agent does per job. */}
       {runLog.length > 0 && (
@@ -744,6 +731,15 @@ export default function ApplicationsPage() {
         </div>
       )}
 
+      {/* Full live event log — deliberately tucked away; the mission board above
+          is the primary view. Open only when you want the raw stream. */}
+      <details className="mt-6">
+        <summary className="cursor-pointer text-sm font-medium text-muted-foreground hover:text-foreground">
+          Visa full händelselogg & livevisualisering
+        </summary>
+        <LiveActivity className="mt-3" />
+      </details>
+
       <JobDrawer
         key={selected?.id ?? 'empty'}
         job={selected}
@@ -787,6 +783,56 @@ function ApplyMissionBoard({ worklist }: { worklist?: { running: WorkItem[]; wai
   );
 }
 
+function ApplyReportsPanel({ finished }: { finished: WorkItem[] }) {
+  const reports = finished.filter((item) => item.report || item.answers.length > 0).slice(0, 8);
+  if (reports.length === 0) return null;
+  return (
+    <section className="mb-6 rounded-xl border border-border bg-card p-4">
+      <div className="mb-3 flex items-center justify-between gap-3">
+        <div>
+          <p className="flex items-center gap-2 text-sm font-medium">
+            <ShieldCheck className="size-4 text-emerald-600" aria-hidden="true" />
+            Slutrapporter
+          </p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Läs exakt vad workern gjorde och vilka fråga-svar som fanns i formuläret vid slutet.
+          </p>
+        </div>
+        <Badge variant="outline">{reports.length} rapporter</Badge>
+      </div>
+      <ul className="space-y-2">
+        {reports.map((item) => (
+          <li key={item.taskId} className="rounded-lg border border-border bg-muted/20 p-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="truncate text-sm font-medium">{item.title ?? item.jobKey}</p>
+                <p className="truncate text-xs text-muted-foreground">{item.company ?? 'Okänt företag'} · {taskStatusLabel(item.status, item.phase)}</p>
+              </div>
+              <Badge variant={item.status === 'SUBMITTED_VERIFIED' ? 'default' : item.status === 'FAILED' ? 'destructive' : 'secondary'}>
+                {item.status === 'SUBMITTED_VERIFIED' ? 'Verifierad' : item.status === 'FAILED' ? 'Misslyckades' : item.status.toLowerCase().replaceAll('_', ' ')}
+              </Badge>
+            </div>
+            {item.report && <p className="mt-2 text-sm text-muted-foreground">{item.report}</p>}
+            {item.answers.length > 0 && (
+              <details className="mt-2 text-sm">
+                <summary className="cursor-pointer font-medium text-brand">Visa vad som fylldes i ({item.answers.length})</summary>
+                <dl className="mt-2 max-h-80 divide-y divide-border overflow-auto rounded-lg border border-border bg-card">
+                  {item.answers.map((answer, index) => (
+                    <div key={`${answer.q}-${index}`} className="grid gap-1 px-3 py-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]">
+                      <dt className="min-w-0 truncate text-muted-foreground" title={answer.q}>{answer.q}</dt>
+                      <dd className="min-w-0 break-words font-medium">{answer.a}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </details>
+            )}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 function MissionColumn({ title, items, empty, tone = 'normal' }: { title: string; items: WorkItem[]; empty: string; tone?: 'normal' | 'active' | 'blocked' | 'done' }) {
   const toneClass =
     tone === 'active' ? 'border-brand/30 bg-brand/5'
@@ -801,7 +847,25 @@ function MissionColumn({ title, items, empty, tone = 'normal' }: { title: string
           <li key={item.taskId} className="min-w-0">
             <p className="truncate text-sm font-medium">{item.title ?? item.jobKey}</p>
             <p className="truncate text-xs text-muted-foreground">{item.company ?? 'Okänt företag'} · {taskStatusLabel(item.status, item.phase)}</p>
-            {item.report && <p className="mt-1 max-h-9 overflow-hidden text-xs text-muted-foreground">{item.report}</p>}
+            {item.report && (
+              <details className="mt-1 text-xs text-muted-foreground">
+                <summary className="max-h-9 cursor-pointer overflow-hidden">{item.report.slice(0, 90)}{item.report.length > 90 ? '…' : ''}</summary>
+                <p className="mt-1 whitespace-normal">{item.report}</p>
+              </details>
+            )}
+            {(item.answers?.length ?? 0) > 0 && (
+              <details className="mt-1 text-xs">
+                <summary className="cursor-pointer font-medium text-brand">Vad som fylldes i ({item.answers!.length})</summary>
+                <dl className="mt-1 space-y-0.5 rounded-md bg-background/70 p-1.5">
+                  {item.answers!.map((qa, i) => (
+                    <div key={i} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)] gap-1.5">
+                      <dt className="truncate text-muted-foreground" title={qa.q}>{qa.q}</dt>
+                      <dd className="break-words font-medium">{qa.a}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </details>
+            )}
           </li>
         ))}
         {items.length === 0 && <li className="text-xs text-muted-foreground">{empty}</li>}

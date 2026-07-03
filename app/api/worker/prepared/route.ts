@@ -2,9 +2,27 @@ import { NextResponse } from 'next/server';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
 import { openWaitpoint, WaitpointKind, type WaitpointKind as WaitpointKindValue } from '@/lib/waitpoint';
+import { recordEvent, JobEventType } from '@/lib/events';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+
+function hasConcreteHumanAction(body: {
+  kind?: WaitpointKindValue;
+  missing?: { label: string; name?: string; reason: string; required?: boolean }[];
+  liveViewUrl?: string | null;
+  summary?: string;
+}) {
+  if (body.kind === WaitpointKind.SOLVE_CAPTCHA) return Boolean(body.liveViewUrl) || Boolean(body.summary);
+  if (body.kind === WaitpointKind.CONFIRM_SUBMIT) return true;
+  if (body.kind !== WaitpointKind.ANSWER_QUESTION) return true;
+  const missing = body.missing ?? [];
+  const concreteMissing = missing.filter((m) => {
+    const text = `${m.label ?? ''} ${m.name ?? ''} ${m.reason ?? ''}`.trim();
+    return text.length > 0 && !/^login\/konto\s+auth_automation_needs_human$/i.test(text);
+  });
+  return concreteMissing.length > 0 || Boolean(body.liveViewUrl);
+}
 
 /**
  * The worker has filled the form and is parked on it. Open a CONFIRM_SUBMIT
@@ -44,6 +62,27 @@ export async function POST(req: Request) {
     return NextResponse.json({ success: false, error: 'Missing jobKey' }, { status: 400 });
   }
   const kind = body.kind && Object.values(WaitpointKind).includes(body.kind) ? body.kind : WaitpointKind.CONFIRM_SUBMIT;
+
+  if (!hasConcreteHumanAction({ ...body, kind })) {
+    await withJobOwner(body.jobKey, async () => {
+      await recordEvent({
+        jobKey: body.jobKey!,
+        type: JobEventType.WORKER_STEP,
+        payload: {
+          step: 'Tom blocker avvisad',
+          detail: 'Workern försökte skapa en blocker utan konkret fråga. Den visas inte för användaren; jobbet ska återköas/repareras.',
+          data: { provider: body.provider ?? null, summary: body.summary ?? null },
+        },
+        source: 'worker',
+      });
+    });
+    return NextResponse.json({
+      success: true,
+      waitpointId: null,
+      ignored: true,
+      reason: 'empty_human_action',
+    });
+  }
 
   // Scope the waitpoint to the job's owner so it isn't orphaned (user_id='').
   const wp = await withJobOwner(body.jobKey, () =>

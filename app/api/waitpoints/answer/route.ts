@@ -10,6 +10,7 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9åäö]+/g, '_').replace(/^_|_$/g, '').slice(0, 40);
+const TRANSIENT_ANSWER = /verifieringskod|bekräftelsekod|engångskod|e-?postkod|sms[-\s]?kod|2fa|mfa|magic link|login|konto|kod|code|bankid/i;
 
 /**
  * Answer a blocked question with REAL information instead of a blind confirm:
@@ -18,14 +19,14 @@ const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9åäö]+/g, '_').re
  * so the worker retries WITH the new facts.
  */
 export async function POST(req: Request) {
-  let body: { id?: string; answers?: Array<{ label?: string; value?: string }> };
+  let body: { id?: string; answers?: Array<{ label?: string; value?: string; transient?: boolean }> };
   try {
     body = await req.json();
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid JSON body' }, { status: 400 });
   }
   const answers = (body.answers ?? [])
-    .map((a) => ({ label: (a.label ?? '').trim(), value: (a.value ?? '').trim() }))
+    .map((a) => ({ label: (a.label ?? '').trim(), value: (a.value ?? '').trim(), transient: a.transient === true || TRANSIENT_ANSWER.test(a.label ?? '') }))
     .filter((a) => a.label && a.value)
     .slice(0, 30);
   if (!body.id || answers.length === 0) {
@@ -40,12 +41,13 @@ export async function POST(req: Request) {
       });
       if (!wp) return NextResponse.json({ success: false, error: 'Waitpoint not found' }, { status: 404 });
 
-      // 1. Persist the truthful answers into the reusable profile map.
+      // 1. Persist reusable truthful answers into the profile map. Verification
+      // codes/magic links are transient and travel only with this retry.
       const fresh = await prisma.user.findUniqueOrThrow({ where: { id: user.id }, select: { preferences_json: true } });
       const prefs = parsePreferences(fresh.preferences_json);
       const profile = { ...prefs.apply_profile };
       const answeredKeys = new Set<string>();
-      for (const a of answers) {
+      for (const a of answers.filter((answer) => !answer.transient)) {
         const key = slug(a.label);
         if (!key) continue;
         profile[key] = a.value.slice(0, 300);
@@ -53,13 +55,20 @@ export async function POST(req: Request) {
       }
       const remainingRequests = prefs.apply_requests.filter((r) => !answeredKeys.has(r.key) && !answeredKeys.has(slug(r.label)));
       const next = sanitizePreferences({ apply_profile: profile, apply_requests: remainingRequests }, prefs);
-      await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(next) } });
+      if (answeredKeys.size > 0) {
+        await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(next) } });
+      }
 
       // 2. Resolve the waitpoint with the answers on record (idempotent-safe).
       if (wp.status === 'OPEN') {
         await resolveWaitpoint({
           id: wp.id,
-          resolution: { confirmed: true, mode: 'answered_inline', answeredLabels: answers.map((a) => a.label) },
+          resolution: {
+            confirmed: true,
+            mode: 'answered_inline',
+            answeredLabels: answers.map((a) => a.label),
+            answers: answers.map((a) => ({ label: a.label, value: a.value.slice(0, 500), transient: a.transient })),
+          },
         });
       }
 
@@ -89,7 +98,7 @@ export async function POST(req: Request) {
       await recordEvent({
         jobKey: wp.job_key,
         type: JobEventType.QUEUED,
-        payload: { reason: 'answered_inline', waitpointId: wp.id, answered: answers.map((a) => a.label) },
+        payload: { reason: 'answered_inline', waitpointId: wp.id, answered: answers.map((a) => a.label), transient: answers.filter((a) => a.transient).map((a) => a.label) },
         source: 'human',
       });
 

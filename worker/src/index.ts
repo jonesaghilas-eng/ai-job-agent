@@ -853,6 +853,9 @@ export interface QueueItem {
   // Personal-info map the user filled in the Profile tab (phone, address, salary, …)
   // used to fill form fields; grows as the agent requests missing fields.
   applyProfile?: Record<string, string>;
+  // One-job answers supplied from a waitpoint (verification code, magic link text).
+  // These are never reusable profile facts.
+  transientAnswers?: Record<string, string>;
   // The job owner's DeepSeek key (decrypted server-side) so the local DOM-assist can
   // run on the user's own model without any secret set on the worker.
   stagehandLlm?: { apiKey: string; baseUrl?: string; model?: string } | null;
@@ -2126,6 +2129,8 @@ async function autonomousDomSweep(page: Page, item: QueueItem): Promise<number> 
   const phone = account?.phone?.trim() ?? '';
   const email = account?.email?.trim() ?? '';
   const { fullName, firstName, lastName } = splitName(account?.name, email);
+  const transient = item.transientAnswers ?? {};
+  const verificationAnswer = Object.values(transient).find((value) => /\d{4,8}|https?:\/\//i.test(value)) ?? '';
   let changed = 0;
   for (const root of pageRoots(page)) {
     changed += await fillVisible(root, [
@@ -2136,6 +2141,18 @@ async function autonomousDomSweep(page: Page, item: QueueItem): Promise<number> 
       'input[placeholder*="email" i]',
       'input[placeholder*="e-post" i]',
     ], email, { all: true });
+    if (verificationAnswer) {
+      changed += await fillVisible(root, [
+        'input[autocomplete=one-time-code]',
+        'input[name*="code" i]',
+        'input[id*="code" i]',
+        'input[name*="kod" i]',
+        'input[id*="kod" i]',
+        'input[placeholder*="code" i]',
+        'input[placeholder*="kod" i]',
+        'input[placeholder*="verifier" i]',
+      ], verificationAnswer, { all: true });
+    }
     changed += await fillVisible(root, [
       'input[autocomplete=name]',
       'input[name*="full" i][name*="name" i]',
@@ -2202,6 +2219,8 @@ function safeOption(options: string[] | undefined, patterns: RegExp[]): string {
 function localBestEffortAnswers(item: QueueItem, fields: RawField[]): FieldAnswer[] {
   const email = item.applyAccount?.email?.trim() ?? '';
   const password = item.applyAccount?.password?.trim() ?? '';
+  const transient = item.transientAnswers ?? {};
+  const verificationAnswer = Object.values(transient).find((value) => /\d{4,8}|https?:\/\//i.test(value)) ?? '';
   const { fullName, firstName, lastName } = splitName(item.applyAccount?.name, email);
   return fields.map((field) => {
     const label = `${field.label ?? ''} ${field.name ?? ''}`.toLowerCase();
@@ -2215,6 +2234,9 @@ function localBestEffortAnswers(item: QueueItem, fields: RawField[]): FieldAnswe
     });
 
     if (email && (type === 'email' || /e-?post|e-?mail|email|mailadress/.test(label))) return answer(email, true, 'candidate_email');
+    if (verificationAnswer && /verification|verifiering|bekräftelse|engångs|one.?time|2fa|mfa|\bkod\b|\bcode\b/.test(label)) {
+      return answer(verificationAnswer, true, 'waitpoint_transient_verification_answer');
+    }
     if (password && type === 'password') return answer(password, true, 'apply_account_password');
     if (firstName && /förnamn|fornamn|first name|given name/.test(label)) return answer(firstName, true, 'candidate_first_name');
     if (lastName && /efternamn|last name|surname|family name/.test(label)) return answer(lastName, true, 'candidate_last_name');
@@ -2638,6 +2660,11 @@ function stagehandVariables(item: QueueItem): Record<string, { value: string; de
     const value = String(raw || '').trim();
     if (!value || variables[key]) continue;
     variables[key] = { value, description: `Reusable candidate application info: ${key.replace(/_/g, ' ')}` };
+  }
+  for (const [key, raw] of Object.entries(item.transientAnswers ?? {})) {
+    const value = String(raw || '').trim();
+    if (!value || variables[key]) continue;
+    variables[key] = { value, description: `One-time waitpoint answer for this application only: ${key.replace(/_/g, ' ')}` };
   }
   return variables;
 }

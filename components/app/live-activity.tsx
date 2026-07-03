@@ -415,6 +415,20 @@ function waitpointCopy(kind: string) {
   return { title: 'Väntar på dig', action: 'Fortsätt' };
 }
 
+function waitpointQuestions(prompt: WaitpointPrompt): { label: string; transient: boolean }[] {
+  const explicit = (prompt.missing ?? [])
+    .map((m) => ({ label: (m.label ?? '').trim(), transient: /kod|code|2fa|mfa|verifier|bekräft|login|konto|magic link|bankid/i.test(`${m.label ?? ''} ${m.reason ?? ''}`) }))
+    .filter((q, i, arr) => q.label && q.label.length <= 120 && arr.findIndex((x) => x.label === q.label) === i)
+    .filter((q) => !/^captcha$/i.test(q.label));
+  if (explicit.length > 0) return explicit.slice(0, 8);
+  const text = `${prompt.summary ?? ''} ${prompt.provider ?? ''}`.toLowerCase();
+  if (/email_or_2fa|2fa|mfa|verification|verifier|bekräft|e-?post|sms|kod|code|magic link/.test(text)) {
+    return [{ label: 'Verifieringskod eller magic link från e-post/SMS', transient: true }];
+  }
+  if (/login|konto|account|sign in|logga in/.test(text)) return [{ label: 'Vad saknas för login/konto på sidan?', transient: true }];
+  return [];
+}
+
 function WaitpointAction({
   waitpoint,
   resolving,
@@ -433,11 +447,8 @@ function WaitpointAction({
   const applyUrl = prompt.applyUrl || waitpoint.job?.apply_target || waitpoint.job?.url || '';
   // Real answers instead of a blind confirm: the questions the worker couldn't
   // answer become inputs; saved answers land in Ansökningsinfo and the job requeues.
-  const questions = (prompt.missing ?? [])
-    .map((m) => (m.label ?? '').trim())
-    .filter((label, i, arr) => label && label.length <= 120 && arr.indexOf(label) === i)
-    .filter((label) => !/^captcha$|^login\/konto$/i.test(label))
-    .slice(0, 8);
+  const questionDefs = waitpointQuestions(prompt);
+  const questions = questionDefs.map((q) => q.label);
   const [values, setValues] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -451,7 +462,13 @@ function WaitpointAction({
       const res = await fetch('/api/waitpoints/answer', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: waitpoint.id, answers: filledAnswers }),
+        body: JSON.stringify({
+          id: waitpoint.id,
+          answers: filledAnswers.map((answer) => ({
+            ...answer,
+            transient: questionDefs.find((q) => q.label === answer.label)?.transient ?? false,
+          })),
+        }),
       });
       if (res.ok) {
         setSaved(true);
@@ -522,7 +539,11 @@ function WaitpointAction({
             </label>
           ))}
           <div className="flex items-center justify-between gap-2 pt-1">
-            <p className="text-[11px] text-amber-800">Svaren sparas i din Ansökningsinfo och återanvänds i alla framtida ansökningar.</p>
+            <p className="text-[11px] text-amber-800">
+              {questionDefs.some((q) => q.transient)
+                ? 'Detta används bara för den här ansökan och sparas inte som profilfakta.'
+                : 'Svaren sparas i din Ansökningsinfo och återanvänds i alla framtida ansökningar.'}
+            </p>
             <button
               type="button"
               disabled={saving || filledAnswers.length === 0}
