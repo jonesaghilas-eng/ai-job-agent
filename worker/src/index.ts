@@ -73,7 +73,7 @@ const STAGEHAND_MAX_STEPS = Number(process.env.STAGEHAND_MAX_STEPS ?? '8');
 const STAGEHAND_TOOL_TIMEOUT_MS = Number(process.env.STAGEHAND_TOOL_TIMEOUT_MS ?? '45000');
 const STAGEHAND_OWNED_MAX_STEPS = Number(process.env.STAGEHAND_OWNED_MAX_STEPS ?? '28');
 // DeepSeek is text-only: fail fast on hung tools (a dead CDP frame otherwise burns
-// 90s × 28 steps) and hard-cap the whole owned run so the chain reaches Skyvern.
+// 90s × 28 steps) and hard-cap the whole owned run so the chain reaches normal retry/diagnostics.
 const STAGEHAND_OWNED_TOOL_TIMEOUT_MS = Number(process.env.STAGEHAND_OWNED_TOOL_TIMEOUT_MS ?? '30000');
 const STAGEHAND_OWNED_DEADLINE_MS = Number(process.env.STAGEHAND_OWNED_DEADLINE_MS ?? String(6 * 60 * 1000));
 // Production default: deterministic Playwright first, Stagehand as assist/fallback.
@@ -84,7 +84,10 @@ const INBOX_VERIFICATION_POLL_MS = Number(process.env.INBOX_VERIFICATION_POLL_MS
 const BROWSERBASE_CAPTCHA_WAIT_MS = Number(process.env.BROWSERBASE_CAPTCHA_WAIT_MS ?? '45000');
 const SKYVERN_API_KEY = process.env.SKYVERN_API_KEY ?? '';
 const SKYVERN_BASE_URL = (process.env.SKYVERN_BASE_URL ?? 'https://api.skyvern.com').replace(/\/$/, '');
-const SKYVERN_ENABLED = process.env.SKYVERN_ENABLED !== 'false' && Boolean(SKYVERN_API_KEY);
+// Skyvern is currently opt-in only. Swedish job flows rarely need a CAPTCHA
+// cloud agent, and a disabled Skyvern layer was adding noisy "fallback missing"
+// events. Set SKYVERN_ENABLED=true + SKYVERN_API_KEY to re-enable later.
+const SKYVERN_ENABLED = process.env.SKYVERN_ENABLED === 'true' && Boolean(SKYVERN_API_KEY);
 const SKYVERN_ENGINE = process.env.SKYVERN_ENGINE ?? 'skyvern-2.0';
 const SKYVERN_MAX_STEPS = Number(process.env.SKYVERN_MAX_STEPS ?? '25');
 // Trial-tier Skyvern runs queue + reason slowly; 8 min gave up mid-run and the
@@ -362,8 +365,8 @@ function diagnoseOutcome(phase: string, lastEvents: Array<{ step: string; detail
       varfor: 'Ansökningssidan gick inte att ladda (nere, långsam eller blockerar datacenter-IP).',
       atgard: 'Återförsöks automatiskt; kvarstår det behövs Browserbase (residential IP).' },
     { re: /CAPTCHA/i,
-      varfor: 'CAPTCHA/bot-skydd stoppade flödet och Skyvern löste den inte denna gång.',
-      atgard: 'Nytt Skyvern-försök nästa fönster, eller lös den manuellt via live-vyn.' },
+      varfor: 'CAPTCHA/bot-skydd stoppade flödet.',
+      atgard: 'Jobbet återförsöks med lokal diagnostik. Kvarstår det behövs inloggad browserprofil eller manuell kontroll.' },
     { re: /LOGIN|AUTH|verifieringskod|magic.?link/i,
       varfor: 'Portalen kräver konto/inloggning med verifieringssteg som inte kunde slutföras automatiskt.',
       atgard: 'Logga in en gång via live-vyn — sessionen sparas i browserprofilen och återanvänds för alla framtida jobb på portalen.' },
@@ -379,9 +382,6 @@ function diagnoseOutcome(phase: string, lastEvents: Array<{ step: string; detail
     { re: /SUBMIT.*UNVERIFIED|unverified/i,
       varfor: 'Submit klickades men portalen visade ingen läsbar bekräftelse (vissa visar bara ett mejl).',
       atgard: 'Kolla om du fått bekräftelsemejl — då är den skickad. Jobbet omkörs inte automatiskt (dubbelspärr).' },
-    { re: /skyvern_recent_run_skipped|Skyvern (terminated|canceled|timed)/i,
-      varfor: 'Skyvern-molnkörningen nådde inte verifierad submit inom fönstret.',
-      atgard: 'Ny körning tillåts efter kreditfönstret; sidan kan kräva manuell inloggning första gången.' },
   ];
   for (const r of RULES) if (r.re.test(hay)) return { varfor: r.varfor, atgard: r.atgard };
   return null;
@@ -394,7 +394,6 @@ function buildRunReport(jobKey: string, status: string, phase: string): string {
   const minutes = Math.max(1, Math.round((Date.now() - j[0].t) / 60000));
   const engines: string[] = [];
   if (j.some((e) => /Stagehand-superagent startar/.test(e.step))) engines.push('AI-agent (DeepSeek)');
-  if (j.some((e) => /Skyvern run skapad/.test(e.step))) engines.push('Skyvern');
   if (j.some((e) => /Analyserar sida/.test(e.step))) engines.push('Playwright');
   const filled = j.filter((e) => /^Fyllde \d+ av \d+/.test(e.step) && e.detail)
     .flatMap((e) => (e.detail ?? '').split(' · '))
@@ -409,7 +408,7 @@ function buildRunReport(jobKey: string, status: string, phase: string): string {
   const verification = verifyEvent
     ? /ansökningslista/.test(verifyEvent.step) ? 'verifierad i portalens ansökningslista'
       : /Stagehand/.test(verifyEvent.step) ? 'verifierad på kvittosidan (AI-agent)'
-        : /Skyvern/.test(verifyEvent.step) ? 'verifierad via Skyvern' : 'verifierad på kvittosidan'
+        : 'verifierad på kvittosidan'
     : status === 'SUBMITTED_VERIFIED' ? 'verifierad' : 'ingen portalbekräftelse sedd';
   const blockers = j.filter((e) => /Pausad|parkeras|Behöver sann information|kunde inte bevisas/.test(e.step)).map((e) => e.step).slice(0, 3);
   const diagnosis = status !== 'SUBMITTED_VERIFIED' ? diagnoseOutcome(phase, j) : null;
@@ -3283,8 +3282,7 @@ async function runSkyvernFallback(args: {
   reason: string;
 }): Promise<SkyvernFallbackResult> {
   if (!SKYVERN_ENABLED) {
-    await report(args.item.jobKey, 'Skyvern fallback ej aktiv', 'SKYVERN_API_KEY saknas eller SKYVERN_ENABLED=false.');
-    return { attempted: false, submitted: false, reason: 'skyvern_api_key_missing_or_disabled' };
+    return { attempted: false, submitted: false, reason: 'skyvern_disabled' };
   }
   // Both memory (fast) and the DB-backed timestamp (survives worker deploys).
   const persisted = args.item.skyvernLastRunAt ? Date.parse(args.item.skyvernLastRunAt) : 0;
@@ -3976,17 +3974,17 @@ async function waitForWaitpointResolution(jobKey: string, waitpointId: string): 
 function requiresHumanTruth(missing: MissingField[]): boolean {
   return missing.some((field) => {
     const text = `${field.label} ${field.name ?? ''} ${field.reason}`.toLowerCase();
-    // CAPTCHA is deliberately NOT here: Skyvern solves CAPTCHAs, so captcha fields
-    // route through the engine chain instead of stopping it. Only true identity/
-    // authorization walls (BankID, 2FA, personnummer, references) require a human.
+    // CAPTCHA is deliberately NOT here: it should retry/diagnose through the
+    // browser chain instead of being treated as missing truthful user data.
+    // Identity/authorization walls (BankID, 2FA, personnummer, references) require a human.
     return /bankid|2fa|two.?factor|mfa|verification|verifiering|kod|code|personnummer|social security|ssn|national id|passnummer|passport|referens|reference/.test(text);
   });
 }
 
 function isHardVerificationBlockerText(value: string | null | undefined): boolean {
   const text = String(value ?? '').toLowerCase();
-  // CAPTCHA is intentionally NOT here: Skyvern is the second-layer handler for
-  // CAPTCHA-like pages. This hard stop is for account/email verification flows
+  // CAPTCHA is intentionally NOT here: CAPTCHA-like pages retry/diagnose through
+  // the browser chain. This hard stop is for account/email verification flows
   // that require inbox/SMS/BankID continuation.
   return /bankid|two.?factor|2fa|mfa|verification code|email code|sms code|e-?postkod|sms-kod|bekräftelsekod|engångskod|one[-\s]?time code|magic link|skicka kod|send code|reset code|password reset|glömt lösenord|forgot password/.test(text);
 }
@@ -4071,8 +4069,8 @@ async function softEscalate(args: {
     });
     return;
   }
-  // CAPTCHA phases stay IN the chain — Skyvern solves CAPTCHAs. Only identity
-  // walls (BankID, missing truthful facts, email verification) bypass the engines.
+  // CAPTCHA phases stay IN the retry chain. Only identity walls (BankID,
+  // missing truthful facts, email verification) bypass the engines.
   if (!/BANKID|MISSING_TRUTHFUL|EMAIL_|SUBMIT_CONFIRMATION_REQUIRED/i.test(args.phase)) {
     const stagehandOwned = await runLocalStagehandOwnedFullApply({
       item: args.item,
@@ -4345,8 +4343,8 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
     await report(item.jobKey, 'Öppnade ansökningssidan');
 
     // Self-improving engine order: skip Stagehand-first on providers where it has
-    // repeatedly failed without a single success — the deterministic path (or
-    // Skyvern) starts instead, and the stats keep updating so the decision heals
+    // repeatedly failed without a single success — the deterministic path starts
+    // instead, and the stats keep updating so the decision heals
     // itself if the portal changes.
     const firstProviderStats = item.engineStats?.[providerForUrl(item.applyUrl)]?.stagehand;
     const stagehandDiscouraged = Boolean(firstProviderStats && firstProviderStats.ok === 0 && firstProviderStats.fail >= 3);
@@ -4363,8 +4361,8 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
       });
       if (ownedFirst.submitted) return;
       // Duplicate-apply guard: a clicked-but-unverified submit means the application
-      // may already be in — Skyvern (a fresh cloud browser re-applying from scratch)
-      // must NOT run after that. Mark unverified and stop the chain here.
+      // may already be in — a fresh re-apply engine must NOT run after that.
+      // Mark unverified and stop the chain here.
       if (ownedFirst.clickedSubmit) {
         await report(item.jobKey, 'Lokal Stagehand klickade submit men verifierade inte', ownedFirst.reason ?? 'Fortsätter inte blint för att undvika dubbelansökan.');
         await api('/api/worker/unverified-submission', {
@@ -4464,19 +4462,21 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
         }
         if (captchaCleared) continue;
         if (captcha) {
-          await report(item.jobKey, 'CAPTCHA upptäckt — eskalerar till Skyvern', `${provider} · andra automationslagret`);
-          const skyvern = await runSkyvernFallback({
-            item,
+          if (SKYVERN_ENABLED) {
+            await report(item.jobKey, 'CAPTCHA upptäckt — molnagent försöker', `${provider} · andra automationslagret`);
+            const skyvern = await runSkyvernFallback({
+              item,
+              provider,
+              stageReport,
+              reason: 'CAPTCHA detected by page classifier',
+            });
+            if (skyvern.submitted || skyvern.clickedSubmit) return;
+          }
+          await report(item.jobKey, 'CAPTCHA/robot-kontroll upptäckt', 'Molnfallback är avstängd; jobbet återköas med lokal diagnostik.');
+          await reportTask(item, 'RETRY_SCHEDULED', 'CAPTCHA_LOCAL_RETRY', {
             provider,
             stageReport,
-            reason: 'CAPTCHA detected by page classifier',
-          });
-          if (skyvern.submitted || skyvern.clickedSubmit) return;
-          await report(item.jobKey, 'Skyvern löste inte CAPTCHA-flödet', skyvern.reason ?? 'ingen verifierad submit');
-          await reportTask(item, 'RETRY_SCHEDULED', 'CAPTCHA_SKYVERN_RETRY', {
-            provider,
-            stageReport,
-            lastError: skyvern.reason ?? 'Skyvern did not verify CAPTCHA flow',
+            lastError: 'captcha_or_robot_check_detected',
           });
           return;
         }
@@ -4502,19 +4502,21 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
         } else {
         const authNeedsCaptchaSolver = /captcha|robot|verify you are human|human_verification_required/i.test(authReason);
         if (!captcha && authNeedsCaptchaSolver) {
-          await report(item.jobKey, 'Login/konto träffade CAPTCHA — eskalerar till Skyvern', `${provider} · ${authReason || 'captcha_or_robot_check'}`);
-          const skyvern = await runSkyvernFallback({
-            item,
+          if (SKYVERN_ENABLED) {
+            await report(item.jobKey, 'Login/konto träffade robot-kontroll — molnagent försöker', `${provider} · ${authReason || 'captcha_or_robot_check'}`);
+            const skyvern = await runSkyvernFallback({
+              item,
+              provider,
+              stageReport,
+              reason: `Auth flow CAPTCHA/robot check: ${authReason || 'captcha_or_robot_check'}`,
+            });
+            if (skyvern.submitted || skyvern.clickedSubmit) return;
+          }
+          await report(item.jobKey, 'Login/konto stoppades av robot-kontroll', authReason || 'captcha_or_robot_check');
+          await reportTask(item, 'RETRY_SCHEDULED', 'AUTH_ROBOT_LOCAL_RETRY', {
             provider,
             stageReport,
-            reason: `Auth flow CAPTCHA/robot check: ${authReason || 'captcha_or_robot_check'}`,
-          });
-          if (skyvern.submitted || skyvern.clickedSubmit) return;
-          await report(item.jobKey, 'Skyvern löste inte auth/CAPTCHA-flödet', skyvern.reason ?? 'ingen verifierad submit');
-          await reportTask(item, 'RETRY_SCHEDULED', 'AUTH_CAPTCHA_SKYVERN_RETRY', {
-            provider,
-            stageReport,
-            lastError: skyvern.reason ?? 'Skyvern did not verify auth CAPTCHA flow',
+            lastError: authReason || 'captcha_or_robot_check',
           });
           return;
         }

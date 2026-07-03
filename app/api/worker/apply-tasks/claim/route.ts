@@ -123,21 +123,6 @@ export async function GET(req: Request) {
     where: { id: { in: claimed.map((t) => t.job_id) }, apply_method: { in: ['FORM', 'EXTERNAL'] }, apply_target: { not: null } },
     select: { id: true, title: true, company: true, apply_target: true, url: true, user_id: true },
   });
-  // Persisted Skyvern recency per job — the worker's in-memory credit guard resets
-  // on every deploy, which let retries spawn a fresh cloud run per container.
-  const skyvernEvents = await prisma.jobEvent.findMany({
-    where: {
-      job_key: { in: jobs.map((j) => j.id) },
-      type: 'WORKER_STEP',
-      payload: { path: ['step'], equals: 'Skyvern run skapad' },
-    },
-    orderBy: { occurred_at: 'desc' },
-    select: { job_key: true, occurred_at: true },
-  });
-  const skyvernLastByJob = new Map<string, string>();
-  for (const e of skyvernEvents) {
-    if (!skyvernLastByJob.has(e.job_key)) skyvernLastByJob.set(e.job_key, e.occurred_at.toISOString());
-  }
   const resolvedAnswers = await prisma.waitpoint.findMany({
     where: {
       job_key: { in: jobs.map((j) => j.id) },
@@ -227,7 +212,7 @@ export async function GET(req: Request) {
         applyProfile: prefs?.applyProfile ?? {},
         transientAnswers: transientAnswersByJob.get(job.id) ?? {},
         engineStats: prefs?.engineStats ?? {},
-        skyvernLastRunAt: skyvernLastByJob.get(job.id) ?? null,
+        skyvernLastRunAt: null,
         stagehandLlm: prefs?.stagehandLlm ?? null,
         applyAccount: prefs?.applyAccount ?? { email: null, password: null, autoCreate: false },
       };

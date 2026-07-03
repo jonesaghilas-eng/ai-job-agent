@@ -295,7 +295,7 @@ function phaseLabel(phase: string | null | undefined): string {
     STARTING: 'Öppnar browser',
     CHECKING_BROWSER_HEALTH: 'Kontrollerar browser-session',
     LOCAL_STAGEHAND_OWNED_RUNNING: 'Stagehand fyller/fortsätter formuläret',
-    SKYVERN_RUNNING: 'Skyvern fallback arbetar',
+    SKYVERN_RUNNING: 'Molnagent arbetar',
     SUBMITTED_VERIFIED: 'Verifierad submit',
     VERIFIED_BY_GMAIL_CONFIRMATION: 'Verifierad via Gmail-kvitto',
     SUBMIT_UNVERIFIED: 'Submit klickad men ej verifierad',
@@ -530,7 +530,7 @@ function MissionPanel({
           : 'Idle';
 
   const continuation = hasApplyWork
-    ? 'Fortföljer med lease + retry: mjuka fel återköas, Stagehand/Skyvern används som fallback, maintenance städar fastnade tasks.'
+    ? 'Fortföljer med lease + retry: mjuka fel återköas, Stagehand används som fallback, maintenance städar fastnade tasks.'
     : run
       ? 'Fortföljer tills tidsbudgeten är slut: hämta fler jobb, poängsätt, ranka och skriv utkast.'
       : 'När ett uppdrag startas visas nästa handling här innan worker-events börjar rulla.';
@@ -982,7 +982,7 @@ function QueueColumn({ title, empty, children }: { title: string; empty: string;
  * sida N", "Läste steg", poll countdowns) is noise behind the details toggle.
  */
 export const MILESTONE_STEP =
-  /^(Slutrapport|Skickade ansökan|Submit klickad|Köade|Öppnade ansökningssidan|Laddade upp CV|CV återbifogat|Fyllde \d|Skyvern (run skapad|klickade|kunde inte|löste)|Lokal Stagehand(-superagent startar| klickade| kunde inte)|CAPTCHA|Pausad|Behöver sann information|Obligatoriska fält saknas|Obligatoriskt CV|Verifierad via|Fel\b|.*misslyckades|.*parkeras|Autopilot (eskalerar|går vidare))/i;
+  /^(Slutrapport|Skickade ansökan|Submit klickad|Köade|Öppnade ansökningssidan|Laddade upp CV|CV återbifogat|Fyllde \d|Lokal Stagehand(-superagent startar| klickade| kunde inte)|CAPTCHA|Pausad|Behöver sann information|Obligatoriska fält saknas|Obligatoriskt CV|Verifierad via|Fel\b|.*misslyckades|.*parkeras|Autopilot (eskalerar|går vidare))/i;
 
 function ActivityRow({ item: e }: { item: FeedItem }) {
   const meta = EVENT[e.type] ?? { label: e.type, Icon: Activity };

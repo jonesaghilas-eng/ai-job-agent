@@ -42,18 +42,18 @@ path, because cloud quota must never stop the apply queue. Set
 runtime again. Otherwise the worker uses a local persistent profile
 (`USER_DATA_DIR`).
 
-## Stagehand + Skyvern escalation
+## Stagehand escalation
 
-The worker first uses deterministic Playwright, then local Stagehand, then
-Skyvern if configured. This keeps normal forms cheap/fast while still giving hard
-pages a heavier AI-browser fallback.
+The worker first uses deterministic Playwright, then local Stagehand when normal
+selectors are not enough. This keeps normal Swedish job forms cheap, fast, and
+predictable without burning cloud-agent quota.
 
 - `NO_FORM_FOUND`: ask Stagehand to find the actual application form/apply path.
 - Missing required fields: ask Stagehand to fill the remaining safe fields.
 - No next/submit selector: ask Stagehand to advance the current application step.
-- Authorized submit selector missing or submit unverified: ask Stagehand, then
-  Skyvern, to complete the whole application. The app is marked applied only
-  after portal/employer confirmation is detected.
+- Authorized submit selector missing or submit unverified: ask Stagehand to
+  repair/finalize the application. The app is marked applied only after
+  portal/employer confirmation is detected.
 
 Tuning:
 
@@ -61,10 +61,8 @@ Tuning:
 - `STAGEHAND_LOCAL=false` disables local Stagehand.
 - `STAGEHAND_MODE` defaults to `dom`.
 - `STAGEHAND_LOCAL_OWNED=false` disables the Stagehand-owned local browser fallback.
-- `SKYVERN_API_KEY` enables Skyvern as the third fallback.
-- `SKYVERN_ENGINE` defaults to `skyvern-2.0`.
-- `SKYVERN_MAX_STEPS` defaults to `25`.
-- `SKYVERN_TIMEOUT_MS` defaults to 8 minutes.
+- Skyvern is currently disabled by default. To experiment later, set
+  `SKYVERN_ENABLED=true` plus `SKYVERN_API_KEY`.
 - `BROWSERBASE_CAPTCHA_WAIT_MS` gives Browserbase time to clear supported
   CAPTCHA challenges only when Browserbase runtime is explicitly enabled.
 
