@@ -584,16 +584,28 @@ function parsePrompt(prompt: unknown): WaitpointPrompt {
   return prompt && typeof prompt === 'object' ? (prompt as WaitpointPrompt) : {};
 }
 
-function waitpointCopy(kind: string) {
+function waitpointNeedsEmailVerification(prompt: WaitpointPrompt): boolean {
+  const text = `${prompt.summary ?? ''} ${prompt.provider ?? ''} ${(prompt.missing ?? []).map((m) => `${m.label ?? ''} ${m.reason ?? ''}`).join(' ')}`.toLowerCase();
+  return /email_or_2fa|2fa|mfa|verification|verifier|bekräft|e-?post|sms|kod|code|magic link/.test(text);
+}
+
+function displayWaitpointSummary(prompt: WaitpointPrompt): string | null {
+  if (waitpointNeedsEmailVerification(prompt)) {
+    return 'E-postverifiering krävs. Klistra in kod/magic-link eller kör automatiskt igen när inbox/Gmail är ansluten.';
+  }
+  return prompt.summary ?? null;
+}
+
+function waitpointCopy(kind: string, prompt?: WaitpointPrompt) {
   if (kind === 'SOLVE_CAPTCHA') return { title: 'CAPTCHA kräver dig', action: 'Done, fortsätt' };
+  if (prompt && waitpointNeedsEmailVerification(prompt)) return { title: 'E-postverifiering krävs', action: 'Försök igen' };
   if (kind === 'ANSWER_QUESTION') return { title: 'Sann info/verifiering krävs', action: 'Klart, fortsätt' };
   if (kind === 'CONFIRM_SUBMIT') return { title: 'Autopilot-submit', action: 'Fortsätt' };
   return { title: 'Väntar på dig', action: 'Fortsätt' };
 }
 
 function waitpointQuestions(prompt: WaitpointPrompt): { label: string; transient: boolean }[] {
-  const text = `${prompt.summary ?? ''} ${prompt.provider ?? ''} ${(prompt.missing ?? []).map((m) => `${m.label ?? ''} ${m.reason ?? ''}`).join(' ')}`.toLowerCase();
-  const isEmailVerification = /email_or_2fa|2fa|mfa|verification|verifier|bekräft|e-?post|sms|kod|code|magic link/.test(text);
+  const isEmailVerification = waitpointNeedsEmailVerification(prompt);
   const explicit = (prompt.missing ?? [])
     .map((m) => {
       const rawLabel = (m.label ?? '').trim();
@@ -608,6 +620,7 @@ function waitpointQuestions(prompt: WaitpointPrompt): { label: string; transient
   if (isEmailVerification) {
     return [{ label: 'Verifieringskod eller magic link från e-post/SMS', transient: true }];
   }
+  const text = `${prompt.summary ?? ''} ${prompt.provider ?? ''}`.toLowerCase();
   if (/login|konto|account|sign in|logga in/.test(text)) return [{ label: 'Vad saknas för login/konto på sidan?', transient: true }];
   return [];
 }
@@ -623,9 +636,10 @@ function WaitpointAction({
 }) {
   const queryClient = useQueryClient();
   const prompt = parsePrompt(waitpoint.prompt);
-  const copy = waitpointCopy(waitpoint.kind);
+  const copy = waitpointCopy(waitpoint.kind, prompt);
   const title = waitpoint.job ? `${waitpoint.job.title} · ${waitpoint.job.company}` : (prompt.summary || 'Ansökan behöver åtgärd');
-  const detail = [prompt.provider, prompt.summary && waitpoint.job ? prompt.summary : null].filter(Boolean).join(' · ');
+  const summary = displayWaitpointSummary(prompt);
+  const detail = [prompt.provider, summary && waitpoint.job ? summary : null].filter(Boolean).join(' · ');
   const liveUrl = prompt.liveViewUrl || '';
   const applyUrl = prompt.applyUrl || waitpoint.job?.apply_target || waitpoint.job?.url || '';
   // Real answers instead of a blind confirm: the questions the worker couldn't

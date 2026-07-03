@@ -70,9 +70,24 @@ function waitpointPrompt(prompt: unknown): {
     : {};
 }
 
-function waitpointCopy(kind: string) {
+function waitpointNeedsEmailVerification(prompt: ReturnType<typeof waitpointPrompt>): boolean {
+  const text = `${prompt.summary ?? ''} ${prompt.provider ?? ''} ${(prompt.missing ?? []).map((m) => `${m.label ?? ''} ${m.reason ?? ''}`).join(' ')}`.toLowerCase();
+  return /email_or_2fa|2fa|mfa|verification|verifier|bekräft|e-?post|sms|kod|code|magic link/.test(text);
+}
+
+function displayWaitpointSummary(prompt: ReturnType<typeof waitpointPrompt>): string | null {
+  if (waitpointNeedsEmailVerification(prompt)) {
+    return 'E-postverifiering krävs. Workern försökte automatiskt; klistra in kod/magic-link eller kör automatiskt igen när inbox/Gmail är ansluten.';
+  }
+  return prompt.summary ?? null;
+}
+
+function waitpointCopy(kind: string, prompt?: ReturnType<typeof waitpointPrompt>) {
   if (kind === 'SOLVE_CAPTCHA') {
     return { text: 'CAPTCHA kräver dig — öppna live browser, lös och fortsätt', action: 'Done, fortsätt' };
+  }
+  if (prompt && waitpointNeedsEmailVerification(prompt)) {
+    return { text: 'E-postverifiering krävs — kod/magic-link eller automatiskt återförsök', action: 'Försök igen' };
   }
   if (kind === 'ANSWER_QUESTION') {
     return { text: 'Hård blocker: sann info eller verifiering krävs', action: 'Klart, fortsätt' };
@@ -85,8 +100,7 @@ function waitpointCopy(kind: string) {
 
 function derivedWaitpointQuestions(prompt: ReturnType<typeof waitpointPrompt>): { label: string; transient: boolean }[] {
   const missing = prompt.missing ?? [];
-  const text = `${prompt.summary ?? ''} ${prompt.provider ?? ''} ${missing.map((m) => `${m.label ?? ''} ${m.reason ?? ''}`).join(' ')}`.toLowerCase();
-  const isEmailVerification = /email_or_2fa|2fa|mfa|verification|verifier|bekräft|e-?post|sms|kod|code|magic link/.test(text);
+  const isEmailVerification = waitpointNeedsEmailVerification(prompt);
   const explicit = missing
     .map((m) => {
       const rawLabel = (m.label ?? '').trim();
@@ -101,6 +115,7 @@ function derivedWaitpointQuestions(prompt: ReturnType<typeof waitpointPrompt>): 
   if (isEmailVerification) {
     return [{ label: 'Verifieringskod eller magic link från e-post/SMS', transient: true }];
   }
+  const text = `${prompt.summary ?? ''} ${prompt.provider ?? ''}`.toLowerCase();
   if (/login|konto|account|sign in|logga in/.test(text)) {
     return [{ label: 'Vad saknas för login/konto på sidan?', transient: true }];
   }
@@ -555,7 +570,8 @@ export default function ApplicationsPage() {
             {waitpoints.map((wp) => {
               const j = jobs.find((x) => x.id === wp.job_key) ?? wp.job ?? null;
               const p = waitpointPrompt(wp.prompt);
-              const copy = waitpointCopy(wp.kind);
+              const copy = waitpointCopy(wp.kind, p);
+              const displaySummary = displayWaitpointSummary(p);
               const fallbackTitle = p.summary || [p.provider, p.applyUrl].filter(Boolean).join(' · ') || 'Ansökan behöver åtgärd';
               const questionDefs = derivedWaitpointQuestions(p);
               const questions = questionDefs.map((q) => q.label);
@@ -566,9 +582,9 @@ export default function ApplicationsPage() {
                     <div className="min-w-0">
                       <p className="truncate font-medium">{j ? `${j.title} · ${j.company}` : fallbackTitle}</p>
                       <p className="mt-0.5 text-xs text-amber-800">{copy.text}</p>
-                      {(p.provider || p.summary) && (
+                      {(p.provider || displaySummary) && (
                         <p className="mt-1 truncate text-xs text-muted-foreground">
-                          {[p.provider, p.summary && j ? p.summary : null].filter(Boolean).join(' · ')}
+                          {[p.provider, displaySummary && j ? displaySummary : null].filter(Boolean).join(' · ')}
                         </p>
                       )}
                     </div>
