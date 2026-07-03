@@ -62,6 +62,7 @@ export async function GET() {
 
       const enrich = (t: (typeof tasks)[number]) => ({
         taskId: t.id,
+        jobId: t.job_id,
         jobKey: t.job_id,
         title: jobById.get(t.job_id)?.title ?? null,
         company: jobById.get(t.job_id)?.company ?? null,

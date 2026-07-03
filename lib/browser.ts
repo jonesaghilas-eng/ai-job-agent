@@ -24,6 +24,29 @@ const apiKey = () => process.env.BROWSERBASE_API_KEY ?? '';
 const projectId = () => process.env.BROWSERBASE_PROJECT_ID ?? '';
 const projectBody = () => (projectId() ? { projectId: projectId() } : {});
 
+export class BrowserbaseApiError extends Error {
+  readonly status: number;
+  readonly body: string;
+
+  constructor(path: string, status: number, body: string) {
+    const quota = status === 402;
+    super(quota
+      ? `Browserbase-kvot slut (402). Lokal worker kan fortsätta, men live login-browser/session-check är avstängt tills kvoten är löst.`
+      : `Browserbase ${path} failed (${status})${body ? `: ${body.slice(0, 240)}` : ''}`);
+    this.name = 'BrowserbaseApiError';
+    this.status = status;
+    this.body = body;
+  }
+
+  get quotaExhausted(): boolean {
+    return this.status === 402;
+  }
+}
+
+export function isBrowserbaseQuotaError(error: unknown): error is BrowserbaseApiError {
+  return error instanceof BrowserbaseApiError && error.quotaExhausted;
+}
+
 /** True when the operator has wired a central Browserbase key — i.e. the feature is available. */
 export function browserConfigured(): boolean {
   return Boolean(apiKey());
@@ -39,7 +62,8 @@ async function bb<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
   if (!res.ok) {
-    throw new Error(`Browserbase ${path} failed (${res.status})`);
+    const body = await res.text().catch(() => '');
+    throw new BrowserbaseApiError(path, res.status, body);
   }
   return (await res.json()) as T;
 }

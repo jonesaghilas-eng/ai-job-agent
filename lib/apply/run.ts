@@ -198,7 +198,7 @@ export async function createApplyRun(args: {
     }
 
     return created;
-  });
+  }, { timeout: 20_000, maxWait: 10_000 });
 
   await Promise.all(
     browserJobs.map((job) =>

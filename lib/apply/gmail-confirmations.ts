@@ -198,7 +198,7 @@ async function markVerifiedFromGmail(job: CandidateJob, match: GmailConfirmation
           },
         });
       }
-    });
+    }, { timeout: 20_000, maxWait: 10_000 });
     await Promise.all([...new Set(tasks.map((task) => task.apply_run_id))].map((runId) => refreshApplyRunCounts(runId)));
     await recordEvent({
       jobKey: job.id,

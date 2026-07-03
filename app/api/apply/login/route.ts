@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { withUser } from '@/lib/with-tenant';
-import { connectBrowser, harvestSessionCookies, releaseBrowserSession } from '@/lib/browser';
+import { connectBrowser, harvestSessionCookies, isBrowserbaseQuotaError, releaseBrowserSession } from '@/lib/browser';
 import { saveApplySession, listApplySessions } from '@/lib/apply-session';
 
 export const runtime = 'nodejs';
@@ -37,6 +37,14 @@ export async function POST(req: Request) {
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'login flow failed';
+    if (isBrowserbaseQuotaError(error)) {
+      return NextResponse.json({
+        success: false,
+        quotaExhausted: true,
+        fallback: 'local',
+        error: message,
+      });
+    }
     return NextResponse.json({ success: false, error: message }, { status: message === 'UNAUTHENTICATED' ? 401 : 500 });
   }
 }

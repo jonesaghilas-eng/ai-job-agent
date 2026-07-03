@@ -63,7 +63,7 @@ export async function POST(req: Request) {
         },
         data: { status: 'PREPARED', last_error: null, in_flight_at: null },
       });
-    });
+    }, { timeout: 20_000, maxWait: 10_000 });
 
     await recordEvent({
       jobKey: job.id,

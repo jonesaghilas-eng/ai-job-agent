@@ -46,7 +46,7 @@ export async function POST(req: Request) {
           await tx.application.update({ where: { id: application.id }, data: { status: 'SUBMITTED' } });
         }
         return upd.count > 0;
-      });
+      }, { timeout: 20_000, maxWait: 10_000 });
       const tasks = await prisma.applyTask.findMany({
         where: { job_id: body.jobKey, status: { notIn: [ApplyTaskStatus.SUBMITTED_VERIFIED, ApplyTaskStatus.SKIPPED] } },
         select: { id: true, apply_run_id: true },

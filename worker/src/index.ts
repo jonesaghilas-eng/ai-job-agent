@@ -35,6 +35,7 @@ const BROWSERBASE_WORKER_ENABLED = process.env.BROWSERBASE_WORKER_ENABLED === 't
 const useBrowserbase = BROWSERBASE_WORKER_ENABLED && Boolean(BB_API_KEY);
 const REQUIRE_BROWSERBASE = process.env.REQUIRE_BROWSERBASE === 'true';
 const APPLY_BROWSER_MODE = (process.env.APPLY_BROWSER_MODE ?? 'local').toLowerCase();
+const BROWSERBASE_ESCALATION_ENABLED = process.env.BROWSERBASE_ESCALATION_ENABLED === 'true';
 
 // `npm start -- --login` (or LOGIN_MODE=true): sign in ONCE so the session persists.
 // With Browserbase it prints a live-view URL; locally it opens a visible browser.
@@ -922,6 +923,9 @@ function chooseBrowserRuntime(item: QueueItem): BrowserRuntime {
   if (!useBrowserbase) return 'local';
   if (APPLY_BROWSER_MODE === 'local') return 'local';
   if (APPLY_BROWSER_MODE === 'browserbase' || APPLY_BROWSER_MODE === 'cloud') return 'browserbase';
+  // Tiered cloud escalation is opt-in. Browserbase quota failures must never
+  // silently turn normal retries into a dead cloud path.
+  if (!BROWSERBASE_ESCALATION_ENABLED) return 'local';
   // Circuit breaker open (quota/session failures) → local, so retries aren't wasted.
   if (!browserbaseAvailable()) return 'local';
 
@@ -936,6 +940,7 @@ function chooseBrowserRuntime(item: QueueItem): BrowserRuntime {
 
 function shouldEscalateWithBrowserbase(item: QueueItem, phase: string): boolean {
   if (!useBrowserbase) return false;
+  if (!BROWSERBASE_ESCALATION_ENABLED) return false;
   if (!browserbaseAvailable() || !item.contextId) return false;
   if ((item.phase ?? '').startsWith('ESCALATE_BROWSERBASE')) return false;
   if (phase.startsWith('ESCALATE_BROWSERBASE')) return false;
@@ -1289,6 +1294,15 @@ async function fetchCvFile(jobKey: string): Promise<{ filename: string; mime: st
   const mime = res.headers.get('content-type') || 'application/pdf';
   const buf = Buffer.from(await res.arrayBuffer());
   return { filename, mime, buf };
+}
+
+async function prepareCvForBrowserAgent(jobKey: string): Promise<{ path: string; filename: string } | null> {
+  const cv = await fetchCvFile(jobKey);
+  if (!cv) return null;
+  const safeName = cv.filename.replace(/[^\w.-]+/g, '_') || 'CV.pdf';
+  const tmp = path.join(os.tmpdir(), `nexus-stagehand-cv-${jobKey}-${Date.now()}-${safeName}`);
+  fs.writeFileSync(tmp, cv.buf);
+  return { path: tmp, filename: safeName };
 }
 
 /**
@@ -3484,6 +3498,7 @@ async function runLocalStagehandOwnedFullApply(args: {
 
   let stagehand: StagehandClient | null = null;
   let ownedPage: StagehandOwnedPage | null = null;
+  let agentCv: { path: string; filename: string } | null = null;
   // Function-scoped submit evidence: if anything throws AFTER a submit may have been
   // clicked, the catch must still return clickedSubmit=true, or the caller's
   // duplicate-apply guard is blind and launches another engine on a sent form.
@@ -3541,6 +3556,10 @@ async function runLocalStagehandOwnedFullApply(args: {
     await ownedPage.goto(beforeUrl, { waitUntil: 'domcontentloaded', timeoutMs: 45_000 });
     await ownedPage.waitForLoadState('domcontentloaded', 15_000).catch(() => {});
     await ownedPage.waitForTimeout(1200);
+    agentCv = await prepareCvForBrowserAgent(args.item.jobKey).catch(() => null);
+    if (agentCv) {
+      await report(args.item.jobKey, 'CV tillgängligt för Stagehand', agentCv.filename);
+    }
 
     const systemPrompt = [
       'You are Nexus Apply Superagent, running in a local persistent browser profile without Browserbase.',
@@ -3560,6 +3579,9 @@ async function runLocalStagehandOwnedFullApply(args: {
       'Navigate from the listing to the real form if needed.',
       'Fill every visible required field with the candidate facts below. Fill optional contact/profile fields too when you have a matching real fact.',
       'Do NOT type a field\'s example/placeholder text — if you lack a real value, leave the field empty.',
+      agentCv
+        ? `CV_UPLOAD: if the form asks for a resume/CV/file upload, upload this local file path exactly: ${agentCv.path} (${agentCv.filename}).`
+        : 'CV_UPLOAD: no CV file path is available. If CV upload is strictly required and no file is already attached, report "CV required".',
       'For yes/no eligibility questions, answer yes only for age 18+, work authorization, privacy/terms consent, and basic availability when supported by the facts.',
       'ACCOUNT RULE: if the portal requires a candidate account, CREATE one — find and click "Skapa konto"/"Registrera"/"Sign up"/"Create account" when only a login form is visible, register with the candidate email and the %password% variable (repeat it in confirm-password fields), then continue the application. If the account already exists, log in with the same credentials instead. If an email verification code, SMS code, BankID, or CAPTCHA appears, stop and describe exactly what is needed.',
       'Try buttons labeled Ansök, Skicka, Skicka ansökan, Submit, Send, Continue, Next, Fortsätt, Apply, Start application.',
@@ -3663,6 +3685,7 @@ async function runLocalStagehandOwnedFullApply(args: {
     return { attempted: true, submitted: false, clickedSubmit: sawSubmitEvidence, reason: message };
   } finally {
     await stagehand?.close({ force: true }).catch(() => {});
+    if (agentCv?.path) fs.unlink(agentCv.path, () => {});
   }
 }
 
@@ -4262,7 +4285,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
           provider: providerForUrl(item.applyUrl),
           lastError: acquireError.message,
         });
-        if (browserbaseEscalated) return;
+        if (browserbaseEscalated && acquireError.phase !== 'BROWSERBASE_QUOTA_EXHAUSTED') return;
         perJob = await acquire(true, undefined, 'local', localProfileKey(item));
         context = perJob.context;
       }
@@ -5518,7 +5541,7 @@ async function main() {
   console.log(
     `Nexus apply worker started. App: ${APP_URL}. Poll: ${POLL_INTERVAL_MS}ms. ` +
     `Browser: ${APPLY_BROWSER_MODE === 'tiered'
-      ? `tiered local-first${useBrowserbase ? ' + Browserbase fallback' : ''}`
+      ? `tiered local-first${useBrowserbase && BROWSERBASE_ESCALATION_ENABLED ? ' + Browserbase fallback' : ''}`
       : useBrowserbase
         ? 'Browserbase (cloud, per-user)'
         : REQUIRE_BROWSERBASE

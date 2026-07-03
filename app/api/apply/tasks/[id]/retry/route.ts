@@ -36,7 +36,7 @@ export async function POST(_req: Request, { params }: { params: Promise<{ id: st
         where: { job_key: task.job_id, status: 'OPEN' },
         data: { status: 'EXPIRED' },
       });
-    });
+    }, { timeout: 20_000, maxWait: 10_000 });
 
     await recordEvent({
       jobKey: task.job_id,
@@ -48,4 +48,3 @@ export async function POST(_req: Request, { params }: { params: Promise<{ id: st
     return NextResponse.json({ success: true, run });
   });
 }
-

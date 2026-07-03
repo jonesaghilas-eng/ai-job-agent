@@ -147,7 +147,7 @@ export async function applyTiered(user: User, jobId: string): Promise<TierResult
         },
       },
     });
-  });
+  }, { timeout: 20_000, maxWait: 10_000 });
   await recordEvent({ jobKey: jobId, type: JobEventType.QUEUED, source: 'app' });
   await recordEvent({
     jobKey: jobId,

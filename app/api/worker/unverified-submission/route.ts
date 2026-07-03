@@ -72,7 +72,7 @@ export async function POST(req: Request) {
           last_error: body.reason ?? 'submit_clicked_no_confirmation',
         },
       });
-    });
+    }, { timeout: 20_000, maxWait: 10_000 });
     const tasks = await prisma.applyTask.findMany({ where: { job_id: body.jobKey }, select: { apply_run_id: true } });
     await Promise.all([...new Set(tasks.map((task) => task.apply_run_id))].map((runId) => refreshApplyRunCounts(runId)));
 

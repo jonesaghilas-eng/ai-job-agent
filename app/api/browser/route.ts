@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { withUser } from '@/lib/with-tenant';
-import { browserStatus, checkBrowserHealth, connectBrowser } from '@/lib/browser';
+import { browserStatus, checkBrowserHealth, connectBrowser, isBrowserbaseQuotaError } from '@/lib/browser';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -21,6 +21,14 @@ export async function POST(req: Request) {
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Could not start the browser session';
+    if (isBrowserbaseQuotaError(error)) {
+      return NextResponse.json({
+        success: false,
+        quotaExhausted: true,
+        fallback: 'local',
+        error: message,
+      });
+    }
     const status = /not enabled/.test(message) ? 400 : 502;
     if (status === 502) console.error('browser connect failed:', error);
     return NextResponse.json({ success: false, error: message }, { status });
@@ -36,6 +44,14 @@ export async function PUT() {
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Could not check browser sessions';
+    if (isBrowserbaseQuotaError(error)) {
+      return NextResponse.json({
+        success: false,
+        quotaExhausted: true,
+        fallback: 'local',
+        error: message,
+      });
+    }
     const status = /not enabled|Connect the apply-browser/.test(message) ? 400 : 502;
     if (status === 502) console.error('browser health check failed:', error);
     return NextResponse.json({ success: false, error: message }, { status });

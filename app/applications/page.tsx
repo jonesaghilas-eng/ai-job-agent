@@ -510,6 +510,29 @@ export default function ApplicationsPage() {
         },
         sortUndefined: 'last',
       },
+      {
+        id: 'report',
+        header: 'Logg',
+        cell: ({ row }) => {
+          const j = row.original;
+          const hasReport = Boolean(latestWorkerReport(j));
+          const hasProblem = Boolean(j.latest_error) || ['FAILED', 'SUBMIT_UNVERIFIED', 'APPLIED'].includes(j.status);
+          if (!hasReport && !hasProblem) return <span className="text-xs text-muted-foreground">—</span>;
+          return (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={(e) => {
+                e.stopPropagation();
+                setSelected(j);
+              }}
+            >
+              <FileText className="size-4" aria-hidden="true" />
+              Rapport
+            </Button>
+          );
+        },
+      },
     ],
     [picked],
   );
@@ -608,6 +631,7 @@ export default function ApplicationsPage() {
             {waitpoints.map((wp) => {
               const j = jobs.find((x) => x.id === wp.job_key) ?? wp.job ?? null;
               const p = waitpointPrompt(wp.prompt);
+              const fullJob = j?.id ? jobById.get(j.id) ?? null : null;
               const copy = waitpointCopy(wp.kind, p);
               const displaySummary = displayWaitpointSummary(p);
               const fallbackTitle = p.summary || [p.provider, p.applyUrl].filter(Boolean).join(' · ') || 'Ansökan behöver åtgärd';
@@ -635,6 +659,11 @@ export default function ApplicationsPage() {
                       {!p.liveViewUrl && (p.applyUrl || j?.apply_target || j?.url) && (
                         <Button size="sm" variant="outline" onClick={() => window.open(p.applyUrl ?? j?.apply_target ?? j?.url ?? '', '_blank', 'noopener,noreferrer')}>
                           <ExternalLink className="size-4" /> Öppna ansökan
+                        </Button>
+                      )}
+                      {fullJob && (
+                        <Button size="sm" variant="outline" onClick={() => setSelected(fullJob)}>
+                          <FileText className="size-4" /> Logg
                         </Button>
                       )}
                       {questions.length === 0 && (
@@ -711,7 +740,14 @@ export default function ApplicationsPage() {
         </div>
       )}
 
-      <ApplyReportsPanel finished={worklist?.finished ?? []} />
+      <ApplyReportsPanel
+        finished={worklist?.finished ?? []}
+        onOpen={(jobId) => {
+          const job = jobById.get(jobId);
+          if (job) setSelected(job);
+          else toast.info('Rapporten finns, men jobbet syns inte i aktuell lista ännu. Uppdatera sidan.');
+        }}
+      />
 
       {/* Live apply visualizer — see exactly what the agent does per job. */}
       {runLog.length > 0 && (
@@ -827,7 +863,7 @@ export default function ApplicationsPage() {
   );
 }
 
-function ApplyReportsPanel({ finished }: { finished: WorkItem[] }) {
+function ApplyReportsPanel({ finished, onOpen }: { finished: WorkItem[]; onOpen: (jobId: string) => void }) {
   const reports = finished.filter((item) => item.report || item.answers.length > 0).slice(0, 8);
   if (reports.length === 0) return null;
   return (
@@ -857,6 +893,12 @@ function ApplyReportsPanel({ finished }: { finished: WorkItem[] }) {
               </Badge>
             </div>
             {item.report && <p className="mt-2 text-sm text-muted-foreground">{item.report}</p>}
+            <div className="mt-2 flex justify-end">
+              <Button size="sm" variant="outline" onClick={() => onOpen(item.jobId)}>
+                <FileText className="size-4" aria-hidden="true" />
+                Öppna full rapport
+              </Button>
+            </div>
             {item.answers.length > 0 && (
               <details className="mt-2 text-sm">
                 <summary className="cursor-pointer font-medium text-brand">Visa vad som fylldes i ({item.answers.length})</summary>

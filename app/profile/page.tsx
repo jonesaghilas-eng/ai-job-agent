@@ -683,6 +683,10 @@ function ApplyBrowserCard() {
       });
       const d = await res.json().catch(() => ({ success: false }));
       if (!res.ok || !d.success) {
+        if (d.quotaExhausted) {
+          toast.warning('Browserbase-kvoten är slut. Autopilot kör lokal Stagehand/Chromium; live login-browser är pausad tills kvoten är löst.');
+          return;
+        }
         toast.error(d.error ?? 'Kunde inte starta webbläsaren.');
         return;
       }
@@ -702,6 +706,10 @@ function ApplyBrowserCard() {
       const res = await fetch('/api/browser', { method: 'PUT' });
       const d = await res.json().catch(() => ({ success: false }));
       if (!res.ok || !d.success) {
+        if (d.quotaExhausted) {
+          toast.warning('Browserbase-kvoten är slut. Session-check är pausad, men lokala workern fortsätter.');
+          return;
+        }
         toast.error(d.error ?? 'Kunde inte kontrollera sessioner.');
         return;
       }
@@ -745,6 +753,9 @@ function ApplyBrowserCard() {
           </p>
         ) : (
           <div className="space-y-4">
+            <p className="rounded-lg border border-border bg-muted/30 p-3 text-sm text-muted-foreground">
+              Om Browserbase svarar 402 kör autopilot vidare lokalt med Stagehand/Chromium. Login-browser och session-check behöver Browserbase-kvot, men själva ansökningskön ska inte stanna på det.
+            </p>
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/30 p-3">
               <span className={`inline-flex items-center gap-1.5 text-sm ${status.connected ? healthy ? 'text-emerald-700' : 'text-amber-700' : 'text-muted-foreground'}`}>
                 {status.connected ? healthy ? <ShieldCheck className="size-4" /> : <Clock className="size-4" /> : <AlertTriangle className="size-4" />}

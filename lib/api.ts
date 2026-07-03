@@ -78,6 +78,7 @@ export type ApplyRun = {
 
 export type WorkItem = {
   taskId: string;
+  jobId: string;
   jobKey: string;
   title: string | null;
   company: string | null;
