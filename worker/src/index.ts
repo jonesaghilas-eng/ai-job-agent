@@ -3469,7 +3469,7 @@ async function runLocalStagehandOwnedFullApply(args: {
       'Fill every visible required field with the candidate facts below. Fill optional contact/profile fields too when you have a matching real fact.',
       'Do NOT type a field\'s example/placeholder text — if you lack a real value, leave the field empty.',
       'For yes/no eligibility questions, answer yes only for age 18+, work authorization, privacy/terms consent, and basic availability when supported by the facts.',
-      'For account creation/login, use the email plus the %password% variable if provided; if an email verification code, SMS code, BankID, or CAPTCHA appears, stop and describe it.',
+      'ACCOUNT RULE: if the portal requires a candidate account, CREATE one — find and click "Skapa konto"/"Registrera"/"Sign up"/"Create account" when only a login form is visible, register with the candidate email and the %password% variable (repeat it in confirm-password fields), then continue the application. If the account already exists, log in with the same credentials instead. If an email verification code, SMS code, BankID, or CAPTCHA appears, stop and describe exactly what is needed.',
       'Try buttons labeled Ansök, Skicka, Skicka ansökan, Submit, Send, Continue, Next, Fortsätt, Apply, Start application.',
       'After submit, wait for confirmation text or URL before finishing.',
       stagehandFactsBlock(args.item),
@@ -3679,6 +3679,34 @@ export async function attemptAccountAutomation(page: Page, item: QueueItem): Pro
     return { status: 'needs_human', reason: 'captcha_or_robot_check' };
   }
   if (isHardVerificationBlockerText(text)) {
+    // 1. FIRST: a code/magic-link the user pasted inline (waitpoint answer) travels
+    // with this retry as a transient answer — consume it before anything else.
+    const transientEntries = Object.entries(item.transientAnswers ?? {});
+    const pasted = transientEntries.find(([k, v]) => /kod|code|verif|2fa|mfa|magic/.test(k) && v.trim())?.[1]
+      ?? transientEntries.map(([, v]) => v.trim()).find((v) => /^\d{4,8}$/.test(v) || /^https?:\/\//i.test(v));
+    if (pasted) {
+      const value = pasted.trim();
+      if (/^https?:\/\//i.test(value)) {
+        await report(item.jobKey, 'Öppnar magic-link du klistrade in');
+        await page.goto(value, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+        await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => {});
+        if (!isHardVerificationBlockerText(await bodyText(page))) {
+          return { status: 'continued', reason: 'user_pasted_magic_link' };
+        }
+      } else {
+        const filled = await fillInboxCode(page, value);
+        if (filled) {
+          await clickAction(page, ['Verifiera', 'Bekräfta', 'Fortsätt', 'Skicka', 'Logga in', 'Verify', 'Confirm', 'Continue', 'Submit']);
+          await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => {});
+          await page.waitForTimeout(1500);
+          if (!isHardVerificationBlockerText(await bodyText(page))) {
+            await report(item.jobKey, 'Verifieringskod du klistrade in fungerade — fortsätter');
+            return { status: 'continued', reason: 'user_pasted_code_accepted' };
+          }
+        }
+      }
+    }
+    // 2. Then the automated inbox route (requires Gmail read consent — optional).
     const continued = await continueWithInboxVerification(page, item, page.url(), providerForUrl(item.applyUrl));
     if (continued) return { status: 'continued', reason: 'inbox_verification_completed' };
     return { status: 'needs_human', reason: 'email_or_2fa_verification_required' };
@@ -4341,7 +4369,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
         const waitpointId = await parkWaitpoint({
           item,
           kind: captcha ? 'SOLVE_CAPTCHA' : 'ANSWER_QUESTION',
-          summary: `${reason}. Öppna live browser, lös steget i samma inloggade session och tryck Done, fortsätt. Workern väntar upp till ${Math.round(HUMAN_HANDOFF_TIMEOUT_MS / 60000)} minuter och fortsätter automatiskt om du hinner.`,
+          summary: `${reason}. Två vägar: klistra in verifieringskoden/magic-länken från din e-post direkt i svarsfältet här (workern använder den vid omkörningen), ELLER öppna live browser, lös steget manuellt och tryck Done. Workern väntar upp till ${Math.round(HUMAN_HANDOFF_TIMEOUT_MS / 60000)} minuter och fortsätter automatiskt om du hinner.`,
           filled: allFilled,
           missing: [{ label: captcha ? 'CAPTCHA' : 'Login/konto', reason: captcha ? reason : (authReason || 'auth_automation_needs_human'), required: true }],
           provider,
