@@ -426,6 +426,16 @@ async function reportTask(
         body: JSON.stringify({ jobKey: item.jobKey, step: 'Slutrapport', detail: summary }),
       });
     } catch { /* telemetry must never break the worker */ }
+    // Self-improvement: record which engine produced this outcome on this provider
+    // so future runs pick the historically successful engine order.
+    const engine = /STAGEHAND/i.test(phase) ? 'stagehand' : /SKYVERN/i.test(phase) ? 'skyvern' : 'playwright';
+    const provider = detail?.provider || providerForUrl(item.applyUrl);
+    try {
+      await api('/api/worker/engine-outcome', {
+        method: 'POST',
+        body: JSON.stringify({ jobKey: item.jobKey, provider, engine, ok: status === 'SUBMITTED_VERIFIED' }),
+      });
+    } catch { /* learning must never break the worker */ }
   }
 }
 
@@ -730,6 +740,11 @@ export interface QueueItem {
   // The job owner's DeepSeek key (decrypted server-side) so the local DOM-assist can
   // run on the user's own model without any secret set on the worker.
   stagehandLlm?: { apiKey: string; baseUrl?: string; model?: string } | null;
+  // Self-improvement memory: per-provider outcome counts per engine, plumbed from
+  // the owner's preferences. Written back via /api/worker/engine-outcome.
+  engineStats?: Record<string, Record<string, { ok: number; fail: number; lastAt: string }>>;
+  // Persisted Skyvern recency (survives worker deploys) for the credit guard.
+  skyvernLastRunAt?: string | null;
 }
 interface RawField { name: string; label?: string; type?: string; options?: string[]; required?: boolean }
 interface FieldAnswer { name: string; value: string; confident: boolean; reason?: string }
@@ -2916,20 +2931,41 @@ async function markSubmittedByWorker(item: QueueItem, provider: string, stageRep
 }
 
 async function skyvernFetch<T>(pathPart: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${SKYVERN_BASE_URL}${pathPart}`, {
-    ...init,
-    signal: AbortSignal.timeout(90_000),
-    headers: {
-      ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
-      'x-api-key': SKYVERN_API_KEY,
-      ...(init?.headers ?? {}),
-    },
-  });
-  const json = (await res.json().catch(() => ({}))) as T & { detail?: string; message?: string; error?: string };
-  if (!res.ok) {
-    throw new Error(json.error || json.message || json.detail || `Skyvern ${pathPart} failed (${res.status})`);
+  // Reads (status polls, cancel) retry through transient 5xx/network hiccups — a
+  // single 504 must not orphan a live cloud run. Run-CREATION (POST /run/tasks) is
+  // never auto-retried: a duplicate create means a duplicate application.
+  const isCreate = /\/run\//.test(pathPart) && (init?.method ?? 'GET').toUpperCase() === 'POST' && !/\/cancel$/.test(pathPart);
+  const maxAttempts = isCreate ? 1 : 3;
+  let lastError: Error = new Error('skyvern_fetch_failed');
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(`${SKYVERN_BASE_URL}${pathPart}`, {
+        ...init,
+        signal: AbortSignal.timeout(90_000),
+        headers: {
+          ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+          'x-api-key': SKYVERN_API_KEY,
+          ...(init?.headers ?? {}),
+        },
+      });
+      const json = (await res.json().catch(() => ({}))) as T & { detail?: string; message?: string; error?: string };
+      if (!res.ok) {
+        const err = new Error(json.error || json.message || json.detail || `Skyvern ${pathPart} failed (${res.status})`);
+        if (res.status >= 500 && attempt < maxAttempts) {
+          lastError = err;
+          await sleep(2000 * attempt);
+          continue;
+        }
+        throw err;
+      }
+      return json;
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error));
+      if (attempt >= maxAttempts || /failed \(4\d\d\)/.test(lastError.message)) throw lastError;
+      await sleep(2000 * attempt);
+    }
   }
-  return json;
+  throw lastError;
 }
 
 async function uploadCvToSkyvern(jobKey: string): Promise<{ s3Uri?: string; presignedUrl?: string; filename?: string } | null> {
@@ -3014,7 +3050,9 @@ async function runSkyvernFallback(args: {
     await report(args.item.jobKey, 'Skyvern fallback ej aktiv', 'SKYVERN_API_KEY saknas eller SKYVERN_ENABLED=false.');
     return { attempted: false, submitted: false, reason: 'skyvern_api_key_missing_or_disabled' };
   }
-  const lastRun = skyvernRunsByJob.get(args.item.jobKey);
+  // Both memory (fast) and the DB-backed timestamp (survives worker deploys).
+  const persisted = args.item.skyvernLastRunAt ? Date.parse(args.item.skyvernLastRunAt) : 0;
+  const lastRun = Math.max(skyvernRunsByJob.get(args.item.jobKey) ?? 0, Number.isFinite(persisted) ? persisted : 0);
   if (lastRun && Date.now() - lastRun < SKYVERN_MIN_RERUN_MS) {
     await report(args.item.jobKey, 'Skyvern hoppas över', `Kördes redan för ${Math.round((Date.now() - lastRun) / 60000)} min sedan — sparar krediter, ingen ny molnkörning för samma jobb.`);
     return { attempted: false, submitted: false, reason: 'skyvern_recent_run_skipped' };
@@ -3078,7 +3116,14 @@ async function runSkyvernFallback(args: {
     let lastHeartbeat = Date.now();
     while (Date.now() < deadline && current.status && !terminal.has(current.status)) {
       await sleep(SKYVERN_POLL_MS);
-      current = await skyvernFetch<SkyvernRunResponse>(`/v1/runs/${encodeURIComponent(runId)}`, { method: 'GET' });
+      try {
+        current = await skyvernFetch<SkyvernRunResponse>(`/v1/runs/${encodeURIComponent(runId)}`, { method: 'GET' });
+      } catch (pollError) {
+        // A failed poll is NOT a failed run — the cloud browser keeps working.
+        // Keep the last known status and try again until the deadline.
+        console.log(`[job ${args.item.jobKey}] skyvern poll error (tolerated): ${pollError instanceof Error ? pollError.message : pollError}`);
+        continue;
+      }
       const statusNow = String(current.status ?? 'unknown');
       if (statusNow !== lastReported || Date.now() - lastHeartbeat > 3 * 60 * 1000) {
         lastReported = statusNow;
@@ -3613,7 +3658,10 @@ async function waitForWaitpointResolution(jobKey: string, waitpointId: string): 
 function requiresHumanTruth(missing: MissingField[]): boolean {
   return missing.some((field) => {
     const text = `${field.label} ${field.name ?? ''} ${field.reason}`.toLowerCase();
-    return /captcha|bankid|2fa|two.?factor|mfa|verification|verifiering|kod|code|personnummer|social security|ssn|national id|passnummer|passport|referens|reference/.test(text);
+    // CAPTCHA is deliberately NOT here: Skyvern solves CAPTCHAs, so captcha fields
+    // route through the engine chain instead of stopping it. Only true identity/
+    // authorization walls (BankID, 2FA, personnummer, references) require a human.
+    return /bankid|2fa|two.?factor|mfa|verification|verifiering|kod|code|personnummer|social security|ssn|national id|passnummer|passport|referens|reference/.test(text);
   });
 }
 
@@ -3705,7 +3753,9 @@ async function softEscalate(args: {
     });
     return;
   }
-  if (!/CAPTCHA|BANKID|MISSING_TRUTHFUL|EMAIL_|SUBMIT_CONFIRMATION_REQUIRED/i.test(args.phase)) {
+  // CAPTCHA phases stay IN the chain — Skyvern solves CAPTCHAs. Only identity
+  // walls (BankID, missing truthful facts, email verification) bypass the engines.
+  if (!/BANKID|MISSING_TRUTHFUL|EMAIL_|SUBMIT_CONFIRMATION_REQUIRED/i.test(args.phase)) {
     const stagehandOwned = await runLocalStagehandOwnedFullApply({
       item: args.item,
       provider: args.provider,
@@ -3962,7 +4012,16 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
     }
     await report(item.jobKey, 'Öppnade ansökningssidan');
 
-    if (STAGEHAND_OWNED_FIRST) {
+    // Self-improving engine order: skip Stagehand-first on providers where it has
+    // repeatedly failed without a single success — the deterministic path (or
+    // Skyvern) starts instead, and the stats keep updating so the decision heals
+    // itself if the portal changes.
+    const firstProviderStats = item.engineStats?.[providerForUrl(item.applyUrl)]?.stagehand;
+    const stagehandDiscouraged = Boolean(firstProviderStats && firstProviderStats.ok === 0 && firstProviderStats.fail >= 3);
+    if (stagehandDiscouraged) {
+      await report(item.jobKey, 'Erfarenhet styr motorvalet', `Stagehand har ${firstProviderStats!.fail} misslyckanden utan träff på ${providerForUrl(item.applyUrl)} — börjar deterministiskt istället.`);
+    }
+    if (STAGEHAND_OWNED_FIRST && !stagehandDiscouraged) {
       const firstProvider = providerForUrl(item.applyUrl);
       const ownedFirst = await runLocalStagehandOwnedFullApply({
         item,

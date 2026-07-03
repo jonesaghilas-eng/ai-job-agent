@@ -123,6 +123,21 @@ export async function GET(req: Request) {
     where: { id: { in: claimed.map((t) => t.job_id) }, apply_method: { in: ['FORM', 'EXTERNAL'] }, apply_target: { not: null } },
     select: { id: true, title: true, company: true, apply_target: true, url: true, user_id: true },
   });
+  // Persisted Skyvern recency per job — the worker's in-memory credit guard resets
+  // on every deploy, which let retries spawn a fresh cloud run per container.
+  const skyvernEvents = await prisma.jobEvent.findMany({
+    where: {
+      job_key: { in: jobs.map((j) => j.id) },
+      type: 'WORKER_STEP',
+      payload: { path: ['step'], equals: 'Skyvern run skapad' },
+    },
+    orderBy: { occurred_at: 'desc' },
+    select: { job_key: true, occurred_at: true },
+  });
+  const skyvernLastByJob = new Map<string, string>();
+  for (const e of skyvernEvents) {
+    if (!skyvernLastByJob.has(e.job_key)) skyvernLastByJob.set(e.job_key, e.occurred_at.toISOString());
+  }
   const jobById = new Map(jobs.map((job) => [job.id, job]));
   const owners = await prisma.user.findMany({
     where: { id: { in: [...new Set(jobs.map((j) => j.user_id))] } },
@@ -151,6 +166,7 @@ export async function GET(req: Request) {
         autoSubmit: true,
         browserHealth: p.browser_health,
         applyProfile: p.apply_profile,
+        engineStats: p.apply_engine_stats,
         stagehandLlm,
         applyAccount: {
           name: u.name || null,
@@ -184,6 +200,8 @@ export async function GET(req: Request) {
         readyToSubmit: true,
         browserHealth: prefs?.browserHealth ?? [],
         applyProfile: prefs?.applyProfile ?? {},
+        engineStats: prefs?.engineStats ?? {},
+        skyvernLastRunAt: skyvernLastByJob.get(job.id) ?? null,
         stagehandLlm: prefs?.stagehandLlm ?? null,
         applyAccount: prefs?.applyAccount ?? { email: null, password: null, autoCreate: false },
       };

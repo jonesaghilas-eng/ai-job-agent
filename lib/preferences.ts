@@ -56,6 +56,10 @@ export interface Preferences {
   // required field it couldn't answer.
   apply_profile: Record<string, string>;
   apply_requests: { key: string; label: string }[];
+  // Self-improving engine memory: per provider (Teamtailor, Recman, …) counts of
+  // verified/failed outcomes per engine. The worker reads it to pick the engine
+  // order that historically works on that portal, and writes back every outcome.
+  apply_engine_stats: Record<string, Record<string, { ok: number; fail: number; lastAt: string }>>;
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
@@ -88,6 +92,28 @@ export const DEFAULT_PREFERENCES: Preferences = {
   apply_phone: '',
   apply_profile: {},
   apply_requests: [],
+  apply_engine_stats: {},
+};
+
+/** Parse the per-provider engine outcome stats, dropping malformed entries. */
+const engineStats = (v: unknown): Preferences['apply_engine_stats'] => {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+  const out: Preferences['apply_engine_stats'] = {};
+  for (const [provider, engines] of Object.entries(v as Record<string, unknown>).slice(0, 40)) {
+    if (!engines || typeof engines !== 'object' || Array.isArray(engines)) continue;
+    const cleaned: Record<string, { ok: number; fail: number; lastAt: string }> = {};
+    for (const [engine, s] of Object.entries(engines as Record<string, unknown>).slice(0, 8)) {
+      const stat = s as { ok?: unknown; fail?: unknown; lastAt?: unknown };
+      if (!stat || typeof stat !== 'object') continue;
+      cleaned[engine] = {
+        ok: Math.max(0, Number(stat.ok) || 0),
+        fail: Math.max(0, Number(stat.fail) || 0),
+        lastAt: typeof stat.lastAt === 'string' ? stat.lastAt : new Date(0).toISOString(),
+      };
+    }
+    if (Object.keys(cleaned).length > 0) out[provider] = cleaned;
+  }
+  return out;
 };
 
 /** Parse a stored string→string map (e.g. raw intake answers), ignoring junk. */
@@ -185,6 +211,7 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     apply_phone: typeof p.apply_phone === 'string' ? p.apply_phone.trim() : '',
     apply_account_email: typeof p.apply_account_email === 'string' ? p.apply_account_email.trim() : '',
     apply_account_auto_create: p.apply_account_auto_create === true,
+    apply_engine_stats: engineStats(p.apply_engine_stats),
   };
 }
 
@@ -233,6 +260,10 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
     apply_phone: pick(p.apply_phone, current.apply_phone, (x) => typeof x === 'string'),
     apply_account_email: pick(p.apply_account_email, current.apply_account_email, (x) => typeof x === 'string'),
     apply_account_auto_create: typeof p.apply_account_auto_create === 'boolean' ? p.apply_account_auto_create : current.apply_account_auto_create,
+    apply_engine_stats:
+      p.apply_engine_stats && typeof p.apply_engine_stats === 'object' && !Array.isArray(p.apply_engine_stats)
+        ? engineStats(p.apply_engine_stats)
+        : current.apply_engine_stats,
   };
 }
 
