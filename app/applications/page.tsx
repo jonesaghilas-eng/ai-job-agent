@@ -85,13 +85,20 @@ function waitpointCopy(kind: string) {
 
 function derivedWaitpointQuestions(prompt: ReturnType<typeof waitpointPrompt>): { label: string; transient: boolean }[] {
   const missing = prompt.missing ?? [];
+  const text = `${prompt.summary ?? ''} ${prompt.provider ?? ''} ${missing.map((m) => `${m.label ?? ''} ${m.reason ?? ''}`).join(' ')}`.toLowerCase();
+  const isEmailVerification = /email_or_2fa|2fa|mfa|verification|verifier|bekräft|e-?post|sms|kod|code|magic link/.test(text);
   const explicit = missing
-    .map((m) => ({ label: (m.label ?? '').trim(), transient: /kod|code|2fa|mfa|verifier|bekräft|login|konto|magic link|bankid/i.test(`${m.label ?? ''} ${m.reason ?? ''}`) }))
+    .map((m) => {
+      const rawLabel = (m.label ?? '').trim();
+      const label = isEmailVerification && /^(login\/konto|login|konto)$/i.test(rawLabel)
+        ? 'Verifieringskod eller magic link från e-post/SMS'
+        : rawLabel;
+      return { label, transient: /kod|code|2fa|mfa|verifier|bekräft|login|konto|magic link|bankid/i.test(`${label} ${m.reason ?? ''}`) };
+    })
     .filter((q, index, arr) => q.label && q.label.length <= 120 && arr.findIndex((x) => x.label === q.label) === index)
     .filter((q) => !/^captcha$/i.test(q.label));
   if (explicit.length > 0) return explicit.slice(0, 6);
-  const text = `${prompt.summary ?? ''} ${prompt.provider ?? ''}`.toLowerCase();
-  if (/email_or_2fa|2fa|mfa|verification|verifier|bekräft|e-?post|sms|kod|code|magic link/.test(text)) {
+  if (isEmailVerification) {
     return [{ label: 'Verifieringskod eller magic link från e-post/SMS', transient: true }];
   }
   if (/login|konto|account|sign in|logga in/.test(text)) {
@@ -607,6 +614,17 @@ export default function ApplicationsPage() {
                         ))}
                       </div>
                       <div className="flex justify-end">
+                        {questionDefs.some((q) => q.transient) && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={confirming === wp.id}
+                            onClick={() => confirmWaitpoint(wp)}
+                          >
+                            {confirming === wp.id ? <Loader2 className="size-4 animate-spin" /> : <RotateCcw className="size-4" />}
+                            Försök automatiskt igen
+                          </Button>
+                        )}
                         <Button size="sm" disabled={answeringWaitpoint === wp.id || !hasAnswers} onClick={() => answerWaitpoint(wp, questions)}>
                           {answeringWaitpoint === wp.id ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />}
                           Spara svar & försök igen

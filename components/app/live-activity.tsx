@@ -5,7 +5,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   Activity, Search, Gauge, ListOrdered, PenLine, Globe, Check, Clock, AlertTriangle, CheckCircle2, MousePointerClick,
-  FileText, ShieldAlert, ExternalLink, Loader2, Radio, Route, ClipboardList, CircleDot, ArrowRight,
+  FileText, ShieldAlert, ExternalLink, Loader2, Radio, Route, ClipboardList, CircleDot, ArrowRight, RotateCcw,
 } from 'lucide-react';
 
 interface FeedItem {
@@ -592,13 +592,20 @@ function waitpointCopy(kind: string) {
 }
 
 function waitpointQuestions(prompt: WaitpointPrompt): { label: string; transient: boolean }[] {
+  const text = `${prompt.summary ?? ''} ${prompt.provider ?? ''} ${(prompt.missing ?? []).map((m) => `${m.label ?? ''} ${m.reason ?? ''}`).join(' ')}`.toLowerCase();
+  const isEmailVerification = /email_or_2fa|2fa|mfa|verification|verifier|bekräft|e-?post|sms|kod|code|magic link/.test(text);
   const explicit = (prompt.missing ?? [])
-    .map((m) => ({ label: (m.label ?? '').trim(), transient: /kod|code|2fa|mfa|verifier|bekräft|login|konto|magic link|bankid/i.test(`${m.label ?? ''} ${m.reason ?? ''}`) }))
+    .map((m) => {
+      const rawLabel = (m.label ?? '').trim();
+      const label = isEmailVerification && /^(login\/konto|login|konto)$/i.test(rawLabel)
+        ? 'Verifieringskod eller magic link från e-post/SMS'
+        : rawLabel;
+      return { label, transient: /kod|code|2fa|mfa|verifier|bekräft|login|konto|magic link|bankid/i.test(`${label} ${m.reason ?? ''}`) };
+    })
     .filter((q, i, arr) => q.label && q.label.length <= 120 && arr.findIndex((x) => x.label === q.label) === i)
     .filter((q) => !/^captcha$/i.test(q.label));
   if (explicit.length > 0) return explicit.slice(0, 8);
-  const text = `${prompt.summary ?? ''} ${prompt.provider ?? ''}`.toLowerCase();
-  if (/email_or_2fa|2fa|mfa|verification|verifier|bekräft|e-?post|sms|kod|code|magic link/.test(text)) {
+  if (isEmailVerification) {
     return [{ label: 'Verifieringskod eller magic link från e-post/SMS', transient: true }];
   }
   if (/login|konto|account|sign in|logga in/.test(text)) return [{ label: 'Vad saknas för login/konto på sidan?', transient: true }];
@@ -720,15 +727,28 @@ function WaitpointAction({
                 ? 'Detta används bara för den här ansökan och sparas inte som profilfakta.'
                 : 'Svaren sparas i din Ansökningsinfo och återanvänds i alla framtida ansökningar.'}
             </p>
-            <button
-              type="button"
-              disabled={saving || filledAnswers.length === 0}
-              onClick={() => void saveAnswers()}
-              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-foreground px-2.5 text-xs font-medium text-background disabled:opacity-50"
-            >
-              {saving ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : <Check className="size-3.5" aria-hidden="true" />}
-              Spara svar & försök igen
-            </button>
+            <span className="flex shrink-0 gap-2">
+              {questionDefs.some((q) => q.transient) && (
+                <button
+                  type="button"
+                  disabled={resolving}
+                  onClick={onResolve}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-xs font-medium hover:bg-muted disabled:opacity-50"
+                >
+                  {resolving ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : <RotateCcw className="size-3.5" aria-hidden="true" />}
+                  Försök igen
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={saving || filledAnswers.length === 0}
+                onClick={() => void saveAnswers()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-foreground px-2.5 text-xs font-medium text-background disabled:opacity-50"
+              >
+                {saving ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : <Check className="size-3.5" aria-hidden="true" />}
+                Spara svar & försök igen
+              </button>
+            </span>
           </div>
         </div>
       )}

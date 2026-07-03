@@ -4517,18 +4517,25 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
         const reason = captcha
           ? 'CAPTCHA eller bot-kontroll kräver mänskligt steg'
           : `Inloggning, konto eller e-postverifiering krävs i ansökningsflödet (${authReason || 'auth_needs_human'})`;
+        const authIsEmailVerification = /email_or_2fa|verification|verifiering|2fa|mfa|magic link|code|kod|e-?post|sms/i.test(authReason);
         const hasLiveView = Boolean(perJob?.liveViewUrl);
         await report(
           item.jobKey,
-          captcha ? 'Pausad för CAPTCHA' : 'Pausad för inloggning',
+          captcha ? 'Pausad för CAPTCHA' : authIsEmailVerification ? 'Väntar på verifieringskod/magic-link' : 'Pausad för inloggning',
           hasLiveView ? 'Öppna live browser och tryck Done när det är löst.' : reason,
         );
         const waitpointId = await parkWaitpoint({
           item,
           kind: captcha ? 'SOLVE_CAPTCHA' : 'ANSWER_QUESTION',
-          summary: `${reason}. Två vägar: klistra in verifieringskoden/magic-länken från din e-post direkt i svarsfältet här (workern använder den vid omkörningen), ELLER öppna live browser, lös steget manuellt och tryck Done. Workern väntar upp till ${Math.round(HUMAN_HANDOFF_TIMEOUT_MS / 60000)} minuter och fortsätter automatiskt om du hinner.`,
+          summary: authIsEmailVerification
+            ? `${reason}. Workern försökte hantera detta automatiskt via inbox/magic-link. Om Gmail/inbox-access inte är ansluten kan du klistra in verifieringskod eller magic-link här; annars kan du trycka Försök automatiskt igen för att återköra.`
+            : `${reason}. Workern har försökt login/konto automatiskt. Om portalen ändå kräver kontoåtgärd kan du öppna live browser, lösa steget och trycka Done. Workern väntar upp till ${Math.round(HUMAN_HANDOFF_TIMEOUT_MS / 60000)} minuter och fortsätter automatiskt om du hinner.`,
           filled: allFilled,
-          missing: [{ label: captcha ? 'CAPTCHA' : 'Login/konto', reason: captcha ? reason : (authReason || 'auth_automation_needs_human'), required: true }],
+          missing: [{
+            label: captcha ? 'CAPTCHA' : authIsEmailVerification ? 'Verifieringskod eller magic link från e-post/SMS' : 'Login/konto',
+            reason: captcha ? reason : (authReason || 'auth_automation_needs_human'),
+            required: true,
+          }],
           provider,
           stageReport,
           liveViewUrl: perJob?.liveViewUrl,
