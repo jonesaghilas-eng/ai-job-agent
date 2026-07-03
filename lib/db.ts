@@ -44,7 +44,13 @@ function createPrismaClient() {
   })
   const adapter = new PrismaPg(pool)
 
-  const base = new PrismaClient({ adapter })
+  const base = new PrismaClient({
+    adapter,
+    transactionOptions: {
+      maxWait: Number(process.env.PRISMA_TX_MAX_WAIT_MS ?? '10000'),
+      timeout: Number(process.env.PRISMA_TX_TIMEOUT_MS ?? '20000'),
+    },
+  })
 
   // Tenant isolation: every tenant-model query is auto-scoped to the current
   // user. No context (and not an explicit operator) → throw, so a missing scope
