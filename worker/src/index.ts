@@ -315,12 +315,59 @@ async function maintenanceSweepIfDue(): Promise<void> {
 }
 
 /** Stream one human-readable step to the live visualizer. Best-effort telemetry. */
+// Per-job run journal: every report() line is also recorded here so terminal
+// states can emit a QUALITY REPORT (what was filled, which engine, how it was
+// verified) without threading state through every call site.
+const runJournals = new Map<string, Array<{ t: number; step: string; detail?: string }>>();
+function journalFor(jobKey: string): Array<{ t: number; step: string; detail?: string }> {
+  let j = runJournals.get(jobKey);
+  if (!j) { j = []; runJournals.set(jobKey, j); }
+  return j;
+}
+
+/** Compile a compact human-readable quality report from the run journal. */
+function buildRunReport(jobKey: string, status: string, phase: string): string {
+  const j = runJournals.get(jobKey) ?? [];
+  if (j.length === 0) return `${status} · ${phase}`;
+  const minutes = Math.max(1, Math.round((Date.now() - j[0].t) / 60000));
+  const engines: string[] = [];
+  if (j.some((e) => /Stagehand-superagent startar/.test(e.step))) engines.push('AI-agent (DeepSeek)');
+  if (j.some((e) => /Skyvern run skapad/.test(e.step))) engines.push('Skyvern');
+  if (j.some((e) => /Analyserar sida/.test(e.step))) engines.push('Playwright');
+  const filled = j.filter((e) => /^Fyllde \d+ av \d+/.test(e.step) && e.detail)
+    .flatMap((e) => (e.detail ?? '').split(' · '))
+    .filter((label, i, arr) => label && arr.indexOf(label) === i)
+    .slice(0, 12);
+  const agentFilled = j.some((e) => /fillForm|Lokal Stagehand efterreparation/.test(`${e.step} ${e.detail ?? ''}`));
+  const cv = j.some((e) => /Laddade upp CV|CV återbifogat/.test(e.step)) ? 'CV uppladdat' : 'inget CV-fält';
+  const verifyEvent = j.find((e) => /Skickade ansökan \(bekräftad/.test(e.step) || /Verifierad via portalens ansökningslista/.test(e.step));
+  const verification = verifyEvent
+    ? /ansökningslista/.test(verifyEvent.step) ? 'verifierad i portalens ansökningslista'
+      : /Stagehand/.test(verifyEvent.step) ? 'verifierad på kvittosidan (AI-agent)'
+        : /Skyvern/.test(verifyEvent.step) ? 'verifierad via Skyvern' : 'verifierad på kvittosidan'
+    : status === 'SUBMITTED_VERIFIED' ? 'verifierad' : 'ingen portalbekräftelse sedd';
+  const blockers = j.filter((e) => /Pausad|parkeras|Behöver sann information|kunde inte bevisas/.test(e.step)).map((e) => e.step).slice(0, 3);
+  const parts = [
+    status === 'SUBMITTED_VERIFIED' ? '✅ Skickad och verifierad' : status === 'SUBMIT_UNVERIFIED' ? '⚠️ Skickad men obekräftad' : status === 'BLOCKED_HUMAN' ? '⏸ Väntar på dig' : status === 'FAILED' ? '❌ Misslyckades' : status,
+    verification,
+    engines.length ? `motor: ${engines.join(' → ')}` : '',
+    filled.length ? `fält: ${filled.join(', ')}` : agentFilled ? 'fält ifyllda av AI-agenten' : '',
+    cv,
+    blockers.length ? `hinder: ${blockers.join('; ')}` : '',
+    `${minutes} min`,
+  ].filter(Boolean);
+  return parts.join(' · ').slice(0, 900);
+}
+
 // Resource frugality: each report() is a Vercel invocation + a JobEvent row.
 // Repeated identical events within a short window (agent retry loops emit the
 // same line many times) are logged locally but not re-sent.
 const recentReports = new Map<string, number>();
 async function report(jobKey: string, step: string, detail?: string): Promise<void> {
   console.log(`[job ${jobKey}] ${step}${detail ? ` — ${detail}` : ''}`);
+  const j = journalFor(jobKey);
+  j.push({ t: Date.now(), step, detail });
+  if (j.length > 250) j.splice(0, j.length - 250);
   const key = `${jobKey}|${step}|${detail ?? ''}`;
   const now = Date.now();
   const last = recentReports.get(key);
@@ -366,6 +413,19 @@ async function reportTask(
     });
   } catch (e) {
     console.error(`[job ${item.jobKey}] apply task update failed:`, e instanceof Error ? e.message : e);
+  }
+  // Terminal state → publish the QUALITY REPORT: what was filled, which engine,
+  // how it was verified, blockers and duration. This is the per-job receipt the
+  // user evaluates the agent's work by.
+  if (['SUBMITTED_VERIFIED', 'SUBMIT_UNVERIFIED', 'BLOCKED_HUMAN', 'FAILED', 'SKIPPED'].includes(status)) {
+    const summary = buildRunReport(item.jobKey, status, phase);
+    runJournals.delete(item.jobKey);
+    try {
+      await api('/api/worker/event', {
+        method: 'POST',
+        body: JSON.stringify({ jobKey: item.jobKey, step: 'Slutrapport', detail: summary }),
+      });
+    } catch { /* telemetry must never break the worker */ }
   }
 }
 
@@ -447,8 +507,10 @@ async function fillInboxCode(page: Page, code: string): Promise<boolean> {
 async function continueWithInboxVerification(page: Page, item: QueueItem, beforeUrl: string, provider: string): Promise<boolean> {
   const deadline = Date.now() + INBOX_VERIFICATION_TIMEOUT_MS;
   let lastReason = 'no_code_yet';
+  // ONE event at start — the per-poll countdown ("7s kvar", "15s kvar", …) flooded
+  // the activity feed with a line every cycle.
+  await report(item.jobKey, 'Söker verifieringskod i Gmail', `väntar upp till ${Math.round(INBOX_VERIFICATION_TIMEOUT_MS / 1000)}s`);
   while (Date.now() < deadline) {
-    await report(item.jobKey, 'Söker verifieringskod i Gmail', `${Math.ceil((deadline - Date.now()) / 1000)}s kvar`);
     const verification = await fetchInboxVerification(item, provider).catch((error) => ({
       found: false as const,
       reason: error instanceof Error ? error.message : String(error),

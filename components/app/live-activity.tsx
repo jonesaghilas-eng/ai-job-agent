@@ -106,6 +106,7 @@ function relTime(iso: string): string {
 export function LiveActivity({ className = '' }: { className?: string }) {
   const queryClient = useQueryClient();
   const [resolving, setResolving] = useState<string | null>(null);
+  const [showDetails, setShowDetails] = useState(false);
   // Adaptive polling to avoid hammering the DB (Supabase flagged extreme usage from
   // a constant 2s poll running on every open tab). Poll briskly ONLY while there's
   // live work; back off to 30s when idle; and never poll while the tab is hidden
@@ -126,11 +127,26 @@ export function LiveActivity({ className = '' }: { className?: string }) {
     refetchIntervalInBackground: false,
     refetchInterval: (query) => ((query.state.data?.waitpoints?.length ?? 0) > 0 ? 10000 : 30000),
   });
+  const { data: worklist } = useQuery<{
+    running: WorkItem[]; waiting: WorkItem[]; blocked: WorkItem[]; finished: WorkItem[];
+  }>({
+    queryKey: ['worklist'],
+    queryFn: () => fetch('/api/apply/worklist').then((r) => r.json()),
+    refetchIntervalInBackground: false,
+    refetchInterval: (query) => ((query.state.data?.running?.length ?? 0) > 0 ? 8000 : 30000),
+  });
 
   const run = data?.activeRun ?? null;
   const feed = data?.feed ?? [];
   const sourcingFeed = feed.filter((e) => SOURCING_EVENTS.has(e.type));
-  const applyFeed = feed.filter((e) => APPLY_EVENTS.has(e.type));
+  const applyFeedAll = feed.filter((e) => APPLY_EVENTS.has(e.type));
+  // Milestones only by default — the raw step stream ("Analyserar sida 3",
+  // "Läste steg 2 — 0 fält", per-poll countdowns) drowned what actually matters.
+  const applyFeed = showDetails ? applyFeedAll : applyFeedAll.filter((e) => {
+    if (e.type !== 'WORKER_STEP') return true;
+    const step = String((e.payload as Record<string, unknown> | null)?.step ?? '');
+    return MILESTONE_STEP.test(step);
+  });
   const worker = data?.worker ?? { queued: 0, active: 0, busy: false, waiting: 0, failed: 0 };
   const waitpoints = waitpointData?.waitpoints ?? [];
   // Only spin when a worker is ACTUALLY processing right now (live lease) — not when
@@ -218,6 +234,8 @@ export function LiveActivity({ className = '' }: { className?: string }) {
           </div>
         )}
 
+        <Worklist data={worklist} />
+
         <div className="grid gap-0 md:grid-cols-2">
           <ActivityColumn
             title="Sökning & scoring"
@@ -237,11 +255,20 @@ export function LiveActivity({ className = '' }: { className?: string }) {
             isLoading={isLoading}
             feed={applyFeed}
             footer={
-              <div className="grid grid-cols-4 gap-2 border-t border-border p-2 text-xs">
-                <Metric icon={Globe} label="Kö" value={worker.queued} compact />
-                <Metric icon={MousePointerClick} label="Aktiv" value={worker.active} compact />
-                <Metric icon={Clock} label="Hårda blockers" value={worker.waiting} compact />
-                <Metric icon={ShieldAlert} label="Patchkö" value={worker.failed} compact />
+              <div className="border-t border-border">
+                <div className="grid grid-cols-4 gap-2 p-2 text-xs">
+                  <Metric icon={Globe} label="Kö" value={worker.queued} compact />
+                  <Metric icon={MousePointerClick} label="Aktiv" value={worker.active} compact />
+                  <Metric icon={Clock} label="Hårda blockers" value={worker.waiting} compact />
+                  <Metric icon={ShieldAlert} label="Patchkö" value={worker.failed} compact />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowDetails((v) => !v)}
+                  className="w-full border-t border-border px-2 py-1.5 text-xs text-muted-foreground hover:bg-muted/50"
+                >
+                  {showDetails ? 'Visa bara milstolpar' : `Visa alla detaljsteg (${applyFeedAll.length})`}
+                </button>
               </div>
             }
           />
@@ -487,6 +514,96 @@ function ActivityColumn({
   );
 }
 
+type WorkItem = {
+  taskId: string;
+  jobKey: string;
+  title: string | null;
+  company: string | null;
+  jobStatus: string | null;
+  status: string;
+  phase: string | null;
+  attempts: number;
+  nextAttemptAt: string | null;
+  updatedAt: string;
+  lastError: string | null;
+  report: string | null;
+};
+
+const WORK_STATUS: Record<string, { label: string; tone: string }> = {
+  BROWSER_RUNNING: { label: 'Kör nu', tone: 'bg-emerald-100 text-emerald-800' },
+  QUEUED: { label: 'I kö', tone: 'bg-sky-100 text-sky-800' },
+  RETRY_SCHEDULED: { label: 'Nytt försök', tone: 'bg-sky-100 text-sky-800' },
+  BLOCKED_HUMAN: { label: 'Väntar på dig', tone: 'bg-amber-100 text-amber-900' },
+  SUBMITTED_VERIFIED: { label: 'Skickad ✓', tone: 'bg-emerald-100 text-emerald-800' },
+  SUBMIT_UNVERIFIED: { label: 'Obekräftad', tone: 'bg-amber-100 text-amber-900' },
+  FAILED: { label: 'Misslyckades', tone: 'bg-red-100 text-red-800' },
+  SKIPPED: { label: 'Hoppades över', tone: 'bg-muted text-muted-foreground' },
+};
+
+/**
+ * The ordered work list: what runs NOW, the exact turordning for what waits,
+ * what needs the user, and what finished with its quality report.
+ */
+function Worklist({ data }: { data?: { running: WorkItem[]; waiting: WorkItem[]; blocked: WorkItem[]; finished: WorkItem[] } }) {
+  if (!data) return null;
+  const { running = [], waiting = [], blocked = [], finished = [] } = data;
+  if (running.length + waiting.length + blocked.length + finished.length === 0) return null;
+  const Row = ({ item, index }: { item: WorkItem; index?: number }) => {
+    const s = WORK_STATUS[item.status] ?? { label: item.status, tone: 'bg-muted text-muted-foreground' };
+    return (
+      <li className="flex flex-col gap-1 rounded-lg border border-border/60 px-3 py-2">
+        <div className="flex items-center gap-2 text-sm">
+          {typeof index === 'number' && <span className="shrink-0 text-xs font-semibold text-muted-foreground">{index + 1}.</span>}
+          <span className="min-w-0 flex-1 truncate font-medium">{item.title ?? item.jobKey}{item.company ? <span className="font-normal text-muted-foreground"> · {item.company}</span> : null}</span>
+          <span className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-medium ${s.tone}`}>{s.label}</span>
+        </div>
+        {item.report ? (
+          <p className="whitespace-normal text-xs text-muted-foreground">{item.report}</p>
+        ) : item.lastError ? (
+          <p className="truncate text-xs text-muted-foreground" title={item.lastError}>{item.lastError}</p>
+        ) : null}
+      </li>
+    );
+  };
+  return (
+    <div className="border-b border-border">
+      <div className="grid gap-4 p-4 md:grid-cols-2">
+        <section>
+          <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+            Arbetslista — turordning ({running.length + waiting.length + blocked.length})
+          </p>
+          <ul className="space-y-1.5">
+            {running.map((t) => <Row key={t.taskId} item={t} />)}
+            {waiting.map((t, i) => <Row key={t.taskId} item={t} index={i} />)}
+            {blocked.map((t) => <Row key={t.taskId} item={t} />)}
+            {running.length + waiting.length + blocked.length === 0 && (
+              <li className="rounded-lg border border-dashed border-border px-3 py-3 text-center text-xs text-muted-foreground">Inget i kön just nu.</li>
+            )}
+          </ul>
+        </section>
+        <section>
+          <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+            Klart senaste dygnet ({finished.length})
+          </p>
+          <ul className="max-h-72 space-y-1.5 overflow-auto">
+            {finished.map((t) => <Row key={t.taskId} item={t} />)}
+            {finished.length === 0 && (
+              <li className="rounded-lg border border-dashed border-border px-3 py-3 text-center text-xs text-muted-foreground">Inga avslutade ansökningar ännu.</li>
+            )}
+          </ul>
+        </section>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Steps that matter for evaluating the agent's work. Everything else ("Analyserar
+ * sida N", "Läste steg", poll countdowns) is noise behind the details toggle.
+ */
+export const MILESTONE_STEP =
+  /^(Slutrapport|Skickade ansökan|Submit klickad|Köade|Öppnade ansökningssidan|Laddade upp CV|CV återbifogat|Fyllde \d|Skyvern (run skapad|klickade|kunde inte|löste)|Lokal Stagehand(-superagent startar| klickade| kunde inte)|CAPTCHA|Pausad|Behöver sann information|Obligatoriska fält saknas|Obligatoriskt CV|Verifierad via|Fel\b|.*misslyckades|.*parkeras|Autopilot (eskalerar|går vidare))/i;
+
 function ActivityRow({ item: e }: { item: FeedItem }) {
   const meta = EVENT[e.type] ?? { label: e.type, Icon: Activity };
   const Icon = meta.Icon;
@@ -501,12 +618,15 @@ function ActivityRow({ item: e }: { item: FeedItem }) {
     : typeof p.angle === 'string' ? p.angle
     : null;
   const jobLine = e.title ? `${e.title}${e.company ? ` · ${e.company}` : ''}` : '';
-  const sub = detail ?? jobLine;
+  // Always anchor the row to its job — the interleaved multi-job stream was
+  // unreadable when rows only showed the step detail.
+  const sub = [jobLine, detail].filter(Boolean).join(' — ');
+  const isReport = main === 'Slutrapport';
   return (
-    <li className="flex items-center gap-2.5 rounded-lg px-2 py-1.5 text-sm hover:bg-muted/50">
-      <Icon className={`size-4 shrink-0 ${e.type === 'ERROR' ? 'text-destructive' : e.type === 'SUBMITTED' ? 'text-green-600' : 'text-muted-foreground'}`} aria-hidden="true" />
+    <li className={`flex items-start gap-2.5 rounded-lg px-2 py-1.5 text-sm hover:bg-muted/50 ${isReport ? 'border border-brand/30 bg-brand/5' : ''}`}>
+      <Icon className={`mt-0.5 size-4 shrink-0 ${e.type === 'ERROR' ? 'text-destructive' : e.type === 'SUBMITTED' ? 'text-green-600' : isReport ? 'text-brand' : 'text-muted-foreground'}`} aria-hidden="true" />
       <span className="shrink-0 font-medium">{main}</span>
-      <span className="min-w-0 flex-1 truncate text-muted-foreground" title={sub}>{sub}</span>
+      <span className={`min-w-0 flex-1 text-muted-foreground ${isReport ? 'whitespace-normal' : 'truncate'}`} title={sub}>{sub}</span>
       <span className="shrink-0 text-xs text-muted-foreground">{relTime(e.at)}</span>
     </li>
   );

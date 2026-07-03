@@ -1,0 +1,84 @@
+import { NextResponse } from 'next/server';
+import { withUser } from '@/lib/with-tenant';
+import { prisma } from '@/lib/db';
+import { ApplyTaskStatus } from '@/lib/apply/run';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+/**
+ * The worker's ORDERED work list — the transparency view the activity feed can't
+ * give: what runs NOW, what waits (in the exact order the worker will claim it),
+ * and what finished recently with its quality report.
+ */
+export async function GET() {
+  try {
+    return await withUser(async (user) => {
+      const tasks = await prisma.applyTask.findMany({
+        where: {
+          user_id: user.id,
+          OR: [
+            { status: { in: [ApplyTaskStatus.BROWSER_RUNNING, ApplyTaskStatus.QUEUED, ApplyTaskStatus.RETRY_SCHEDULED, ApplyTaskStatus.BLOCKED_HUMAN] } },
+            { updated_at: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } },
+          ],
+        },
+        // Same ordering the claim route uses, so "Väntar" shows the true turordning.
+        orderBy: [{ updated_at: 'asc' }],
+        take: 60,
+        select: {
+          id: true, job_id: true, status: true, phase: true, attempt_count: true,
+          next_attempt_at: true, updated_at: true, last_error: true,
+        },
+      });
+      const jobs = await prisma.job.findMany({
+        where: { id: { in: [...new Set(tasks.map((t) => t.job_id))] } },
+        select: { id: true, title: true, company: true, status: true },
+      });
+      const jobById = new Map(jobs.map((j) => [j.id, j]));
+      // Latest quality report per job (the worker's Slutrapport event).
+      const reports = await prisma.jobEvent.findMany({
+        where: { job_key: { in: tasks.map((t) => t.job_id) }, type: 'WORKER_STEP', payload: { path: ['step'], equals: 'Slutrapport' } },
+        orderBy: { occurred_at: 'desc' },
+        take: 100,
+        select: { job_key: true, payload: true, occurred_at: true },
+      });
+      const reportByJob = new Map<string, string>();
+      for (const r of reports) {
+        if (reportByJob.has(r.job_key)) continue;
+        const detail = (r.payload as Record<string, unknown> | null)?.detail;
+        if (typeof detail === 'string') reportByJob.set(r.job_key, detail);
+      }
+
+      const enrich = (t: (typeof tasks)[number]) => ({
+        taskId: t.id,
+        jobKey: t.job_id,
+        title: jobById.get(t.job_id)?.title ?? null,
+        company: jobById.get(t.job_id)?.company ?? null,
+        jobStatus: jobById.get(t.job_id)?.status ?? null,
+        status: t.status,
+        phase: t.phase,
+        attempts: t.attempt_count,
+        nextAttemptAt: t.next_attempt_at,
+        updatedAt: t.updated_at,
+        lastError: t.last_error,
+        report: reportByJob.get(t.job_id) ?? null,
+      });
+
+      const running = tasks.filter((t) => t.status === ApplyTaskStatus.BROWSER_RUNNING).map(enrich);
+      const waiting = tasks
+        .filter((t) => t.status === ApplyTaskStatus.QUEUED || t.status === ApplyTaskStatus.RETRY_SCHEDULED)
+        .map(enrich);
+      const blocked = tasks.filter((t) => t.status === ApplyTaskStatus.BLOCKED_HUMAN).map(enrich);
+      const terminal: string[] = [ApplyTaskStatus.SUBMITTED_VERIFIED, ApplyTaskStatus.SUBMIT_UNVERIFIED, ApplyTaskStatus.FAILED, ApplyTaskStatus.SKIPPED];
+      const finished = tasks
+        .filter((t) => terminal.includes(t.status))
+        .sort((a, b) => b.updated_at.getTime() - a.updated_at.getTime())
+        .map(enrich);
+
+      return NextResponse.json({ success: true, running, waiting, blocked, finished });
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'worklist failed';
+    return NextResponse.json({ success: false, error: message }, { status: message === 'UNAUTHENTICATED' ? 401 : 500 });
+  }
+}
