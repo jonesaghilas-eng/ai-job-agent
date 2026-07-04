@@ -44,9 +44,12 @@ export async function POST(req: Request) {
     }
 
     if (body.action === 'verify') {
+      // Webhook usually links automatically when she taps Start. This is a manual
+      // fallback that reads pending updates in case the webhook wasn't set.
+      if (prefs.telegram_chat_id) return NextResponse.json({ success: true, connected: true });
       if (!prefs.telegram_link_code) return NextResponse.json({ success: false, error: 'Starta anslutningen först.' });
       const chatId = await findChatIdForLinkCode(prefs.telegram_link_code);
-      if (!chatId) return NextResponse.json({ success: false, error: 'Hittade inget /start-meddelande än. Öppna länken och tryck Start i Telegram, försök sedan igen.' });
+      if (!chatId) return NextResponse.json({ success: false, error: 'Väntar på att du trycker Start i Telegram…' });
       await save({ telegram_chat_id: chatId, telegram_link_code: '' });
       await sendTelegram(chatId, '✅ *Nexus är kopplat.* Jag pingar dig när något behöver dig och skickar en daglig sammanfattning.');
       return NextResponse.json({ success: true, connected: true });

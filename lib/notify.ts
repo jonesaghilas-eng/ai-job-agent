@@ -80,12 +80,16 @@ async function deliverTelegram(wp: Waitpoint): Promise<void> {
   const label = KIND_LABEL[wp.kind] ?? wp.kind;
   const link = waitpointUrl();
   const jobLine = job.title ? `${job.title}${job.company ? ` · ${job.company}` : ''}` : wp.job_key;
+  // ANSWER_QUESTION: she can just reply with the value in Telegram — the webhook
+  // applies it and requeues, so she never leaves the chat during a 100-job batch.
+  const answerable = wp.kind === 'ANSWER_QUESTION';
   await sendTelegram(chatId, [
     `🔔 *Nexus behöver dig*`,
     `${label}`,
     `_${jobLine}_`,
-    link ? `[Öppna och lös](${link})` : '',
-  ].filter(Boolean).join('\n'));
+    answerable ? `✍️ *Svara på detta meddelande med ditt svar* (t.ex. verifieringskoden), så fortsätter jag automatiskt.` : '',
+    link ? `Eller [öppna i appen](${link}).` : '',
+  ].filter(Boolean).join('\n'), answerable ? [[{ text: '⏭️ Hoppa över jobbet', callback_data: `skip:${wp.id}` }]] : undefined);
 }
 
 /** Fire all configured channels. Best-effort: each failure is logged, never thrown. */

@@ -373,8 +373,21 @@ function TelegramCard() {
     try {
       const res = await fetch('/api/telegram', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action }) }).then((r) => r.json());
       if (action === 'start') {
-        if (res.deepLink) { setLink({ deepLink: res.deepLink, code: res.code }); window.open(res.deepLink, '_blank', 'noopener,noreferrer'); toast.info('Tryck Start i Telegram, kom sedan tillbaka och tryck Verifiera.'); }
-        else toast.error(res.error || 'Kunde inte starta.');
+        if (res.deepLink) {
+          setLink({ deepLink: res.deepLink, code: res.code });
+          window.open(res.deepLink, '_blank', 'noopener,noreferrer');
+          toast.info('Tryck Start i Telegram — kopplas automatiskt.');
+          // Webhook links it when she taps Start; poll status for ~40s.
+          let n = 0;
+          const poll = setInterval(async () => {
+            n++;
+            const s = await fetch('/api/telegram').then((r) => r.json()).catch(() => null);
+            if (s?.connected || n > 20) {
+              clearInterval(poll);
+              if (s?.connected) { toast.success('Telegram kopplat!'); setLink(null); refresh(); }
+            }
+          }, 2000);
+        } else toast.error(res.error || 'Kunde inte starta.');
       } else if (action === 'verify') {
         if (res.success) { toast.success('Telegram kopplat! Du får nu notiser och daglig sammanfattning.'); setLink(null); refresh(); }
         else toast.error(res.error || 'Hittade inte /start-meddelandet än.');

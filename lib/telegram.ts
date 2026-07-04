@@ -4,6 +4,7 @@
  * (TELEGRAM_BOT_TOKEN) OR the DB (so it can be set without redeploying). Each user
  * links her own chat by messaging the bot. Best-effort: never throws.
  */
+import { createHash } from 'crypto';
 import { prisma } from './db';
 import { decryptSecret, encryptSecret, maskSecret } from './crypto';
 
@@ -42,17 +43,52 @@ export async function telegramConfigured(): Promise<boolean> {
   return Boolean(await getBotToken());
 }
 
-/** Send a Markdown message to a chat. Silent no-op if unconfigured/failed. */
-export async function sendTelegram(chatId: string, text: string): Promise<boolean> {
+export type InlineButton = { text: string; callback_data: string };
+
+/** Send a Markdown message, optionally with inline buttons. Silent no-op on failure. */
+export async function sendTelegram(chatId: string, text: string, buttons?: InlineButton[][]): Promise<boolean> {
   if (!chatId || !(await getBotToken())) return false;
   try {
     const res = await fetch(await API('sendMessage'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: AbortSignal.timeout(15_000),
-      body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'Markdown', disable_web_page_preview: true }),
+      body: JSON.stringify({
+        chat_id: chatId, text, parse_mode: 'Markdown', disable_web_page_preview: true,
+        ...(buttons && buttons.length ? { reply_markup: { inline_keyboard: buttons } } : {}),
+      }),
     });
     return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Acknowledge a button tap (removes the loading spinner in Telegram). */
+export async function answerCallbackQuery(callbackId: string, text?: string): Promise<void> {
+  if (!(await getBotToken())) return;
+  await fetch(await API('answerCallbackQuery'), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ callback_query_id: callbackId, ...(text ? { text } : {}) }),
+  }).catch(() => {});
+}
+
+/** Webhook secret derived from the bot token — no extra env/DB to keep in sync. */
+export async function webhookSecret(): Promise<string> {
+  const token = await getBotToken();
+  return token ? createHash('sha256').update(`nexus-wh:${token}`).digest('hex').slice(0, 32) : '';
+}
+
+/** Point the bot's updates at our webhook (enables two-way replies/buttons). */
+export async function setWebhook(url: string, secret: string): Promise<boolean> {
+  if (!(await getBotToken())) return false;
+  try {
+    const res = await fetch(await API('setWebhook'), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, secret_token: secret, allowed_updates: ['message', 'callback_query'] }),
+    });
+    const j = await res.json().catch(() => null);
+    return Boolean(j?.ok);
   } catch {
     return false;
   }
