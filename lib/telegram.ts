@@ -1,20 +1,52 @@
 /**
  * Telegram notifications — the channel that turns Nexus from "watch the dashboard"
- * into "get a ping only when it matters." One operator bot token (TELEGRAM_BOT_TOKEN);
- * each user links her own chat by messaging the bot. Best-effort: never throws.
+ * into "get a ping only when it matters." One bot token, resolved from env
+ * (TELEGRAM_BOT_TOKEN) OR the DB (so it can be set without redeploying). Each user
+ * links her own chat by messaging the bot. Best-effort: never throws.
  */
+import { prisma } from './db';
+import { decryptSecret, encryptSecret, maskSecret } from './crypto';
 
-const API = (method: string) => `https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/${method}`;
+const TELEGRAM_TOKEN_PROVIDER = 'telegram_bot_token';
 
-export function telegramConfigured(): boolean {
-  return Boolean(process.env.TELEGRAM_BOT_TOKEN);
+let cachedToken: { value: string; at: number } | null = null;
+
+/** Resolve the bot token: env first, then a cached DB lookup (60s TTL). */
+export async function getBotToken(): Promise<string> {
+  if (process.env.TELEGRAM_BOT_TOKEN) return process.env.TELEGRAM_BOT_TOKEN;
+  if (cachedToken && Date.now() - cachedToken.at < 60_000) return cachedToken.value;
+  try {
+    const row = await prisma.apiKey.findFirst({ where: { provider: TELEGRAM_TOKEN_PROVIDER, is_active: true }, orderBy: { created_at: 'desc' } });
+    const value = row ? decryptSecret(row.ciphertext) : '';
+    cachedToken = { value, at: Date.now() };
+    return value;
+  } catch {
+    return '';
+  }
+}
+
+/** Store the bot token in the DB (encrypted) — lets us configure it without env access. */
+export async function setBotToken(plaintext: string): Promise<void> {
+  const owner = await prisma.user.findFirst({ orderBy: { created_at: 'asc' }, select: { id: true } });
+  if (!owner) throw new Error('no owner user to attach telegram token');
+  await prisma.apiKey.deleteMany({ where: { provider: TELEGRAM_TOKEN_PROVIDER } });
+  await prisma.apiKey.create({
+    data: { user_id: owner.id, provider: TELEGRAM_TOKEN_PROVIDER, label: 'Telegram bot token', ciphertext: encryptSecret(plaintext), masked: maskSecret(plaintext), is_active: true },
+  });
+  cachedToken = { value: plaintext, at: Date.now() };
+}
+
+const API = async (method: string) => `https://api.telegram.org/bot${await getBotToken()}/${method}`;
+
+export async function telegramConfigured(): Promise<boolean> {
+  return Boolean(await getBotToken());
 }
 
 /** Send a Markdown message to a chat. Silent no-op if unconfigured/failed. */
 export async function sendTelegram(chatId: string, text: string): Promise<boolean> {
-  if (!telegramConfigured() || !chatId) return false;
+  if (!chatId || !(await getBotToken())) return false;
   try {
-    const res = await fetch(API('sendMessage'), {
+    const res = await fetch(await API('sendMessage'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: AbortSignal.timeout(15_000),
@@ -28,9 +60,9 @@ export async function sendTelegram(chatId: string, text: string): Promise<boolea
 
 /** The bot's @username, for building the t.me deep link. */
 export async function getBotUsername(): Promise<string | null> {
-  if (!telegramConfigured()) return null;
+  if (!(await getBotToken())) return null;
   try {
-    const res = await fetch(API('getMe'), { signal: AbortSignal.timeout(10_000) });
+    const res = await fetch(await API('getMe'), { signal: AbortSignal.timeout(10_000) });
     const j = await res.json().catch(() => null);
     return j?.ok && j.result?.username ? String(j.result.username) : null;
   } catch {
@@ -44,9 +76,9 @@ export async function getBotUsername(): Promise<string | null> {
  * link (sends `/start <code>`), we read it back here. Codes are short-lived.
  */
 export async function findChatIdForLinkCode(code: string): Promise<string | null> {
-  if (!telegramConfigured() || !code) return null;
+  if (!code || !(await getBotToken())) return null;
   try {
-    const res = await fetch(API('getUpdates') + '?limit=100&timeout=0', { signal: AbortSignal.timeout(15_000) });
+    const res = await fetch(await API('getUpdates') + '?limit=100&timeout=0', { signal: AbortSignal.timeout(15_000) });
     const j = await res.json().catch(() => null);
     if (!j?.ok || !Array.isArray(j.result)) return null;
     // Newest first — take the latest chat that sent our code.

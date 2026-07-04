@@ -11,7 +11,7 @@ export const dynamic = 'force-dynamic';
 export async function GET() {
   return withUser(async (user) => {
     const prefs = parsePreferences(user.preferences_json);
-    return NextResponse.json({ configured: telegramConfigured(), connected: Boolean(prefs.telegram_chat_id) });
+    return NextResponse.json({ configured: await telegramConfigured(), connected: Boolean(prefs.telegram_chat_id) });
   });
 }
 
@@ -22,7 +22,7 @@ export async function GET() {
  *   action=disconnect / test → self-explanatory.
  */
 export async function POST(req: Request) {
-  if (!telegramConfigured()) {
+  if (!(await telegramConfigured())) {
     return NextResponse.json({ success: false, error: 'Telegram är inte konfigurerat (operatör måste sätta TELEGRAM_BOT_TOKEN).' }, { status: 400 });
   }
   const body = await req.json().catch(() => ({})) as { action?: string };

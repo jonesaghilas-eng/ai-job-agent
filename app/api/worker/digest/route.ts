@@ -16,7 +16,7 @@ export const dynamic = 'force-dynamic';
 export async function POST(req: Request) {
   const unauthorized = checkWorkerAuth(req);
   if (unauthorized) return unauthorized;
-  if (!telegramConfigured()) return NextResponse.json({ success: true, sent: 0, reason: 'telegram_not_configured' });
+  if (!(await telegramConfigured())) return NextResponse.json({ success: true, sent: 0, reason: 'telegram_not_configured' });
   setOperator();
 
   const today = new Date().toISOString().slice(0, 10);
