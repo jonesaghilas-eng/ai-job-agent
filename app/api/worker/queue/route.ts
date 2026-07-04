@@ -23,11 +23,18 @@ export async function GET(req: Request) {
     where: {
       status: 'APPROVED',
       apply_method: { in: ['FORM', 'EXTERNAL'] },
-      apply_target: { not: null },
+      OR: [{ apply_target: { not: null } }, { url: { not: '' } }],
     },
     take: 10,
     orderBy: { score: 'desc' },
-    select: { id: true, title: true, company: true, apply_target: true, url: true, user_id: true },
+    select: {
+      id: true,
+      title: true,
+      company: true,
+      apply_target: true,
+      url: true,
+      user_id: true,
+    },
   });
 
   const ids = candidates.map((c) => c.id);
@@ -45,64 +52,105 @@ export async function GET(req: Request) {
       select: { job_key: true, status: true, kind: true },
     }),
     prisma.jobEvent.findMany({
-      where: { type: { in: ['ERROR', 'QUEUED', 'WAITPOINT_RESOLVED'] }, job_key: { in: ids } },
+      where: {
+        type: { in: ['ERROR', 'QUEUED', 'WAITPOINT_RESOLVED'] },
+        job_key: { in: ids },
+      },
       orderBy: { occurred_at: 'desc' },
       select: { job_key: true, type: true, source: true },
     }),
   ]);
-  const parked = new Set(waitpoints.filter((w) => w.status === 'OPEN').map((w) => w.job_key));
-  const confirmed = new Set(
-    waitpoints.filter((w) => w.status === 'RESOLVED' && w.kind === 'CONFIRM_SUBMIT').map((w) => w.job_key),
+  const parked = new Set(
+    waitpoints.filter((w) => w.status === 'OPEN').map((w) => w.job_key),
   );
-  const latestRecoveryEvent = new Map<string, { type: string; source: string | null }>();
+  const confirmed = new Set(
+    waitpoints
+      .filter((w) => w.status === 'RESOLVED' && w.kind === 'CONFIRM_SUBMIT')
+      .map((w) => w.job_key),
+  );
+  const latestRecoveryEvent = new Map<
+    string,
+    { type: string; source: string | null }
+  >();
   for (const event of recoveryEvents) {
-    if (!latestRecoveryEvent.has(event.job_key)) latestRecoveryEvent.set(event.job_key, event);
+    if (!latestRecoveryEvent.has(event.job_key))
+      latestRecoveryEvent.set(event.job_key, event);
   }
   const failedSet = new Set(
     [...latestRecoveryEvent.entries()]
-      .filter(([, event]) => event.type === 'ERROR' && event.source === 'worker')
+      .filter(
+        ([, event]) => event.type === 'ERROR' && event.source === 'worker',
+      )
       .map(([jobKey]) => jobKey),
   );
-  const ready = candidates.filter((c) => !failedSet.has(c.id) && !parked.has(c.id));
+  const ready = candidates.filter(
+    (c) => !failedSet.has(c.id) && !parked.has(c.id),
+  );
 
   // Resolve each job owner's persistent apply-browser context so the worker drives
   // THAT user's logged-in browser. (User isn't a tenant model — safe under operator.)
   const owners = await prisma.user.findMany({
     where: { id: { in: [...new Set(ready.map((c) => c.user_id))] } },
     select: {
-      id: true, name: true, preferences_json: true, email: true, gmail_email: true,
-      default_provider: true, default_model: true, premium_model: true,
+      id: true,
+      name: true,
+      preferences_json: true,
+      email: true,
+      gmail_email: true,
+      default_provider: true,
+      default_model: true,
+      premium_model: true,
     },
   });
   const prefsEntries = await Promise.all(
     owners.map(async (u) => {
       const p = parsePreferences(u.preferences_json);
-      const credentials = await ensureApplyAccountCredentials(u).catch(() => null);
+      const credentials = await ensureApplyAccountCredentials(u).catch(
+        () => null,
+      );
       // Same LLM/profile plumbing as apply-tasks/claim — jobs served through THIS
       // legacy route must not silently lose the Stagehand layer or profile facts.
-      let stagehandLlm: { apiKey: string; baseUrl: string; model: string } | null = null;
+      let stagehandLlm: {
+        apiKey: string;
+        baseUrl: string;
+        model: string;
+      } | null = null;
       try {
-        const llm = await resolveLlmForUser(u as Parameters<typeof resolveLlmForUser>[0]);
+        const llm = await resolveLlmForUser(
+          u as Parameters<typeof resolveLlmForUser>[0],
+        );
         if (llm && llm.score.provider === 'deepseek' && llm.score.apiKey) {
-          stagehandLlm = { apiKey: llm.score.apiKey, baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' };
+          stagehandLlm = {
+            apiKey: llm.score.apiKey,
+            baseUrl: 'https://api.deepseek.com/v1',
+            model: 'deepseek-chat',
+          };
         }
       } catch {
         stagehandLlm = null;
       }
-      return [u.id, {
-        contextId: p.browserbase_context_id || null,
-        autoSubmit: p.auto_submit,
-        browserHealth: p.browser_health,
-        applyProfile: p.apply_profile,
-        stagehandLlm,
-        applyAccount: {
-          name: u.name || null,
-          email: credentials?.email || p.apply_account_email || u.gmail_email || u.email || null,
-          phone: p.apply_phone || null,
-          password: credentials?.password ?? null,
-          autoCreate: credentials?.autoCreate ?? p.apply_account_auto_create,
+      return [
+        u.id,
+        {
+          contextId: p.browserbase_context_id || null,
+          autoSubmit: p.auto_submit,
+          browserHealth: p.browser_health,
+          applyProfile: p.apply_profile,
+          stagehandLlm,
+          applyAccount: {
+            name: u.name || null,
+            email:
+              credentials?.email ||
+              p.apply_account_email ||
+              u.gmail_email ||
+              u.email ||
+              null,
+            phone: p.apply_phone || null,
+            password: credentials?.password ?? null,
+            autoCreate: credentials?.autoCreate ?? p.apply_account_auto_create,
+          },
         },
-      }] as const;
+      ] as const;
     }),
   );
   const prefsByUser = new Map(prefsEntries);
@@ -118,7 +166,11 @@ export async function GET(req: Request) {
     browserHealth: prefsByUser.get(c.user_id)?.browserHealth ?? [],
     applyProfile: prefsByUser.get(c.user_id)?.applyProfile ?? {},
     stagehandLlm: prefsByUser.get(c.user_id)?.stagehandLlm ?? null,
-    applyAccount: prefsByUser.get(c.user_id)?.applyAccount ?? { email: null, password: null, autoCreate: false },
+    applyAccount: prefsByUser.get(c.user_id)?.applyAccount ?? {
+      email: null,
+      password: null,
+      autoCreate: false,
+    },
     readyToSubmit: confirmed.has(c.id),
   }));
 

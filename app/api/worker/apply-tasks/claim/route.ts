@@ -20,7 +20,10 @@ export async function GET(req: Request) {
 
   const now = new Date();
   const workerId = req.headers.get('x-worker-id') || 'railway-worker';
-  const limit = Math.min(Math.max(Number(new URL(req.url).searchParams.get('limit') ?? '10'), 1), 10);
+  const limit = Math.min(
+    Math.max(Number(new URL(req.url).searchParams.get('limit') ?? '10'), 1),
+    10,
+  );
 
   await runAsOperator(async () => {
     // A BROWSER_RUNNING task with a NULL lease is orphaned (lease expired mid-run,
@@ -31,20 +34,38 @@ export async function GET(req: Request) {
         status: ApplyTaskStatus.BROWSER_RUNNING,
         OR: [
           { lease_until: { lt: now } },
-          { lease_until: null, updated_at: { lt: new Date(now.getTime() - LEASE_MS) } },
+          {
+            lease_until: null,
+            updated_at: { lt: new Date(now.getTime() - LEASE_MS) },
+          },
         ],
       },
       select: { id: true, attempt_count: true },
       take: 50,
     });
-    await Promise.all(stale.map((task) =>
-      prisma.applyTask.update({
-        where: { id: task.id },
-        data: task.attempt_count >= MAX_ATTEMPTS
-          ? { status: ApplyTaskStatus.FAILED, phase: 'LEASE_EXPIRED', lease_until: null, worker_id: null, last_error: 'Worker lease expired after max attempts' }
-          : { status: ApplyTaskStatus.RETRY_SCHEDULED, phase: 'LEASE_EXPIRED_RETRY', lease_until: null, worker_id: null, next_attempt_at: now },
-      }),
-    ));
+    await Promise.all(
+      stale.map((task) =>
+        prisma.applyTask.update({
+          where: { id: task.id },
+          data:
+            task.attempt_count >= MAX_ATTEMPTS
+              ? {
+                  status: ApplyTaskStatus.FAILED,
+                  phase: 'LEASE_EXPIRED',
+                  lease_until: null,
+                  worker_id: null,
+                  last_error: 'Worker lease expired after max attempts',
+                }
+              : {
+                  status: ApplyTaskStatus.RETRY_SCHEDULED,
+                  phase: 'LEASE_EXPIRED_RETRY',
+                  lease_until: null,
+                  worker_id: null,
+                  next_attempt_at: now,
+                },
+        }),
+      ),
+    );
   });
 
   const tasks = await prisma.applyTask.findMany({
@@ -58,7 +79,13 @@ export async function GET(req: Request) {
   });
   const taskJobs = await prisma.job.findMany({
     where: { id: { in: [...new Set(tasks.map((task) => task.job_id))] } },
-    select: { id: true, status: true },
+    select: {
+      id: true,
+      status: true,
+      apply_method: true,
+      apply_target: true,
+      url: true,
+    },
   });
   const taskJobById = new Map(taskJobs.map((job) => [job.id, job]));
 
@@ -71,27 +98,50 @@ export async function GET(req: Request) {
     // SUBMIT_UNVERIFIED jobs are also non-claimable: a submit was clicked without
     // confirmation, so an automatic re-run risks a duplicate application. A human
     // force-resume resets the job to APPROVED first, which re-enables claiming.
-    if (!taskJob || ['APPLIED', 'REJECTED', 'DISCARDED', 'SUBMIT_UNVERIFIED'].includes(taskJob.status)) {
-      const parkStatus = taskJob?.status === 'APPLIED'
-        ? ApplyTaskStatus.SUBMITTED_VERIFIED
-        : taskJob?.status === 'SUBMIT_UNVERIFIED'
-          ? ApplyTaskStatus.SUBMIT_UNVERIFIED
-          : ApplyTaskStatus.SKIPPED;
-      await prisma.applyTask.update({
-        where: { id: task.id },
-        data: {
-          status: parkStatus,
-          phase: taskJob?.status === 'APPLIED'
-            ? 'JOB_ALREADY_APPLIED'
-            : taskJob?.status === 'SUBMIT_UNVERIFIED'
-              ? 'JOB_SUBMIT_UNVERIFIED_PARKED'
-              : 'JOB_NOT_RUNNABLE',
-          lease_until: null,
-          worker_id: null,
-          next_attempt_at: null,
-          last_error: null,
-        },
-      }).catch(() => {});
+    const hasRunnableTarget =
+      taskJob?.apply_method &&
+      ['FORM', 'EXTERNAL'].includes(taskJob.apply_method) &&
+      Boolean(taskJob.apply_target || taskJob.url);
+    if (
+      !taskJob ||
+      ['APPLIED', 'REJECTED', 'DISCARDED', 'SUBMIT_UNVERIFIED'].includes(
+        taskJob.status,
+      ) ||
+      !hasRunnableTarget
+    ) {
+      const parkStatus =
+        taskJob?.status === 'APPLIED'
+          ? ApplyTaskStatus.SUBMITTED_VERIFIED
+          : taskJob?.status === 'SUBMIT_UNVERIFIED'
+            ? ApplyTaskStatus.SUBMIT_UNVERIFIED
+            : ApplyTaskStatus.SKIPPED;
+      await prisma.applyTask
+        .update({
+          where: { id: task.id },
+          data: {
+            status: parkStatus,
+            phase:
+              taskJob?.status === 'APPLIED'
+                ? 'JOB_ALREADY_APPLIED'
+                : taskJob?.status === 'SUBMIT_UNVERIFIED'
+                  ? 'JOB_SUBMIT_UNVERIFIED_PARKED'
+                  : !taskJob
+                    ? 'JOB_NOT_FOUND'
+                    : !taskJob.apply_method ||
+                        !['FORM', 'EXTERNAL'].includes(taskJob.apply_method)
+                      ? 'JOB_APPLY_METHOD_NOT_BROWSER_RUNNABLE'
+                      : 'JOB_APPLY_URL_MISSING',
+            lease_until: null,
+            worker_id: null,
+            next_attempt_at: null,
+            last_error: !taskJob
+              ? 'Job row was not found for apply task'
+              : !hasRunnableTarget
+                ? 'Apply task is not browser-runnable: missing FORM/EXTERNAL method or application URL'
+                : null,
+          },
+        })
+        .catch(() => {});
       continue;
     }
     const provider = task.provider || 'Generic';
@@ -100,7 +150,9 @@ export async function GET(req: Request) {
     const updated = await prisma.applyTask.updateMany({
       where: {
         id: task.id,
-        status: { in: [ApplyTaskStatus.QUEUED, ApplyTaskStatus.RETRY_SCHEDULED] },
+        status: {
+          in: [ApplyTaskStatus.QUEUED, ApplyTaskStatus.RETRY_SCHEDULED],
+        },
         attempt_count: { lt: MAX_ATTEMPTS },
       },
       data: {
@@ -114,15 +166,48 @@ export async function GET(req: Request) {
     if (updated.count === 1) {
       usedProviders.add(provider);
       if (task.user_id) usedUsers.add(task.user_id);
-      const fresh = await prisma.applyTask.findUnique({ where: { id: task.id } });
+      const fresh = await prisma.applyTask.findUnique({
+        where: { id: task.id },
+      });
       if (fresh) claimed.push(fresh);
     }
   }
 
   const jobs = await prisma.job.findMany({
-    where: { id: { in: claimed.map((t) => t.job_id) }, apply_method: { in: ['FORM', 'EXTERNAL'] }, apply_target: { not: null } },
-    select: { id: true, title: true, company: true, apply_target: true, url: true, user_id: true },
+    where: {
+      id: { in: claimed.map((t) => t.job_id) },
+      apply_method: { in: ['FORM', 'EXTERNAL'] },
+      OR: [{ apply_target: { not: null } }, { url: { not: '' } }],
+    },
+    select: {
+      id: true,
+      title: true,
+      company: true,
+      apply_target: true,
+      url: true,
+      user_id: true,
+    },
   });
+  const returnedJobIds = new Set(jobs.map((job) => job.id));
+  const claimedWithoutJob = claimed.filter(
+    (task) => !returnedJobIds.has(task.job_id),
+  );
+  if (claimedWithoutJob.length > 0) {
+    await prisma.applyTask
+      .updateMany({
+        where: { id: { in: claimedWithoutJob.map((task) => task.id) } },
+        data: {
+          status: ApplyTaskStatus.SKIPPED,
+          phase: 'CLAIMED_JOB_FILTERED_OUT',
+          lease_until: null,
+          worker_id: null,
+          next_attempt_at: null,
+          last_error:
+            'Claimed task had no runnable browser job after filtering',
+        },
+      })
+      .catch(() => {});
+  }
   const resolvedAnswers = await prisma.waitpoint.findMany({
     where: {
       job_key: { in: jobs.map((j) => j.id) },
@@ -136,56 +221,99 @@ export async function GET(req: Request) {
   const transientAnswersByJob = new Map<string, Record<string, string>>();
   for (const wp of resolvedAnswers) {
     if (transientAnswersByJob.has(wp.job_key)) continue;
-    const resolution = wp.resolution && typeof wp.resolution === 'object' ? wp.resolution as Record<string, unknown> : {};
+    const resolution =
+      wp.resolution && typeof wp.resolution === 'object'
+        ? (wp.resolution as Record<string, unknown>)
+        : {};
     const answers = Array.isArray(resolution.answers) ? resolution.answers : [];
     const values: Record<string, string> = {};
     for (const item of answers) {
       if (!item || typeof item !== 'object') continue;
-      const answer = item as { label?: unknown; value?: unknown; transient?: unknown };
-      if (answer.transient !== true || typeof answer.label !== 'string' || typeof answer.value !== 'string') continue;
-      const key = answer.label.toLowerCase().replace(/[^a-z0-9åäö]+/g, '_').replace(/^_|_$/g, '').slice(0, 60);
+      const answer = item as {
+        label?: unknown;
+        value?: unknown;
+        transient?: unknown;
+      };
+      if (
+        answer.transient !== true ||
+        typeof answer.label !== 'string' ||
+        typeof answer.value !== 'string'
+      )
+        continue;
+      const key = answer.label
+        .toLowerCase()
+        .replace(/[^a-z0-9åäö]+/g, '_')
+        .replace(/^_|_$/g, '')
+        .slice(0, 60);
       if (key && answer.value.trim()) values[key] = answer.value.trim();
     }
-    if (Object.keys(values).length > 0) transientAnswersByJob.set(wp.job_key, values);
+    if (Object.keys(values).length > 0)
+      transientAnswersByJob.set(wp.job_key, values);
   }
   const jobById = new Map(jobs.map((job) => [job.id, job]));
   const owners = await prisma.user.findMany({
     where: { id: { in: [...new Set(jobs.map((j) => j.user_id))] } },
     select: {
-      id: true, name: true, preferences_json: true, email: true, gmail_email: true,
-      default_provider: true, default_model: true, premium_model: true,
+      id: true,
+      name: true,
+      preferences_json: true,
+      email: true,
+      gmail_email: true,
+      default_provider: true,
+      default_model: true,
+      premium_model: true,
     },
   });
   const prefsEntries = await Promise.all(
     owners.map(async (u) => {
       const p = parsePreferences(u.preferences_json);
-      const credentials = await ensureApplyAccountCredentials(u).catch(() => null);
+      const credentials = await ensureApplyAccountCredentials(u).catch(
+        () => null,
+      );
       // Hand the worker the user's own DeepSeek key so the local DOM-assist runs on
       // their model (no secret on the worker). Only DeepSeek keys drive that layer.
-      let stagehandLlm: { apiKey: string; baseUrl: string; model: string } | null = null;
+      let stagehandLlm: {
+        apiKey: string;
+        baseUrl: string;
+        model: string;
+      } | null = null;
       try {
-        const llm = await resolveLlmForUser(u as Parameters<typeof resolveLlmForUser>[0]);
+        const llm = await resolveLlmForUser(
+          u as Parameters<typeof resolveLlmForUser>[0],
+        );
         if (llm && llm.score.provider === 'deepseek' && llm.score.apiKey) {
-          stagehandLlm = { apiKey: llm.score.apiKey, baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' };
+          stagehandLlm = {
+            apiKey: llm.score.apiKey,
+            baseUrl: 'https://api.deepseek.com/v1',
+            model: 'deepseek-chat',
+          };
         }
       } catch {
         stagehandLlm = null;
       }
-      return [u.id, {
-        contextId: p.browserbase_context_id || null,
-        autoSubmit: true,
-        browserHealth: p.browser_health,
-        applyProfile: p.apply_profile,
-        engineStats: p.apply_engine_stats,
-        stagehandLlm,
-        applyAccount: {
-          name: u.name || null,
-          email: credentials?.email || p.apply_account_email || u.gmail_email || u.email || null,
-          phone: p.apply_phone || null,
-          password: credentials?.password ?? null,
-          autoCreate: credentials?.autoCreate ?? p.apply_account_auto_create,
+      return [
+        u.id,
+        {
+          contextId: p.browserbase_context_id || null,
+          autoSubmit: true,
+          browserHealth: p.browser_health,
+          applyProfile: p.apply_profile,
+          engineStats: p.apply_engine_stats,
+          stagehandLlm,
+          applyAccount: {
+            name: u.name || null,
+            email:
+              credentials?.email ||
+              p.apply_account_email ||
+              u.gmail_email ||
+              u.email ||
+              null,
+            phone: p.apply_phone || null,
+            password: credentials?.password ?? null,
+            autoCreate: credentials?.autoCreate ?? p.apply_account_auto_create,
+          },
         },
-      }] as const;
+      ] as const;
     }),
   );
   const prefsByUser = new Map(prefsEntries);
@@ -214,7 +342,11 @@ export async function GET(req: Request) {
         engineStats: prefs?.engineStats ?? {},
         skyvernLastRunAt: null,
         stagehandLlm: prefs?.stagehandLlm ?? null,
-        applyAccount: prefs?.applyAccount ?? { email: null, password: null, autoCreate: false },
+        applyAccount: prefs?.applyAccount ?? {
+          email: null,
+          password: null,
+          autoCreate: false,
+        },
       };
     })
     .filter(Boolean);

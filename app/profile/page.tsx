@@ -15,6 +15,9 @@ import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ProfileGraph } from '@/components/app/profile-graph';
+import { createClient } from '@/lib/supabase/client';
+
+const GMAIL_SCOPES = 'email profile https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.readonly';
 
 const schema = z.object({
   name: z.string().max(120),
@@ -212,6 +215,7 @@ export default function ProfilePage() {
       )}
 
       <div className="mt-6"><ApplicationInfoCard /></div>
+      <div className="mt-6"><GmailVerificationCard /></div>
       <div className="mt-6"><LoginSessionsCard /></div>
       <div className="mt-6"><ApplyAccountCard /></div>
       <div className="mt-6"><ApplyBrowserCard /></div>
@@ -345,6 +349,63 @@ function LoginSessionsCard() {
             </Button>
           </div>
         )}
+      </CardContent>
+    </Card>
+  );
+}
+
+/**
+ * Connect Gmail READ access so the agent auto-reads verification/2FA codes and
+ * confirmation receipts. Opt-in and revocable; enables the full account-creation
+ * + email-verification loop without the user pasting codes.
+ */
+function GmailVerificationCard() {
+  const [connected, setConnected] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    fetch('/api/session').then((r) => r.json()).then((d) => setConnected(Boolean(d?.gmailConnected))).catch(() => setConnected(false));
+  }, []);
+
+  async function connect() {
+    setBusy(true);
+    try {
+      const supabase = createClient();
+      await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          scopes: GMAIL_SCOPES,
+          queryParams: { access_type: 'offline', prompt: 'consent', include_granted_scopes: 'true' },
+          redirectTo: `${location.origin}/auth/callback?next=${encodeURIComponent('/profile')}`,
+        },
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2"><ShieldCheck className="size-4" /> Automatisk 2FA & verifiering (Gmail)</CardTitle>
+        <CardDescription>
+          Koppla Gmail med läsbehörighet så läser agenten själv verifieringskoder och magic-länkar från din inbox — då klarar den
+          konton som kräver e-postbekräftelse (skapa konto → få kod → fylla i → fortsätta) helt automatiskt, utan att du klistrar in något.
+          Den söker bara efter verifieringsmejl, och du kan när som helst återkalla i ditt Google-konto.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2">
+          <p className="text-sm">
+            {connected
+              ? <span className="text-amber-800">Gmail är kopplat. Fungerar inte auto-2FA? Din koppling saknar troligen <b>läsbehörighet</b> — koppla om och godkänn läsning.</span>
+              : <span className="text-muted-foreground">Ej kopplat. Koppla för att aktivera automatisk verifiering.</span>}
+          </p>
+          <Button size="sm" variant={connected ? 'outline' : 'default'} disabled={busy} onClick={() => void connect()}>
+            {busy ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
+            {connected ? 'Koppla om (läs)' : 'Koppla Gmail'}
+          </Button>
+        </div>
       </CardContent>
     </Card>
   );
