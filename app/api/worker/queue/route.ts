@@ -137,7 +137,7 @@ export async function GET(req: Request) {
         u.id,
         {
           contextId: p.browserbase_context_id || null,
-          autoSubmit: p.auto_submit,
+        autoSubmit: true,
           browserHealth: p.browser_health,
           applyProfile: p.apply_profile,
           stagehandLlm,
@@ -166,7 +166,7 @@ export async function GET(req: Request) {
     title: c.title,
     company: c.company,
     contextId: prefsByUser.get(c.user_id)?.contextId ?? null,
-    autoSubmit: prefsByUser.get(c.user_id)?.autoSubmit ?? false,
+    autoSubmit: true,
     browserHealth: prefsByUser.get(c.user_id)?.browserHealth ?? [],
     applyProfile: prefsByUser.get(c.user_id)?.applyProfile ?? {},
     stagehandLlm: prefsByUser.get(c.user_id)?.stagehandLlm ?? null,
