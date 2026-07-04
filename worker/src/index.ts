@@ -290,6 +290,20 @@ async function sweepGmailConfirmationsIfDue(): Promise<void> {
   }
 }
 
+// Daily Telegram digest. Cheap to call often — the app endpoint dedupes per day
+// per user, so we just poke it every ~30 min and it sends at most once a day.
+let lastDigestPokeAt = 0;
+async function sendDigestIfDue(): Promise<void> {
+  const now = Date.now();
+  if (now - lastDigestPokeAt < 30 * 60 * 1000) return;
+  lastDigestPokeAt = now;
+  try {
+    await api('/api/worker/digest', { method: 'POST', body: JSON.stringify({}) });
+  } catch (e) {
+    console.error('digest poke failed:', e instanceof Error ? e.message : e);
+  }
+}
+
 let lastMaintenanceSweepAt = 0;
 let nextMaintenanceSweepAt = 0;
 let maintenanceSweepRunning = false;
@@ -5551,6 +5565,7 @@ async function tick(shared: BrowserContext | null): Promise<void> {
   try {
     await maintenanceSweepIfDue();
     await sweepGmailConfirmationsIfDue();
+    await sendDigestIfDue();
     let queue: QueueItem[] = [];
     try {
       const claimed = await api<{ queue: QueueItem[] }>(`/api/worker/apply-tasks/claim?limit=${WORKER_CONCURRENCY}`, {

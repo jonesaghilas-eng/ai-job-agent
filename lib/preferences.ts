@@ -60,6 +60,12 @@ export interface Preferences {
   // verified/failed outcomes per engine. The worker reads it to pick the engine
   // order that historically works on that portal, and writes back every outcome.
   apply_engine_stats: Record<string, Record<string, { ok: number; fail: number; lastAt: string }>>;
+  // Telegram notifications: the linked chat id + a transient link code used only
+  // during the connect handshake. When set, the agent pings the user on blockers
+  // and sends a daily digest — so she can turn it on and walk away.
+  telegram_chat_id: string;
+  telegram_link_code: string;
+  telegram_last_digest: string; // ISO date of the last digest sent (dedupe)
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
@@ -93,6 +99,9 @@ export const DEFAULT_PREFERENCES: Preferences = {
   apply_profile: {},
   apply_requests: [],
   apply_engine_stats: {},
+  telegram_chat_id: '',
+  telegram_link_code: '',
+  telegram_last_digest: '',
 };
 
 /** Parse the per-provider engine outcome stats, dropping malformed entries. */
@@ -212,6 +221,9 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     apply_account_email: typeof p.apply_account_email === 'string' ? p.apply_account_email.trim() : '',
     apply_account_auto_create: p.apply_account_auto_create === true,
     apply_engine_stats: engineStats(p.apply_engine_stats),
+    telegram_chat_id: typeof p.telegram_chat_id === 'string' ? p.telegram_chat_id.trim() : '',
+    telegram_link_code: typeof p.telegram_link_code === 'string' ? p.telegram_link_code.trim() : '',
+    telegram_last_digest: typeof p.telegram_last_digest === 'string' ? p.telegram_last_digest : '',
   };
 }
 
@@ -264,6 +276,9 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
       p.apply_engine_stats && typeof p.apply_engine_stats === 'object' && !Array.isArray(p.apply_engine_stats)
         ? engineStats(p.apply_engine_stats)
         : current.apply_engine_stats,
+    telegram_chat_id: pick(p.telegram_chat_id, current.telegram_chat_id, (x) => typeof x === 'string'),
+    telegram_link_code: pick(p.telegram_link_code, current.telegram_link_code, (x) => typeof x === 'string'),
+    telegram_last_digest: pick(p.telegram_last_digest, current.telegram_last_digest, (x) => typeof x === 'string'),
   };
 }
 

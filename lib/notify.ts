@@ -1,5 +1,8 @@
 import type { Waitpoint } from '@prisma/client';
 import { sendViaResend } from './apply/email';
+import { prisma } from './db';
+import { parsePreferences } from './preferences';
+import { sendTelegram } from './telegram';
 
 /**
  * Notification subscriber.
@@ -64,9 +67,30 @@ async function deliverWebhook(wp: Waitpoint): Promise<void> {
   });
 }
 
+/** Per-user Telegram ping for the job owner — only truly human-needed blockers. */
+async function deliverTelegram(wp: Waitpoint): Promise<void> {
+  // CONFIRM_SUBMIT is auto-resolved by autopilot; don't ping for it.
+  if (wp.kind === 'CONFIRM_SUBMIT') return;
+  const job = await prisma.job.findUnique({ where: { id: wp.job_key }, select: { user_id: true, title: true, company: true } }).catch(() => null);
+  if (!job) return;
+  const user = await prisma.user.findUnique({ where: { id: job.user_id }, select: { preferences_json: true } }).catch(() => null);
+  if (!user) return;
+  const chatId = parsePreferences(user.preferences_json).telegram_chat_id;
+  if (!chatId) return;
+  const label = KIND_LABEL[wp.kind] ?? wp.kind;
+  const link = waitpointUrl();
+  const jobLine = job.title ? `${job.title}${job.company ? ` · ${job.company}` : ''}` : wp.job_key;
+  await sendTelegram(chatId, [
+    `🔔 *Nexus behöver dig*`,
+    `${label}`,
+    `_${jobLine}_`,
+    link ? `[Öppna och lös](${link})` : '',
+  ].filter(Boolean).join('\n'));
+}
+
 /** Fire all configured channels. Best-effort: each failure is logged, never thrown. */
 export async function notifyWaitpointOpened(wp: Waitpoint): Promise<void> {
-  const results = await Promise.allSettled([deliverEmail(wp), deliverWebhook(wp)]);
+  const results = await Promise.allSettled([deliverEmail(wp), deliverWebhook(wp), deliverTelegram(wp)]);
   for (const r of results) {
     if (r.status === 'rejected') {
       console.error(`notifyWaitpointOpened delivery failed for ${wp.id}:`, r.reason);

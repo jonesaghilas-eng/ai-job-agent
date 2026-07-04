@@ -214,6 +214,7 @@ export default function ProfilePage() {
         </form>
       )}
 
+      <div className="mt-6"><TelegramCard /></div>
       <div className="mt-6"><ApplicationInfoCard /></div>
       <div className="mt-6"><GmailVerificationCard /></div>
       <div className="mt-6"><LoginSessionsCard /></div>
@@ -347,6 +348,79 @@ function LoginSessionsCard() {
               {busy === pending.provider ? <Loader2 className="size-4 animate-spin" /> : <ShieldCheck className="size-4" />}
               Jag är inloggad — spara
             </Button>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+/**
+ * Link Telegram so the agent pings you on blockers and sends a daily digest —
+ * the piece that lets you turn it on and walk away. No hosted webhook: tap the
+ * deep link (sends /start <code> to the bot), then Verify reads it back.
+ */
+function TelegramCard() {
+  const [state, setState] = useState<{ configured: boolean; connected: boolean } | null>(null);
+  const [link, setLink] = useState<{ deepLink: string | null; code: string } | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  const refresh = () => fetch('/api/telegram').then((r) => r.json()).then(setState).catch(() => setState({ configured: false, connected: false }));
+  useEffect(() => { refresh(); }, []);
+
+  async function call(action: string) {
+    setBusy(action);
+    try {
+      const res = await fetch('/api/telegram', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action }) }).then((r) => r.json());
+      if (action === 'start') {
+        if (res.deepLink) { setLink({ deepLink: res.deepLink, code: res.code }); window.open(res.deepLink, '_blank', 'noopener,noreferrer'); toast.info('Tryck Start i Telegram, kom sedan tillbaka och tryck Verifiera.'); }
+        else toast.error(res.error || 'Kunde inte starta.');
+      } else if (action === 'verify') {
+        if (res.success) { toast.success('Telegram kopplat! Du får nu notiser och daglig sammanfattning.'); setLink(null); refresh(); }
+        else toast.error(res.error || 'Hittade inte /start-meddelandet än.');
+      } else if (action === 'test') { toast[res.success ? 'success' : 'error'](res.success ? 'Testnotis skickad.' : (res.error || 'Kunde inte skicka.')); }
+      else if (action === 'disconnect') { toast.success('Frånkopplat.'); refresh(); }
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2"><ShieldCheck className="size-4" /> Telegram-notiser</CardTitle>
+        <CardDescription>
+          Koppla Telegram så pingar agenten dig bara när något faktiskt behöver dig (t.ex. BankID eller ett svar den saknar),
+          och skickar en daglig sammanfattning på vad den gjort. Det är det som gör att du kan sätta på den och gå därifrån.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        {state && !state.configured ? (
+          <p className="text-sm text-muted-foreground">Telegram-boten är inte konfigurerad än (operatören sätter TELEGRAM_BOT_TOKEN).</p>
+        ) : state?.connected ? (
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2">
+            <span className="text-sm font-medium text-emerald-600">✓ Kopplat</span>
+            <span className="flex gap-2">
+              <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void call('test')}>Skicka testnotis</Button>
+              <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void call('disconnect')}>Koppla från</Button>
+            </span>
+          </div>
+        ) : (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2">
+              <p className="text-sm text-muted-foreground">1. Öppna boten och tryck Start.</p>
+              <Button size="sm" disabled={busy !== null} onClick={() => void call('start')}>
+                {busy === 'start' ? <Loader2 className="size-4 animate-spin" /> : <ExternalLink className="size-4" />} Öppna Telegram-bot
+              </Button>
+            </div>
+            {link && (
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2">
+                <p className="text-xs text-amber-900">2. Tryckte du Start i Telegram? Verifiera anslutningen.</p>
+                <Button size="sm" disabled={busy !== null} onClick={() => void call('verify')}>
+                  {busy === 'verify' ? <Loader2 className="size-4 animate-spin" /> : <ShieldCheck className="size-4" />} Verifiera
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </CardContent>
