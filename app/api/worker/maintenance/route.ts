@@ -193,7 +193,17 @@ export async function POST(req: Request) {
             const tasks = await prisma.applyTask.findMany({
               where: {
                 job_id: wp.job_key,
-                status: { in: [ApplyTaskStatus.BLOCKED_HUMAN, ApplyTaskStatus.FAILED, ApplyTaskStatus.RETRY_SCHEDULED] },
+                status: {
+                  in: [
+                    ApplyTaskStatus.QUEUED,
+                    ApplyTaskStatus.PREPARING,
+                    ApplyTaskStatus.BROWSER_RUNNING,
+                    ApplyTaskStatus.BLOCKED_HUMAN,
+                    ApplyTaskStatus.FAILED,
+                    ApplyTaskStatus.RETRY_SCHEDULED,
+                    ApplyTaskStatus.SUBMIT_UNVERIFIED,
+                  ],
+                },
               },
               select: { id: true, apply_run_id: true },
             });

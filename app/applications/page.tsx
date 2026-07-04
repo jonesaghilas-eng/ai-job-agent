@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   type ColumnDef, flexRender, getCoreRowModel, getFilteredRowModel, getSortedRowModel,
   type SortingState, useReactTable,
@@ -216,7 +216,7 @@ export default function ApplicationsPage() {
   const { data: profileData } = useProfile();
   const queryClient = useQueryClient();
   const jobs = useMemo(() => data?.jobs ?? [], [data]);
-  const waitpoints = wpData?.waitpoints ?? [];
+  const waitpoints = useMemo(() => wpData?.waitpoints ?? [], [wpData?.waitpoints]);
   const latestRun = applyRunsData?.runs?.[0] ?? null;
   const profile = profileData?.profile as {
     email?: string | null;
@@ -228,6 +228,7 @@ export default function ApplicationsPage() {
   const [confirming, setConfirming] = useState<string | null>(null);
   const [answeringWaitpoint, setAnsweringWaitpoint] = useState<string | null>(null);
   const [checkingInboxWaitpoint, setCheckingInboxWaitpoint] = useState<string | null>(null);
+  const [autoCheckedInboxWaitpoints, setAutoCheckedInboxWaitpoints] = useState<Set<string>>(() => new Set());
   const [waitpointAnswers, setWaitpointAnswers] = useState<Record<string, Record<string, string>>>({});
 
   async function confirmWaitpoint(wp: Waitpoint) {
@@ -290,7 +291,7 @@ export default function ApplicationsPage() {
     }
   }
 
-  async function checkInboxVerification(wp: Waitpoint) {
+  const checkInboxVerification = useCallback(async (wp: Waitpoint) => {
     if (checkingInboxWaitpoint) return;
     setCheckingInboxWaitpoint(wp.id);
     const id = toast.loading('Letar efter verifieringskod eller magic link i Gmail…');
@@ -325,7 +326,7 @@ export default function ApplicationsPage() {
     } finally {
       setCheckingInboxWaitpoint(null);
     }
-  }
+  }, [checkingInboxWaitpoint, queryClient]);
 
   async function reconnectGmail() {
     const supabase = createClient();
@@ -342,6 +343,18 @@ export default function ApplicationsPage() {
       },
     });
   }
+
+  useEffect(() => {
+    if (checkingInboxWaitpoint) return;
+    const wp = waitpoints.find((item) => {
+      if (autoCheckedInboxWaitpoints.has(item.id)) return false;
+      return waitpointNeedsEmailVerification(waitpointPrompt(item.prompt));
+    });
+    if (!wp) return;
+    setAutoCheckedInboxWaitpoints((current) => new Set(current).add(wp.id));
+    void checkInboxVerification(wp);
+  }, [autoCheckedInboxWaitpoints, checkInboxVerification, checkingInboxWaitpoint, waitpoints]);
+
   const [sorting, setSorting] = useState<SortingState>([{ id: 'score', desc: true }]);
   const [globalFilter, setGlobalFilter] = useState('');
   const [selected, setSelected] = useState<Job | null>(null);

@@ -31,7 +31,10 @@ function queries(args: { provider?: string | null; company?: string | null; appl
   const host = hostToken(args.applyUrl);
   const provider = args.provider && args.provider !== 'Generic' ? args.provider : null;
   const company = args.company?.replace(/\b(ab|sverige|sweden|group|stores)\b/gi, '').trim();
-  const base = 'newer_than:2h';
+  // Verification emails often arrive while the browser worker is already in a
+  // retry/backoff loop. A 2h window made old-but-still-valid waitpoints look
+  // impossible even when the code/magic link was sitting in the inbox.
+  const base = 'newer_than:3d';
   return [
     provider ? `${provider} kod ${base}` : '',
     provider ? `${provider} code ${base}` : '',
