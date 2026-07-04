@@ -15,9 +15,6 @@ import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ProfileGraph } from '@/components/app/profile-graph';
-import { createClient } from '@/lib/supabase/client';
-
-const GMAIL_SCOPES = 'email profile https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.readonly';
 
 const schema = z.object({
   name: z.string().max(120),
@@ -456,19 +453,7 @@ function GmailVerificationCard() {
 
   async function connect() {
     setBusy(true);
-    try {
-      const supabase = createClient();
-      await supabase.auth.signInWithOAuth({
-        provider: 'google',
-        options: {
-          scopes: GMAIL_SCOPES,
-          queryParams: { access_type: 'offline', prompt: 'consent', include_granted_scopes: 'true' },
-          redirectTo: `${location.origin}/auth/callback?next=${encodeURIComponent('/profile')}`,
-        },
-      });
-    } finally {
-      setBusy(false);
-    }
+    location.href = '/api/gmail/connect?next=/profile';
   }
 
   return (

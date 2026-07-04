@@ -28,9 +28,6 @@ import {
 } from '@/components/ui/table';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { LiveActivity } from '@/components/app/live-activity';
-import { createClient } from '@/lib/supabase/client';
-
-const GMAIL_SCOPES = 'email profile https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.readonly';
 
 const statusVariant = (status: string): 'default' | 'secondary' | 'destructive' | 'outline' => {
   if (status === 'APPLIED') return 'default';
@@ -329,19 +326,7 @@ export default function ApplicationsPage() {
   }, [checkingInboxWaitpoint, queryClient]);
 
   async function reconnectGmail() {
-    const supabase = createClient();
-    await supabase.auth.signInWithOAuth({
-      provider: 'google',
-      options: {
-        scopes: GMAIL_SCOPES,
-        queryParams: {
-          access_type: 'offline',
-          prompt: 'consent',
-          include_granted_scopes: 'true',
-        },
-        redirectTo: `${location.origin}/auth/callback?next=${encodeURIComponent('/applications')}`,
-      },
-    });
+    location.href = '/api/gmail/connect?next=/applications';
   }
 
   useEffect(() => {

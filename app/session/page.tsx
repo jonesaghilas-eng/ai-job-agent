@@ -13,10 +13,7 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { cn } from '@/lib/utils';
-import { createClient } from '@/lib/supabase/client';
 import { LiveActivity } from '@/components/app/live-activity';
-
-const GMAIL_SCOPES = 'email profile https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.readonly';
 
 interface ModelOption {
   id: string;
@@ -136,15 +133,7 @@ export default function SessionPage() {
   }, []);
 
   async function connectGmail() {
-    const supabase = createClient();
-    await supabase.auth.signInWithOAuth({
-      provider: 'google',
-      options: {
-        scopes: GMAIL_SCOPES,
-        queryParams: { access_type: 'offline', prompt: 'consent', include_granted_scopes: 'true' },
-        redirectTo: `${location.origin}/auth/callback?next=${encodeURIComponent('/session')}`,
-      },
-    });
+    location.href = '/api/gmail/connect?next=/session';
   }
 
   async function toggleAutoApply(next: boolean) {
