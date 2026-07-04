@@ -4082,7 +4082,11 @@ function isHardVerificationBlockerText(value: string | null | undefined): boolea
   // CAPTCHA is intentionally NOT here: CAPTCHA-like pages retry/diagnose through
   // the browser chain. This hard stop is for account/email verification flows
   // that require inbox/SMS/BankID continuation.
-  return /bankid|two.?factor|2fa|mfa|verification code|email code|sms code|e-?postkod|sms-kod|bekräftelsekod|engångskod|one[-\s]?time code|magic link|skicka kod|send code|reset code|password reset|glömt lösenord|forgot password/.test(text);
+  // NOTE: "glömt lösenord"/"forgot password"/"password reset" are DELIBERATELY not
+  // matched — they are a link present on virtually every login page, so matching
+  // them flagged ordinary logins as a 2FA wall and parked jobs forever ("waiting
+  // for verification for no reason"). Only match ACTIVE verification signals.
+  return /bankid|two.?factor|\b2fa\b|\bmfa\b|verification code|verifieringskod|email code|sms code|e-?postkod|sms-kod|bekräftelsekod|engångskod|one[-\s]?time code|\botp\b|magic link|skicka kod|send code|enter (the )?code|ange (koden|verifieringskod)/.test(text);
 }
 
 async function stopForHardVerificationBlocker(args: {
@@ -4655,9 +4659,11 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
         const waitpointId = await parkWaitpoint({
           item,
           kind: captcha ? 'SOLVE_CAPTCHA' : 'ANSWER_QUESTION',
-          summary: authIsEmailVerification
-            ? `${reason}. Workern försökte hantera detta automatiskt via inbox/magic-link. Om Gmail/inbox-access inte är ansluten kan du klistra in verifieringskod eller magic-link här; annars kan du trycka Försök automatiskt igen för att återköra.`
-            : `${reason}. Workern har försökt login/konto automatiskt. Om portalen ändå kräver kontoåtgärd kan du öppna live browser, lösa steget och trycka Done. Workern väntar upp till ${Math.round(HUMAN_HANDOFF_TIMEOUT_MS / 60000)} minuter och fortsätter automatiskt om du hinner.`,
+          summary: captcha
+            ? `${reason}. BÄSTA LÖSNINGEN: gå till Profil → Inloggningar och logga in på "${provider}" en gång — då återanvänds din session och CAPTCHA/login-väggen försvinner för alla framtida jobb där. Alternativt: öppna live browser och lös steget nu.`
+            : authIsEmailVerification
+              ? `${reason}. Klistra in verifieringskoden/magic-länken från din e-post här, så kör workern om med den. (Slipper du helt om du loggar in på "${provider}" i Profil → Inloggningar en gång.)`
+              : `${reason}. BÄSTA LÖSNINGEN: logga in på "${provider}" en gång i Profil → Inloggningar — din session sparas och agenten ansöker som dig utan att fastna på login igen. Alternativt: öppna live browser, lös steget och tryck Done.`,
           filled: allFilled,
           missing: [{
             label: captcha ? 'CAPTCHA' : authIsEmailVerification ? 'Verifieringskod eller magic link från e-post/SMS' : 'Login/konto',
