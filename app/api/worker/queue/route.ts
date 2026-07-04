@@ -50,7 +50,7 @@ export async function GET(req: Request) {
   //  - a worker ERROR event pauses only until a newer QUEUED/WAITPOINT_RESOLVED
   //    event exists. That lets a fixed worker or a manual "retry" recover old
   //    stuck jobs instead of making one transient bug permanent.
-  const [waitpoints, recoveryEvents] = await Promise.all([
+  const [waitpoints, recoveryEvents, existingTasks] = await Promise.all([
     prisma.waitpoint.findMany({
       where: { job_key: { in: ids } },
       select: { job_key: true, status: true, kind: true },
@@ -63,10 +63,28 @@ export async function GET(req: Request) {
       orderBy: { occurred_at: 'desc' },
       select: { job_key: true, type: true, source: true },
     }),
+    prisma.applyTask.findMany({
+      where: {
+        job_id: { in: ids },
+        status: {
+          in: [
+            'QUEUED',
+            'PREPARING',
+            'BROWSER_RUNNING',
+            'RETRY_SCHEDULED',
+            'BLOCKED_HUMAN',
+            'FAILED',
+            'SUBMIT_UNVERIFIED',
+          ],
+        },
+      },
+      select: { job_id: true },
+    }),
   ]);
   const parked = new Set(
     waitpoints.filter((w) => w.status === 'OPEN').map((w) => w.job_key),
   );
+  const taskManaged = new Set(existingTasks.map((task) => task.job_id));
   const confirmed = new Set(
     waitpoints
       .filter((w) => w.status === 'RESOLVED' && w.kind === 'CONFIRM_SUBMIT')
@@ -88,7 +106,7 @@ export async function GET(req: Request) {
       .map(([jobKey]) => jobKey),
   );
   const ready = candidates
-    .filter((c) => !failedSet.has(c.id) && !parked.has(c.id))
+    .filter((c) => !failedSet.has(c.id) && !parked.has(c.id) && !taskManaged.has(c.id))
     .slice(0, 10);
 
   // Resolve each job owner's persistent apply-browser context so the worker drives
