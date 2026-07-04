@@ -25,7 +25,11 @@ export async function GET(req: Request) {
       apply_method: { in: ['FORM', 'EXTERNAL'] },
       OR: [{ apply_target: { not: null } }, { url: { not: '' } }],
     },
-    take: 10,
+    // Fetch a wider window before waitpoint/error filtering. Taking only the
+    // top 10 first meant a handful of parked or previously failed high-score
+    // jobs could make the worker see an empty queue even when runnable jobs
+    // existed just below them.
+    take: 100,
     orderBy: { score: 'desc' },
     select: {
       id: true,
@@ -83,9 +87,9 @@ export async function GET(req: Request) {
       )
       .map(([jobKey]) => jobKey),
   );
-  const ready = candidates.filter(
-    (c) => !failedSet.has(c.id) && !parked.has(c.id),
-  );
+  const ready = candidates
+    .filter((c) => !failedSet.has(c.id) && !parked.has(c.id))
+    .slice(0, 10);
 
   // Resolve each job owner's persistent apply-browser context so the worker drives
   // THAT user's logged-in browser. (User isn't a tenant model — safe under operator.)
