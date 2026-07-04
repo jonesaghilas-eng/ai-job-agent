@@ -141,7 +141,7 @@ export default function SessionPage() {
       provider: 'google',
       options: {
         scopes: GMAIL_SCOPES,
-        queryParams: { access_type: 'offline', prompt: 'consent' },
+        queryParams: { access_type: 'offline', prompt: 'consent', include_granted_scopes: 'true' },
         redirectTo: `${location.origin}/auth/callback?next=${encodeURIComponent('/session')}`,
       },
     });

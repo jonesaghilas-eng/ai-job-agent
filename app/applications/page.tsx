@@ -28,6 +28,9 @@ import {
 } from '@/components/ui/table';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { LiveActivity } from '@/components/app/live-activity';
+import { createClient } from '@/lib/supabase/client';
+
+const GMAIL_SCOPES = 'email profile https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.readonly';
 
 const statusVariant = (status: string): 'default' | 'secondary' | 'destructive' | 'outline' => {
   if (status === 'APPLIED') return 'default';
@@ -303,7 +306,7 @@ export default function ApplicationsPage() {
       if (json.found) {
         toast.success('Hittade verifieringen i Gmail — workern försöker igen automatiskt.', { id });
       } else if (json.needsReconnect || json.verification?.reason === 'gmail_not_connected' || json.verification?.reason === 'permission_denied') {
-        toast.warning('Gmail behöver kopplas om med läsbehörighet. Öppna Session och välj Koppla om Gmail.', { id });
+        toast.warning('Gmail behöver kopplas om med läsbehörighet. Tryck Koppla om Gmail på blockern.', { id });
       } else if (json.alreadyResolved) {
         toast.info('Den här blockern är redan löst. Workern fortsätter från kön.', { id });
       } else {
@@ -322,6 +325,22 @@ export default function ApplicationsPage() {
     } finally {
       setCheckingInboxWaitpoint(null);
     }
+  }
+
+  async function reconnectGmail() {
+    const supabase = createClient();
+    await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: {
+        scopes: GMAIL_SCOPES,
+        queryParams: {
+          access_type: 'offline',
+          prompt: 'consent',
+          include_granted_scopes: 'true',
+        },
+        redirectTo: `${location.origin}/auth/callback?next=${encodeURIComponent('/applications')}`,
+      },
+    });
   }
   const [sorting, setSorting] = useState<SortingState>([{ id: 'score', desc: true }]);
   const [globalFilter, setGlobalFilter] = useState('');
@@ -700,15 +719,21 @@ export default function ApplicationsPage() {
                         {questionDefs.some((q) => q.transient) && (
                           <>
                             {waitpointNeedsEmailVerification(p) && (
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                disabled={checkingInboxWaitpoint === wp.id}
-                                onClick={() => checkInboxVerification(wp)}
-                              >
-                                {checkingInboxWaitpoint === wp.id ? <Loader2 className="size-4 animate-spin" /> : <MailCheck className="size-4" />}
-                                Kolla Gmail nu
-                              </Button>
+                              <>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={checkingInboxWaitpoint === wp.id}
+                                  onClick={() => checkInboxVerification(wp)}
+                                >
+                                  {checkingInboxWaitpoint === wp.id ? <Loader2 className="size-4 animate-spin" /> : <MailCheck className="size-4" />}
+                                  Kolla Gmail nu
+                                </Button>
+                                <Button size="sm" variant="outline" onClick={() => void reconnectGmail()}>
+                                  <MailCheck className="size-4" />
+                                  Koppla om Gmail
+                                </Button>
+                              </>
                             )}
                             <Button
                               size="sm"

@@ -97,7 +97,9 @@ export async function POST(req: Request) {
     ? new Date(Date.now() + retryDelayMs)
     : null;
   const finalStatus = terminal
-    ? ApplyTaskStatus.FAILED
+    ? effectiveStatus === ApplyTaskStatus.RETRY_SCHEDULED
+      ? ApplyTaskStatus.FAILED
+      : effectiveStatus
     : requested === ApplyTaskStatus.RETRY_SCHEDULED && task.attempt_count >= MAX_ATTEMPTS
       ? ApplyTaskStatus.FAILED
       : effectiveStatus;

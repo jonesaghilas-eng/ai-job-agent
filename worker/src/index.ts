@@ -291,12 +291,14 @@ async function sweepGmailConfirmationsIfDue(): Promise<void> {
 }
 
 let lastMaintenanceSweepAt = 0;
+let nextMaintenanceSweepAt = 0;
 let maintenanceSweepRunning = false;
 
 async function maintenanceSweepIfDue(): Promise<void> {
   if (MAINTENANCE_SWEEP_MS <= 0) return;
   if (maintenanceSweepRunning) return;
   const now = Date.now();
+  if (now < nextMaintenanceSweepAt) return;
   if (now - lastMaintenanceSweepAt < MAINTENANCE_SWEEP_MS) return;
   lastMaintenanceSweepAt = now;
   maintenanceSweepRunning = true;
@@ -329,6 +331,18 @@ async function maintenanceSweepIfDue(): Promise<void> {
         `inboxChecked=${inbox?.checked ?? 0}, inboxFound=${inbox?.found ?? 0}, inboxRequeued=${inbox?.requeued ?? 0}, ` +
         `inboxNoGmail=${inbox?.skippedNoGmail ?? 0}, inboxReconnect=${inbox?.needsReconnect?.length ?? 0}, inboxErrors=${inbox?.errors?.length ?? 0}`,
       );
+    }
+    if (
+      (res.staleTasks ?? 0) === 0 &&
+      (res.staleSubmissionIntents ?? 0) === 0 &&
+      (inbox?.found ?? 0) === 0 &&
+      (inbox?.requeued ?? 0) === 0 &&
+      (inbox?.errors?.length ?? 0) === 0 &&
+      (inbox?.needsReconnect?.length ?? 0) > 0
+    ) {
+      nextMaintenanceSweepAt = Date.now() + 30 * 60 * 1000;
+    } else {
+      nextMaintenanceSweepAt = 0;
     }
   } catch (e) {
     console.error('maintenance sweep failed:', e instanceof Error ? e.message : e);
@@ -985,12 +999,16 @@ function absolutizeUrl(raw: string, baseUrl: string): string | undefined {
   }
 }
 
+function isJobClosedText(value: string | null | undefined): boolean {
+  return /(job closed|already been filled|has been filled|filled \("|no longer accepting applications|not currently accepting applications|position (has been )?filled|jobbet .*tillsatt|jobbet .*tillsatts|tjänsten är tillsatt|tjänsten har tillsatts|tillsatts|tillsatt|ansökning(en)? (är )?stängd|tar inte emot ansökningar|sista ansökningsdag har passerat|annonsen är stängd|positionen är inte längre)/i.test(value ?? '');
+}
+
 async function extractEmbeddedApplicationInfo(page: Page): Promise<EmbeddedApplicationInfo> {
   const baseUrl = page.url();
   const visibleText = await page.locator('body').innerText({ timeout: 2500 }).catch(() => '');
   const html = await page.content().catch(() => '');
   const haystack = `${visibleText}\n${html}`;
-  const closed = /(job closed|not currently accepting applications|no longer accepting applications|ansökning(en)? (är )?stängd|tar inte emot ansökningar|tjänsten är tillsatt|sista ansökningsdag har passerat)/i.test(haystack);
+  const closed = isJobClosedText(haystack);
 
   const patterns = [
     /"application_url"\s*:\s*"([^"]+)"/i,
@@ -4183,6 +4201,17 @@ async function softEscalate(args: {
         'Lokal Stagehand gav tillbaka kontrollen',
         stagehandOwned.reason ?? 'Fortsätter med normal retry/diagnostik.',
       );
+    }
+    if (isJobClosedText(stagehandOwned.reason)) {
+      const detail = stagehandOwned.reason ?? 'Portalen säger att jobbet är stängt eller tillsatt.';
+      await report(args.item.jobKey, 'Jobbet är stängt — autopilot går vidare', detail);
+      await reportSkipped(args.item.jobKey, 'JOB_CLOSED', detail);
+      await reportTask(args.item, 'SKIPPED', 'JOB_CLOSED', {
+        provider: args.provider,
+        stageReport: args.stageReport,
+        lastError: 'job_closed_not_accepting_applications',
+      });
+      return;
     }
     if (isHardVerificationBlockerText(stagehandOwned.reason)) {
       await stopForHardVerificationBlocker({
