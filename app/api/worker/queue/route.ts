@@ -61,7 +61,7 @@ export async function GET(req: Request) {
         job_key: { in: ids },
       },
       orderBy: { occurred_at: 'desc' },
-      select: { job_key: true, type: true, source: true },
+      select: { job_key: true, type: true, source: true, occurred_at: true },
     }),
     prisma.applyTask.findMany({
       where: {
@@ -90,23 +90,59 @@ export async function GET(req: Request) {
       .filter((w) => w.status === 'RESOLVED' && w.kind === 'CONFIRM_SUBMIT')
       .map((w) => w.job_key),
   );
-  const latestRecoveryEvent = new Map<
-    string,
-    { type: string; source: string | null }
-  >();
+  // Errored jobs must not sit APPROVED-but-excluded forever (that idled the worker
+  // with 27 jobs waiting). Bounded retry instead: re-serve after a cooldown, up to
+  // MAX_APPLY_ATTEMPTS, then give up ONCE with a clear terminal event so the job is
+  // tracked as done-trying rather than silently stuck.
+  const MAX_APPLY_ATTEMPTS = Number(process.env.MAX_LEGACY_APPLY_ATTEMPTS ?? '4');
+  const RETRY_COOLDOWN_MS = Number(process.env.LEGACY_RETRY_COOLDOWN_MS ?? String(10 * 60 * 1000));
+  const now = Date.now();
+
+  const latestRecoveryEvent = new Map<string, { type: string; source: string | null }>();
+  const workerErrorCount = new Map<string, number>();
+  const lastWorkerErrorAt = new Map<string, number>();
   for (const event of recoveryEvents) {
-    if (!latestRecoveryEvent.has(event.job_key))
-      latestRecoveryEvent.set(event.job_key, event);
+    if (!latestRecoveryEvent.has(event.job_key)) latestRecoveryEvent.set(event.job_key, event);
+    if (event.type === 'ERROR' && event.source === 'worker') {
+      workerErrorCount.set(event.job_key, (workerErrorCount.get(event.job_key) ?? 0) + 1);
+      if (!lastWorkerErrorAt.has(event.job_key)) lastWorkerErrorAt.set(event.job_key, new Date(event.occurred_at).getTime());
+    }
   }
-  const failedSet = new Set(
-    [...latestRecoveryEvent.entries()]
-      .filter(
-        ([, event]) => event.type === 'ERROR' && event.source === 'worker',
-      )
-      .map(([jobKey]) => jobKey),
-  );
+
+  const excluded = new Set<string>();
+  const gaveUp: string[] = [];
+  for (const c of candidates) {
+    const latest = latestRecoveryEvent.get(c.id);
+    const latestIsWorkerError = latest?.type === 'ERROR' && latest.source === 'worker';
+    if (!latestIsWorkerError) continue; // never errored, or recovered since → serve
+    const errs = workerErrorCount.get(c.id) ?? 0;
+    if (errs >= MAX_APPLY_ATTEMPTS) { excluded.add(c.id); gaveUp.push(c.id); continue; } // bounded give-up
+    if (now - (lastWorkerErrorAt.get(c.id) ?? 0) < RETRY_COOLDOWN_MS) { excluded.add(c.id); continue; } // cooling down
+    // cooldown passed & under the cap → let it retry (not excluded)
+  }
+
+  // Record a one-time terminal event for jobs that just hit the cap, so they show as
+  // "gave up after N tries" instead of vanishing. Deduped: only if not already logged.
+  if (gaveUp.length > 0) {
+    const alreadyLogged = new Set(
+      (await prisma.jobEvent.findMany({
+        where: { job_key: { in: gaveUp }, type: 'ERROR', payload: { path: ['step'], equals: 'Gav upp efter max försök' } },
+        select: { job_key: true },
+      })).map((e) => e.job_key),
+    );
+    const toLog = gaveUp.filter((id) => !alreadyLogged.has(id));
+    if (toLog.length > 0) {
+      await prisma.jobEvent.createMany({
+        data: toLog.map((job_key) => ({
+          job_key, type: 'ERROR', source: 'system',
+          payload: { step: 'Gav upp efter max försök', detail: `Ansökan misslyckades ${MAX_APPLY_ATTEMPTS} gånger — behöver din åtgärd (t.ex. logga in på portalen) och en ny Ansök.` },
+        })),
+      }).catch(() => {});
+    }
+  }
+
   const ready = candidates
-    .filter((c) => !failedSet.has(c.id) && !parked.has(c.id) && !taskManaged.has(c.id))
+    .filter((c) => !excluded.has(c.id) && !parked.has(c.id) && !taskManaged.has(c.id))
     .slice(0, 10);
 
   // Resolve each job owner's persistent apply-browser context so the worker drives
