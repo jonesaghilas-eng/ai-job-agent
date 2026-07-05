@@ -141,8 +141,26 @@ export async function GET(req: Request) {
     }
   }
 
+  // Session-walled companies: once the worker reports a portal needs the user's
+  // login (apply_session_needed), stop serving ALL of that user's jobs for that
+  // company until they connect a session. Without this, the worker re-grinds an
+  // unpassable login/CAPTCHA wall every poll (browser launches + agent credits).
+  const ownerPrefs = await prisma.user.findMany({
+    where: { id: { in: [...new Set(candidates.map((c) => c.user_id))] } },
+    select: { id: true, preferences_json: true },
+  });
+  const sessionWalled = new Map<string, Set<string>>();
+  for (const u of ownerPrefs) {
+    sessionWalled.set(
+      u.id,
+      new Set(parsePreferences(u.preferences_json).apply_session_needed.map((c) => c.trim().toLowerCase()).filter(Boolean)),
+    );
+  }
+  const isSessionWalled = (c: { user_id: string; company: string | null }) =>
+    sessionWalled.get(c.user_id)?.has((c.company ?? '').trim().toLowerCase()) ?? false;
+
   const ready = candidates
-    .filter((c) => !excluded.has(c.id) && !parked.has(c.id) && !taskManaged.has(c.id))
+    .filter((c) => !excluded.has(c.id) && !parked.has(c.id) && !taskManaged.has(c.id) && !isSessionWalled(c))
     .slice(0, 10);
 
   // Resolve each job owner's persistent apply-browser context so the worker drives
