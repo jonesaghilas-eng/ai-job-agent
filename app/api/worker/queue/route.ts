@@ -177,7 +177,13 @@ export async function GET(req: Request) {
         const llm = await resolveLlmForUser(
           u as Parameters<typeof resolveLlmForUser>[0],
         );
-        if (llm && llm.score.provider === 'deepseek' && llm.score.apiKey) {
+        if (llm && llm.score.provider === 'alibaba' && llm.score.apiKey) {
+          stagehandLlm = {
+            apiKey: llm.score.apiKey,
+            baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
+            model: llm.score.model.replace('alibaba/', ''),
+          };
+        } else if (llm && llm.score.provider === 'deepseek' && llm.score.apiKey) {
           stagehandLlm = {
             apiKey: llm.score.apiKey,
             baseUrl: 'https://api.deepseek.com/v1',

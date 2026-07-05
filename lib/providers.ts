@@ -4,7 +4,7 @@
  * browser bundle. The runtime engine in `lib/ai.ts` re-exports these.
  */
 
-export type ProviderId = 'anthropic' | 'openai' | 'xai' | 'deepseek';
+export type ProviderId = 'anthropic' | 'openai' | 'xai' | 'deepseek' | 'alibaba';
 
 export type ModelTier = 'cheap' | 'balanced' | 'premium';
 
@@ -66,6 +66,18 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
     models: [
       { id: 'deepseek/deepseek-chat', label: 'DeepSeek V3 (chat)', tier: 'cheap' },
       { id: 'deepseek/deepseek-reasoner', label: 'DeepSeek R1 (reasoner)', tier: 'premium' },
+    ],
+  },
+  alibaba: {
+    id: 'alibaba',
+    label: 'Alibaba Cloud (Qwen)',
+    keyHint: 'sk-…',
+    consoleUrl: 'https://dashscope.console.aliyun.com/api-key',
+    models: [
+      { id: 'alibaba/qwen-vl-max', label: 'Qwen VL Max (Vision)', tier: 'premium' },
+      { id: 'alibaba/qwen-vl-plus', label: 'Qwen VL Plus (Vision)', tier: 'balanced' },
+      { id: 'alibaba/qwen-max', label: 'Qwen Max', tier: 'premium' },
+      { id: 'alibaba/qwen-plus', label: 'Qwen Plus', tier: 'balanced' },
     ],
   },
 };

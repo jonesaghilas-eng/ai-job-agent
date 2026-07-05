@@ -64,6 +64,8 @@ function resolveModel(cfg: LlmConfig): LanguageModel {
       return createDeepSeek({ apiKey: cfg.apiKey })(id);
     case 'openai':
       return createOpenAI({ apiKey: cfg.apiKey })(id);
+    case 'alibaba':
+      return createOpenAI({ apiKey: cfg.apiKey, baseURL: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1' })(id);
     case 'anthropic':
       return createAnthropic({ apiKey: cfg.apiKey })(id);
     case 'xai':

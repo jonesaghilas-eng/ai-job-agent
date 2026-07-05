@@ -335,3 +335,43 @@ export function preferenceSummary(p: Preferences): string {
   if (p.must_not_claim) lines.push(`HARD CONSTRAINT — never claim the following about the candidate (it is untrue or off-limits): ${p.must_not_claim}`);
   return lines.length ? lines.join('\n') : 'No specific preferences provided.';
 }
+
+/**
+ * Unambiguous low-quality / high-churn job signals we drop AT THE SOURCE before
+ * scoring — the "cheap bad jobs" the user never wants (cold-call telemarketing,
+ * door-to-door canvassing, pure-commission churn, MLM). Kept deliberately narrow
+ * so we never drop a real role: title signals are strong on their own; body
+ * signals must be the explicit commission-only / MLM phrasings, not a passing
+ * mention of "provision" in an otherwise salaried ad.
+ */
+const JUNK_TITLE = /(telefonf(ö|o)rs(ä|a)lj|telemarketing|telesales|d(ö|o)rrknack|d(ö|o)rrf(ö|o)rs(ä|a)lj|door[-\s]?to[-\s]?door|hemf(ö|o)rs(ä|a)ljning|f(ä|a)ltf(ö|o)rs(ä|a)ljning|upps(ö|o)kande f(ö|o)rs(ä|a)ljning|knacka d(ö|o)rr)/i;
+const JUNK_BODY = /(endast provision|100\s*%\s*provision|ren provision|provisionsbaserad l(ö|o)n|provision only|commission[-\s]only|multi[-\s]?level|network marketing|\bmlm\b)/i;
+
+/**
+ * True when a posting is one of the unambiguous junk types above. Used by the
+ * sourcing loop to skip it entirely (no spend, never surfaced). The scorer also
+ * penalizes softer low-quality signals — this is only the hard floor.
+ */
+export function isLowQualityJob(title: string, description = ''): boolean {
+  const t = title || '';
+  if (JUNK_TITLE.test(t)) return true;
+  // Body signal only counts as junk when the title also reads sales-ish, so we
+  // don't nuke a real role that merely mentions a commission component.
+  if (JUNK_BODY.test(description) && /(s(ä|a)lj|sales|f(ö|o)rs(ä|a)lj|agent)/i.test(t)) return true;
+  return false;
+}
+
+/**
+ * Baseline quality guidance always injected into scoring, independent of the
+ * user's own dealbreakers: reward established/named employers and permanent
+ * roles; push down cold-call telemarketing, door-to-door and commission-only
+ * churn. Occupation fit still gates first — this only shapes quality WITHIN the
+ * right occupation so we surface real employers, not staffing-mill filler.
+ */
+export const QUALITY_BASELINE =
+  'JOB-QUALITY BASELINE (apply after occupation fit): prefer roles at established, named employers ' +
+  '(real companies and known brands) and permanent/contract positions with a stated salary. ' +
+  'Strongly push DOWN (score ≤0.25) cold-call telemarketing, door-to-door/field canvassing, ' +
+  'pure-commission or "provision only" roles, MLM/network-marketing, and anonymous staffing-mill ' +
+  'ads with no real employer — these are low quality regardless of keyword overlap. Do not let a ' +
+  'generic "we offer development and a fun team" pitch raise a low-quality role.';

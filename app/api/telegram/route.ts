@@ -23,6 +23,7 @@ export async function GET() {
  */
 export async function POST(req: Request) {
   if (!(await telegramConfigured())) {
+    console.error('[Telegram API] TELEGRAM_BOT_TOKEN is missing or not configured');
     return NextResponse.json({ success: false, error: 'Telegram är inte konfigurerat (operatör måste sätta TELEGRAM_BOT_TOKEN).' }, { status: 400 });
   }
   const body = await req.json().catch(() => ({})) as { action?: string };
@@ -56,8 +57,12 @@ export async function POST(req: Request) {
     }
 
     if (body.action === 'test') {
-      if (!prefs.telegram_chat_id) return NextResponse.json({ success: false, error: 'Inte kopplat än.' });
+      if (!prefs.telegram_chat_id) {
+        console.log('[Telegram API] Test failed: no chat id linked');
+        return NextResponse.json({ success: false, error: 'Inte kopplat än.' });
+      }
       const ok = await sendTelegram(prefs.telegram_chat_id, '🔔 Testnotis från Nexus — allt fungerar.');
+      console.log(`[Telegram API] Test message to ${prefs.telegram_chat_id} success:`, ok);
       return NextResponse.json({ success: ok });
     }
 

@@ -2739,6 +2739,8 @@ async function createStagehandClient(session: Session | null, item: QueueItem): 
         console.log(`[job ${item.jobKey}] stagehand: ${line.message}`);
       }
     };
+    const stgModel = localKey ? stagehandDeepseekModel(item) : STAGEHAND_MODEL;
+    const isVision = typeof stgModel === 'string' ? stgModel.includes('vl') : stgModel.modelName.includes('vl');
     let config: Record<string, unknown>;
     if (useCloud) {
       config = {
@@ -2748,8 +2750,9 @@ async function createStagehandClient(session: Session | null, item: QueueItem): 
         browserbaseSessionID: session!.sessionId,
         // Prefer the user's DeepSeek key (native "deepseek/<model>" route) over the
         // env-configured cloud model — see stagehandDeepseekModel for why no llmClient.
-        model: localKey ? stagehandDeepseekModel(item) : STAGEHAND_MODEL,
+        model: stgModel,
         selfHeal: true,
+        enableVisuals: isVision,
         waitForCaptchaSolves: true,
         keepAlive: true,
         disablePino: true,
@@ -2761,9 +2764,10 @@ async function createStagehandClient(session: Session | null, item: QueueItem): 
       // v3 route, no custom llmClient (root AISdkClient lacks getLanguageModel).
       config = {
         env: 'LOCAL',
-        model: stagehandDeepseekModel(item),
+        model: stgModel,
         localBrowserLaunchOptions: { cdpUrl: `http://127.0.0.1:${STAGEHAND_CDP_PORT}` },
         selfHeal: true,
+        enableVisuals: isVision,
         disablePino: true,
         logger,
       };
@@ -2964,8 +2968,9 @@ function stagehandLocalKey(item: QueueItem): string {
  */
 function stagehandDeepseekModel(item: QueueItem): { modelName: string; apiKey: string; baseURL: string } {
   const raw = item.stagehandLlm?.model || STAGEHAND_LOCAL_MODEL;
+  const isAlibaba = item.stagehandLlm?.baseUrl?.includes('dashscope');
   return {
-    modelName: raw.includes('/') ? raw : `deepseek/${raw}`,
+    modelName: raw.includes('/') ? raw : (isAlibaba ? `openai/${raw}` : `deepseek/${raw}`),
     apiKey: stagehandLocalKey(item),
     baseURL: item.stagehandLlm?.baseUrl || STAGEHAND_LLM_BASE_URL,
   };

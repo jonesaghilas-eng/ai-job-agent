@@ -33,6 +33,7 @@ export async function POST(req: Request) {
     message?: { chat?: { id?: number }; text?: string };
     callback_query?: { id: string; data?: string; message?: { chat?: { id?: number } } };
   } | null;
+  console.log('[Telegram Webhook] Received update:', JSON.stringify(update, null, 2));
   if (!update) return NextResponse.json({ ok: true });
   setOperator();
 
