@@ -169,6 +169,9 @@ async function acquire(headless: boolean, contextId?: string, runtime: BrowserRu
       '--disable-blink-features=AutomationControlled',
       '--no-sandbox',
       '--disable-dev-shm-usage',
+      // Watchable window: when visible (headful), open at a fixed, out-of-the-way
+      // spot so the user can drag it to its own macOS Space and glance at it.
+      ...(headless ? [] : ['--window-position=60,90', '--window-size=1320,1000']),
       // Expose a CDP port so local Stagehand can attach to THIS same browser (shared
       // session/cookies) and drive the same page. Only added when local Stagehand is on.
       ...(stagehandLocalReady ? [`--remote-debugging-port=${STAGEHAND_CDP_PORT}`] : []),
@@ -178,6 +181,46 @@ async function acquire(headless: boolean, contextId?: string, runtime: BrowserRu
   await context.addInitScript(() => {
     try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch { /* noop */ }
   });
+  // Watch-mode overlay: when the window is visible, draw an "AI cursor" that follows
+  // the agent's mouse and flash + narrate every element it clicks / fills, so a
+  // non-technical user can literally see what it is doing. Pure cosmetic DOM with
+  // pointer-events:none — it never intercepts input or affects form detection.
+  if (!headless) {
+    await context.addInitScript(() => {
+      try {
+        if ((window as unknown as { __nexusViz?: boolean }).__nexusViz) return;
+        (window as unknown as { __nexusViz?: boolean }).__nexusViz = true;
+        const cur = document.createElement('div');
+        cur.style.cssText = 'position:fixed;z-index:2147483647;width:24px;height:24px;margin:-12px 0 0 -12px;border-radius:50%;background:rgba(43,124,255,.30);border:2px solid #2b7cff;pointer-events:none;left:-80px;top:-80px;transition:left .12s ease,top .12s ease,transform .07s;box-shadow:0 0 0 2px rgba(255,255,255,.7)';
+        const label = document.createElement('div');
+        label.style.cssText = 'position:fixed;z-index:2147483647;left:10px;bottom:10px;max-width:70vw;padding:7px 12px;border-radius:9px;background:rgba(18,20,28,.92);color:#fff;font:600 13px/1.35 -apple-system,system-ui,sans-serif;pointer-events:none;opacity:0;transition:opacity .2s';
+        const mount = () => { const b = document.body || document.documentElement; b.appendChild(cur); b.appendChild(label); };
+        if (document.body) mount(); else document.addEventListener('DOMContentLoaded', mount);
+        let ht: ReturnType<typeof setTimeout>;
+        const say = (t: string) => { label.textContent = '🤖 ' + t; label.style.opacity = '1'; clearTimeout(ht); ht = setTimeout(() => { label.style.opacity = '0'; }, 1900); };
+        const move = (x: number, y: number) => { cur.style.left = x + 'px'; cur.style.top = y + 'px'; };
+        const flash = (el: Element | null) => {
+          if (!el || !(el as HTMLElement).getBoundingClientRect) return;
+          const r = (el as HTMLElement).getBoundingClientRect();
+          const box = document.createElement('div');
+          box.style.cssText = 'position:fixed;z-index:2147483646;pointer-events:none;border:2px solid #2b7cff;border-radius:6px;background:rgba(43,124,255,.12);transition:opacity .5s;left:' + r.left + 'px;top:' + r.top + 'px;width:' + r.width + 'px;height:' + r.height + 'px';
+          (document.body || document.documentElement).appendChild(box);
+          setTimeout(() => { box.style.opacity = '0'; }, 350);
+          setTimeout(() => box.remove(), 900);
+        };
+        const desc = (el: Element | null) => {
+          if (!el) return 'element';
+          const a = el as HTMLElement;
+          const t = a.getAttribute?.('aria-label') || a.getAttribute?.('name') || a.getAttribute?.('placeholder') || a.id || a.textContent || a.tagName;
+          return String(t).trim().slice(0, 44) || a.tagName;
+        };
+        addEventListener('mousemove', (e) => { cur.style.transform = 'scale(1)'; move(e.clientX, e.clientY); }, true);
+        addEventListener('mousedown', (e) => { cur.style.transform = 'scale(.7)'; move(e.clientX, e.clientY); flash(e.target as Element); say('klickar: ' + desc(e.target as Element)); }, true);
+        addEventListener('focusin', (e) => { flash(e.target as Element); say('fokuserar: ' + desc(e.target as Element)); }, true);
+        addEventListener('input', (e) => { say('fyller i: ' + desc(e.target as Element)); }, true);
+      } catch { /* overlay must never break the page */ }
+    });
+  }
   return { context, close: async () => { await context.close().catch(() => {}); } };
 }
 
