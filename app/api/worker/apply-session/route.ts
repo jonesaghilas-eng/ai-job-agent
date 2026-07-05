@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
-import { getApplySession } from '@/lib/apply-session';
+import { getAllApplySessionCookies } from '@/lib/apply-session';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -16,11 +16,12 @@ export async function GET(req: Request) {
 
   const url = new URL(req.url);
   const jobKey = url.searchParams.get('jobKey');
-  const provider = url.searchParams.get('provider') || 'Generic';
   if (!jobKey) return NextResponse.json({ success: false, error: 'Missing jobKey' }, { status: 400 });
 
   try {
-    const cookies = await withJobOwner(jobKey, (userId) => getApplySession(userId, provider));
+    // Return ALL of the owner's stored session cookies — the worker injects them and
+    // the browser applies only the ones whose domain matches the job's site.
+    const cookies = await withJobOwner(jobKey, (userId) => getAllApplySessionCookies(userId));
     return NextResponse.json({ success: true, cookies: cookies ?? [] });
   } catch (e) {
     console.error('worker/apply-session failed:', e instanceof Error ? e.message : e);

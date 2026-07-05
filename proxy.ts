@@ -10,7 +10,9 @@ import { NextResponse, type NextRequest } from 'next/server';
  * /api/worker/* (own WORKER_SECRET). Vercel Cron is allowed via Bearer CRON_SECRET.
  */
 
-const PUBLIC_PREFIXES = ['/auth/callback', '/signin', '/api/health', '/api/worker'];
+// /api/telegram/webhook (secret header) and /api/apply/connector-import (per-user
+// connector token) authenticate themselves and must be reachable without a session.
+const PUBLIC_PREFIXES = ['/auth/callback', '/signin', '/api/health', '/api/worker', '/api/telegram/webhook', '/api/apply/connector-import'];
 
 function constantEq(a: string, b: string): boolean {
   if (a.length !== b.length) return false;

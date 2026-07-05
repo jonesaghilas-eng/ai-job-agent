@@ -98,6 +98,34 @@ export async function getApplySession(userId: string, provider: string): Promise
   }
 }
 
+/**
+ * ALL of a user's stored cookies across every portal, merged. The worker injects
+ * these before applying; addCookies is domain-scoped, so only cookies matching the
+ * job's site take effect. Decouples matching from provider labels (robust: a
+ * session saved as "Workday" still applies on wd502.myworkdaysite.com).
+ */
+export async function getAllApplySessionCookies(userId: string): Promise<StoredCookie[]> {
+  const rows = await prisma.apiKey.findMany({ where: { user_id: userId, provider: { startsWith: PREFIX }, is_active: true }, select: { ciphertext: true } });
+  const now = Date.now() / 1000;
+  const out: StoredCookie[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    try {
+      const parsed = JSON.parse(decryptSecret(row.ciphertext)) as StoredCookie[];
+      if (!Array.isArray(parsed)) continue;
+      for (const c of parsed) {
+        if (!c?.name || !c.domain) continue;
+        if (c.expires && c.expires <= now) continue;
+        const key = `${c.domain}|${c.path ?? '/'}|${c.name}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(c);
+      }
+    } catch { /* skip bad rows */ }
+  }
+  return out.slice(0, 400);
+}
+
 /** Which portals the user has a live session for (for UI state). */
 export async function listApplySessions(userId: string): Promise<{ provider: string; count: number }[]> {
   const rows = await prisma.apiKey.findMany({

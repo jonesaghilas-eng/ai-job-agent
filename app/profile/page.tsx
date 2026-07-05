@@ -284,8 +284,16 @@ function LoginSessionsCard() {
   const [importFor, setImportFor] = useState<string | null>(null);
   const [pasted, setPasted] = useState('');
 
+  const [token, setToken] = useState<string | null>(null);
+
   const refresh = () => fetch('/api/apply/login').then((r) => r.json()).then((d) => setSessions(d.sessions ?? [])).catch(() => {});
   useEffect(() => { refresh(); }, []);
+
+  async function showToken() {
+    const res = await fetch('/api/apply/connector').then((r) => r.json()).catch(() => null);
+    if (res?.token) { setToken(res.token); navigator.clipboard?.writeText(res.token).catch(() => {}); toast.success('Token kopierad — klistra in i tillägget.'); }
+    else toast.error('Kunde inte hämta token.');
+  }
 
   const has = (p: string) => sessions.find((s) => s.provider.toLowerCase() === p.toLowerCase());
 
@@ -313,6 +321,20 @@ function LoginSessionsCard() {
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-2">
+        <div className="mb-1 rounded-lg border border-brand/30 bg-brand/5 p-3">
+          <p className="text-sm font-medium">⭐ Enklast: ett-klicks-tillägg (rekommenderas)</p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Installera <b>Nexus Session Connector</b> (mappen <code>nexus-connector</code> i projektet — se dess README),
+            klistra in din token en gång, och koppla sedan valfri portal med ett klick efter att du loggat in. Ingen copy-paste av cookies.
+          </p>
+          <div className="mt-2 flex items-center gap-2">
+            <Button size="sm" variant="outline" onClick={() => void showToken()}>
+              <KeyRound className="size-4" /> Visa & kopiera anslutningstoken
+            </Button>
+            {token && <code className="truncate rounded bg-background px-2 py-1 text-[11px]">{token.slice(0, 14)}…</code>}
+          </div>
+        </div>
+        <p className="pt-1 text-xs font-medium text-muted-foreground">Eller manuellt per portal (Cookie-Editor → Export JSON):</p>
         {LOGIN_PORTALS.map((p) => {
           const connected = has(p.provider);
           const open = importFor === p.provider;

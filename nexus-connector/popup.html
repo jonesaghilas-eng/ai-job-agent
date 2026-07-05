@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body { font-family: -apple-system, system-ui, sans-serif; width: 320px; margin: 0; padding: 14px; color: #111; }
+    h1 { font-size: 15px; margin: 0 0 4px; }
+    p { font-size: 12px; color: #555; margin: 4px 0 10px; line-height: 1.4; }
+    label { font-size: 12px; font-weight: 600; display: block; margin-bottom: 4px; }
+    input { width: 100%; box-sizing: border-box; padding: 7px; font-size: 12px; border: 1px solid #ccc; border-radius: 6px; margin-bottom: 8px; }
+    button { width: 100%; padding: 9px; font-size: 13px; font-weight: 600; border: 0; border-radius: 8px; background: #111; color: #fff; cursor: pointer; }
+    button.secondary { background: #eee; color: #111; margin-top: 6px; }
+    #status { font-size: 12px; margin-top: 10px; padding: 8px; border-radius: 6px; display: none; }
+    .ok { background: #e7f7ec; color: #137a3a; }
+    .err { background: #fdeaea; color: #b42318; }
+    .site { font-size: 12px; color: #111; font-weight: 600; margin-bottom: 8px; word-break: break-all; }
+  </style>
+</head>
+<body>
+  <h1>Koppla den här sidans session</h1>
+  <p>Logga in på portalen i den vanliga fliken. Klicka sedan här — så ansöker din Nexus-agent som du. Inget kopieras, ingen Browserbase.</p>
+  <div class="site" id="site">Läser aktuell flik…</div>
+  <label for="token">Anslutningstoken (klistra in en gång)</label>
+  <input id="token" type="password" placeholder="nxc_…" autocomplete="off" />
+  <button id="connect">Koppla session</button>
+  <button id="save" class="secondary">Spara token</button>
+  <div id="status"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

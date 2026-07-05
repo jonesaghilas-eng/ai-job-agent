@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Nexus Session Connector",
+  "version": "1.0.0",
+  "description": "Log in to a job portal normally, then click once to let your Nexus agent apply as you — no Browserbase, no copy-paste.",
+  "permissions": ["cookies", "activeTab", "storage", "scripting"],
+  "host_permissions": ["<all_urls>"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Koppla session till Nexus"
+  }
+}
