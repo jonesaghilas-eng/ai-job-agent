@@ -33,11 +33,35 @@ export async function POST(req: Request) {
         const cookies = normalizeImportedCookies(body.cookies);
         const saved = await saveApplySession(user.id, provider, cookies);
         if (saved > 0) {
-          const parked = await prisma.applyTask.updateMany({
-            where: { user_id: user.id, provider, status: { in: [ApplyTaskStatus.BLOCKED_HUMAN, ApplyTaskStatus.FAILED, ApplyTaskStatus.SUBMIT_UNVERIFIED] } },
-            data: { status: ApplyTaskStatus.QUEUED, phase: 'SESSION_IMPORTED_RETRY', next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
-          }).catch(() => ({ count: 0 }));
-          return NextResponse.json({ success: true, saved, provider, requeued: parked.count });
+          // Requeue this user's jobs that STOPPED on a login/account/verification
+          // wall — a saved session is exactly what unblocks them. Broader than an
+          // exact provider match because most jobs are labeled 'Generic'; the worker
+          // simply won't apply cookies whose domain doesn't match, so this is safe.
+          const AUTH_PHASE = ['LOGIN', 'AUTH', 'ACCOUNT', 'VERIF', 'EMAIL_', '2FA', 'MFA', 'HANDOFF', 'SESSION_IMPORTED'];
+          const stuck = await prisma.applyTask.findMany({
+            where: { user_id: user.id, status: { in: [ApplyTaskStatus.BLOCKED_HUMAN, ApplyTaskStatus.FAILED, ApplyTaskStatus.SUBMIT_UNVERIFIED] } },
+            select: { id: true, phase: true, provider: true, apply_run_id: true },
+          });
+          const targets = stuck.filter((t) =>
+            t.provider === provider ||
+            AUTH_PHASE.some((p) => String(t.phase ?? '').toUpperCase().includes(p)) ||
+            /login|auth|verif|konto|account|kod|code|2fa|email/i.test(String(t.phase ?? '')),
+          );
+          let requeued = 0;
+          if (targets.length > 0) {
+            const upd = await prisma.applyTask.updateMany({
+              where: { id: { in: targets.map((t) => t.id) } },
+              data: { status: ApplyTaskStatus.QUEUED, phase: 'SESSION_IMPORTED_RETRY', next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
+            }).catch(() => ({ count: 0 }));
+            requeued = upd.count;
+            // Also flip the underlying jobs back to APPROVED so the legacy queue serves them too.
+            const jobIds = await prisma.applyTask.findMany({ where: { id: { in: targets.map((t) => t.id) } }, select: { job_id: true } });
+            await prisma.job.updateMany({
+              where: { id: { in: jobIds.map((j) => j.job_id) }, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED'] } },
+              data: { status: 'APPROVED', last_error: null, next_retry_at: null },
+            }).catch(() => {});
+          }
+          return NextResponse.json({ success: true, saved, provider, requeued });
         }
         return NextResponse.json({ success: false, error: 'Inga giltiga cookies i det du klistrade in. Exportera igen från Cookie-Editor (JSON) medan du är inloggad.' });
       }
