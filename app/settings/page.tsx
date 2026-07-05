@@ -20,7 +20,7 @@ type ApiKey = { id: string; provider: string; label: string | null; masked: stri
 type Profile = { default_provider: string | null; default_model: string | null; premium_model: string | null };
 
 const keySchema = z.object({
-  provider: z.enum(['anthropic', 'openai', 'xai', 'deepseek']),
+  provider: z.enum(['anthropic', 'openai', 'xai', 'deepseek', 'alibaba']),
   label: z.string().max(60).optional(),
   apiKey: z.string().min(8, 'That key looks too short.'),
 });
@@ -66,20 +66,35 @@ export default function SettingsPage() {
   }, [keys, profile]);
 
   const addKey = async (values: KeyValues) => {
-    const res = await fetch('/api/keys', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(values),
-    });
-    const data = await res.json();
-    if (data.success) {
-      reset({ provider: values.provider, label: '', apiKey: '' });
-      toast.success('Key saved and encrypted.');
-      await load();
-    } else {
-      toast.error(data.error ?? 'Could not save key.');
+    try {
+      const res = await fetch('/api/keys', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(values),
+      });
+      // The response isn't always JSON (an auth redirect or a 500 returns HTML) —
+      // parse defensively so a non-JSON body surfaces a real message instead of
+      // throwing and leaving the form looking like "nothing happened".
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        reset({ provider: values.provider, label: '', apiKey: '' });
+        toast.success('Key saved and encrypted.');
+        await load();
+        return;
+      }
+      if (res.status === 401) {
+        toast.error('You are signed out — reload the page and sign in, then save again.');
+        return;
+      }
+      toast.error(data?.error ?? `Could not save key (HTTP ${res.status}).`);
+    } catch (err) {
+      toast.error(err instanceof Error ? `Could not save key: ${err.message}` : 'Could not save key — network error.');
     }
   };
+
+  // Surface validation blocks: without this, an invalid field silently prevents
+  // submit (the provider field has no inline error slot) and looks like a no-op.
+  const onInvalid = () => toast.error('Check the form — pick a provider and paste a key (at least 8 characters).');
 
   const toggleActive = async (id: string, is_active: boolean) => {
     await fetch('/api/keys', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, is_active }) });
@@ -117,7 +132,7 @@ export default function SettingsPage() {
           <CardDescription>Paste a key from any supported provider — the engine adapts automatically.</CardDescription>
         </CardHeader>
         <CardContent>
-          <form onSubmit={handleSubmit(addKey)} className="grid gap-4">
+          <form onSubmit={handleSubmit(addKey, onInvalid)} className="grid gap-4">
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
                 <Label htmlFor="provider" className="mb-1.5 block">Provider</Label>

@@ -20,7 +20,14 @@ export async function GET() {
 
 /** Add a provider key: validate, encrypt at rest, store a non-reversible mask. */
 export async function POST(req: Request) {
-  const user = await getCurrentUser();
+  let user: Awaited<ReturnType<typeof getCurrentUser>>;
+  try {
+    user = await getCurrentUser();
+  } catch {
+    // Session expired/absent → clean 401 JSON so the client shows "sign in again"
+    // instead of choking on a 500 HTML page and looking like nothing happened.
+    return NextResponse.json({ success: false, error: 'Not signed in' }, { status: 401 });
+  }
   let body: { provider?: string; apiKey?: string; label?: string };
   try {
     body = await req.json();
