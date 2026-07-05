@@ -1,7 +1,7 @@
 import { generateText, tool, stepCountIs } from 'ai';
-import { createDeepSeek } from '@ai-sdk/deepseek';
 import { z } from 'zod';
 import { prisma } from './db';
+import { resolveModel } from './ai';
 import { resolveLlmForUser } from './ai-tasks';
 import { parsePreferences, sanitizePreferences } from './preferences';
 import { answerWaitpoint, latestOpenQuestion } from './apply/answer-waitpoint';
@@ -17,11 +17,12 @@ const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9åäö]+/g, '_').re
  */
 export async function runTelegramAgent(user: User, message: string): Promise<string> {
   const llm = await resolveLlmForUser(user);
-  if (!llm || llm.score.provider !== 'deepseek' || !llm.score.apiKey) {
-    return 'Jag saknar en DeepSeek-nyckel för att kunna resonera fritt. Lägg till din nyckel i appen, så kan jag svara på allt här.';
+  if (!llm || !llm.score.apiKey) {
+    return 'Jag saknar en aktiv AI-nyckel för att kunna resonera fritt. Lägg till din nyckel (DeepSeek eller Qwen) i appens Inställningar, så kan jag svara på allt här.';
   }
-  const deepseek = createDeepSeek({ apiKey: llm.score.apiKey, baseURL: 'https://api.deepseek.com/v1' });
-  const modelName = (llm.score.model || 'deepseek/deepseek-chat').replace(/^deepseek\//, '') || 'deepseek-chat';
+  // Provider-agnostic: use whichever provider the user's active key belongs to
+  // (DeepSeek, Qwen/Alibaba, …) — the chat must work regardless of which she picks.
+  const chatModel = resolveModel(llm.score);
 
   const dayStart = new Date(); dayStart.setHours(0, 0, 0, 0);
 
@@ -160,7 +161,7 @@ export async function runTelegramAgent(user: User, message: string): Promise<str
 
   try {
     const { text } = await generateText({
-      model: deepseek(modelName),
+      model: chatModel,
       system,
       prompt: message,
       tools,

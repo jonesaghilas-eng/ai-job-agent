@@ -56,8 +56,10 @@ function bareModelId(model: string): string {
   return slash === -1 ? model : model.slice(slash + 1);
 }
 
-/** Build a LanguageModel that talks directly to the provider with the user's key. */
-function resolveModel(cfg: LlmConfig): LanguageModel {
+/** Build a LanguageModel that talks directly to the provider with the user's key.
+ *  Exported so provider-agnostic callers (e.g. the Telegram agent) can build a
+ *  model for whichever provider the user's active key belongs to. */
+export function resolveModel(cfg: LlmConfig): LanguageModel {
   const id = bareModelId(cfg.model);
   switch (cfg.provider) {
     case 'deepseek':
