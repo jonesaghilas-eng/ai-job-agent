@@ -69,6 +69,9 @@ export interface Preferences {
   // One-click session connector: a secret token the browser extension uses to push
   // the user's logged-in cookies to her account (no Browserbase, no manual export).
   apply_connector_token: string;
+  // Portals (by company) that hit a login/CAPTCHA wall with no session — the worker
+  // stops grinding their sibling jobs and asks the user to connect the session once.
+  apply_session_needed: string[];
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
@@ -106,6 +109,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   telegram_link_code: '',
   telegram_last_digest: '',
   apply_connector_token: '',
+  apply_session_needed: [],
 };
 
 /** Parse the per-provider engine outcome stats, dropping malformed entries. */
@@ -229,6 +233,7 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     telegram_link_code: typeof p.telegram_link_code === 'string' ? p.telegram_link_code.trim() : '',
     telegram_last_digest: typeof p.telegram_last_digest === 'string' ? p.telegram_last_digest : '',
     apply_connector_token: typeof p.apply_connector_token === 'string' ? p.apply_connector_token.trim() : '',
+    apply_session_needed: strArray(p.apply_session_needed).slice(0, 100),
   };
 }
 
@@ -285,6 +290,7 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
     telegram_link_code: pick(p.telegram_link_code, current.telegram_link_code, (x) => typeof x === 'string'),
     telegram_last_digest: pick(p.telegram_last_digest, current.telegram_last_digest, (x) => typeof x === 'string'),
     apply_connector_token: pick(p.apply_connector_token, current.apply_connector_token, (x) => typeof x === 'string'),
+    apply_session_needed: Array.isArray(p.apply_session_needed) ? strArray(p.apply_session_needed).slice(0, 100) : current.apply_session_needed,
   };
 }
 

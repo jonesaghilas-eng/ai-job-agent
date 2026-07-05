@@ -4637,11 +4637,14 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
             });
             if (skyvern.submitted || skyvern.clickedSubmit) return;
           }
-          await report(item.jobKey, 'Login/konto stoppades av robot-kontroll', authReason || 'captcha_or_robot_check');
-          await reportTask(item, 'RETRY_SCHEDULED', 'AUTH_ROBOT_LOCAL_RETRY', {
+          // A login/CAPTCHA wall with no usable session. Don't grind this portal's
+          // sibling jobs — mark it "needs session" (asks the user once) and park.
+          await report(item.jobKey, 'Portalen kräver din inloggning', `${provider} — kopplar du sessionen en gång går alla ${item.company}-jobb igenom`);
+          await api('/api/worker/session-needed', { method: 'POST', body: JSON.stringify({ jobKey: item.jobKey }) }).catch(() => {});
+          await reportTask(item, 'BLOCKED_HUMAN', 'PORTAL_SESSION_NEEDED', {
             provider,
             stageReport,
-            lastError: authReason || 'captcha_or_robot_check',
+            lastError: `${authReason || 'captcha_or_robot_check'} — behöver din inloggning på portalen`,
           });
           return;
         }

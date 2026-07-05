@@ -85,9 +85,20 @@ export async function GET(req: Request) {
       apply_method: true,
       apply_target: true,
       url: true,
+      company: true,
     },
   });
   const taskJobById = new Map(taskJobs.map((job) => [job.id, job]));
+
+  // Portals (by company) the owner must connect a session for — skip their sibling
+  // jobs instead of grinding the same login/CAPTCHA wall, and keep flowing to others.
+  const taskOwners = await prisma.user.findMany({
+    where: { id: { in: [...new Set(tasks.map((t) => t.user_id).filter((x): x is string => Boolean(x)))] } },
+    select: { id: true, preferences_json: true },
+  });
+  const sessionNeededByUser = new Map(
+    taskOwners.map((u) => [u.id, new Set(parsePreferences(u.preferences_json).apply_session_needed.map((c) => c.toLowerCase()))]),
+  );
 
   const claimed: typeof tasks = [];
   const usedProviders = new Set<string>();
@@ -95,6 +106,16 @@ export async function GET(req: Request) {
   for (const task of tasks) {
     if (claimed.length >= limit) break;
     const taskJob = taskJobById.get(task.job_id);
+    // Portal needs a session the user hasn't connected → don't run the browser and
+    // hit the same wall; park it (BLOCKED_HUMAN) and move on to applyable jobs.
+    const company = (taskJob?.company ?? '').toLowerCase();
+    if (company && task.user_id && sessionNeededByUser.get(task.user_id)?.has(company)) {
+      await prisma.applyTask.update({
+        where: { id: task.id },
+        data: { status: ApplyTaskStatus.BLOCKED_HUMAN, phase: 'PORTAL_SESSION_NEEDED', lease_until: null, worker_id: null, next_attempt_at: null, last_error: 'Väntar på att du kopplar din inloggning för den här portalen' },
+      }).catch(() => {});
+      continue;
+    }
     // SUBMIT_UNVERIFIED jobs are also non-claimable: a submit was clicked without
     // confirmation, so an automatic re-run risks a duplicate application. A human
     // force-resume resets the job to APPROVED first, which re-enables claiming.

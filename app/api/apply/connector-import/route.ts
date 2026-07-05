@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { setOperator, runAsOperator } from '@/lib/tenant';
-import { parsePreferences } from '@/lib/preferences';
+import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
 import { saveApplySession, normalizeImportedCookies } from '@/lib/apply-session';
 import { ApplyTaskStatus } from '@/lib/apply/run';
 
@@ -43,6 +43,12 @@ export async function POST(req: Request) {
     if (!user) return { ok: false };
 
     const saved = await saveApplySession(user.id, provider, cookies);
+    // She just connected a session — clear the "needs session" markers and let those
+    // parked portal jobs try again (they re-mark only if still walled).
+    const prefs = parsePreferences(user.preferences_json);
+    if (prefs.apply_session_needed.length > 0) {
+      await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(sanitizePreferences({ apply_session_needed: [] }, prefs)) } });
+    }
     const AUTH = /login|auth|verif|konto|account|kod|code|2fa|email|robot|captcha|session/i;
     const stuck = await prisma.applyTask.findMany({
       where: { user_id: user.id, status: { in: [ApplyTaskStatus.BLOCKED_HUMAN, ApplyTaskStatus.FAILED, ApplyTaskStatus.SUBMIT_UNVERIFIED] } },
