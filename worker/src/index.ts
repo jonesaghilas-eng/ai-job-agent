@@ -84,6 +84,10 @@ const INBOX_VERIFICATION_TIMEOUT_MS = Number(process.env.INBOX_VERIFICATION_TIME
 const INBOX_VERIFICATION_POLL_MS = Number(process.env.INBOX_VERIFICATION_POLL_MS ?? '7000');
 const BROWSERBASE_CAPTCHA_WAIT_MS = Number(process.env.BROWSERBASE_CAPTCHA_WAIT_MS ?? '45000');
 const SKYVERN_API_KEY = process.env.SKYVERN_API_KEY ?? '';
+// Cloud lives at https://api.skyvern.com and serves paths as `/v1/...`. A
+// SELF-HOSTED Skyvern (see ../skyvern-local) serves `/api/v1/...`, so point
+// SKYVERN_BASE_URL at `http://<host>:8000/api` — the request paths below
+// (`/v1/run/tasks`, `/v1/runs/{id}`) then resolve correctly for both.
 const SKYVERN_BASE_URL = (process.env.SKYVERN_BASE_URL ?? 'https://api.skyvern.com').replace(/\/$/, '');
 // Skyvern is currently opt-in only. Swedish job flows rarely need a CAPTCHA
 // cloud agent, and a disabled Skyvern layer was adding noisy "fallback missing"
@@ -3378,7 +3382,9 @@ async function runSkyvernFallback(args: {
         url: normalizeApplyUrl(args.item.applyUrl),
         engine: SKYVERN_ENGINE,
         title: `Nexus apply fallback: ${args.item.title} · ${args.item.company}`.slice(0, 180),
-        proxy_location: SKYVERN_PROXY_LOCATION,
+        // Cloud uses residential proxies; a self-hosted Skyvern usually has none,
+        // so allow disabling by setting SKYVERN_PROXY_LOCATION empty (omit the key).
+        ...(SKYVERN_PROXY_LOCATION ? { proxy_location: SKYVERN_PROXY_LOCATION } : {}),
         max_steps: SKYVERN_MAX_STEPS,
         run_with: 'agent',
         include_action_history_in_verification: true,

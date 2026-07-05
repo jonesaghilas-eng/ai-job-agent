@@ -61,8 +61,11 @@ Tuning:
 - `STAGEHAND_LOCAL=false` disables local Stagehand.
 - `STAGEHAND_MODE` defaults to `dom`.
 - `STAGEHAND_LOCAL_OWNED=false` disables the Stagehand-owned local browser fallback.
-- Skyvern is currently disabled by default. To experiment later, set
-  `SKYVERN_ENABLED=true` plus `SKYVERN_API_KEY`.
+- Skyvern is disabled by default. To enable, set `SKYVERN_ENABLED=true` plus
+  `SKYVERN_API_KEY`.
+  - **Self-hosted (local) Skyvern with Qwen:** see [`../skyvern-local`](../skyvern-local/README.md).
+    Run it locally, then set `SKYVERN_BASE_URL=http://<host>:8000/api` (note the
+    `/api` suffix — self-host serves `/api/v1/...`, cloud serves `/v1/...`).
 - `BROWSERBASE_CAPTCHA_WAIT_MS` gives Browserbase time to clear supported
   CAPTCHA challenges only when Browserbase runtime is explicitly enabled.
 

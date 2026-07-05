@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Nexus Mac-hub som macOS bakgrundstjänst (LaunchAgent).
+  Kopiera till ~/Library/LaunchAgents/ och ladda med launchctl (se README).
+  - RunAtLoad: startar vid inloggning/omstart.
+  - KeepAlive: startar om automatiskt om workern kraschar eller avslutas.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.nexus.hub</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>-lc</string>
+    <string>exec "$HOME/OpenClaw-Controlled/ai-job-agent/mac-hub/nexus-hub.sh"</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>StandardOutPath</key>
+  <string>/tmp/nexus-hub.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/nexus-hub.err.log</string>
+</dict>
+</plist>
