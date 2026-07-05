@@ -33,14 +33,16 @@ tail -n 5 -F "$LOG" 2>/dev/null | while IFS= read -r line; do
   short=""; [ -n "$job" ] && short="${job: -6}"
   low=$(printf '%s' "$body" | tr '[:upper:]' '[:lower:]')
 
+  # tr lämnar svenska versaler (Ö/Å/Ä) orörda, så matcha på ASCII-säkra fragment
+  # (t.ex. "ppnade" täcker "Öppnade") — oberoende av locale.
   tag=""; col="$R"
   case "$low" in
-    *"skickade ansökan"*|*bekräftad*|*submitted*|*inskickad*|*mottagen*) tag="✅ SKICKAD"; col="$GRN";;
-    *fyll*|*"ladda"*|*"cv "*|*"cv-"*|*"cv/"*|*uppladd*|*verifieringskod*|*"skapar konto"*|*"login/konto"*|*"använder din"*|*e-post*|*person*|*profil*|*namn*|*telefon*) tag="🔒 DINA UPPGIFTER"; col="$YEL";;
-    *captcha*|*robot*|*mänskligt*|*"kunde inte"*|*stoppad*|*bankid*|*"gav upp"*|*misslyck*) tag="⛔ BLOCK"; col="$RED";;
-    *"öppnade webbläsaren"*|*öppnar*|*navigerar*|*"hittade ansökningsformulär"*) tag="🌐 WEBB"; col="$CYA";;
+    *"skickade ansökan"*|*bekräftad*|*submitted*|*inskickad*|*mottagen*|*thank*) tag="✅ SKICKAD"; col="$GRN";;
+    *fyll*|*ladda*|*"cv "*|*"cv-"*|*"cv/"*|*uppladd*|*verifieringskod*|*"skapar konto"*|*"login/konto"*|*"nder din"*|*e-post*|*person*|*profil*|*namn*|*telefon*) tag="🔒 DINA UPPGIFTER"; col="$YEL";;
+    *captcha*|*robot*|*nskligt*|*"kunde inte"*|*stoppad*|*bankid*|*"gav upp"*|*misslyck*) tag="⛔ BLOCK"; col="$RED";;
+    *ppnade*|*ppnar*|*webbläsaren*|*navigerar*|*ansökningssida*|*ansökningsformulär*|*ansökningsknapp*|*ansökningslänk*) tag="🌐 WEBB"; col="$CYA";;
     *stagehand*|*skyvern*|*deepseek*|*agent*) tag="🤖 AGENT"; col="$BLU";;
-    *plockade*|*claim*|*startar*) tag="•"; col="$MAG";;
+    *"picked up"*|*" @ "*|*plockade*|*"nytt jobb"*) tag="🎯 NYTT JOBB"; col="$MAG";;
   esac
 
   jt=""; [ -n "$short" ] && jt="${D}#$short${R} "
