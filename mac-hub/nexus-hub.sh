@@ -26,4 +26,16 @@ fi
 #    caffeinate: d=display i=idle m=disk s=system. När workern avslutas släpper
 #    caffeinate, och launchd (KeepAlive) startar hela skriptet på nytt.
 cd worker || { echo "[hub] hittar inte worker/"; exit 1; }
+
+# Workern läser process.env direkt (ingen dotenv) — på Railway injiceras variablerna
+# av plattformen, men lokalt måste vi ladda in worker/.env i miljön själva.
+if [ -f .env ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . ./.env
+  set +a
+else
+  echo "[hub] VARNING: worker/.env saknas — workern kommer sakna APP_URL/WORKER_SECRET"
+fi
+
 exec caffeinate -dimsu npm start
