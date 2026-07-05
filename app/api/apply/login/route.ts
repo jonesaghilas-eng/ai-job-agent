@@ -1,7 +1,9 @@
 import { NextResponse } from 'next/server';
 import { withUser } from '@/lib/with-tenant';
 import { connectBrowser, harvestSessionCookies, isBrowserbaseQuotaError, releaseBrowserSession } from '@/lib/browser';
-import { saveApplySession, listApplySessions } from '@/lib/apply-session';
+import { saveApplySession, listApplySessions, normalizeImportedCookies } from '@/lib/apply-session';
+import { prisma } from '@/lib/db';
+import { ApplyTaskStatus } from '@/lib/apply/run';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -20,10 +22,25 @@ export async function GET() {
  *                   for FREE local reuse, and release the (billed) live session.
  */
 export async function POST(req: Request) {
-  const body = await req.json().catch(() => ({})) as { action?: string; provider?: string; connectUrl?: string; sessionId?: string };
+  const body = await req.json().catch(() => ({})) as { action?: string; provider?: string; connectUrl?: string; sessionId?: string; cookies?: unknown };
   const provider = (body.provider ?? 'Generic').trim();
   try {
     return await withUser(async (user) => {
+      // FREE, no-Browserbase path: paste cookies exported from your own Chrome
+      // (Cookie-Editor / EditThisCookie). We store them and requeue any jobs on
+      // that portal that were parked waiting for a login.
+      if (body.action === 'import') {
+        const cookies = normalizeImportedCookies(body.cookies);
+        const saved = await saveApplySession(user.id, provider, cookies);
+        if (saved > 0) {
+          const parked = await prisma.applyTask.updateMany({
+            where: { user_id: user.id, provider, status: { in: [ApplyTaskStatus.BLOCKED_HUMAN, ApplyTaskStatus.FAILED, ApplyTaskStatus.SUBMIT_UNVERIFIED] } },
+            data: { status: ApplyTaskStatus.QUEUED, phase: 'SESSION_IMPORTED_RETRY', next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
+          }).catch(() => ({ count: 0 }));
+          return NextResponse.json({ success: true, saved, provider, requeued: parked.count });
+        }
+        return NextResponse.json({ success: false, error: 'Inga giltiga cookies i det du klistrade in. Exportera igen från Cookie-Editor (JSON) medan du är inloggad.' });
+      }
       if (body.action === 'finish') {
         if (!body.connectUrl) return NextResponse.json({ success: false, error: 'Missing connectUrl' }, { status: 400 });
         const cookies = await harvestSessionCookies(body.connectUrl);

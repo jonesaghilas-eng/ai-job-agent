@@ -21,6 +21,46 @@ export type StoredCookie = {
 const PREFIX = 'apply_session:';
 export const providerKey = (provider: string) => PREFIX + provider.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
 
+/**
+ * Accept cookies pasted from a browser extension (Cookie-Editor / EditThisCookie)
+ * — no Browserbase needed. Handles their JSON array shape: name/value/domain plus
+ * expirationDate (seconds) and sameSite variants ("no_restriction"/"lax"/…).
+ */
+export function normalizeImportedCookies(raw: unknown): StoredCookie[] {
+  let arr: unknown = raw;
+  if (typeof raw === 'string') {
+    try { arr = JSON.parse(raw); } catch { return []; }
+  }
+  if (!Array.isArray(arr)) return [];
+  const ss = (v: unknown): StoredCookie['sameSite'] => {
+    const s = String(v ?? '').toLowerCase();
+    if (s === 'strict') return 'Strict';
+    if (s === 'lax') return 'Lax';
+    if (s === 'no_restriction' || s === 'none') return 'None';
+    return undefined;
+  };
+  const out: StoredCookie[] = [];
+  for (const c of arr as Record<string, unknown>[]) {
+    if (!c || typeof c !== 'object') continue;
+    const name = String(c.name ?? '').trim();
+    const domain = String(c.domain ?? '').trim();
+    if (!name || !domain) continue;
+    const expRaw = c.expirationDate ?? c.expires ?? c.expiry;
+    const expires = typeof expRaw === 'number' && expRaw > 0 ? Math.floor(expRaw) : undefined;
+    out.push({
+      name,
+      value: String(c.value ?? ''),
+      domain,
+      path: typeof c.path === 'string' ? c.path : '/',
+      expires,
+      httpOnly: Boolean(c.httpOnly),
+      secure: Boolean(c.secure),
+      sameSite: ss(c.sameSite),
+    });
+  }
+  return out;
+}
+
 /** Persist (or replace) the user's session cookies for a portal. */
 export async function saveApplySession(userId: string, provider: string, cookies: StoredCookie[]): Promise<number> {
   const clean = cookies

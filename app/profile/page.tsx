@@ -281,33 +281,22 @@ const LOGIN_PORTALS = [
 function LoginSessionsCard() {
   const [sessions, setSessions] = useState<{ provider: string; count: number }[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
-  const [pending, setPending] = useState<{ provider: string; connectUrl: string; sessionId: string } | null>(null);
+  const [importFor, setImportFor] = useState<string | null>(null);
+  const [pasted, setPasted] = useState('');
 
   const refresh = () => fetch('/api/apply/login').then((r) => r.json()).then((d) => setSessions(d.sessions ?? [])).catch(() => {});
   useEffect(() => { refresh(); }, []);
 
   const has = (p: string) => sessions.find((s) => s.provider.toLowerCase() === p.toLowerCase());
 
-  async function startLogin(provider: string) {
+  async function importCookies(provider: string) {
     setBusy(provider);
     try {
-      const res = await fetch('/api/apply/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'start', provider }) }).then((r) => r.json());
-      if (!res.success || !res.liveViewUrl) { toast.error(res.error || 'Kunde inte öppna inloggningsfönstret.'); return; }
-      window.open(res.liveViewUrl, '_blank', 'noopener,noreferrer,width=1100,height=800');
-      setPending({ provider, connectUrl: res.connectUrl, sessionId: res.sessionId });
-      toast.info('Logga in i det nya fönstret, kom sedan tillbaka och tryck "Jag är inloggad".');
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function finishLogin() {
-    if (!pending) return;
-    setBusy(pending.provider);
-    try {
-      const res = await fetch('/api/apply/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'finish', provider: pending.provider, connectUrl: pending.connectUrl, sessionId: pending.sessionId }) }).then((r) => r.json());
-      if (res.success) { toast.success(`Session sparad (${res.saved} cookies) — agenten ansöker nu som du på ${pending.provider}.`); setPending(null); refresh(); }
-      else toast.error(res.error || 'Inga cookies hittades — var du klart inloggad?');
+      const res = await fetch('/api/apply/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'import', provider, cookies: pasted }) }).then((r) => r.json());
+      if (res.success) {
+        toast.success(`Session sparad (${res.saved} cookies)${res.requeued ? ` — ${res.requeued} väntande jobb återköade` : ''}. Agenten ansöker nu som du på ${provider}.`);
+        setImportFor(null); setPasted(''); refresh();
+      } else toast.error(res.error || 'Kunde inte spara cookies.');
     } finally {
       setBusy(null);
     }
@@ -318,35 +307,46 @@ function LoginSessionsCard() {
       <CardHeader>
         <CardTitle className="flex items-center gap-2"><KeyRound className="size-4" /> Inloggningar (valfritt)</CardTitle>
         <CardDescription>
-          De flesta svenska portaler behöver ingen inloggning. För de som gör det (t.ex. Workday) loggar du in en gång i ett riktigt
-          fönster — din session sparas och agenten ansöker som dig. Inga lösenord automatiseras, inga bot-tricks.
+          De flesta svenska portaler behöver ingen inloggning. För de som gör det (t.ex. Workday): logga in i din egen webbläsare,
+          exportera dina cookies med tillägget <b>Cookie-Editor</b> (klicka <i>Export → JSON</i>) och klistra in dem här. Då ansöker
+          agenten som dig — helt lokalt och gratis, ingen Browserbase, inga lösenord automatiseras.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-2">
         {LOGIN_PORTALS.map((p) => {
           const connected = has(p.provider);
+          const open = importFor === p.provider;
           return (
-            <div key={p.provider} className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2">
-              <div className="min-w-0">
-                <p className="text-sm font-medium">{p.provider} {connected && <span className="ml-1 text-xs font-normal text-emerald-600">✓ inloggad</span>}</p>
-                <p className="truncate text-xs text-muted-foreground">{p.hint}</p>
+            <div key={p.provider} className="rounded-lg border border-border px-3 py-2">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium">{p.provider} {connected && <span className="ml-1 text-xs font-normal text-emerald-600">✓ inloggad</span>}</p>
+                  <p className="truncate text-xs text-muted-foreground">{p.hint}</p>
+                </div>
+                <Button size="sm" variant={connected ? 'outline' : 'default'} disabled={busy !== null} onClick={() => { setImportFor(open ? null : p.provider); setPasted(''); }}>
+                  <KeyRound className="size-4" />
+                  {connected ? 'Uppdatera' : 'Klistra in cookies'}
+                </Button>
               </div>
-              <Button size="sm" variant={connected ? 'outline' : 'default'} disabled={busy === p.provider} onClick={() => startLogin(p.provider)}>
-                {busy === p.provider ? <Loader2 className="size-4 animate-spin" /> : <ExternalLink className="size-4" />}
-                {connected ? 'Logga in igen' : 'Logga in'}
-              </Button>
+              {open && (
+                <div className="mt-2 space-y-2">
+                  <Textarea
+                    value={pasted}
+                    onChange={(e) => setPasted(e.target.value)}
+                    placeholder='Klistra in Cookie-Editor JSON här (medan du är inloggad på portalen)…'
+                    className="h-28 font-mono text-xs"
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[11px] text-muted-foreground">Installera Cookie-Editor → öppna portalen inloggad → Export → JSON → klistra in.</p>
+                    <Button size="sm" disabled={busy !== null || pasted.trim().length < 10} onClick={() => void importCookies(p.provider)}>
+                      {busy === p.provider ? <Loader2 className="size-4 animate-spin" /> : <ShieldCheck className="size-4" />} Spara session
+                    </Button>
+                  </div>
+                </div>
+              )}
             </div>
           );
         })}
-        {pending && (
-          <div className="mt-2 flex items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2">
-            <p className="text-xs text-amber-900">Klar med inloggningen på <b>{pending.provider}</b> i fönstret?</p>
-            <Button size="sm" disabled={busy === pending.provider} onClick={() => void finishLogin()}>
-              {busy === pending.provider ? <Loader2 className="size-4 animate-spin" /> : <ShieldCheck className="size-4" />}
-              Jag är inloggad — spara
-            </Button>
-          </div>
-        )}
       </CardContent>
     </Card>
   );
