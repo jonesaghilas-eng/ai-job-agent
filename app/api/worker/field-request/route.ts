@@ -4,6 +4,7 @@ import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
 import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
 import { recordEvent, JobEventType } from '@/lib/events';
+import { sendTelegram } from '@/lib/telegram';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -34,6 +35,7 @@ export async function POST(req: Request) {
     await withJobOwner(body.jobKey, async (userId) => {
       const user = await prisma.user.findUnique({ where: { id: userId }, select: { preferences_json: true } });
       if (!user) return;
+      const job = await prisma.job.findUnique({ where: { id: body.jobKey }, select: { title: true, company: true } }).catch(() => null);
       const prefs = parsePreferences(user.preferences_json);
       const have = new Set([...Object.keys(prefs.apply_profile), ...prefs.apply_requests.map((r) => r.key)]);
       const additions = (body.fields ?? [])
@@ -50,6 +52,20 @@ export async function POST(req: Request) {
       }
       const next = sanitizePreferences({ apply_requests: merged.slice(0, 50) }, prefs);
       await prisma.user.update({ where: { id: userId }, data: { preferences_json: JSON.stringify(next) } });
+      // Ask her on Telegram right away — she can just reply with the answer and the
+      // AI agent saves it + the job continues. No need to open the app.
+      if (prefs.telegram_chat_id) {
+        const jobLine = job?.title ? `${job.title}${job.company ? ` · ${job.company}` : ''}` : '';
+        await sendTelegram(
+          prefs.telegram_chat_id,
+          [
+            `📝 *Jag behöver en uppgift för att fortsätta*`,
+            jobLine ? `_${jobLine}_` : '',
+            additions.map((a) => `• ${a.label}`).join('\n'),
+            `Svara här med svaret (t.ex. "${additions[0].label}: …"), så fyller jag i och kör vidare.`,
+          ].filter(Boolean).join('\n'),
+        ).catch(() => {});
+      }
       await recordEvent({
         jobKey: body.jobKey!,
         type: JobEventType.WORKER_STEP,

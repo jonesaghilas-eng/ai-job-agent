@@ -88,17 +88,53 @@ export async function runTelegramAgent(user: User, message: string): Promise<str
         return { name: fresh.name, searchTerms: p.queries, applicationInfo: p.apply_profile, phone: p.apply_phone };
       },
     }),
+    list_pending_questions: tool({
+      description: 'Vilka uppgifter agenten saknar och har bett om (så du kan fråga användaren om dem).',
+      inputSchema: z.object({}),
+      execute: async () => {
+        const fresh = await prisma.user.findUniqueOrThrow({ where: { id: user.id }, select: { preferences_json: true } });
+        return { pending: parsePreferences(fresh.preferences_json).apply_requests.map((r) => r.label) };
+      },
+    }),
     save_profile_fact: tool({
-      description: 'Spara en uppgift i ansökningsinfo som återanvänds i alla framtida ansökningar (t.ex. telefon, ort, löneanspråk).',
+      description: 'Spara en uppgift agenten saknat, rensa frågan, och återköa jobb som väntade på den. Återanvänds i alla framtida ansökningar.',
       inputSchema: z.object({ label: z.string().min(1), value: z.string().min(1) }),
       execute: async ({ label, value }) => {
         const fresh = await prisma.user.findUniqueOrThrow({ where: { id: user.id }, select: { preferences_json: true } });
         const prefs = parsePreferences(fresh.preferences_json);
-        const profile = { ...prefs.apply_profile, [slug(label)]: value.slice(0, 300) };
-        const patch: Record<string, unknown> = { apply_profile: profile };
+        const key = slug(label);
+        const profile = { ...prefs.apply_profile, [key]: value.slice(0, 300) };
+        // Clear any pending request this answers (match on key or a fuzzy label match).
+        const requests = prefs.apply_requests.filter((r) => r.key !== key && slug(r.label) !== key && !r.label.toLowerCase().includes(label.toLowerCase()));
+        const patch: Record<string, unknown> = { apply_profile: profile, apply_requests: requests };
         if (/telefon|mobil|phone/i.test(label)) patch.apply_phone = value.slice(0, 40);
         await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(sanitizePreferences(patch, prefs)) } });
-        return { saved: label };
+        // Requeue jobs that stopped for a missing required field — the new info may unblock them.
+        const requeued = await prisma.applyTask.updateMany({
+          where: { user_id: user.id, status: { in: ['BLOCKED_HUMAN', 'FAILED', 'SUBMIT_UNVERIFIED'] }, phase: { contains: 'MISSING' } },
+          data: { status: 'QUEUED', phase: 'PROFILE_UPDATED_RETRY', attempt_count: 0, next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
+        }).catch(() => ({ count: 0 }));
+        return { saved: label, clearedRequest: prefs.apply_requests.length - requests.length, requeuedJobs: requeued.count };
+      },
+    }),
+    full_report: tool({
+      description: 'En detaljerad rapport: skickade jobb (med företag), osäkra, väntande frågor, blockers och vad som behövs härnäst.',
+      inputSchema: z.object({}),
+      execute: async () => {
+        const [applied, unverified, prefsRow] = await Promise.all([
+          prisma.job.findMany({ where: { user_id: user.id, status: 'APPLIED' }, orderBy: { updated_at: 'desc' }, take: 25, select: { title: true, company: true } }),
+          prisma.job.findMany({ where: { user_id: user.id, status: 'SUBMIT_UNVERIFIED' }, take: 25, select: { title: true, company: true } }),
+          prisma.user.findUniqueOrThrow({ where: { id: user.id }, select: { preferences_json: true } }),
+        ]);
+        const prefs = parsePreferences(prefsRow.preferences_json);
+        return {
+          appliedCount: applied.length,
+          applied: applied.map((j) => `${j.title} · ${j.company}`),
+          unverifiedCount: unverified.length,
+          unverified: unverified.map((j) => `${j.title} · ${j.company}`),
+          pendingQuestions: prefs.apply_requests.map((r) => r.label),
+          searchTerms: prefs.queries,
+        };
       },
     }),
     set_search_terms: tool({
