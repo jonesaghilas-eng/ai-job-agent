@@ -4388,7 +4388,33 @@ async function tryEmailFallback(item: QueueItem, page: Page, provider: string, s
   return false; // no address found → caller proceeds to its normal failure path
 }
 
+// ── Guardrail: don't re-grind jobs stuck behind a human/login/CAPTCHA wall ──
+// A job that hits a wall we can't legitimately pass (portal login, CAPTCHA,
+// robot-check) was being re-claimed and fully re-run every poll cycle — wasteful
+// (browser launches + cloud-agent credits) with zero chance of progress until the
+// user connects a session. Park it in-memory and skip it until the cooldown ends.
+const HARD_WALL_COOLDOWN_MS = Number(process.env.HARD_WALL_COOLDOWN_MS ?? String(6 * 60 * 60 * 1000));
+const hardWalledUntil = new Map<string, number>();
+function markHardWalled(jobKey: string): void {
+  hardWalledUntil.set(jobKey, Date.now() + HARD_WALL_COOLDOWN_MS);
+}
+function hardWallRemainingMs(jobKey: string): number {
+  const until = hardWalledUntil.get(jobKey);
+  if (!until) return 0;
+  const left = until - Date.now();
+  if (left <= 0) { hardWalledUntil.delete(jobKey); return 0; }
+  return left;
+}
+
 async function processJob(shared: BrowserContext | null, item: QueueItem): Promise<void> {
+  const wallLeft = hardWallRemainingMs(item.jobKey);
+  if (wallLeft > 0) {
+    // Skip without opening a browser or touching any cloud agent.
+    await report(item.jobKey, 'Hoppar över — parkerad',
+      `Fastnade på inloggning/CAPTCHA tidigare; återförsöker om ~${Math.round(wallLeft / 60000)} min. Koppla sessionen (Profil → Inloggningar) så går den igenom direkt.`);
+    await reportTask(item, 'BLOCKED_HUMAN', 'HARD_WALL_COOLDOWN', { provider: providerForUrl(item.applyUrl) });
+    return;
+  }
   console.log(`[job ${item.jobKey}] ${item.title} @ ${item.company} → ${item.applyUrl}`);
   await reportTask(item, 'BROWSER_RUNNING', 'STARTING', { provider: providerForUrl(item.applyUrl) });
 
@@ -4694,6 +4720,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
           // A login/CAPTCHA wall with no usable session. Don't grind this portal's
           // sibling jobs — mark it "needs session" (asks the user once) and park.
           await report(item.jobKey, 'Portalen kräver din inloggning', `${provider} — kopplar du sessionen en gång går alla ${item.company}-jobb igenom`);
+          markHardWalled(item.jobKey); // stop re-grinding this login/CAPTCHA wall every cycle
           await api('/api/worker/session-needed', { method: 'POST', body: JSON.stringify({ jobKey: item.jobKey }) }).catch(() => {});
           await reportTask(item, 'BLOCKED_HUMAN', 'PORTAL_SESSION_NEEDED', {
             provider,
@@ -4746,6 +4773,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
           liveViewUrl: perJob?.liveViewUrl,
           browserSessionId: perJob?.sessionId,
         });
+        markHardWalled(item.jobKey); // don't re-run this CAPTCHA/login wall every cycle
         await reportTask(item, 'BLOCKED_HUMAN', captcha ? 'CAPTCHA_HANDOFF' : 'LOGIN_HANDOFF', {
           provider,
           liveViewUrl: perJob?.liveViewUrl,
