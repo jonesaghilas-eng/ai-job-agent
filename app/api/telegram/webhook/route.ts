@@ -3,8 +3,8 @@ import { prisma } from '@/lib/db';
 import { runAsOperator, setOperator } from '@/lib/tenant';
 import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
 import { sendTelegram, answerCallbackQuery, webhookSecret } from '@/lib/telegram';
-import { answerWaitpoint, latestOpenQuestion } from '@/lib/apply/answer-waitpoint';
 import { resolveWaitpoint } from '@/lib/waitpoint';
+import { runTelegramAgent } from '@/lib/telegram-agent';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -85,22 +85,17 @@ export async function POST(req: Request) {
         return;
       }
 
-      // Plain text = an answer to the latest open blocker.
-      const user = await userForChat(chatId);
-      if (!user) {
+      // Plain text → the free-form AI agent. It reasons over the platform and calls
+      // real tools (status, apply more, answer a blocker, update profile, …).
+      const chatUser = await userForChat(chatId);
+      if (!chatUser) {
         await sendTelegram(chatId, 'Den här chatten är inte kopplad. Öppna Profil → Telegram i appen och tryck Koppla.');
         return;
       }
-      const wp = await latestOpenQuestion(user.id);
-      if (!wp) {
-        await sendTelegram(chatId, 'Inget väntar på svar just nu. 👍');
-        return;
-      }
-      const prompt = wp.prompt && typeof wp.prompt === 'object' ? wp.prompt as { missing?: { label?: string }[] } : {};
-      const label = prompt.missing?.[0]?.label || 'Svar';
-      const res = await answerWaitpoint(user.id, wp.id, [{ label, value: text }]);
-      if (res.ok) await sendTelegram(chatId, `✅ Sparat och jobbet är återköat — kör om med ditt svar. Fortsätter med resten.`);
-      else await sendTelegram(chatId, `Kunde inte spara svaret: ${res.error ?? 'okänt fel'}.`);
+      const full = await prisma.user.findUnique({ where: { id: chatUser.id } });
+      if (!full) return;
+      const reply = await runTelegramAgent(full, text);
+      await sendTelegram(chatId, reply);
     });
   } catch (e) {
     console.error('telegram webhook failed:', e instanceof Error ? e.message : e);
