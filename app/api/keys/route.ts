@@ -3,13 +3,15 @@ import { prisma } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
 import { encryptSecret, maskSecret } from '@/lib/crypto';
 import { isProviderId } from '@/lib/ai';
-import { APPLY_ACCOUNT_PASSWORD_PROVIDER } from '@/lib/apply-account';
+import { PROVIDERS } from '@/lib/providers';
 
-/** List the current user's keys — masked only, ciphertext never leaves the server. */
+/** List the current user's LLM keys — masked only, ciphertext never leaves the server. */
 export async function GET() {
   const user = await getCurrentUser();
+  // Only real LLM-provider keys; the ApiKey table also holds internal secrets
+  // (Telegram token, session cookies, apply-account password) that aren't user keys.
   const keys = await prisma.apiKey.findMany({
-    where: { user_id: user.id, provider: { not: APPLY_ACCOUNT_PASSWORD_PROVIDER } },
+    where: { user_id: user.id, provider: { in: Object.keys(PROVIDERS) } },
     orderBy: { created_at: 'desc' },
     select: { id: true, provider: true, label: true, masked: true, is_active: true, created_at: true },
   });

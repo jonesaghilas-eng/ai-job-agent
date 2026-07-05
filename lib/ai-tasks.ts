@@ -72,8 +72,12 @@ export interface ResolvedLlm {
 }
 
 export async function resolveLlmForUser(user: User): Promise<ResolvedLlm | null> {
+  // IMPORTANT: only consider real LLM-provider keys. The ApiKey table also holds
+  // non-LLM secrets (Telegram bot token, session cookies, apply-account password);
+  // without this filter the newest of THOSE would be picked and LLM resolution
+  // (Telegram agent, scoring, cover letters) would silently break.
   const key = await prisma.apiKey.findFirst({
-    where: { user_id: user.id, is_active: true },
+    where: { user_id: user.id, is_active: true, provider: { in: Object.keys(PROVIDERS) } },
     orderBy: { updated_at: 'desc' },
   });
   if (!key) return null;

@@ -17,7 +17,9 @@ export async function GET() {
     const prefs = parsePreferences(user.preferences_json);
     const queries = prefs.queries.length ? searchQueries(prefs) : [];
 
-    const key = await prisma.apiKey.findFirst({ where: { user_id: user.id, is_active: true } });
+    // Only real LLM keys — the ApiKey table also holds non-LLM secrets (Telegram
+    // token, session cookies) which must not be mistaken for the provider key.
+    const key = await prisma.apiKey.findFirst({ where: { user_id: user.id, is_active: true, provider: { in: Object.keys(PROVIDERS) } } });
 
     // Models the user can pick from for THIS run (cover-letter model). Derived from
     // their active key's provider, de-duped by id. Scoring stays on a JSON-safe
