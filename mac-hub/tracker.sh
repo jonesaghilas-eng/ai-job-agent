@@ -26,10 +26,12 @@ if [ ! -f "$LOG" ]; then echo "${RED}Hittar ingen logg ännu — har workern sta
 # -F följer filen även om den roteras/skrivs om.
 tail -n 5 -F "$LOG" 2>/dev/null | while IFS= read -r line; do
   case "$line" in \[hub\]*|*"nexus-apply-worker@"*|">"*) continue;; esac   # hoppa över hub/npm-brus
-  ts=$(date '+%H:%M:%S')
-  job=$(printf '%s' "$line" | sed -nE 's/^\[job ([a-f0-9-]+)\].*/\1/p')
-  body=$(printf '%s' "$line" | sed -E 's/^\[job [a-f0-9-]+\] //')
-  [ -z "$body" ] && body="$line"
+  # Äkta tid: workern skriver [HH:MM:SS] först i raden. Faller tillbaka på nu-tid.
+  ts=$(printf '%s' "$line" | sed -nE 's/^\[([0-9]{2}:[0-9]{2}:[0-9]{2})\].*/\1/p'); [ -z "$ts" ] && ts=$(date '+%H:%M:%S')
+  rest=$(printf '%s' "$line" | sed -E 's/^\[[0-9]{2}:[0-9]{2}:[0-9]{2}\] //')
+  job=$(printf '%s' "$rest" | sed -nE 's/^\[job ([a-f0-9-]+)\].*/\1/p')
+  body=$(printf '%s' "$rest" | sed -E 's/^\[job [a-f0-9-]+\] //')
+  [ -z "$body" ] && body="$rest"
   short=""; [ -n "$job" ] && short="${job: -6}"
   low=$(printf '%s' "$body" | tr '[:upper:]' '[:lower:]')
 
