@@ -5,7 +5,7 @@
 set -uo pipefail
 
 # launchd ger en minimal PATH — lägg till vanliga platser för node/npm/docker.
-export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Applications/Docker.app/Contents/Resources/bin:$PATH"
 # Om du använder nvm: avkommentera och peka på din node-version.
 # export PATH="$HOME/.nvm/versions/node/$(cat "$HOME/.nvm/alias/default" 2>/dev/null)/bin:$PATH"
 
