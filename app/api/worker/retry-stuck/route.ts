@@ -12,16 +12,23 @@ export const dynamic = 'force-dynamic';
 // closed, missing truthful info) — those stay FAILED so we don't loop pointlessly.
 const SOLVABLE = /email|2fa|mfa|verif|kod|code|login|account|konto|auth|magic|session_imported|answered_inline/i;
 const DEAD = /NO_FORM_FOUND|JOB_CLOSED|MISSING_TRUTHFUL|EMPTY_FORM_LOOP|SUBMIT_CONFIRMATION_REQUIRED/i;
+// With ?deep=true, also requeue failures that are usually engine-caused rather
+// than truly dead — empty-form loops and "no form found" typically mean the AI
+// layer couldn't act (e.g. after an LLM/API outage or bugfix), not that the job
+// is unapplyable. Truly-dead stays dead: closed jobs, missing truthful info.
+const DEEP_DEAD = /JOB_CLOSED|MISSING_TRUTHFUL|SUBMIT_CONFIRMATION_REQUIRED/i;
 
 /**
  * One-time bounded requeue of stuck FAILED apply-tasks that hit a now-solvable
  * wall (email/2FA/login) — conditions changed (Gmail read / session import), so
  * give them a fresh shot. SUBMIT_UNVERIFIED is left alone (duplicate guard).
+ * `?deep=true` widens to engine-caused failures after an engine fix.
  */
 export async function POST(req: Request) {
   const unauthorized = checkWorkerAuth(req);
   if (unauthorized) return unauthorized;
   setOperator();
+  const deep = new URL(req.url).searchParams.get('deep') === 'true';
 
   const result = await runAsOperator(async () => {
     const failed = await prisma.applyTask.findMany({
@@ -38,6 +45,7 @@ export async function POST(req: Request) {
       const phase = String(t.phase ?? '');
       const js = jobStatus.get(t.job_id);
       if (js === 'APPLIED' || js === 'REJECTED' || js === 'DISCARDED') return false;
+      if (deep) return !DEEP_DEAD.test(phase); // engine fix: retry everything not truly dead
       if (DEAD.test(phase)) return false;
       return SOLVABLE.test(phase) || !phase; // solvable wall, or unknown → give one more shot
     });

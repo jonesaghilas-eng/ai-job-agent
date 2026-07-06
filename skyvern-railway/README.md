@@ -67,7 +67,7 @@ På **worker-tjänsten** i samma projekt, sätt:
 ```
 SKYVERN_ENABLED=true
 SKYVERN_API_KEY=<nyckeln från steg 4>
-SKYVERN_BASE_URL=http://<skyvern-tjänstens-namn>.railway.internal:8000/api
+SKYVERN_BASE_URL=http://<skyvern-tjänstens-namn>.railway.internal:8000
 SKYVERN_PROXY_LOCATION=         # tomt: självhost har inga residential-proxyer
 ```
 > `.railway.internal` = gratis privat trafik mellan dina tjänster. Vill du hellre

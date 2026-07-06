@@ -65,10 +65,10 @@ beror på **var workern körs**:
 ```
 SKYVERN_ENABLED=true
 SKYVERN_API_KEY=<nyckeln från steg 3>
-SKYVERN_BASE_URL=http://localhost:8000/api
+SKYVERN_BASE_URL=http://localhost:8000
 ```
 > Kör du workern i en egen Docker-container: byt `localhost` mot
-> `host.docker.internal` → `SKYVERN_BASE_URL=http://host.docker.internal:8000/api`
+> `host.docker.internal` → `SKYVERN_BASE_URL=http://host.docker.internal:8000`
 
 ### B) Workern körs på Railway (molnet)
 Railway når inte din `localhost`. Öppna en säker tunnel till din lokala Skyvern

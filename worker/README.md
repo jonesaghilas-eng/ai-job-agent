@@ -64,8 +64,9 @@ Tuning:
 - Skyvern is disabled by default. To enable, set `SKYVERN_ENABLED=true` plus
   `SKYVERN_API_KEY`.
   - **Self-hosted (local) Skyvern with Qwen:** see [`../skyvern-local`](../skyvern-local/README.md).
-    Run it locally, then set `SKYVERN_BASE_URL=http://<host>:8000/api` (note the
-    `/api` suffix — self-host serves `/api/v1/...`, cloud serves `/v1/...`).
+    Run it locally, then set `SKYVERN_BASE_URL=http://<host>:8000` — no
+    suffix; self-host serves the modern run API at the root (`/v1/run/tasks`),
+    same shape as cloud.
 - `BROWSERBASE_CAPTCHA_WAIT_MS` gives Browserbase time to clear supported
   CAPTCHA challenges only when Browserbase runtime is explicitly enabled.
 
