@@ -12,7 +12,9 @@ import { NextResponse, type NextRequest } from 'next/server';
 
 // /api/telegram/webhook (secret header) and /api/apply/connector-import (per-user
 // connector token) authenticate themselves and must be reachable without a session.
-const PUBLIC_PREFIXES = ['/auth/callback', '/signin', '/api/health', '/api/worker', '/api/telegram/webhook', '/api/apply/connector-import'];
+// /api/cv-public is HMAC-signed + short-lived (see its route) — browser agents
+// (self-hosted Skyvern) must fetch the CV without a session.
+const PUBLIC_PREFIXES = ['/auth/callback', '/signin', '/api/health', '/api/worker', '/api/telegram/webhook', '/api/apply/connector-import', '/api/cv-public'];
 
 function constantEq(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
