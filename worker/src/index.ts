@@ -8,6 +8,7 @@
  */
 import { chromium, type Browser, type BrowserContext, type ElementHandle, type Frame, type Page } from 'playwright';
 import Browserbase from '@browserbasehq/sdk';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -3355,17 +3356,33 @@ async function skyvernFetch<T>(pathPart: string, init?: RequestInit): Promise<T>
   throw lastError;
 }
 
+/** Signed, short-lived public CV link (validated by /api/cv-public with the same
+ *  WORKER_SECRET HMAC). Self-hosted Skyvern can't take file uploads (its
+ *  /upload_file storage is cloud-only), but its upload ACTION downloads from a
+ *  URL in the prompt — so hand it this link instead. */
+function signedCvUrl(jobKey: string): string {
+  const exp = Math.floor(Date.now() / 1000) + 2 * 60 * 60;
+  const sig = crypto.createHmac('sha256', WORKER_SECRET).update(`${jobKey}.${exp}`).digest('hex');
+  return `${APP_URL}/api/cv-public?jobKey=${encodeURIComponent(jobKey)}&exp=${exp}&sig=${sig}`;
+}
+
 async function uploadCvToSkyvern(jobKey: string): Promise<{ s3Uri?: string; presignedUrl?: string; filename?: string } | null> {
   if (!SKYVERN_ENABLED) return null;
   const cv = await fetchCvFile(jobKey);
   if (!cv) return null;
-  const form = new FormData();
-  form.append('file', new Blob([new Uint8Array(cv.buf)], { type: cv.mime }), cv.filename);
-  const uploaded = await skyvernFetch<{ s3_uri?: string; presigned_url?: string }>('/v1/upload_file', {
-    method: 'POST',
-    body: form,
-  });
-  return { s3Uri: uploaded.s3_uri, presignedUrl: uploaded.presigned_url, filename: cv.filename };
+  try {
+    const form = new FormData();
+    form.append('file', new Blob([new Uint8Array(cv.buf)], { type: cv.mime }), cv.filename);
+    const uploaded = await skyvernFetch<{ s3_uri?: string; presigned_url?: string }>('/v1/upload_file', {
+      method: 'POST',
+      body: form,
+    });
+    return { s3Uri: uploaded.s3_uri, presignedUrl: uploaded.presigned_url, filename: cv.filename };
+  } catch {
+    // Self-host: no cloud storage (NotImplementedError). Give Skyvern a signed
+    // public link instead — its upload action downloads from the URL at fill time.
+    return { presignedUrl: signedCvUrl(jobKey), filename: cv.filename };
+  }
 }
 
 function skyvernPrompt(args: {
