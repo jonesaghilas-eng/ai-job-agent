@@ -12,6 +12,7 @@ import {
   CRITIQUE_REVISE_THRESHOLD,
 } from '@/lib/ai-tasks';
 import { transitionJobState, handleJobError } from '@/lib/state-machine';
+import { createApplyRun } from '@/lib/apply/run';
 import { recordEvent, JobEventType } from '@/lib/events';
 import { autoApplyEmail } from '@/lib/apply/auto';
 import { getCurrentUser } from '@/lib/auth';
@@ -439,6 +440,7 @@ export async function POST(req: Request) {
         jobsToDraft = jobsToDraft.slice(0, effGenCap);
       }
 
+      const draftedFormJobIds: string[] = [];
       for (const job of jobsToDraft) {
         if (!canProceed()) break;
         if (!(await budgetOk(run.id))) { haltedForBudget = true; break; }
@@ -493,6 +495,9 @@ export async function POST(req: Request) {
             data: { status: "DRAFTED" }
           });
           generatedCount++;
+          if (['FORM', 'EXTERNAL'].includes(job.apply_method ?? '') && (job.apply_target || job.url)) {
+            draftedFormJobIds.push(job.id);
+          }
           await recordEvent({ jobKey: job.id, type: JobEventType.DRAFTED, source: 'agent' });
           await persist("GENERATE", `Drafted ${generatedCount - initialGenerated} application(s) in this slice`);
 
@@ -508,6 +513,18 @@ export async function POST(req: Request) {
           }
         } catch (err) {
           await handleJobError(job.id, "DRAFTING", err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      // Seamless mode: with auto_submit on, hand newly drafted FORM/EXTERNAL jobs
+      // straight to the browser worker — the DRAFTED→APPROVED click was the last
+      // manual step in the pipeline. Best-effort: a failure leaves them DRAFTED
+      // for one-tap manual enqueue from Applications.
+      if (prefs.auto_submit && draftedFormJobIds.length > 0) {
+        try {
+          await createApplyRun({ user, jobIds: draftedFormJobIds, mode: 'FULL_AUTOPILOT', speedProfile: 'AGGRESSIVE_HUMAN' });
+        } catch (enqueueErr) {
+          console.error('auto_submit enqueue failed:', enqueueErr instanceof Error ? enqueueErr.message : enqueueErr);
         }
       }
     }
