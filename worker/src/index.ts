@@ -526,7 +526,13 @@ function buildRunReport(jobKey: string, status: string, phase: string): string {
     diagnosis ? `NÄSTA STEG: ${diagnosis.atgard}` : '',
     `${minutes} min`,
   ].filter(Boolean);
-  return parts.join(' · ').slice(0, 1200);
+  // Examinable detail: the exact question→answer pairs the worker filled in, so
+  // the user can audit every application ("what did it actually write?").
+  const qa = (answerSnapshots.get(jobKey) ?? [])
+    .slice(0, 18)
+    .map((x) => `• ${x.q.slice(0, 60)}: ${x.a.slice(0, 90)}`);
+  const base = parts.join(' · ');
+  return (qa.length ? `${base}\nIFYLLT:\n${qa.join('\n')}` : base).slice(0, 2600);
 }
 
 // Resource frugality: each report() is a Vercel invocation + a JobEvent row.
