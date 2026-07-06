@@ -67,7 +67,10 @@ export function resolveModel(cfg: LlmConfig): LanguageModel {
     case 'openai':
       return createOpenAI({ apiKey: cfg.apiKey })(id);
     case 'alibaba':
-      return createOpenAI({ apiKey: cfg.apiKey, baseURL: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1' })(id);
+      // .chat() forces the Chat Completions API — @ai-sdk/openai's default is the
+      // OpenAI Responses API, which DashScope's compatible-mode doesn't implement
+      // (every call 400s). Qwen through compat-mode must be chat completions.
+      return createOpenAI({ apiKey: cfg.apiKey, baseURL: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1' }).chat(id);
     case 'anthropic':
       return createAnthropic({ apiKey: cfg.apiKey })(id);
     case 'xai':
