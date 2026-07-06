@@ -3044,9 +3044,14 @@ function stagehandLocalKey(item: QueueItem): string {
  */
 function stagehandDeepseekModel(item: QueueItem): { modelName: string; apiKey: string; baseURL: string } {
   const raw = item.stagehandLlm?.model || STAGEHAND_LOCAL_MODEL;
-  const isAlibaba = item.stagehandLlm?.baseUrl?.includes('dashscope');
+  // IMPORTANT: always route through the "deepseek/" provider — including Qwen
+  // (DashScope). Stagehand instantiates "openai/..." via @ai-sdk/openai whose
+  // default is the OpenAI *Responses* API, which DashScope's compatible-mode
+  // does not implement → every call died with "Bad Request". @ai-sdk/deepseek is
+  // plain Chat Completions and honors baseURL, so deepseek/<qwen-model> against
+  // the DashScope baseURL works for any OpenAI-compatible endpoint.
   return {
-    modelName: raw.includes('/') ? raw : (isAlibaba ? `openai/${raw}` : `deepseek/${raw}`),
+    modelName: raw.includes('/') ? raw : `deepseek/${raw}`,
     apiKey: stagehandLocalKey(item),
     baseURL: item.stagehandLlm?.baseUrl || STAGEHAND_LLM_BASE_URL,
   };
