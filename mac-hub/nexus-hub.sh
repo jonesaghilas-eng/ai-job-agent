@@ -18,6 +18,11 @@ echo "[hub] $(date '+%F %T') startar — repo=$REPO"
 if command -v docker >/dev/null 2>&1; then
   ( cd skyvern-local && docker compose up -d ) \
     || echo "[hub] varning: kunde inte starta Skyvern (fortsätter — Stagehand funkar ändå)"
+  # Städrutin: Skyvern sparar inspelningar/skärmdumpar per körning — rensa
+  # artefakter äldre än 7 dagar så disken inte fylls över tid.
+  find skyvern-local/data/artifacts skyvern-local/data/videos skyvern-local/data/har skyvern-local/data/log \
+    -type f -mtime +7 -delete 2>/dev/null
+  find skyvern-local/data -type d -empty -mindepth 2 -delete 2>/dev/null
 else
   echo "[hub] docker saknas i PATH — hoppar över Skyvern (Stagehand-only)"
 fi
