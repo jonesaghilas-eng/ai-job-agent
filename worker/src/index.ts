@@ -43,7 +43,7 @@ function rollDay(): void { const d = stockholmDay(); if (d !== submitsDay) { sub
 function noteSubmit(): void { rollDay(); submitsToday++; }
 function dailyCapReached(): boolean { rollDay(); return submitsToday >= DAILY_APPLY_CAP; }
 let lastIdleLog = 0;
-function idleLog(msg: string): void { const n = Date.now(); if (n - lastIdleLog > 30 * 60 * 1000) { lastIdleLog = n; console.log(msg); } }
+function idleLog(msg: string): void { const n = Date.now(); if (n - lastIdleLog > 10 * 60 * 1000) { lastIdleLog = n; console.log(msg); } }
 const USER_AGENT =
   process.env.USER_AGENT ??
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
@@ -531,8 +531,12 @@ function buildRunReport(jobKey: string, status: string, phase: string): string {
 // Repeated identical events within a short window (agent retry loops emit the
 // same line many times) are logged locally but not re-sent.
 const recentReports = new Map<string, number>();
+/** Real wall-clock timestamp (Europe/Stockholm) so the tracker shows true times. */
+function stamp(): string {
+  return new Intl.DateTimeFormat('sv-SE', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, timeZone: 'Europe/Stockholm' }).format(new Date());
+}
 async function report(jobKey: string, step: string, detail?: string): Promise<void> {
-  console.log(`[job ${jobKey}] ${step}${detail ? ` — ${detail}` : ''}`);
+  console.log(`[${stamp()}] [job ${jobKey}] ${step}${detail ? ` — ${detail}` : ''}`);
   const j = journalFor(jobKey);
   j.push({ t: Date.now(), step, detail });
   if (j.length > 250) j.splice(0, j.length - 250);
@@ -4441,7 +4445,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
     await reportTask(item, 'BLOCKED_HUMAN', 'HARD_WALL_COOLDOWN', { provider: providerForUrl(item.applyUrl) });
     return;
   }
-  console.log(`[job ${item.jobKey}] ${item.title} @ ${item.company} → ${item.applyUrl}`);
+  console.log(`[${stamp()}] [job ${item.jobKey}] ${item.title} @ ${item.company} → ${item.applyUrl}`);
   await reportTask(item, 'BROWSER_RUNNING', 'STARTING', { provider: providerForUrl(item.applyUrl) });
 
   // Tiered apply router: local Playwright is the cheap default; Browserbase is a
@@ -5696,8 +5700,12 @@ async function tick(shared: BrowserContext | null): Promise<void> {
       const legacy = await api<{ queue: QueueItem[] }>('/api/worker/queue');
       queue = legacy.queue;
     }
-    if (queue.length === 0) return;
-    console.log(`Picked up ${queue.length} job(s). Concurrency: ${WORKER_CONCURRENCY}.`);
+    if (queue.length === 0) {
+      // Never look "silently dead": a throttled heartbeat says it's alive and why idle.
+      idleLog(`[${stamp()}] [status] Vaken — inga applybara jobb i kön just nu. Fyll på med "Kör agenten" i appen, eller koppla en portal-session för de spärrade.`);
+      return;
+    }
+    console.log(`[${stamp()}] Plockade ${queue.length} jobb. Samtidighet: ${WORKER_CONCURRENCY}.`);
     for (let i = 0; i < queue.length; i += WORKER_CONCURRENCY) {
       const batch = queue.slice(i, i + WORKER_CONCURRENCY);
       const results = await Promise.allSettled(batch.map((item) => processJob(shared, item)));
