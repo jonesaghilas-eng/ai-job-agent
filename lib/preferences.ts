@@ -44,6 +44,8 @@ export interface Preferences {
   must_not_claim: string; // anti-hallucination guardrail — a HARD constraint, always injected
   auto_apply: boolean; // true → auto-send email applications during a run (else draft for review)
   auto_submit: boolean; // true → the browser agent submits complete form applications itself (no review)
+  quiet_hours: string; // "23-7" pauses applying in that window (Europe/Stockholm); '' = 24/7
+  daily_apply_cap: number; // max real submits per day (worker-enforced anti-spam)
   intake_answers: Record<string, string>; // raw onboarding answers, so the wizard reloads exactly
   browserbase_context_id: string; // the user's persistent cloud-browser context (apply-browser login)
   browser_health: BrowserProviderHealth[];
@@ -96,6 +98,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
   must_not_claim: '',
   auto_apply: false,
   auto_submit: false,
+  quiet_hours: '',
+  daily_apply_cap: 40,
   intake_answers: {},
   browserbase_context_id: '',
   browser_health: [],
@@ -220,6 +224,8 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     must_not_claim: typeof p.must_not_claim === 'string' ? p.must_not_claim.trim() : '',
     auto_apply: p.auto_apply === true,
     auto_submit: p.auto_submit === true,
+    quiet_hours: typeof p.quiet_hours === 'string' && /^\d{1,2}\s*-\s*\d{1,2}$/.test(p.quiet_hours.trim()) ? p.quiet_hours.trim() : '',
+    daily_apply_cap: typeof p.daily_apply_cap === 'number' ? Math.min(200, Math.max(1, Math.round(p.daily_apply_cap))) : DEFAULT_PREFERENCES.daily_apply_cap,
     intake_answers: strMap(p.intake_answers),
     apply_profile: strMap(p.apply_profile),
     apply_requests: applyRequests(p.apply_requests),
@@ -268,6 +274,8 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
     must_not_claim: pick(p.must_not_claim, current.must_not_claim, (x) => typeof x === 'string'),
     auto_apply: typeof p.auto_apply === 'boolean' ? p.auto_apply : current.auto_apply,
     auto_submit: typeof p.auto_submit === 'boolean' ? p.auto_submit : current.auto_submit,
+    quiet_hours: typeof p.quiet_hours === 'string' ? (/^\d{1,2}\s*-\s*\d{1,2}$/.test(p.quiet_hours.trim()) ? p.quiet_hours.trim() : '') : current.quiet_hours,
+    daily_apply_cap: typeof p.daily_apply_cap === 'number' ? Math.min(200, Math.max(1, Math.round(p.daily_apply_cap))) : current.daily_apply_cap,
     intake_answers:
       p.intake_answers && typeof p.intake_answers === 'object' && !Array.isArray(p.intake_answers)
         ? strMap(p.intake_answers)

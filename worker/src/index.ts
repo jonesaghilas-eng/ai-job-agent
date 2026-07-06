@@ -25,8 +25,26 @@ const HEADLESS = process.env.HEADLESS !== 'false';
 // QUIET_HOURS="23-7" → don't apply between 23:00 and 07:00 (Europe/Stockholm) so
 // the Mac stays quiet and cool at night. DAILY_APPLY_CAP caps real submits/day so
 // it never floods employers. Both are checked at the top of every poll cycle.
-const QUIET_HOURS = process.env.QUIET_HOURS ?? '23-7';
-const DAILY_APPLY_CAP = Number(process.env.DAILY_APPLY_CAP ?? '40');
+// Env values are the FALLBACK — the user configures these live in the app
+// (Kör agenten → Automation & schema); the worker polls /api/worker/settings
+// every ~5 min and app values override env without a restart.
+let QUIET_HOURS = process.env.QUIET_HOURS ?? '23-7';
+let DAILY_APPLY_CAP = Number(process.env.DAILY_APPLY_CAP ?? '40');
+let lastSettingsFetch = 0;
+async function refreshRuntimeSettingsIfDue(): Promise<void> {
+  const now = Date.now();
+  if (now - lastSettingsFetch < 5 * 60 * 1000) return;
+  lastSettingsFetch = now;
+  try {
+    const s = await api<{ quietHours?: string; dailyApplyCap?: number }>('/api/worker/settings');
+    const prevQ = QUIET_HOURS, prevC = DAILY_APPLY_CAP;
+    if (typeof s.quietHours === 'string') QUIET_HOURS = s.quietHours;
+    if (typeof s.dailyApplyCap === 'number' && s.dailyApplyCap > 0) DAILY_APPLY_CAP = s.dailyApplyCap;
+    if (QUIET_HOURS !== prevQ || DAILY_APPLY_CAP !== prevC) {
+      console.log(`[${stamp()}] [settings] Uppdaterat från appen: tysta timmar="${QUIET_HOURS || '24/7'}", dagligt tak=${DAILY_APPLY_CAP}`);
+    }
+  } catch { /* settings poll is best-effort; keep current values */ }
+}
 const stockholmHour = (d: Date): number =>
   Number(new Intl.DateTimeFormat('sv-SE', { hour: '2-digit', hour12: false, timeZone: 'Europe/Stockholm' }).format(d));
 const stockholmDay = (d = new Date()): string =>
@@ -5712,6 +5730,7 @@ async function tick(shared: BrowserContext | null): Promise<void> {
     await sendDigestIfDue();
     // Discreet mode: keep the cheap sweeps (Gmail verify, digest) running, but do
     // not open browsers / apply during quiet hours or once the daily cap is hit.
+    await refreshRuntimeSettingsIfDue();
     if (inQuietHours()) { idleLog(`[discreet] Tysta timmar (${QUIET_HOURS}) — pausar ansökningar, jobb ligger kvar i kön.`); return; }
     if (dailyCapReached()) { idleLog(`[discreet] Dagligt tak (${DAILY_APPLY_CAP} ansökningar) nått — pausar till imorgon.`); return; }
     let queue: QueueItem[] = [];

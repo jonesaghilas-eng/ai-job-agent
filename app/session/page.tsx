@@ -117,6 +117,9 @@ export default function SessionPage() {
   const [resetting, setResetting] = useState(false);
   const [autoApply, setAutoApply] = useState(false);
   const [autoSubmit, setAutoSubmit] = useState(false);
+  const [quietHours, setQuietHours] = useState('');
+  const [dailyCap, setDailyCap] = useState(40);
+  const [savingSchedule, setSavingSchedule] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const loadPlan = useCallback(() => {
@@ -127,6 +130,8 @@ export default function SessionPage() {
         setPlan(d);
         setAutoApply(Boolean(d.autoApply));
         setAutoSubmit(Boolean(d.autoSubmit));
+        setQuietHours(typeof d.quietHours === 'string' ? d.quietHours : '');
+        setDailyCap(typeof d.dailyApplyCap === 'number' ? d.dailyApplyCap : 40);
         if (d.defaultModel) setModel((m) => m || d.defaultModel);
       })
       .catch(() => {});
@@ -134,6 +139,29 @@ export default function SessionPage() {
 
   async function connectGmail() {
     location.href = '/api/gmail/connect?next=/session';
+  }
+
+  async function saveSchedule(nextQuiet: string, nextCap: number) {
+    setSavingSchedule(true);
+    try {
+      const res = await fetch('/api/session', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ quietHours: nextQuiet, dailyApplyCap: nextCap }),
+      });
+      const d = await res.json().catch(() => null);
+      if (res.ok && d?.success) {
+        setQuietHours(d.quietHours ?? nextQuiet);
+        setDailyCap(d.dailyApplyCap ?? nextCap);
+        toast.success('Schema sparat — agenten plockar upp det inom 5 min (ingen omstart behövs).');
+      } else {
+        toast.error('Kunde inte spara schemat.');
+      }
+    } catch {
+      toast.error('Kunde inte spara schemat.');
+    } finally {
+      setSavingSchedule(false);
+    }
   }
 
   async function toggleAutoApply(next: boolean) {
@@ -575,6 +603,60 @@ export default function SessionPage() {
                     Endast jobb du redan godkänt köras, och allt loggas i Runs/Applications.
                   </p>
                 )}
+
+                {/* Automation & schedule: when the Mac worker applies + daily volume.
+                    Saved to preferences; the worker polls these live (no restart). */}
+                <div className="space-y-3 border-t border-border pt-3">
+                  <p className="text-sm font-medium">Automation &amp; schema</p>
+                  <div>
+                    <p className="mb-1.5 text-xs text-muted-foreground">När får agenten ansöka? (din dators arbetstider)</p>
+                    <div className="grid grid-cols-3 gap-2">
+                      {[
+                        { id: '', label: 'Dygnet runt', hint: '24/7' },
+                        { id: '23-7', label: 'Natt-paus', hint: 'vilar 23–07' },
+                        { id: '22-8', label: 'Lugn natt', hint: 'vilar 22–08' },
+                      ].map((o) => (
+                        <button
+                          key={o.id || 'always'}
+                          type="button"
+                          disabled={savingSchedule}
+                          onClick={() => void saveSchedule(o.id, dailyCap)}
+                          className={cn(
+                            'rounded-lg border px-3 py-2 text-center transition-colors',
+                            quietHours === o.id ? 'border-foreground bg-accent' : 'border-border hover:bg-accent/50',
+                          )}
+                        >
+                          <div className="text-sm font-medium">{o.label}</div>
+                          <div className="text-xs text-muted-foreground">{o.hint}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-sm font-medium">Max ansökningar per dag</p>
+                      <p className="text-xs text-muted-foreground">Skydd mot att spamma arbetsgivare. Räknar bara riktiga inskick.</p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min={1}
+                        max={200}
+                        value={dailyCap}
+                        disabled={savingSchedule}
+                        onChange={(e) => setDailyCap(Math.min(200, Math.max(1, Number(e.target.value) || 1)))}
+                        className="h-9 w-20 rounded-md border border-border bg-background px-2 text-center text-sm"
+                        aria-label="Max ansökningar per dag"
+                      />
+                      <Button size="sm" variant="outline" disabled={savingSchedule} onClick={() => void saveSchedule(quietHours, dailyCap)}>
+                        {savingSchedule ? 'Sparar…' : 'Spara'}
+                      </Button>
+                    </div>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    Ändringar når agenten inom ~5 minuter — ingen omstart behövs. Jobb som pausas av schemat ligger kvar i kön.
+                  </p>
+                </div>
               </div>
             </details>
 
