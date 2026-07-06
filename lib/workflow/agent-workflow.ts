@@ -11,6 +11,7 @@ import { parsePreferences, searchQueries, preferenceSummary } from '../preferenc
 import { profileHighlights } from '../profile';
 import { buildOutcomeSummary } from '../learning';
 import { budgetOk } from '../budget';
+import { createApplyRun } from '../apply/run';
 
 /**
  * The agent run as a durable workflow — at feature parity with /api/run-agent
@@ -106,6 +107,7 @@ export const agentWorkflow = createWorkflow({
         take: ctx.input.maxDraft,
       });
       let n = 0;
+      const draftedFormJobIds: string[] = [];
       for (const job of ranked) {
         if (!(await budgetOk(runId))) break;
         try {
@@ -128,10 +130,18 @@ export const agentWorkflow = createWorkflow({
             });
           }
           await prisma.job.update({ where: { id: job.id }, data: { status: 'DRAFTED' } });
+          if (['FORM', 'EXTERNAL'].includes(job.apply_method ?? '') && (job.apply_target || job.url)) {
+            draftedFormJobIds.push(job.id);
+          }
           n++;
         } catch {
           /* per-job failure is non-fatal */
         }
+      }
+      // Seamless mode: with auto_submit on, hand the new drafts straight to the
+      // browser worker — no manual DRAFTED→APPROVED click (same as run-agent).
+      if (prefs.auto_submit && draftedFormJobIds.length > 0) {
+        await createApplyRun({ user, jobIds: draftedFormJobIds, mode: 'FULL_AUTOPILOT', speedProfile: 'AGGRESSIVE_HUMAN' }).catch(() => {});
       }
       return n;
     });
