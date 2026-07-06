@@ -19,6 +19,31 @@ const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS ?? '60000');
 const GMAIL_CONFIRMATION_SWEEP_MS = Number(process.env.GMAIL_CONFIRMATION_SWEEP_MS ?? String(5 * 60 * 1000));
 const MAINTENANCE_SWEEP_MS = Number(process.env.MAINTENANCE_SWEEP_MS ?? String(60 * 1000));
 const HEADLESS = process.env.HEADLESS !== 'false';
+
+// ── Discreet mode: quiet hours + a daily application cap ────────────────────
+// QUIET_HOURS="23-7" → don't apply between 23:00 and 07:00 (Europe/Stockholm) so
+// the Mac stays quiet and cool at night. DAILY_APPLY_CAP caps real submits/day so
+// it never floods employers. Both are checked at the top of every poll cycle.
+const QUIET_HOURS = process.env.QUIET_HOURS ?? '23-7';
+const DAILY_APPLY_CAP = Number(process.env.DAILY_APPLY_CAP ?? '40');
+const stockholmHour = (d: Date): number =>
+  Number(new Intl.DateTimeFormat('sv-SE', { hour: '2-digit', hour12: false, timeZone: 'Europe/Stockholm' }).format(d));
+const stockholmDay = (d = new Date()): string =>
+  new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Stockholm' }).format(d);
+function inQuietHours(d = new Date()): boolean {
+  const m = QUIET_HOURS.match(/^(\d{1,2})\s*-\s*(\d{1,2})$/);
+  if (!m) return false;
+  const start = Number(m[1]) % 24, end = Number(m[2]) % 24;
+  const h = stockholmHour(d);
+  return start <= end ? h >= start && h < end : h >= start || h < end;
+}
+let submitsToday = 0;
+let submitsDay = '';
+function rollDay(): void { const d = stockholmDay(); if (d !== submitsDay) { submitsDay = d; submitsToday = 0; } }
+function noteSubmit(): void { rollDay(); submitsToday++; }
+function dailyCapReached(): boolean { rollDay(); return submitsToday >= DAILY_APPLY_CAP; }
+let lastIdleLog = 0;
+function idleLog(msg: string): void { const n = Date.now(); if (n - lastIdleLog > 30 * 60 * 1000) { lastIdleLog = n; console.log(msg); } }
 const USER_AGENT =
   process.env.USER_AGENT ??
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
@@ -3270,6 +3295,7 @@ async function captureStagehand(page: StagehandOwnedPage, extra?: Record<string,
 }
 
 async function markSubmittedByWorker(item: QueueItem, provider: string, stageReport: StageReport[], phase: string, externalRef: string, step: string): Promise<void> {
+  noteSubmit(); // count real submits toward the daily discreet cap
   await api('/api/worker/submitted', {
     method: 'POST',
     body: JSON.stringify({ jobKey: item.jobKey, externalRef }),
@@ -5651,6 +5677,10 @@ async function tick(shared: BrowserContext | null): Promise<void> {
     await maintenanceSweepIfDue();
     await sweepGmailConfirmationsIfDue();
     await sendDigestIfDue();
+    // Discreet mode: keep the cheap sweeps (Gmail verify, digest) running, but do
+    // not open browsers / apply during quiet hours or once the daily cap is hit.
+    if (inQuietHours()) { idleLog(`[discreet] Tysta timmar (${QUIET_HOURS}) — pausar ansökningar, jobb ligger kvar i kön.`); return; }
+    if (dailyCapReached()) { idleLog(`[discreet] Dagligt tak (${DAILY_APPLY_CAP} ansökningar) nått — pausar till imorgon.`); return; }
     let queue: QueueItem[] = [];
     try {
       const claimed = await api<{ queue: QueueItem[] }>(`/api/worker/apply-tasks/claim?limit=${WORKER_CONCURRENCY}`, {
