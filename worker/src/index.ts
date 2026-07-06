@@ -109,10 +109,11 @@ const INBOX_VERIFICATION_TIMEOUT_MS = Number(process.env.INBOX_VERIFICATION_TIME
 const INBOX_VERIFICATION_POLL_MS = Number(process.env.INBOX_VERIFICATION_POLL_MS ?? '7000');
 const BROWSERBASE_CAPTCHA_WAIT_MS = Number(process.env.BROWSERBASE_CAPTCHA_WAIT_MS ?? '45000');
 const SKYVERN_API_KEY = process.env.SKYVERN_API_KEY ?? '';
-// Cloud lives at https://api.skyvern.com and serves paths as `/v1/...`. A
-// SELF-HOSTED Skyvern (see ../skyvern-local) serves `/api/v1/...`, so point
-// SKYVERN_BASE_URL at `http://<host>:8000/api` — the request paths below
-// (`/v1/run/tasks`, `/v1/runs/{id}`) then resolve correctly for both.
+// Cloud lives at https://api.skyvern.com and serves `/v1/...`. A SELF-HOSTED
+// Skyvern (see ../skyvern-local) ALSO serves the modern run API at the root
+// (`/v1/run/tasks`, `/v1/runs/{id}` — verified via its openapi.json; only some
+// legacy routes sit under `/api`). So point SKYVERN_BASE_URL at
+// `http://<host>:8000` with NO suffix — the paths below resolve for both.
 const SKYVERN_BASE_URL = (process.env.SKYVERN_BASE_URL ?? 'https://api.skyvern.com').replace(/\/$/, '');
 // Skyvern is currently opt-in only. Swedish job flows rarely need a CAPTCHA
 // cloud agent, and a disabled Skyvern layer was adding noisy "fallback missing"

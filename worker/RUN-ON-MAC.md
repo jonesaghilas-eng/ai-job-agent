@@ -48,7 +48,7 @@ APPLY_BROWSER_MODE=local
 # Lokal Skyvern (samma Mac → localhost, ingen tunnel):
 SKYVERN_ENABLED=true
 SKYVERN_API_KEY=<Skyverns API-nyckel från steg 1>
-SKYVERN_BASE_URL=http://localhost:8000/api
+SKYVERN_BASE_URL=http://localhost:8000
 SKYVERN_PROXY_LOCATION=            # tomt: självhost har inga residential-proxyer
 ```
 > `WORKER_SECRET` MÅSTE matcha appens värde i Vercel, annars svarar
