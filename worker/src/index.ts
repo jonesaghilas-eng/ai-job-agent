@@ -5701,8 +5701,26 @@ async function tick(shared: BrowserContext | null): Promise<void> {
       queue = legacy.queue;
     }
     if (queue.length === 0) {
-      // Never look "silently dead": a throttled heartbeat says it's alive and why idle.
-      idleLog(`[${stamp()}] [status] Vaken — inga applybara jobb i kön just nu. Fyll på med "Kör agenten" i appen, eller koppla en portal-session för de spärrade.`);
+      // Never look "silently dead": a throttled heartbeat says it's alive AND WHY
+      // it's idle — the app can show dozens of jobs while none are servable (all
+      // awaiting review/portal login/dead), which otherwise reads as "frozen".
+      const n = Date.now();
+      if (n - lastIdleLog > 10 * 60 * 1000) {
+        lastIdleLog = n;
+        let why = '';
+        try {
+          const d = await api<{ taskStatus?: { status: string; _count: { _all: number } }[] }>('/api/worker/apply-diagnostics');
+          const t: Record<string, number> = {};
+          for (const r of d.taskStatus ?? []) t[r.status] = (t[r.status] ?? 0) + (r._count?._all ?? 0);
+          const parts: string[] = [];
+          if (t.SUBMIT_UNVERIFIED) parts.push(`${t.SUBMIT_UNVERIFIED} inskickade väntar på verifiering/din granskning`);
+          if (t.BLOCKED_HUMAN) parts.push(`${t.BLOCKED_HUMAN} väntar på din portal-inloggning`);
+          if (t.QUEUED) parts.push(`${t.QUEUED} köade (cooldown/lease)`);
+          if (t.FAILED) parts.push(`${t.FAILED} gav upp (stängda/döda formulär)`);
+          if (parts.length) why = ` Läget: ${parts.join(' · ')}.`;
+        } catch { /* diagnostics is best-effort — heartbeat must never fail */ }
+        console.log(`[${stamp()}] [status] Vaken — inga applybara jobb just nu.${why} Fyll på med "Kör agenten" eller godkänn fler i appen.`);
+      }
       return;
     }
     console.log(`[${stamp()}] Plockade ${queue.length} jobb. Samtidighet: ${WORKER_CONCURRENCY}.`);
