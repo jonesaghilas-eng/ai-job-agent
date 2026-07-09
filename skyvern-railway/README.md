@@ -71,8 +71,9 @@ SKYVERN_BASE_URL=http://<skyvern-tjänstens-namn>.railway.internal:8000
 SKYVERN_PROXY_LOCATION=         # tomt: självhost har inga residential-proxyer
 ```
 > `.railway.internal` = gratis privat trafik mellan dina tjänster. Vill du hellre
-> nå den utifrån: ge Skyvern en publik domän och använd `https://<domän>/api`.
-> **Viktigt:** adressen ska sluta på **`/api`** (självhost ligger på `/api/v1/...`).
+> nå den utifrån: ge Skyvern en publik domän och använd `https://<domän>`.
+> **Viktigt:** använd tjänstens rotadress. Nexus lägger själv på Skyverns
+> installerade `/v1/...`-rutter.
 
 ## Steg 6 — Testa
 - Skyvern frisk: öppna `https://<skyvern-domän>/api/v1/heartbeat` (om publik), eller

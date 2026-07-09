@@ -19,10 +19,11 @@ sudo pmset schedule wake "$NEXT" || echo "[wake] kunde inte schemalägga nästa 
 echo "[wake] $(date '+%F %T') vaken — jobbar ${BURST_MIN} min, nästa väckning $NEXT"
 
 # 2) Se till att Skyvern är uppe, kör sedan en tidsbegränsad burst medan systemet
-#    hålls vaket. caffeinate -t avslutar bursten och låter macOS somna igen.
+#    hålls vaket. The display is intentionally allowed to sleep while the burst
+#    runs. caffeinate -t avslutar bursten och låter macOS somna igen.
 if command -v docker >/dev/null 2>&1; then
   ( cd "$REPO/skyvern-local" && docker compose up -d ) >/dev/null 2>&1 || true
 fi
 cd "$REPO/worker" || exit 1
-caffeinate -dimsu -t $((BURST_MIN*60)) npm start || true
+caffeinate -imsu -t $((BURST_MIN*60)) npm start || true
 echo "[wake] $(date '+%F %T') burst klar — somnar tills $NEXT"

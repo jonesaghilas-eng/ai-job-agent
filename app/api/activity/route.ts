@@ -7,6 +7,23 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 /**
+ * The live view only renders these compact fields. Keeping large diagnostics,
+ * screenshots and answer snapshots out of this high-frequency endpoint avoids
+ * turning an open dashboard tab into a continuous Supabase egress stream.
+ */
+function activityPayload(payload: unknown): Record<string, unknown> | null {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  const source = payload as Record<string, unknown>;
+  const compact: Record<string, unknown> = {};
+  for (const key of ['step', 'detail', 'error', 'angle', 'score', 'provider', 'status']) {
+    const value = source[key];
+    if (typeof value === 'string') compact[key] = value.slice(0, 700);
+    else if (typeof value === 'number' || typeof value === 'boolean') compact[key] = value;
+  }
+  return Object.keys(compact).length > 0 ? compact : null;
+}
+
+/**
  * Live activity feed for the visualizer: what the agent/worker is doing RIGHT NOW.
  *  - activeRun: the in-flight run's phase + note + running counts (the "searching"
  *    state) read from the AgentRun cursor — so search isn't a black box.
@@ -28,7 +45,7 @@ export async function GET() {
         }),
         prisma.jobEvent.findMany({
           orderBy: { occurred_at: 'desc' },
-          take: 40,
+          take: 25,
           select: { id: true, job_key: true, type: true, payload: true, source: true, occurred_at: true },
         }),
         prisma.waitpoint.findMany({ where: { status: 'OPEN' }, select: { kind: true, prompt: true } }),
@@ -86,7 +103,7 @@ export async function GET() {
         at: e.occurred_at,
         title: jmap.get(e.job_key)?.title ?? null,
         company: jmap.get(e.job_key)?.company ?? null,
-        payload: e.payload,
+        payload: activityPayload(e.payload),
       }));
 
       let phase: string | null = null;

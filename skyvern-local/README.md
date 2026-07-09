@@ -83,12 +83,12 @@ Railway:
 ```
 SKYVERN_ENABLED=true
 SKYVERN_API_KEY=<nyckeln från steg 3>
-SKYVERN_BASE_URL=https://<din-tunnel>.trycloudflare.com/api
+SKYVERN_BASE_URL=https://<din-tunnel>.trycloudflare.com
 ```
 
-> **Viktigt:** `SKYVERN_BASE_URL` ska sluta på **`/api`** (självhostad Skyvern
-> ligger på `/api/v1/...`, till skillnad från molnet). Workern lägger själv på
-> resten (`/v1/run/tasks` osv).
+> **Viktigt:** använd tjänstens rotadress, utan `/api`. Den installerade
+> Skyvern-versionen har task-API:t på `/v1/...`, och Nexus-workern lägger själv
+> på resten (`/v1/run/tasks` osv).
 
 ## Steg 5 — testa att kopplingen funkar
 
@@ -111,7 +111,7 @@ docker compose up -d      # startar igen (datan ligger kvar i ./data)
 ## Felsökning
 
 - **Porten 8000 upptagen?** Ändra `"8000:8000"` till t.ex. `"8010:8000"` i
-  `docker-compose.yml` och sätt `SKYVERN_BASE_URL` till `...:8010/api`.
+  `docker-compose.yml` och sätt `SKYVERN_BASE_URL` till `...:8010`.
 - **LLM-fel / "model not found":** kontrollera att Qwen-nyckeln är rätt och att
   `OPENAI_COMPATIBLE_MODEL_NAME=qwen-vl-max` (en vision-modell) i `.env`.
 - **403 från workern:** fel eller saknad `SKYVERN_API_KEY`.

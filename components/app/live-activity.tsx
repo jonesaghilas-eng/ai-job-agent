@@ -103,7 +103,9 @@ function relTime(iso: string): string {
 /**
  * Live window into what the agent + web-worker are doing — search phase (with live
  * counts) and every per-job step (scored, drafted, queued, confirmed, submitted).
- * Polls /api/activity every 2s. Drop it on any page to make the AI's work visible.
+ * Polls /api/activity briskly only while a worker is actively holding a task,
+ * then backs off. This keeps the visualizer live without continuously exporting
+ * the event stream from Supabase while a queue is merely waiting.
  */
 export function LiveActivity({ className = '' }: { className?: string }) {
   const queryClient = useQueryClient();
@@ -119,8 +121,8 @@ export function LiveActivity({ className = '' }: { className?: string }) {
     refetchIntervalInBackground: false,
     refetchInterval: (query) => {
       const d = query.state.data;
-      const busy = !!d?.activeRun || (d?.worker?.active ?? 0) > 0 || (d?.worker?.queued ?? 0) > 0;
-      return busy ? 5000 : 30000;
+      const busy = !!d?.activeRun || d?.worker?.busy === true || (d?.worker?.tasks?.running ?? 0) > 0;
+      return busy ? 5000 : 60000;
     },
   });
   const { data: waitpointData } = useQuery<{ waitpoints: Waitpoint[] }>({
