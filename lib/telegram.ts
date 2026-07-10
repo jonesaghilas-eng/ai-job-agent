@@ -64,6 +64,23 @@ export async function sendTelegram(chatId: string, text: string, buttons?: Inlin
   }
 }
 
+export type ChatAction = 'typing' | 'upload_photo' | 'record_video' | 'upload_video' | 'record_voice' | 'upload_voice' | 'upload_document' | 'choose_sticker' | 'find_location' | 'record_video_note' | 'upload_video_note';
+
+/** Show a "typing…" / "recording voice…" indicator in the chat while the bot works. */
+export async function sendChatAction(chatId: string, action: ChatAction): Promise<void> {
+  if (!chatId || !(await getBotToken())) return;
+  try {
+    await fetch(await API('sendChatAction'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, action }),
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch {
+    // Best-effort UX hint; never block the actual reply.
+  }
+}
+
 /** Acknowledge a button tap (removes the loading spinner in Telegram). */
 export async function answerCallbackQuery(callbackId: string, text?: string): Promise<void> {
   if (!(await getBotToken())) return;

@@ -7,7 +7,7 @@
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
-    <string>__NEXUS_REPO__/mac-app/nexus-desktop-service.sh</string>
+    <string>/Users/zina/ai-job-agent/mac-app/nexus-desktop-service.sh</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -18,8 +18,8 @@
   <key>ProcessType</key>
   <string>Background</string>
   <key>StandardOutPath</key>
-  <string>__NEXUS_REPO__/.nexus-local/desktop-service.out.log</string>
+  <string>/Users/zina/ai-job-agent/.nexus-local/desktop-service.out.log</string>
   <key>StandardErrorPath</key>
-  <string>__NEXUS_REPO__/.nexus-local/desktop-service.err.log</string>
+  <string>/Users/zina/ai-job-agent/.nexus-local/desktop-service.err.log</string>
 </dict>
 </plist>
