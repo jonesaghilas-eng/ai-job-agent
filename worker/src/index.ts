@@ -4793,16 +4793,15 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
               reason: `Auth flow CAPTCHA/robot check: ${authReason || 'captcha_or_robot_check'}`,
             });
             if (skyvern.submitted || skyvern.clickedSubmit) return;
+            await report(item.jobKey, 'Molnagent kunde inte lösa robot-kontrollen', `${skyvern.reason || 'okänt fel'} — jobbet återförsöks.`);
+          } else {
+            await report(item.jobKey, 'Robot-kontroll upptäckt i login', 'Molnfallback är avstängt; jobbet återförsöks.');
           }
-          // A login/CAPTCHA wall with no usable session. Don't grind this portal's
-          // sibling jobs — mark it "needs session" (asks the user once) and park.
-          await report(item.jobKey, 'Portalen kräver din inloggning', `${provider} — kopplar du sessionen en gång går alla ${item.company}-jobb igenom`);
-          markHardWalled(item.jobKey); // stop re-grinding this login/CAPTCHA wall every cycle
-          await api('/api/worker/session-needed', { method: 'POST', body: JSON.stringify({ jobKey: item.jobKey }) }).catch(() => {});
-          await reportTask(item, 'BLOCKED_HUMAN', 'PORTAL_SESSION_NEEDED', {
+          // CAPTCHA/robot checks during login must be solved by Skyvern, never become a human waitpoint.
+          await reportTask(item, 'RETRY_SCHEDULED', 'CAPTCHA_LOGIN_RETRY', {
             provider,
             stageReport,
-            lastError: `${authReason || 'captcha_or_robot_check'} — behöver din inloggning på portalen`,
+            lastError: `${authReason || 'captcha_or_robot_check'} — skyvern_required`,
           });
           return;
         }
@@ -4826,23 +4825,33 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
           : `Inloggning, konto eller e-postverifiering krävs i ansökningsflödet (${authReason || 'auth_needs_human'})`;
         const authIsEmailVerification = /email_or_2fa|verification|verifiering|2fa|mfa|magic link|code|kod|e-?post|sms/i.test(authReason);
         const hasLiveView = Boolean(perJob?.liveViewUrl);
+
+        // CAPTCHA/robot checks should never become human waitpoints; Skyvern owns that layer.
+        if (captcha) {
+          await report(item.jobKey, 'CAPTCHA/robot-kontroll pausade inte av Skyvern', 'Jobbet återförsöks så att Skyvern kan försöka igen.');
+          await reportTask(item, 'RETRY_SCHEDULED', 'CAPTCHA_SKYVERN_RETRY', {
+            provider,
+            stageReport,
+            lastError: reason,
+          });
+          return;
+        }
+
         await report(
           item.jobKey,
-          captcha ? 'Pausad för CAPTCHA' : authIsEmailVerification ? 'Väntar på verifieringskod/magic-link' : 'Pausad för inloggning',
+          authIsEmailVerification ? 'Väntar på verifieringskod/magic-link' : 'Pausad för inloggning',
           hasLiveView ? 'Öppna live browser och tryck Done när det är löst.' : reason,
         );
         const waitpointId = await parkWaitpoint({
           item,
-          kind: captcha ? 'SOLVE_CAPTCHA' : 'ANSWER_QUESTION',
-          summary: captcha
-            ? `${reason}. BÄSTA LÖSNINGEN: gå till Profil → Inloggningar och logga in på "${provider}" en gång — då återanvänds din session och CAPTCHA/login-väggen försvinner för alla framtida jobb där. Alternativt: öppna live browser och lös steget nu.`
-            : authIsEmailVerification
-              ? `${reason}. Klistra in verifieringskoden/magic-länken från din e-post här, så kör workern om med den. (Slipper du helt om du loggar in på "${provider}" i Profil → Inloggningar en gång.)`
-              : `${reason}. BÄSTA LÖSNINGEN: logga in på "${provider}" en gång i Profil → Inloggningar — din session sparas och agenten ansöker som dig utan att fastna på login igen. Alternativt: öppna live browser, lös steget och tryck Done.`,
+          kind: 'ANSWER_QUESTION',
+          summary: authIsEmailVerification
+            ? `${reason}. Klistra in verifieringskoden/magic-länken från din e-post här, så kör workern om med den. (Slipper du helt om du loggar in på "${provider}" i Profil → Inloggningar en gång.)`
+            : `${reason}. BÄSTA LÖSNINGEN: logga in på "${provider}" en gång i Profil → Inloggningar — din session sparas och agenten ansöker som dig utan att fastna på login igen. Alternativt: öppna live browser, lös steget och tryck Done.`,
           filled: allFilled,
           missing: [{
-            label: captcha ? 'CAPTCHA' : authIsEmailVerification ? 'Verifieringskod eller magic link från e-post/SMS' : 'Login/konto',
-            reason: captcha ? reason : (authReason || 'auth_automation_needs_human'),
+            label: authIsEmailVerification ? 'Verifieringskod eller magic link från e-post/SMS' : 'Login/konto',
+            reason: authReason || 'auth_automation_needs_human',
             required: true,
           }],
           provider,
