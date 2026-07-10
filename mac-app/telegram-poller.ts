@@ -8,12 +8,6 @@ const APP_URL = process.env.APP_URL ?? 'http://127.0.0.1:3210';
 const WORKER_SECRET = process.env.WORKER_SECRET ?? '';
 const INTERVAL_MS = Number(process.env.TELEGRAM_POLL_INTERVAL_MS ?? '5000');
 
-interface TelegramUpdate {
-  update_id: number;
-  message?: { chat: { id: number }; text?: string; voice?: { file_id: string }; date: number };
-  callback_query?: { id: string; data?: string; message?: { chat?: { id: number } } };
-}
-
 interface PollState {
   lastUpdateId?: number;
 }
@@ -59,8 +53,7 @@ async function pollOnce(state: PollState): Promise<PollState> {
 async function main() {
   const state = await loadState();
   console.log('[telegram-poller] started', { appUrl: APP_URL, intervalMs: INTERVAL_MS });
-  // eslint-disable-next-line no-constant-condition
-  while (true) {
+  for (;;) {
     const next = await pollOnce(state);
     if (next.lastUpdateId && next.lastUpdateId !== state.lastUpdateId) {
       state.lastUpdateId = next.lastUpdateId;
