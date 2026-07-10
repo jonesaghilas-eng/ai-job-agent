@@ -48,3 +48,4 @@ next-env.d.ts
 worker/nexus-profile/
 worker/*.png
 worker/test-apply.mjs
+.nexus-local/
