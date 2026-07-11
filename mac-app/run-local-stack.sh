@@ -61,8 +61,10 @@ export DATABASE_URL APP_URL WORKER_SECRET APP_ENCRYPTION_KEY
 : "${BROWSERBASE_API_KEY:=}"
 : "${BROWSERBASE_PROJECT_ID:=}"
 : "${OPENAI_API_KEY:=}"
+: "${PG_POOL_MAX:=5}"
 export GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET AI_GATEWAY_API_KEY OPENROUTER_API_KEY
 export BROWSERBASE_API_KEY BROWSERBASE_PROJECT_ID OPENAI_API_KEY
+export PG_POOL_MAX
 export NEXUS_LOCAL_MODE=true
 export NEXUS_LOCAL_USER_EMAIL="$LOCAL_EMAIL"
 export NEXUS_LOCAL_USER_NAME="$LOCAL_NAME"
@@ -76,32 +78,52 @@ if [ -f "$STATE_DIR/paused" ]; then
   mv "$STATE_DIR/paused" "$STATE_DIR/paused.disabled.$(date '+%Y%m%d-%H%M%S')"
 fi
 
-if ! command -v docker >/dev/null 2>&1; then
-  echo 'Docker Desktop is required for Nexus Desktop local Postgres.' >&2
-  exit 1
-fi
-
-if ! docker info >/dev/null 2>&1; then
-  open -gja Docker >/dev/null 2>&1 || true
-  for _ in $(seq 1 60); do
-    docker info >/dev/null 2>&1 && break
-    sleep 2
+database_ready() {
+  local candidate
+  for candidate in "$(command -v pg_isready 2>/dev/null || true)" "/opt/homebrew/opt/postgresql@16/bin/pg_isready" "/usr/local/opt/postgresql@16/bin/pg_isready"; do
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+      "$candidate" -q -h 127.0.0.1 -p 54329 -U nexus -d nexus && return 0
+    fi
   done
-fi
+  return 1
+}
 
-if ! docker info >/dev/null 2>&1; then
-  echo 'Docker Desktop did not start in time.' >&2
-  exit 1
-fi
-
-docker compose -f mac-app/docker-compose.local.yml up -d
-for _ in $(seq 1 30); do
-  if docker compose -f mac-app/docker-compose.local.yml exec -T postgres pg_isready -U nexus -d nexus >/dev/null 2>&1; then
-    break
+ensure_postgres() {
+  # Prefer an already-running local Postgres on 54329 (e.g. Homebrew service).
+  if database_ready; then
+    printf '[%s] Using existing Postgres on 127.0.0.1:54329\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.out.log"
+    return 0
   fi
-  sleep 1
-done
-docker compose -f mac-app/docker-compose.local.yml exec -T postgres pg_isready -U nexus -d nexus >/dev/null
+
+  if ! command -v docker >/dev/null 2>&1; then
+    echo 'Docker Desktop is required for Nexus Desktop local Postgres.' >&2
+    exit 1
+  fi
+
+  if ! docker info >/dev/null 2>&1; then
+    open -gja Docker >/dev/null 2>&1 || true
+    for _ in $(seq 1 60); do
+      docker info >/dev/null 2>&1 && break
+      sleep 2
+    done
+  fi
+
+  if ! docker info >/dev/null 2>&1; then
+    echo 'Docker Desktop did not start in time.' >&2
+    exit 1
+  fi
+
+  docker compose -f mac-app/docker-compose.local.yml up -d
+  for _ in $(seq 1 30); do
+    if database_ready; then
+      return 0
+    fi
+    sleep 1
+  done
+  database_ready
+}
+
+ensure_postgres
 
 npx prisma db push >/dev/null
 
@@ -121,6 +143,10 @@ fi
 if [ "$needs_build" = "0" ]; then
   printf '[%s] Using existing .next-local bundle; set NEXUS_FORCE_BUILD=1 to rebuild\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.out.log"
 else
+  # Next's generated type graph is not portable across interrupted restores or
+  # framework upgrades. A forced desktop rebuild must start from a clean output
+  # directory; persisted user data lives in Postgres, never in `.next-local`.
+  rm -rf "$REPO/.next-local"
   env \
     DATABASE_URL="$DATABASE_URL" APP_URL="$APP_URL" WORKER_SECRET="$WORKER_SECRET" APP_ENCRYPTION_KEY="$APP_ENCRYPTION_KEY" \
     NEXUS_LOCAL_MODE=true NEXUS_LOCAL_USER_EMAIL="$LOCAL_EMAIL" NEXUS_LOCAL_USER_NAME="$LOCAL_NAME" \

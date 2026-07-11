@@ -19,6 +19,7 @@ mkdir -p "$APP_MACOS"
 mkdir -p "$APP_BUNDLE/Contents/Resources"
 cp "$BUILD_BINARY" "$APP_MACOS/$APP_NAME"
 cp "$PACKAGE_DIR/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :NexusRepositoryPath string $ROOT_DIR" "$APP_BUNDLE/Contents/Info.plist" >/dev/null
 cp "$PACKAGE_DIR/Resources/NexusIcon.icns" "$APP_BUNDLE/Contents/Resources/NexusIcon.icns"
 chmod +x "$APP_MACOS/$APP_NAME"
 

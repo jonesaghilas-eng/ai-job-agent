@@ -2,8 +2,7 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
 import { extractCvText } from '@/lib/cv';
-import { polishCvText } from '@/lib/cv-polish';
-import { resolveLlmForUser } from '@/lib/ai-tasks';
+import { compileAndPersistProfile } from '@/lib/profile-compiler';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -51,20 +50,29 @@ export async function POST(req: Request) {
   }
 
   const user = await getCurrentUser();
-  // Raw PDF text layers are often one glued run without structure ("profilen
-  // ser katastrofal ut") — polish before storing so every downstream consumer
-  // (profile view, scoring, cover letters) sees a clean CV.
-  const llm = await resolveLlmForUser(user);
-  const { text: polishedText } = await polishCvText(text, llm ? llm.score : null);
-  await prisma.user.update({
+  // The uploaded CV is source evidence. Keep its extracted text and original
+  // file unchanged; presentation/scoring uses a separate compiled profile.
+  const updated = await prisma.user.update({
     where: { id: user.id },
     data: {
-      cv_text: polishedText,
-      // Keep the original file so applications attach the candidate's real CV.
+      cv_text: text,
       cv_file: cvBase64,
       cv_filename: file.name,
       cv_mime: file.type || 'application/octet-stream',
     },
   });
-  return NextResponse.json({ success: true, filename: file.name, length: text.length });
+
+  let compiledProfile = '';
+  try {
+    compiledProfile = await compileAndPersistProfile(updated.id);
+  } catch (error) {
+    console.error('CV profile compilation failed:', error);
+  }
+
+  return NextResponse.json({
+    success: true,
+    filename: file.name,
+    length: text.length,
+    compiled_profile: compiledProfile,
+  });
 }

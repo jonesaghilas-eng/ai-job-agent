@@ -16,6 +16,7 @@ import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ProfileGraph } from '@/components/app/profile-graph';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { CvViewer } from '@/components/app/cv-viewer';
 
 const schema = z.object({
   name: z.string().max(120),
@@ -42,6 +43,8 @@ const split = (s: string): string[] => s.split(',').map((x) => x.trim()).filter(
 export default function ProfilePage() {
   const [loading, setLoading] = useState(true);
   const [activeQueries, setActiveQueries] = useState<string[]>([]);
+  const [cvText, setCvText] = useState('');
+  const [compiledProfile, setCompiledProfile] = useState('');
   const {
     register, handleSubmit, reset, watch,
     formState: { isSubmitting },
@@ -62,6 +65,8 @@ export default function ProfilePage() {
           const p = data.profile;
           const pref = p.preferences ?? {};
           setActiveQueries(pref.queries ?? []);
+          setCvText(p.cv_text ?? '');
+          setCompiledProfile(pref.compiled_profile ?? '');
           reset({
             name: p.name ?? '',
             locations: csv(pref.locations),
@@ -222,6 +227,7 @@ export default function ProfilePage() {
         </TabsContent>
 
         <TabsContent value="application" className="space-y-6">
+          {!loading && <CvViewer initialText={cvText} initialCompiled={compiledProfile} />}
           <ApplicationInfoCard />
           <ApplyAccountCard />
           <LoginSessionsCard />

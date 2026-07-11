@@ -40,7 +40,7 @@ final class LocalRuntime: ObservableObject {
       guard let self else { return }
 
       if forceRestart {
-        await runRecoveryCommand(.kickstart)
+        await runRecoveryCommand(launchAgentIsCurrent ? .kickstart : .bootstrap)
       }
 
       if await isHealthy() {
@@ -49,7 +49,7 @@ final class LocalRuntime: ObservableObject {
       }
 
       state = .starting(message: "Väcker den lokala tjänsten")
-      await runRecoveryCommand(launchAgentExists ? .kickstart : .bootstrap)
+      await runRecoveryCommand(launchAgentIsCurrent ? .kickstart : .bootstrap)
       await waitUntilHealthy()
     }
   }
@@ -137,7 +137,10 @@ final class LocalRuntime: ObservableObject {
 
   private func isHealthy() async -> Bool {
     var request = URLRequest(url: healthBaseURL.appendingPathComponent("api/health"))
-    request.timeoutInterval = 2
+    // The local API may briefly queue behind a database-heavy worker step.
+    // Treat that as busy, not dead, so the desktop shell does not restart a
+    // healthy service or remain on a false startup screen.
+    request.timeoutInterval = 8
 
     do {
       let (_, response) = try await URLSession.shared.data(for: request)
@@ -209,16 +212,22 @@ final class LocalRuntime: ObservableObject {
     }
   }
 
-  private var launchAgentExists: Bool {
-    FileManager.default.fileExists(
-      atPath: FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/LaunchAgents/com.nexus.desktop.local.plist").path
-    )
+  private var launchAgentIsCurrent: Bool {
+    let plist = FileManager.default.homeDirectoryForCurrentUser
+      .appendingPathComponent("Library/LaunchAgents/com.nexus.desktop.local.plist")
+    guard let contents = try? String(contentsOf: plist, encoding: .utf8) else { return false }
+    let expectedService = repositoryURL.appendingPathComponent("mac-app/nexus-desktop-service.sh").path
+    return contents.contains(expectedService)
   }
 
   private var repositoryURL: URL {
     if let configured = ProcessInfo.processInfo.environment["NEXUS_REPO"], !configured.isEmpty {
       return URL(fileURLWithPath: configured, isDirectory: true)
+    }
+
+    if let bundled = Bundle.main.object(forInfoDictionaryKey: "NexusRepositoryPath") as? String,
+       !bundled.isEmpty {
+      return URL(fileURLWithPath: bundled, isDirectory: true)
     }
 
     return Bundle.main.bundleURL

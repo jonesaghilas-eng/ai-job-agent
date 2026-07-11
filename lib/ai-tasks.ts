@@ -119,6 +119,15 @@ export async function resolveLlmForUser(user: LlmUser): Promise<ResolvedLlm | nu
   }
 
   const modelsForProvider = info.models.map((m) => m.id);
+  // Price/performance sweet-spot: the first balanced non-reasoner model for the
+  // active provider. Used for both scoring and cover-letter drafting so we never
+  // default to the cheapest model just because it is cheap.
+  const valueModel =
+    info.models.find((m) => m.tier === 'balanced' && !/reasoner|r1/i.test(m.id))?.id ??
+    info.models.find((m) => m.tier === 'cheap' && !/reasoner|r1/i.test(m.id))?.id ??
+    info.models.find((m) => !/reasoner|r1/i.test(m.id))?.id ??
+    info.models[0]?.id ??
+    modelsForProvider[0];
   const cheapest =
     info.models.find((m) => m.tier === 'cheap')?.id ??
     info.models[info.models.length - 1]?.id ??
@@ -137,11 +146,11 @@ export async function resolveLlmForUser(user: LlmUser): Promise<ResolvedLlm | nu
   const isValid = (m: string | null): m is string =>
     !!m && providerFromModel(m) === provider && modelsForProvider.includes(m);
   const isStructuredModel = (m: string | null): m is string =>
-    isValid(m) && !/reasoner|\br1\b/i.test(m);
+    isValid(m) && !/reasoner|r1/i.test(m);
   // Scoring and strategy use structured output. Reasoning-only models are kept
   // for explicit reranking/letter work, never selected as the bulk score model.
-  const scoreModel = isStructuredModel(user.default_model) ? user.default_model : cheapest;
-  const coverModel = isValid(user.premium_model) ? user.premium_model : strongest;
+  const scoreModel = isStructuredModel(user.default_model) ? user.default_model : valueModel;
+  const coverModel = isValid(user.premium_model) ? user.premium_model : valueModel;
 
   const base = { provider, apiKey, userId: user.id };
   return {

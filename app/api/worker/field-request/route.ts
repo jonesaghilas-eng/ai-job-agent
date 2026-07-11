@@ -38,8 +38,14 @@ export async function POST(req: Request) {
       const job = await prisma.job.findUnique({ where: { id: body.jobKey }, select: { title: true, company: true } }).catch(() => null);
       const prefs = parsePreferences(user.preferences_json);
       const have = new Set([...Object.keys(prefs.apply_profile), ...prefs.apply_requests.map((r) => r.key)]);
+      const jobLine = job?.title ? `${job.title}${job.company ? ` · ${job.company}` : ''}` : '';
       const additions = (body.fields ?? [])
-        .map((f) => ({ key: (f.key && slug(f.key)) || slug(f.label ?? ''), label: (f.label ?? f.key ?? '').trim() }))
+        .map((f) => ({
+          key: (f.key && slug(f.key)) || slug(f.label ?? ''),
+          label: (f.label ?? f.key ?? '').trim(),
+          context: jobLine || undefined,
+          asked_at: new Date().toISOString(),
+        }))
         .filter((f) => f.key && f.label && !have.has(f.key));
       if (additions.length === 0) return;
       // Dedup within this batch too.
@@ -55,14 +61,20 @@ export async function POST(req: Request) {
       // Ask her on Telegram right away — she can just reply with the answer and the
       // AI agent saves it + the job continues. No need to open the app.
       if (prefs.telegram_chat_id) {
-        const jobLine = job?.title ? `${job.title}${job.company ? ` · ${job.company}` : ''}` : '';
+        const question = additions.length === 1
+          ? `Jag behöver ett svar på följande fråga för att fortsätta ansökan:`
+          : `Jag behöver svar på följande ${additions.length} frågor för att fortsätta ansökan:`;
         await sendTelegram(
           prefs.telegram_chat_id,
           [
-            `📝 *Jag behöver en uppgift för att fortsätta*`,
-            jobLine ? `_${jobLine}_` : '',
-            additions.map((a) => `• ${a.label}`).join('\n'),
-            `Svara här med svaret (t.ex. "${additions[0].label}: …"), så fyller jag i och kör vidare.`,
+            `*Hej!* ${question}`,
+            jobLine ? `Ansökan: _${jobLine}_` : '',
+            '',
+            ...additions.map((a, i) => `${i + 1}. *${a.label}*${a.context ? ` _(${a.context})_` : ''}`),
+            '',
+            additions.length === 1
+              ? `Svara direkt här, till exempel: "${additions[0].label}: ditt svar" eller bara svaret. Jag sparar det och fortsätter.`
+              : `Svara hur du vill — en i taget eller alla på en gång, t.ex. "1. ja, 2. Stockholm". Jag sparar svaren och fyller i formuläret åt dig.`,
           ].filter(Boolean).join('\n'),
         ).catch(() => {});
       }
@@ -72,7 +84,7 @@ export async function POST(req: Request) {
         payload: {
           step: 'Behöver mer profilinfo',
           detail: additions.map((a) => a.label).join(' · '),
-          data: { fields: additions },
+          data: { fields: additions, source: jobLine },
         },
         source: 'worker',
       });

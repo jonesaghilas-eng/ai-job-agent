@@ -35,6 +35,8 @@ export const JobEventType = {
   // Latest live screenshot frame from the worker's browser (one kept per job) —
   // powers the "watch it work" view. Excluded from the text feed.
   WORKER_FRAME: 'WORKER_FRAME',
+  // Telegram bot interactions: questions, answers, skips, tool calls, errors.
+  TELEGRAM_AGENT: 'TELEGRAM_AGENT',
 } as const;
 
 export type JobEventType = (typeof JobEventType)[keyof typeof JobEventType];

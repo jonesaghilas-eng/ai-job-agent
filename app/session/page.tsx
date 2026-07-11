@@ -308,7 +308,7 @@ export default function SessionPage() {
       setResult(null);
       setProgress(null);
       await queryClient.invalidateQueries();
-      toast.success('Rensat — du börjar om från ren tavla.');
+      toast.success('Sessionen avslutades. Jobb, ansökningar och historik är sparade.');
       loadPlan();
     } catch {
       toast.error('Kunde inte rensa.');
@@ -766,12 +766,12 @@ export default function SessionPage() {
         </Card>
       )}
 
-      {/* Start over */}
+      {/* End only the active search session; pipeline data is durable. */}
       {plan && (
         <div className="flex justify-center">
           <Button variant="ghost" size="sm" onClick={reset} disabled={resetting || running} className="text-muted-foreground">
             {resetting ? <Loader2 className="size-4 animate-spin" /> : <RotateCcw className="size-4" />}
-            Rensa jobb & börja om
+            Avsluta session & börja ny
           </Button>
         </div>
       )}

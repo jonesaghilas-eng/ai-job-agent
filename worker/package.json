@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@ai-sdk/deepseek": "^1.0.45",
-    "@browserbasehq/sdk": "^2.6.0",
+    "@browserbasehq/sdk": "^2.14.1",
     "@browserbasehq/stagehand": "^3.6.0",
     "playwright": "^1.49.0",
     "tsx": "^4.19.2"

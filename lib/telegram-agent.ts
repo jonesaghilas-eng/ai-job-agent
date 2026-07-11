@@ -9,6 +9,8 @@ import { handleTelegramAnswer } from './apply/telegram-answer';
 import { rememberFact, recallFacts } from './memory';
 import { recordEvent, JobEventType } from './events';
 import type { User } from '@prisma/client';
+import { clearTelegramContext, formatTelegramContext } from './telegram-context';
+import { mutatePreferences } from './preferences-store';
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9åäö]+/g, '_').replace(/^_|_$/g, '').slice(0, 40);
 
@@ -125,22 +127,23 @@ export async function runTelegramAgent(user: User, message: string): Promise<str
       description: 'Spara en uppgift agenten saknat, rensa frågan, och återköa jobb som väntade på den. Återanvänds i alla framtida ansökningar.',
       inputSchema: z.object({ label: z.string().min(1), value: z.string().min(1) }),
       execute: async ({ label, value }) => {
-        const fresh = await prisma.user.findUniqueOrThrow({ where: { id: user.id }, select: { preferences_json: true } });
-        const prefs = parsePreferences(fresh.preferences_json);
         const key = slug(label);
-        const profile = { ...prefs.apply_profile, [key]: value.slice(0, 300) };
-        // Clear any pending request this answers (match on key or a fuzzy label match).
-        const requests = prefs.apply_requests.filter((r) => r.key !== key && slug(r.label) !== key && !r.label.toLowerCase().includes(label.toLowerCase()));
-        const patch: Record<string, unknown> = { apply_profile: profile, apply_requests: requests };
-        if (/telefon|mobil|phone/i.test(label)) patch.apply_phone = value.slice(0, 40);
-        await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(sanitizePreferences(patch, prefs)) } });
+        let clearedRequest = 0;
+        await mutatePreferences(user.id, (prefs) => {
+          const profile = { ...prefs.apply_profile, [key]: value.slice(0, 300) };
+          const requests = prefs.apply_requests.filter((r) => r.key !== key && slug(r.label) !== key && !r.label.toLowerCase().includes(label.toLowerCase()));
+          clearedRequest = prefs.apply_requests.length - requests.length;
+          const patch: Record<string, unknown> = { apply_profile: profile, apply_requests: requests };
+          if (/telefon|mobil|phone/i.test(label)) patch.apply_phone = value.slice(0, 40);
+          return sanitizePreferences(patch, prefs);
+        });
         // Requeue jobs that stopped for a missing required field — the new info may unblock them.
         const requeued = await prisma.applyTask.updateMany({
           where: { user_id: user.id, status: { in: ['BLOCKED_HUMAN', 'FAILED', 'SUBMIT_UNVERIFIED'] }, phase: { contains: 'MISSING' } },
           data: { status: 'QUEUED', phase: 'PROFILE_UPDATED_RETRY', attempt_count: 0, next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
         }).catch(() => ({ count: 0 }));
         logAction(user.id, 'Saved profile fact', { label, value: value.slice(0, 200), requeuedJobs: requeued.count });
-        return { saved: label, clearedRequest: prefs.apply_requests.length - requests.length, requeuedJobs: requeued.count };
+        return { saved: label, clearedRequest, requeuedJobs: requeued.count };
       },
     }),
     interpret_free_form_answer: tool({
@@ -160,40 +163,44 @@ export async function runTelegramAgent(user: User, message: string): Promise<str
       description: 'Om användaren inte vill eller kan svara på en specifik väntande profilfråga, ta bort den från listan så agenten inte fastnar på den igen.',
       inputSchema: z.object({ label: z.string().min(1) }),
       execute: async ({ label }) => {
-        const fresh = await prisma.user.findUniqueOrThrow({ where: { id: user.id }, select: { preferences_json: true } });
-        const prefs = parsePreferences(fresh.preferences_json);
         const key = slug(label);
-        const remaining = prefs.apply_requests.filter((r) => r.key !== key && !r.label.toLowerCase().includes(label.toLowerCase()));
-        await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(sanitizePreferences({ apply_requests: remaining }, prefs)) } });
-        logAction(user.id, 'Skipped pending question', { label, remaining: remaining.length });
-        return { skipped: label, remaining: remaining.length };
+        let remainingCount = 0;
+        await mutatePreferences(user.id, (prefs) => {
+          const remaining = prefs.apply_requests.filter((r) => r.key !== key && !r.label.toLowerCase().includes(label.toLowerCase()));
+          remainingCount = remaining.length;
+          return sanitizePreferences({ apply_requests: remaining }, prefs);
+        });
+        logAction(user.id, 'Skipped pending question', { label, remaining: remainingCount });
+        return { skipped: label, remaining: remainingCount };
       },
     }),
     answer_multiple_profile_fields: tool({
       description: 'När användaren i ett enda meddelande svarar på flera väntande frågor (t.ex. "B-körkort, kan jobba kvällar, inskriven på AF"). Använd INTE om det bara är en fråga.',
       inputSchema: z.object({ pairs: z.array(z.object({ label: z.string().min(1), value: z.string().min(1) })) }),
       execute: async ({ pairs }) => {
-        const fresh = await prisma.user.findUniqueOrThrow({ where: { id: user.id }, select: { preferences_json: true } });
-        const prefs = parsePreferences(fresh.preferences_json);
-        const profile = { ...prefs.apply_profile };
-        const requests = [...prefs.apply_requests];
-        const saved: string[] = [];
-        for (const { label, value } of pairs) {
-          const key = slug(label);
-          profile[key] = value.slice(0, 300);
-          saved.push(label);
-          const idx = requests.findIndex((r) => r.key === key || slug(r.label) === key || r.label.toLowerCase().includes(label.toLowerCase()));
-          if (idx >= 0) requests.splice(idx, 1);
-          if (/telefon|mobil|phone/i.test(label)) prefs.apply_phone = value.slice(0, 40);
-          await rememberFact(user.id, label, value).catch(() => {});
-        }
-        await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(sanitizePreferences({ apply_profile: profile, apply_requests: requests }, prefs)) } });
+        const saved = pairs.map(({ label }) => label);
+        let skippedRequests = 0;
+        await mutatePreferences(user.id, (prefs) => {
+          const profile = { ...prefs.apply_profile };
+          const requests = [...prefs.apply_requests];
+          let applyPhone = prefs.apply_phone;
+          for (const { label, value } of pairs) {
+            const key = slug(label);
+            profile[key] = value.slice(0, 300);
+            const idx = requests.findIndex((r) => r.key === key || slug(r.label) === key || r.label.toLowerCase().includes(label.toLowerCase()));
+            if (idx >= 0) requests.splice(idx, 1);
+            if (/telefon|mobil|phone/i.test(label)) applyPhone = value.slice(0, 40);
+          }
+          skippedRequests = prefs.apply_requests.length - requests.length;
+          return sanitizePreferences({ apply_profile: profile, apply_requests: requests, apply_phone: applyPhone }, prefs);
+        });
+        await Promise.all(pairs.map(({ label, value }) => rememberFact(user.id, label, value).catch(() => null)));
         const requeued = await prisma.applyTask.updateMany({
           where: { user_id: user.id, status: { in: ['BLOCKED_HUMAN', 'FAILED', 'SUBMIT_UNVERIFIED'] }, phase: { contains: 'MISSING' } },
           data: { status: 'QUEUED', phase: 'PROFILE_UPDATED_RETRY', attempt_count: 0, next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
         }).catch(() => ({ count: 0 }));
-        logAction(user.id, 'Saved multiple profile facts', { saved, skippedRequests: prefs.apply_requests.length - requests.length, requeuedJobs: requeued.count });
-        return { saved, skippedRequests: prefs.apply_requests.length - requests.length, requeuedJobs: requeued.count };
+        logAction(user.id, 'Saved multiple profile facts', { saved, skippedRequests, requeuedJobs: requeued.count });
+        return { saved, skippedRequests, requeuedJobs: requeued.count };
       },
     }),
     full_report: tool({
@@ -260,9 +267,7 @@ export async function runTelegramAgent(user: User, message: string): Promise<str
       description: 'Uppdatera vilka roller agenten söker efter (t.ex. "säljare i Göteborg"). Nästa sökning använder dem.',
       inputSchema: z.object({ terms: z.array(z.string()).min(1).max(10) }),
       execute: async ({ terms }) => {
-        const fresh = await prisma.user.findUniqueOrThrow({ where: { id: user.id }, select: { preferences_json: true } });
-        const prefs = parsePreferences(fresh.preferences_json);
-        await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(sanitizePreferences({ queries: terms }, prefs)) } });
+        await mutatePreferences(user.id, (prefs) => sanitizePreferences({ queries: terms }, prefs));
         return { searchTerms: terms };
       },
     }),
@@ -300,9 +305,8 @@ export async function runTelegramAgent(user: User, message: string): Promise<str
       description: 'Sätt på eller stäng av autopilot-läget. När autopilot är på får agenten automatiskt köa och skicka ansökningar utan att du godkänner varje jobb först.',
       inputSchema: z.object({ enabled: z.boolean() }),
       execute: async ({ enabled }) => {
-        const fresh = await prisma.user.findUniqueOrThrow({ where: { id: user.id }, select: { preferences_json: true } });
-        const prefs = parsePreferences(fresh.preferences_json);
-        await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(sanitizePreferences({ auto_apply: enabled, auto_submit: enabled }, prefs)) } });
+        await mutatePreferences(user.id, (prefs) =>
+          sanitizePreferences({ auto_apply: enabled, auto_submit: enabled }, prefs));
         logAction(user.id, 'Set autopilot', { enabled });
         return { auto_apply: enabled, auto_submit: enabled };
       },
@@ -329,6 +333,14 @@ export async function runTelegramAgent(user: User, message: string): Promise<str
         return { hours, totalEvents: events.length, summary, recent: details.slice(0, 30) };
       },
     }),
+    clear_context: tool({
+      description: 'Rensa den korta Telegram-konversationshistoriken när ett missförstånd har uppstått.',
+      inputSchema: z.object({}),
+      execute: async () => {
+        await clearTelegramContext(user.id);
+        return { cleared: true };
+      },
+    }),
   };
 
   const pendingHint = prefs.apply_requests.length > 0
@@ -343,6 +355,7 @@ export async function runTelegramAgent(user: User, message: string): Promise<str
     'Ge inte upp. Om du inte förstår, fråga ett kort uppföljningsfråga istället för att säga att du inte kan hjälpa. Om hon ber om något som kräver en åtgärd, utför den med rätt verktyg och bekräfta resultatet.',
     'Var professionell, tydlig och koncis. Undvik överdriven vänlighet och emojis. Det här är en arbetsrelaterad assistent.',
     pendingHint,
+    formatTelegramContext(prefs.telegram_context),
   ].filter(Boolean).join(' ');
 
   try {

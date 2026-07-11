@@ -800,6 +800,8 @@ function Worklist({ data }: { data?: { running: WorkItem[]; waiting: WorkItem[];
           <p className="truncate text-xs text-muted-foreground" title={item.phase ?? undefined}>
             {phaseLabel(item.phase)} · försök {item.attempts} · uppdaterad {relTime(item.updatedAt)}
           </p>
+        ) : item.status === 'SUBMITTED_VERIFIED' ? (
+          <p className="whitespace-normal text-xs text-emerald-700">Skickad och verifierad av portal eller arbetsgivarmejl.</p>
         ) : item.report ? (
           <p className="whitespace-normal text-xs text-muted-foreground">{item.report}</p>
         ) : item.lastError ? (

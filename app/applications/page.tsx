@@ -938,6 +938,9 @@ function ApplyReportsPanel({ finished, onOpen }: { finished: WorkItem[]; onOpen:
             </div>
             {item.report && (() => {
               const parsed = parseReportSummary(item.report);
+              if (item.status === 'SUBMITTED_VERIFIED') {
+                return <p className="mt-2 text-sm text-emerald-700">Skickad och verifierad av portal eller arbetsgivarmejl.</p>;
+              }
               return (
                 <p className="mt-2 truncate text-sm text-muted-foreground" title={item.report}>
                   {parsed.status}{parsed.reason ? ` — ${parsed.reason}` : ''}

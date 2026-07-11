@@ -83,10 +83,16 @@ final class LocalServerSchemeHandler: NSObject, WKURLSchemeHandler {
   }
 
   private func record(_ message: String) {
-    let repo = Bundle.main.bundleURL
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
+    let repo: URL
+    if let configured = Bundle.main.object(forInfoDictionaryKey: "NexusRepositoryPath") as? String,
+       !configured.isEmpty {
+      repo = URL(fileURLWithPath: configured, isDirectory: true)
+    } else {
+      repo = Bundle.main.bundleURL
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    }
     let file = repo.appendingPathComponent(".nexus-local/scheme-handler.log")
     guard let data = "[\(ISO8601DateFormatter().string(from: Date()))] \(message)\n".data(using: .utf8) else { return }
     lock.lock()

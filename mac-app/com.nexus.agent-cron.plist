@@ -8,6 +8,8 @@
   <array>
     <string>/usr/bin/curl</string>
     <string>-fsS</string>
+    <string>-X</string>
+    <string>POST</string>
     <string>http://127.0.0.1:3210/api/run-agent</string>
   </array>
   <key>StartInterval</key>

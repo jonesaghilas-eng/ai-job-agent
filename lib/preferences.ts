@@ -64,11 +64,14 @@ export interface Preferences {
   // to fill form fields, plus fields the agent has REQUESTED because it hit a
   // required field it couldn't answer.
   apply_profile: Record<string, string>;
-  apply_requests: { key: string; label: string }[];
+  apply_requests: { key: string; label: string; context?: string; asked_at?: string }[];
   // Self-improving engine memory: per provider (Teamtailor, Recman, …) counts of
   // verified/failed outcomes per engine. The worker reads it to pick the engine
   // order that historically works on that portal, and writes back every outcome.
   apply_engine_stats: Record<string, Record<string, { ok: number; fail: number; lastAt: string }>>;
+  // Short conversational memory for Telegram follow-ups. This is deliberately
+  // bounded; durable user facts belong in `facts` / ProfileNode instead.
+  telegram_context: Array<{ role: 'user' | 'assistant'; text: string; at: string }>;
   // Telegram notifications: the linked chat id + a transient link code used only
   // during the connect handshake. When set, the agent pings the user on blockers
   // and sends a daily digest — so she can turn it on and walk away.
@@ -81,6 +84,9 @@ export interface Preferences {
   // Portals (by company) that hit a login/CAPTCHA wall with no session — the worker
   // stops grinding their sibling jobs and asks the user to connect the session once.
   apply_session_needed: string[];
+  // Telegram-agent memory: free-form facts the bot learns about the user during chat.
+  // Each fact has a label and a value so it can be recalled by topic.
+  facts: { label: string; value: string; created_at: string }[];
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
@@ -118,11 +124,13 @@ export const DEFAULT_PREFERENCES: Preferences = {
   apply_profile: {},
   apply_requests: [],
   apply_engine_stats: {},
+  telegram_context: [],
   telegram_chat_id: '',
   telegram_link_code: '',
   telegram_last_digest: '',
   apply_connector_token: '',
   apply_session_needed: [],
+  facts: [],
 };
 
 /** Parse the per-provider engine outcome stats, dropping malformed entries. */
@@ -159,20 +167,62 @@ const strMap = (v: unknown): Record<string, string> => {
 const strArray = (v: unknown): string[] =>
   Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((s) => s.trim()) : [];
 
-/** Parse the agent's "please fill this" requests: [{ key, label }]. Deduped by key. */
-const applyRequests = (v: unknown): { key: string; label: string }[] => {
+/** Parse the agent's "please fill this" requests: [{ key, label, context?, asked_at? }]. Deduped by key. */
+const applyRequests = (v: unknown): Preferences['apply_requests'] => {
   if (!Array.isArray(v)) return [];
   const seen = new Set<string>();
-  const out: { key: string; label: string }[] = [];
+  const out: Preferences['apply_requests'] = [];
   for (const item of v) {
     if (!item || typeof item !== 'object') continue;
-    const key = typeof (item as { key?: unknown }).key === 'string' ? (item as { key: string }).key.trim() : '';
-    const label = typeof (item as { label?: unknown }).label === 'string' ? (item as { label: string }).label.trim() : '';
+    const r = item as Record<string, unknown>;
+    const key = typeof r.key === 'string' ? r.key.trim() : '';
+    const label = typeof r.label === 'string' ? r.label.trim() : '';
+    const context = typeof r.context === 'string' ? r.context.trim() : undefined;
+    const askedAt = typeof r.asked_at === 'string' ? r.asked_at : undefined;
     if (!key || seen.has(key)) continue;
     seen.add(key);
-    out.push({ key, label: label || key });
+    const entry: Preferences['apply_requests'][number] = { key, label: label || key };
+    if (context) entry.context = context;
+    if (askedAt) entry.asked_at = askedAt;
+    out.push(entry);
   }
   return out.slice(0, 50);
+};
+
+const facts = (v: unknown): Preferences['facts'] => {
+  if (!Array.isArray(v)) return [];
+  const out: Preferences['facts'] = [];
+  for (const item of v) {
+    if (!item || typeof item !== 'object') continue;
+    const r = item as Record<string, unknown>;
+    const label = typeof r.label === 'string' ? r.label.trim() : '';
+    const value = typeof r.value === 'string' ? r.value.trim() : '';
+    if (!label || !value) continue;
+    out.push({
+      label,
+      value: value.slice(0, 2000),
+      created_at: typeof r.created_at === 'string' ? r.created_at : new Date().toISOString(),
+    });
+  }
+  return out.slice(0, 200);
+};
+
+const telegramContext = (v: unknown): Preferences['telegram_context'] => {
+  if (!Array.isArray(v)) return [];
+  const out: Preferences['telegram_context'] = [];
+  for (const item of v) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const row = item as Record<string, unknown>;
+    const role = row.role === 'assistant' ? 'assistant' : 'user';
+    const text = typeof row.text === 'string' ? row.text.trim().slice(0, 2000) : '';
+    if (!text) continue;
+    out.push({
+      role,
+      text,
+      at: typeof row.at === 'string' ? row.at : new Date().toISOString(),
+    });
+  }
+  return out.slice(-20);
 };
 
 const browserHealth = (v: unknown): BrowserProviderHealth[] => {
@@ -257,11 +307,13 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     apply_account_email: typeof p.apply_account_email === 'string' ? p.apply_account_email.trim() : '',
     apply_account_auto_create: p.apply_account_auto_create === true,
     apply_engine_stats: engineStats(p.apply_engine_stats),
+    telegram_context: telegramContext(p.telegram_context),
     telegram_chat_id: typeof p.telegram_chat_id === 'string' ? p.telegram_chat_id.trim() : '',
     telegram_link_code: typeof p.telegram_link_code === 'string' ? p.telegram_link_code.trim() : '',
     telegram_last_digest: typeof p.telegram_last_digest === 'string' ? p.telegram_last_digest : '',
     apply_connector_token: typeof p.apply_connector_token === 'string' ? p.apply_connector_token.trim() : '',
     apply_session_needed: strArray(p.apply_session_needed).slice(0, 100),
+    facts: facts(p.facts),
   };
 }
 
@@ -318,11 +370,15 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
       p.apply_engine_stats && typeof p.apply_engine_stats === 'object' && !Array.isArray(p.apply_engine_stats)
         ? engineStats(p.apply_engine_stats)
         : current.apply_engine_stats,
+    telegram_context: Array.isArray(p.telegram_context)
+      ? telegramContext(p.telegram_context)
+      : current.telegram_context,
     telegram_chat_id: pick(p.telegram_chat_id, current.telegram_chat_id, (x) => typeof x === 'string'),
     telegram_link_code: pick(p.telegram_link_code, current.telegram_link_code, (x) => typeof x === 'string'),
     telegram_last_digest: pick(p.telegram_last_digest, current.telegram_last_digest, (x) => typeof x === 'string'),
     apply_connector_token: pick(p.apply_connector_token, current.apply_connector_token, (x) => typeof x === 'string'),
     apply_session_needed: Array.isArray(p.apply_session_needed) ? strArray(p.apply_session_needed).slice(0, 100) : current.apply_session_needed,
+    facts: Array.isArray(p.facts) ? facts(p.facts) : current.facts,
   };
 }
 

@@ -34,8 +34,6 @@ struct NexusWebView: NSViewRepresentable {
         forMainFrameOnly: false
       )
     )
-    configuration.setURLSchemeHandler(LocalServerSchemeHandler(), forURLScheme: "nexus")
-
     let webView = WKWebView(frame: .zero, configuration: configuration)
     webView.navigationDelegate = context.coordinator
     webView.allowsMagnification = true

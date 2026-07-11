@@ -96,11 +96,12 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
     label: 'OpenRouter',
     keyHint: 'sk-or-v1-…',
     consoleUrl: 'https://openrouter.ai/settings/keys',
+    // Price/performance default is Qwen3 Coder; fast and premium alternatives follow.
     models: [
-      { id: 'deepseek/deepseek-v4-flash', label: 'DeepSeek V4 Flash', tier: 'cheap' },
       { id: 'qwen/qwen3-coder', label: 'Qwen3 Coder', tier: 'balanced' },
-      { id: 'deepseek/deepseek-v4-pro', label: 'DeepSeek V4 Pro', tier: 'premium' },
+      { id: 'deepseek/deepseek-v4-flash', label: 'DeepSeek V4 Flash', tier: 'cheap' },
       { id: 'qwen/qwen3.7-max', label: 'Qwen3.7 Max', tier: 'premium' },
+      { id: 'deepseek/deepseek-v4-pro', label: 'DeepSeek V4 Pro', tier: 'premium' },
     ],
   },
 };

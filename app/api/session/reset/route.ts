@@ -5,7 +5,7 @@ import { resetWorkspace } from '@/lib/reset';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-/** Manual "start over": clear all sourced jobs/applications/runs (keeps profile). */
+/** End the active search session. Durable jobs/applications/history are kept. */
 export async function POST() {
   return withUser(async () => {
     await resetWorkspace();

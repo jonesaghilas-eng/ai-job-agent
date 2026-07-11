@@ -4,6 +4,8 @@ import { getCurrentUser } from '@/lib/auth';
 import { withUser } from '@/lib/with-tenant';
 import { isProviderId, providerFromModel } from '@/lib/ai';
 import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
+import { compileAndPersistProfile } from '@/lib/profile-compiler';
+import { mutatePreferences } from '@/lib/preferences-store';
 
 export async function GET() {
   return withUser(async (user) => {
@@ -41,7 +43,7 @@ export async function PUT(req: Request) {
   }
 
   const current = parsePreferences(user.preferences_json);
-  const preferences = sanitizePreferences(body.preferences, current);
+  const preferences = await mutatePreferences(user.id, (latest) => sanitizePreferences(body.preferences, latest));
 
   // Model fields are optional; only persist valid gateway ids / provider slugs.
   const defaultProvider =
@@ -62,12 +64,31 @@ export async function PUT(req: Request) {
     data: {
       name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : user.name,
       cv_text: typeof body.cv_text === 'string' ? body.cv_text : user.cv_text,
-      preferences_json: JSON.stringify(preferences),
       default_provider: defaultProvider,
       default_model: defaultModel,
       premium_model: premiumModel,
     },
   });
+
+  let resolvedPreferences = preferences;
+  const cvChanged = typeof body.cv_text === 'string' && body.cv_text !== user.cv_text;
+  const compilationPreferencesChanged = [
+    'queries', 'locations', 'languages', 'strategy', 'must_have',
+    'exclude_keywords', 'work_authorization', 'must_not_claim', 'tone',
+  ].some((key) => JSON.stringify(current[key as keyof typeof current]) !== JSON.stringify(preferences[key as keyof typeof preferences]));
+
+  if (cvChanged && !updated.cv_text.trim()) {
+    resolvedPreferences = await mutatePreferences(user.id, (latest) =>
+      sanitizePreferences({ compiled_profile: '' }, latest));
+  } else if (updated.cv_text.trim() && (cvChanged || compilationPreferencesChanged)) {
+    try {
+      await compileAndPersistProfile(updated.id);
+      const refreshed = await prisma.user.findUnique({ where: { id: updated.id }, select: { preferences_json: true } });
+      resolvedPreferences = parsePreferences(refreshed?.preferences_json);
+    } catch (error) {
+      console.error('Profile compilation failed:', error);
+    }
+  }
 
   return NextResponse.json({
     success: true,
@@ -77,7 +98,7 @@ export async function PUT(req: Request) {
       default_provider: updated.default_provider,
       default_model: updated.default_model,
       premium_model: updated.premium_model,
-      preferences,
+      preferences: resolvedPreferences,
     },
   });
 }
