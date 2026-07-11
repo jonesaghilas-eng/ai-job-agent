@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { parsePreferences } from '@/lib/preferences';
 import { getCurrentUser } from '@/lib/auth';
+import { runWithTenant } from '@/lib/tenant';
 import { POST as runAgent } from '@/app/api/run-agent/route';
 
 export const runtime = 'nodejs';
@@ -35,36 +36,40 @@ export async function POST(req: Request) {
   }
 
   const user = await getCurrentUser();
-  const prefs = parsePreferences(user.preferences_json);
-  if (prefs.auto_apply === false) {
-    return NextResponse.json({ ok: true, triggered: false, reason: 'autopilot_off' });
-  }
+  // Tenant models require an explicit request context — getCurrentUser alone
+  // isn't enough outside runWithTenant.
+  return runWithTenant(user.id, async () => {
+    const prefs = parsePreferences(user.preferences_json);
+    if (prefs.auto_apply === false) {
+      return NextResponse.json({ ok: true, triggered: false, reason: 'autopilot_off' });
+    }
 
-  // Only source when the queue is actually hungry — the trigger must never
-  // become a second, competing scheduler.
-  const runnable = await prisma.applyTask.count({
-    where: { user_id: user.id, status: { in: ['QUEUED', 'RETRY_SCHEDULED', 'BROWSER_RUNNING'] } },
-  });
-  if (runnable >= QUEUE_LOW_WATERMARK) {
-    return NextResponse.json({ ok: true, triggered: false, reason: 'queue_not_hungry', runnable });
-  }
+    // Only source when the queue is actually hungry — the trigger must never
+    // become a second, competing scheduler.
+    const runnable = await prisma.applyTask.count({
+      where: { user_id: user.id, status: { in: ['QUEUED', 'RETRY_SCHEDULED', 'BROWSER_RUNNING'] } },
+    });
+    if (runnable >= QUEUE_LOW_WATERMARK) {
+      return NextResponse.json({ ok: true, triggered: false, reason: 'queue_not_hungry', runnable });
+    }
 
-  const lastRun = await prisma.agentRun.findFirst({
-    where: { user_id: user.id },
-    orderBy: { started_at: 'desc' },
-    select: { started_at: true },
-  });
-  if (lastRun && Date.now() - lastRun.started_at.getTime() < MIN_SOURCING_INTERVAL_MS) {
-    return NextResponse.json({ ok: true, triggered: false, reason: 'sourced_recently', lastRunAt: lastRun.started_at });
-  }
+    const lastRun = await prisma.agentRun.findFirst({
+      where: { user_id: user.id },
+      orderBy: { started_at: 'desc' },
+      select: { started_at: true },
+    });
+    if (lastRun && Date.now() - lastRun.started_at.getTime() < MIN_SOURCING_INTERVAL_MS) {
+      return NextResponse.json({ ok: true, triggered: false, reason: 'sourced_recently', lastRunAt: lastRun.started_at });
+    }
 
-  // Delegate to the real pipeline. Same request shape the UI sends.
-  const inner = new Request(new URL('/api/run-agent', req.url), {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ source: 'worker_auto_trigger' }),
+    // Delegate to the real pipeline. Same request shape the UI sends.
+    const inner = new Request(new URL('/api/run-agent', req.url), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ source: 'worker_auto_trigger' }),
+    });
+    const res = await runAgent(inner);
+    const body = await res.json().catch(() => ({}));
+    return NextResponse.json({ ok: res.ok, triggered: true, runAgent: body });
   });
-  const res = await runAgent(inner);
-  const body = await res.json().catch(() => ({}));
-  return NextResponse.json({ ok: res.ok, triggered: true, runAgent: body });
 }

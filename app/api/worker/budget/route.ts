@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { checkWorkerAuth } from '@/lib/worker-auth';
+import { runAsOperator } from '@/lib/tenant';
 import { budgetStatus } from '@/lib/budget';
 
 export const runtime = 'nodejs';
@@ -18,7 +19,8 @@ export async function GET(req: Request) {
   if (unauthorized) return unauthorized;
 
   const runId = new URL(req.url).searchParams.get('runId') ?? 'worker';
-  const status = await budgetStatus(runId);
+  // Spend aggregates span all tenants; the worker acts as operator here.
+  const status = await runAsOperator(() => budgetStatus(runId));
   const tight =
     !status.withinBudget ||
     (status.runCap > 0 && status.runUsd > status.runCap * 0.8) ||
