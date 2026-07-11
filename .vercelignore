@@ -1,0 +1,16 @@
+.git
+.next
+.next-local
+.nexus-local
+.nexus-recovery
+node_modules
+worker/node_modules
+worker/nexus-profile
+mac-app/.build
+mac-app/dist
+mac-app
+skyvern-local
+mac-hub
+*.dump
+*.log
+tsconfig.tsbuildinfo
