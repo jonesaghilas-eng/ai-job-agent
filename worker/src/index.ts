@@ -3384,8 +3384,13 @@ function stagehandDeepseekModel(item: QueueItem): { modelName: string; apiKey: s
     };
   }
   if (item.stagehandLlm?.provider === 'openrouter' || raw.startsWith('qwen/') || raw.startsWith('deepseek/')) {
+    // Stagehand reads the FIRST path segment as the aiSDK provider, and "qwen"
+    // is not one ("qwen is not currently supported for aiSDK"). Route through
+    // the deepseek provider (plain Chat Completions honoring baseURL) and keep
+    // the full OpenRouter model id — e.g. deepseek/qwen/qwen3-vl-8b-instruct —
+    // so OpenRouter still receives "qwen/…" as the model.
     return {
-      modelName: raw,
+      modelName: raw.startsWith('deepseek/') ? raw : `deepseek/${raw}`,
       apiKey: stagehandLocalKey(item),
       baseURL: item.stagehandLlm?.baseUrl || 'https://openrouter.ai/api/v1',
     };
