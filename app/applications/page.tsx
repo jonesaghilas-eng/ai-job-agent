@@ -149,6 +149,27 @@ function eventDetail(event: NonNullable<Job['recent_events']>[number]): string {
   return [payload.detail, payload.reason, payload.externalRef].filter((v): v is string => typeof v === 'string' && v.length > 0).join(' · ');
 }
 
+// The worker builds the report summary as one "· "-joined line (status,
+// verification, engine, filled fields, CV, blockers, reason, next step,
+// duration) — readable as a log line, but it renders as an unbroken wall of
+// text. Split it back into its parts so "Orsak"/"Nästa steg" stand out and the
+// rest reads as a short list instead of one paragraph.
+function parseReportSummary(summary: string): { status: string; minutes: string | null; details: string[]; reason: string | null; nextStep: string | null } {
+  const segments = summary.split(' · ').map((s) => s.trim()).filter(Boolean);
+  const status = segments.shift() ?? summary;
+  let minutes: string | null = null;
+  let reason: string | null = null;
+  let nextStep: string | null = null;
+  const details: string[] = [];
+  for (const segment of segments) {
+    if (/^\d+\s*min$/.test(segment)) { minutes = segment; continue; }
+    if (segment.startsWith('Orsak:')) { reason = segment.slice('Orsak:'.length).trim(); continue; }
+    if (segment.startsWith('Nästa steg:')) { nextStep = segment.slice('Nästa steg:'.length).trim(); continue; }
+    details.push(segment);
+  }
+  return { status, minutes, details, reason, nextStep };
+}
+
 function eventPayload(event: NonNullable<Job['recent_events']>[number]): Record<string, unknown> {
   return event.payload && typeof event.payload === 'object' ? event.payload as Record<string, unknown> : {};
 }
@@ -915,7 +936,14 @@ function ApplyReportsPanel({ finished, onOpen }: { finished: WorkItem[]; onOpen:
                 {item.status === 'SUBMITTED_VERIFIED' ? 'Verifierad' : item.status === 'FAILED' ? 'Misslyckades' : item.status.toLowerCase().replaceAll('_', ' ')}
               </Badge>
             </div>
-            {item.report && <p className="mt-2 text-sm text-muted-foreground">{item.report}</p>}
+            {item.report && (() => {
+              const parsed = parseReportSummary(item.report);
+              return (
+                <p className="mt-2 truncate text-sm text-muted-foreground" title={item.report}>
+                  {parsed.status}{parsed.reason ? ` — ${parsed.reason}` : ''}
+                </p>
+              );
+            })()}
             <div className="mt-2 flex justify-end">
               <Button size="sm" variant="outline" onClick={() => onOpen(item.jobId)}>
                 <FileText className="size-4" aria-hidden="true" />
@@ -1198,7 +1226,32 @@ function JobDrawer({ job, task, profileRequests, onClose }: { job: Job | null; t
                       {new Date(report.at).toLocaleString('sv-SE', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
                     </span>
                   </div>
-                  <p className="leading-relaxed">{report.summary}</p>
+                  {(() => {
+                    const parsed = parseReportSummary(report.summary);
+                    return (
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-baseline gap-x-2">
+                          <span className="font-medium text-foreground">{parsed.status}</span>
+                          {parsed.minutes && <span className="text-xs text-muted-foreground">{parsed.minutes}</span>}
+                        </div>
+                        {parsed.details.length > 0 && (
+                          <ul className="space-y-0.5 text-muted-foreground">
+                            {parsed.details.map((detail, index) => <li key={index}>{detail}</li>)}
+                          </ul>
+                        )}
+                        {parsed.reason && (
+                          <div className="rounded-md bg-amber-50 px-2.5 py-1.5 text-amber-900">
+                            <span className="font-medium">Orsak: </span>{parsed.reason}
+                          </div>
+                        )}
+                        {parsed.nextStep && (
+                          <div className="rounded-md bg-emerald-50 px-2.5 py-1.5 text-emerald-900">
+                            <span className="font-medium">Nästa steg: </span>{parsed.nextStep}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                   {report.answers.length > 0 && (
                     <div className="mt-3 overflow-hidden rounded-lg border border-border bg-card">
                       <div className="border-b border-border px-3 py-2 text-xs font-medium text-muted-foreground">Fält som faktiskt var ifyllda vid submit</div>

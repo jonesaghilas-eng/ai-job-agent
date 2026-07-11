@@ -5,9 +5,21 @@ import { resolveModel } from './ai';
 import { resolveLlmForUser } from './ai-tasks';
 import { parsePreferences, sanitizePreferences } from './preferences';
 import { answerWaitpoint, latestOpenQuestion } from './apply/answer-waitpoint';
+import { handleTelegramAnswer } from './apply/telegram-answer';
+import { rememberFact, recallFacts } from './memory';
+import { recordEvent, JobEventType } from './events';
 import type { User } from '@prisma/client';
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9åäö]+/g, '_').replace(/^_|_$/g, '').slice(0, 40);
+
+function logAction(userId: string, detail: string, payload?: Record<string, unknown>): void {
+  recordEvent({
+    jobKey: '',
+    type: JobEventType.TELEGRAM_AGENT,
+    payload: { source: 'telegram_agent', detail, ...(payload ?? {}) },
+    source: 'telegram',
+  }).catch(() => {});
+}
 
 /**
  * The Telegram AI agent — a free-form assistant over the whole platform. DeepSeek
@@ -16,13 +28,20 @@ const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9åäö]+/g, '_').re
  * Runs in the webhook; returns the reply text to send back.
  */
 export async function runTelegramAgent(user: User, message: string): Promise<string> {
+  logAction(user.id, 'Agent invoked', { message: message.slice(0, 500) });
+  const prefs = parsePreferences(user.preferences_json);
   const llm = await resolveLlmForUser(user);
   if (!llm || !llm.score.apiKey) {
+    logAction(user.id, 'Agent missing LLM key');
     return 'Jag saknar en aktiv AI-nyckel för att kunna resonera fritt. Lägg till din nyckel (DeepSeek eller Qwen) i appens Inställningar, så kan jag svara på allt här.';
   }
   // Provider-agnostic: use whichever provider the user's active key belongs to
   // (DeepSeek, Qwen/Alibaba, …) — the chat must work regardless of which she picks.
-  const chatModel = resolveModel(llm.score);
+  // Allow a dedicated cheap/chat-optimized model via env (e.g. DeepSeek B4 Flash).
+  const telegramModelName = process.env.TELEGRAM_CHAT_MODEL?.trim();
+  const chatModel = telegramModelName
+    ? resolveModel({ ...llm.score, model: telegramModelName })
+    : resolveModel(llm.score);
 
   const dayStart = new Date(); dayStart.setHours(0, 0, 0, 0);
 
@@ -63,8 +82,12 @@ export async function runTelegramAgent(user: User, message: string): Promise<str
           where: { user_id: user.id, status: 'SCORED', apply_method: { in: ['FORM', 'EXTERNAL'] }, apply_target: { not: null } },
           orderBy: { score: 'desc' }, take: count, select: { id: true },
         });
-        if (jobs.length === 0) return { approved: 0, note: 'Inga poängsatta jobb med ansökningsformulär att köa just nu.' };
+        if (jobs.length === 0) {
+          logAction(user.id, 'Applied to more (none available)');
+          return { approved: 0, note: 'Inga poängsatta jobb med ansökningsformulär att köa just nu.' };
+        }
         await prisma.job.updateMany({ where: { id: { in: jobs.map((j) => j.id) } }, data: { status: 'APPROVED' } });
+        logAction(user.id, 'Applied to more', { count: jobs.length });
         return { approved: jobs.length };
       },
     }),
@@ -77,6 +100,7 @@ export async function runTelegramAgent(user: User, message: string): Promise<str
         const prompt = wp.prompt && typeof wp.prompt === 'object' ? wp.prompt as { missing?: { label?: string }[] } : {};
         const label = prompt.missing?.[0]?.label || 'Svar';
         const res = await answerWaitpoint(user.id, wp.id, [{ label, value }]);
+        logAction(user.id, 'Answered current blocker', { label, value: value.slice(0, 200), answered: res.ok, requeued: res.requeued });
         return { answered: res.ok, requeued: res.requeued };
       },
     }),
@@ -115,7 +139,61 @@ export async function runTelegramAgent(user: User, message: string): Promise<str
           where: { user_id: user.id, status: { in: ['BLOCKED_HUMAN', 'FAILED', 'SUBMIT_UNVERIFIED'] }, phase: { contains: 'MISSING' } },
           data: { status: 'QUEUED', phase: 'PROFILE_UPDATED_RETRY', attempt_count: 0, next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
         }).catch(() => ({ count: 0 }));
+        logAction(user.id, 'Saved profile fact', { label, value: value.slice(0, 200), requeuedJobs: requeued.count });
         return { saved: label, clearedRequest: prefs.apply_requests.length - requests.length, requeuedJobs: requeued.count };
+      },
+    }),
+    interpret_free_form_answer: tool({
+      description:
+        'Tolka användarens fria meddelande mot alla väntande profilfält och väntepunkter. ' +
+        'Använd när användaren svarar naturligt (t.ex. "jag har B-körkort", "070-123 45 67") utan att upprepa fältets namn.',
+      inputSchema: z.object({}),
+      execute: async () => {
+        const result = await handleTelegramAnswer(user, message);
+        if (result.intent === 'answer') {
+          logAction(user.id, 'Interpreted free-form answer', { saved: result.saved, requeued: result.requeued });
+        }
+        return { handled: result.intent !== 'unrelated' && result.intent !== 'unclear', reply: result.reply };
+      },
+    }),
+    skip_pending_question: tool({
+      description: 'Om användaren inte vill eller kan svara på en specifik väntande profilfråga, ta bort den från listan så agenten inte fastnar på den igen.',
+      inputSchema: z.object({ label: z.string().min(1) }),
+      execute: async ({ label }) => {
+        const fresh = await prisma.user.findUniqueOrThrow({ where: { id: user.id }, select: { preferences_json: true } });
+        const prefs = parsePreferences(fresh.preferences_json);
+        const key = slug(label);
+        const remaining = prefs.apply_requests.filter((r) => r.key !== key && !r.label.toLowerCase().includes(label.toLowerCase()));
+        await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(sanitizePreferences({ apply_requests: remaining }, prefs)) } });
+        logAction(user.id, 'Skipped pending question', { label, remaining: remaining.length });
+        return { skipped: label, remaining: remaining.length };
+      },
+    }),
+    answer_multiple_profile_fields: tool({
+      description: 'När användaren i ett enda meddelande svarar på flera väntande frågor (t.ex. "B-körkort, kan jobba kvällar, inskriven på AF"). Använd INTE om det bara är en fråga.',
+      inputSchema: z.object({ pairs: z.array(z.object({ label: z.string().min(1), value: z.string().min(1) })) }),
+      execute: async ({ pairs }) => {
+        const fresh = await prisma.user.findUniqueOrThrow({ where: { id: user.id }, select: { preferences_json: true } });
+        const prefs = parsePreferences(fresh.preferences_json);
+        const profile = { ...prefs.apply_profile };
+        const requests = [...prefs.apply_requests];
+        const saved: string[] = [];
+        for (const { label, value } of pairs) {
+          const key = slug(label);
+          profile[key] = value.slice(0, 300);
+          saved.push(label);
+          const idx = requests.findIndex((r) => r.key === key || slug(r.label) === key || r.label.toLowerCase().includes(label.toLowerCase()));
+          if (idx >= 0) requests.splice(idx, 1);
+          if (/telefon|mobil|phone/i.test(label)) prefs.apply_phone = value.slice(0, 40);
+          await rememberFact(user.id, label, value).catch(() => {});
+        }
+        await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(sanitizePreferences({ apply_profile: profile, apply_requests: requests }, prefs)) } });
+        const requeued = await prisma.applyTask.updateMany({
+          where: { user_id: user.id, status: { in: ['BLOCKED_HUMAN', 'FAILED', 'SUBMIT_UNVERIFIED'] }, phase: { contains: 'MISSING' } },
+          data: { status: 'QUEUED', phase: 'PROFILE_UPDATED_RETRY', attempt_count: 0, next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
+        }).catch(() => ({ count: 0 }));
+        logAction(user.id, 'Saved multiple profile facts', { saved, skippedRequests: prefs.apply_requests.length - requests.length, requeuedJobs: requeued.count });
+        return { saved, skippedRequests: prefs.apply_requests.length - requests.length, requeuedJobs: requeued.count };
       },
     }),
     full_report: tool({
@@ -138,6 +216,46 @@ export async function runTelegramAgent(user: User, message: string): Promise<str
         };
       },
     }),
+    get_job_report: tool({
+      description:
+        'Hämta exakt vad agenten fyllde i för ett specifikt jobb (fråga-för-fråga), t.ex. "vad svarade du på Twilfit-ansökan?". ' +
+        'Sök på företag eller jobbtitel (delträff, skiftlägesokänsligt). Använd detta för att dissekera en enskild ansökan, inte full_report.',
+      inputSchema: z.object({ companyOrTitle: z.string().min(1) }),
+      execute: async ({ companyOrTitle }) => {
+        const jobs = await prisma.job.findMany({
+          where: {
+            user_id: user.id,
+            OR: [
+              { title: { contains: companyOrTitle, mode: 'insensitive' } },
+              { company: { contains: companyOrTitle, mode: 'insensitive' } },
+            ],
+          },
+          orderBy: { updated_at: 'desc' },
+          take: 5,
+          select: { id: true, title: true, company: true, status: true },
+        });
+        if (jobs.length === 0) return { found: false, note: `Hittade inget jobb som matchar "${companyOrTitle}".` };
+        const reports = await Promise.all(jobs.map(async (job) => {
+          // Slutrapport events carry the exact Q→A pairs the worker filled in;
+          // other WORKER_STEP events (progress lines) don't — only surface the former.
+          const events = await prisma.jobEvent.findMany({
+            where: { user_id: user.id, job_key: job.id, type: 'WORKER_STEP' },
+            orderBy: { occurred_at: 'desc' },
+            take: 20,
+          });
+          const reportEvent = events.find((e) => (e.payload as { step?: string } | null)?.step === 'Slutrapport');
+          const payload = reportEvent?.payload as { detail?: string; data?: { answers?: { q: string; a: string }[] } } | null;
+          return {
+            title: job.title,
+            company: job.company,
+            status: job.status,
+            summary: payload?.detail ?? 'Ingen slutrapport ännu — jobbet kan fortfarande vara i kön.',
+            answers: payload?.data?.answers?.slice(0, 30) ?? [],
+          };
+        }));
+        return { found: true, matches: reports };
+      },
+    }),
     set_search_terms: tool({
       description: 'Uppdatera vilka roller agenten söker efter (t.ex. "säljare i Göteborg"). Nästa sökning använder dem.',
       inputSchema: z.object({ terms: z.array(z.string()).min(1).max(10) }),
@@ -148,27 +266,106 @@ export async function runTelegramAgent(user: User, message: string): Promise<str
         return { searchTerms: terms };
       },
     }),
+    remember_fact: tool({
+      description: 'Kom ihåg en sak användaren berättade (t.ex. "jag har körkort", "jag vill ha minst 45 000 kr"). Spara den med ett tydligt etikett för framtida samtal.',
+      inputSchema: z.object({ label: z.string().min(1).max(120), value: z.string().min(1).max(2000) }),
+      execute: async ({ label, value }) => {
+        const fact = await rememberFact(user.id, label, value);
+        return { saved: fact.label };
+      },
+    }),
+    recall_facts: tool({
+      description: 'Slå upp tidigare sparade fakta om användaren. Skicka en tom fråga för att lista alla, eller ett nyckelord för att filtrera (t.ex. "lön", "körkort").',
+      inputSchema: z.object({ query: z.string().max(120).default('') }),
+      execute: async ({ query }) => {
+        const facts = await recallFacts(user.id, query || undefined);
+        return { facts: facts.map((f) => ({ label: f.label, value: f.value })) };
+      },
+    }),
+    get_health: tool({
+      description: 'Diagnostik: kolla att Telegram är konfigurerat, Gmail är kopplat, auto-submit är på/av, och vilka blockers som väntar.',
+      inputSchema: z.object({}),
+      execute: async () => {
+        const [telegramConfigured, gmailConnected, blockers, prefsRow] = await Promise.all([
+          prisma.apiKey.count({ where: { provider: 'telegram_bot_token', is_active: true } }).then((c) => c > 0),
+          prisma.apiKey.count({ where: { user_id: user.id, provider: 'google', is_active: true } }).then((c) => c > 0),
+          prisma.waitpoint.count({ where: { user_id: user.id, status: 'OPEN' } }),
+          prisma.user.findUnique({ where: { id: user.id }, select: { preferences_json: true } }),
+        ]);
+        const autoSubmit = prefsRow?.preferences_json ? parsePreferences(prefsRow.preferences_json).auto_submit : false;
+        return { telegramConfigured, gmailConnected, autoSubmit, openBlockers: blockers };
+      },
+    }),
+    set_autopilot: tool({
+      description: 'Sätt på eller stäng av autopilot-läget. När autopilot är på får agenten automatiskt köa och skicka ansökningar utan att du godkänner varje jobb först.',
+      inputSchema: z.object({ enabled: z.boolean() }),
+      execute: async ({ enabled }) => {
+        const fresh = await prisma.user.findUniqueOrThrow({ where: { id: user.id }, select: { preferences_json: true } });
+        const prefs = parsePreferences(fresh.preferences_json);
+        await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(sanitizePreferences({ auto_apply: enabled, auto_submit: enabled }, prefs)) } });
+        logAction(user.id, 'Set autopilot', { enabled });
+        return { auto_apply: enabled, auto_submit: enabled };
+      },
+    }),
+    telegram_activity_report: tool({
+      description: 'Generera en detaljerad rapport över vad Telegram-boten har gjort de senaste timmarna/dygnen: vilka frågor den ställt, vad användaren svarat, vad som sparats/skippats, och eventuella fel.',
+      inputSchema: z.object({ hours: z.number().min(1).max(168).default(24) }),
+      execute: async ({ hours }) => {
+        const since = new Date(Date.now() - hours * 60 * 60 * 1000);
+        const events = await prisma.jobEvent.findMany({
+          where: { user_id: user.id, type: 'TELEGRAM_AGENT', occurred_at: { gte: since } },
+          orderBy: { occurred_at: 'desc' },
+          take: 100,
+          select: { payload: true, occurred_at: true },
+        });
+        const summary: Record<string, number> = {};
+        const details: string[] = [];
+        for (const e of events) {
+          const payload = (e.payload ?? {}) as { detail?: string; source?: string };
+          const detail = payload.detail ?? 'unknown';
+          summary[detail] = (summary[detail] ?? 0) + 1;
+          details.push(`${e.occurred_at.toISOString()} — ${detail}`);
+        }
+        return { hours, totalEvents: events.length, summary, recent: details.slice(0, 30) };
+      },
+    }),
   };
 
+  const pendingHint = prefs.apply_requests.length > 0
+    ? `Just nu väntar agenten på ${prefs.apply_requests.length} saknad uppgift(er): ${prefs.apply_requests.map((r) => `"${r.label}"`).join(', ')}. Om användarens meddelande kan tänkas svara på någon av dem, använd interpret_free_form_answer, save_profile_fact eller answer_multiple_profile_fields.`
+    : '';
+
   const system = [
-    'Du är Nexus — en vänlig, extremt kompetent AI-assistent som hjälper användaren med hennes autonoma jobbansökningsagent, via Telegram på svenska.',
-    'Du kan svara på ALLT om plattformen och FAKTISKT utföra saker genom dina verktyg: kolla status, lista senaste ansökningar, köa fler ansökningar, svara på blockerade frågor, samt läsa och uppdatera hennes profil/söktermer.',
-    'Så funkar agenten (använd för att svara på frågor): den söker jobb, poängsätter mot CV, fyller formulär och skickar automatiskt; login-portaler (Workday) kräver att hon kopplar sin session via tillägget; Gmail-läsning ger auto-2FA och kvittoverifiering; osäkra ansökningar kollas mot kvittomejl.',
-    'Anropa alltid rätt verktyg innan du påstår en siffra eller ett faktum om hennes jobb — gissa aldrig status.',
-    'Var kortfattad och naturlig (detta är en chatt). Bekräfta åtgärder du utfört. Om något kräver hennes egen inloggning (BankID, portal-session), förklara vad hon ska göra.',
-    'Om hon skickar något som ser ut som ett svar på en väntande fråga (t.ex. en kod eller en uppgift), använd answer_current_blocker.',
-  ].join(' ');
+    'Du är Nexus — en personlig, proaktiv och alltid hjälpsam AI-assistent på svenska i Telegram. Du hjälper användaren med hennes autonoma jobbansökningsagent. Ditt mål är att processen aldrig ska fastna på dig.',
+    'Du har verktyg för nästan allt: status, senaste ansökningar, köa fler ansökningar, svara på blockerare, läsa/uppdatera profil och söktermer, spara fakta, hoppa över frågor, diagnostisera hälsa, och styra autopilot. Använd dem. Gissa aldrig — hämta alltid fakta via verktyg.',
+    'Så fungerar plattformen: agenten söker jobb, poängsätter mot CV, fyller formulär och skickar automatiskt; inloggningsportaler kräver att hon kopplar sin session via tillägget; Gmail-läsning ger auto-2FA och kvittoverifiering; osäkra ansökningar kollas mot kvittomejl.',
+    'Var kontextmedveten: titta på vad som väntar just nu och tolka användarens meddelande i det ljuset. Om hon svarar på en väntande fråga, tolka det och agera direkt (interpret_free_form_answer, answer_current_blocker, save_profile_fact eller answer_multiple_profile_fields).',
+    'Ge inte upp. Om du inte förstår, fråga ett kort uppföljningsfråga istället för att säga att du inte kan hjälpa. Om hon ber om något som kräver en åtgärd, utför den med rätt verktyg och bekräfta resultatet.',
+    'Var professionell, tydlig och koncis. Undvik överdriven vänlighet och emojis. Det här är en arbetsrelaterad assistent.',
+    pendingHint,
+  ].filter(Boolean).join(' ');
 
   try {
-    const { text } = await generateText({
+    const start = Date.now();
+    const { text, toolCalls } = await generateText({
       model: chatModel,
       system,
       prompt: message,
       tools,
-      stopWhen: stepCountIs(6),
+      stopWhen: stepCountIs(8),
+      temperature: 0.4,
+    });
+    const toolsUsed = (toolCalls ?? []).map((t) => (typeof t === 'object' && 'toolName' in t ? String((t as { toolName: string }).toolName) : String(t)));
+    logAction(user.id, 'Agent replied', {
+      reply: (text || 'Klart.').slice(0, 1000),
+      toolsUsed,
+      latencyMs: Date.now() - start,
+      pendingRequestsAfter: prefs.apply_requests.length,
     });
     return text || 'Klart.';
   } catch (e) {
-    return `Något gick fel när jag tänkte: ${e instanceof Error ? e.message : 'okänt fel'}. Försök igen eller fråga på ett annat sätt.`;
+    const err = e instanceof Error ? e.message : 'okänt fel';
+    logAction(user.id, 'Agent error', { error: err });
+    return `Något gick fel när jag tänkte: ${err}. Försök igen eller fråga på ett annat sätt.`;
   }
 }

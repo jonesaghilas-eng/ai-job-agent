@@ -41,21 +41,29 @@ async function main() {
       where: { user_id: user.id, provider: 'google', is_active: true },
       orderBy: { updated_at: 'desc' },
     });
-    if (!openrouter && !gemini) throw new Error('No active OpenRouter or Google/Gemini key is available for local Skyvern');
+    const runtimeOpenRouter = process.env.OPENROUTER_API_KEY?.trim();
+    if (!openrouter && !runtimeOpenRouter && !gemini) {
+      throw new Error('No active OpenRouter or Google/Gemini key is available for local Skyvern');
+    }
 
     const target = path.join(repo, 'skyvern-local', '.env');
     const existing = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : '';
     let next: string;
     let skyvernModel: string;
     let sourceLabel: string;
-    if (openrouter) {
-      const apiKey = decryptSecret(openrouter.ciphertext);
+    if (openrouter || runtimeOpenRouter) {
+      const apiKey = openrouter ? decryptSecret(openrouter.ciphertext) : runtimeOpenRouter!;
       skyvernModel = 'OPENAI_COMPATIBLE';
-      sourceLabel = openrouter.label ?? 'OpenRouter key';
+      sourceLabel = openrouter?.label ?? 'OpenRouter runtime key';
       next = replaceEnv(existing, {
         ENABLE_OPENAI_COMPATIBLE: 'true',
         OPENAI_COMPATIBLE_MODEL_KEY: 'OPENAI_COMPATIBLE',
-        OPENAI_COMPATIBLE_MODEL_NAME: 'qwen/qwen3.7-plus',
+        // qwen3.7-max has NO vision endpoint on OpenRouter ("No endpoints found
+        // that support image input") and Skyvern always sends screenshots.
+        // qwen3-vl-8b-instruct is the dedicated vision-language tier — ~4x
+        // cheaper than qwen3.7-plus and purpose-built for UI grounding; verified
+        // live (completed a real Skyvern run in 1 step).
+        OPENAI_COMPATIBLE_MODEL_NAME: 'qwen/qwen3-vl-8b-instruct',
         OPENAI_COMPATIBLE_API_KEY: apiKey,
         OPENAI_COMPATIBLE_API_BASE: 'https://openrouter.ai/api/v1',
         OPENAI_COMPATIBLE_SUPPORTS_VISION: 'true',

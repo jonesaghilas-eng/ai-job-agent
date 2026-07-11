@@ -374,6 +374,7 @@ function LoginSessionsCard() {
   const [busy, setBusy] = useState<string | null>(null);
   const [importFor, setImportFor] = useState<string | null>(null);
   const [pasted, setPasted] = useState('');
+  const [customProvider, setCustomProvider] = useState('');
 
   const [token, setToken] = useState<string | null>(null);
 
@@ -460,6 +461,49 @@ function LoginSessionsCard() {
             </div>
           );
         })}
+        {/* Not every portal is in the preset list above (e.g. EasyApply, or a
+            company's own Workday-based domain like careers.ppg.com) — without
+            this, those jobs stay BLOCKED_HUMAN forever since there's no way to
+            save a session under their name. */}
+        <div className="rounded-lg border border-dashed border-border px-3 py-2">
+          <p className="text-sm font-medium">Annan portal</p>
+          <p className="text-xs text-muted-foreground">
+            Om portalen inte finns ovan — t.ex. EasyApply eller ett bolags egen Workday-domän — skriv dess namn här.
+          </p>
+          <div className="mt-2 flex items-center gap-2">
+            <Input
+              value={customProvider}
+              onChange={(e) => setCustomProvider(e.target.value)}
+              placeholder="Portalens namn, t.ex. EasyApply"
+              className="h-8 flex-1 text-xs"
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy !== null || customProvider.trim().length < 2}
+              onClick={() => { setImportFor(importFor === customProvider.trim() ? null : customProvider.trim()); setPasted(''); }}
+            >
+              <KeyRound className="size-4" />
+              {importFor === customProvider.trim() && customProvider.trim() ? 'Stäng' : 'Klistra in cookies'}
+            </Button>
+          </div>
+          {importFor && customProvider.trim() && importFor === customProvider.trim() && (
+            <div className="mt-2 space-y-2">
+              <Textarea
+                value={pasted}
+                onChange={(e) => setPasted(e.target.value)}
+                placeholder='Klistra in Cookie-Editor JSON här (medan du är inloggad på portalen)…'
+                className="h-28 font-mono text-xs"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[11px] text-muted-foreground">Installera Cookie-Editor → öppna portalen inloggad → Export → JSON → klistra in.</p>
+                <Button size="sm" disabled={busy !== null || pasted.trim().length < 10} onClick={() => void importCookies(customProvider.trim())}>
+                  {busy === customProvider.trim() ? <Loader2 className="size-4 animate-spin" /> : <ShieldCheck className="size-4" />} Spara session
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
       </CardContent>
     </Card>
   );
@@ -661,7 +705,7 @@ function ApplicationInfoCard() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [values, setValues] = useState<Record<string, string>>({});
-  const [requests, setRequests] = useState<{ key: string; label: string }[]>([]);
+  const [requests, setRequests] = useState<{ key: string; label: string; context?: string; asked_at?: string }[]>([]);
   const [newLabel, setNewLabel] = useState('');
   const [newVal, setNewVal] = useState('');
 
@@ -739,7 +783,12 @@ function ApplicationInfoCard() {
                 <div className="grid gap-3 sm:grid-cols-2">
                   {requests.map((r) => (
                     <div key={r.key}>
-                      <Label className="text-xs">{r.label}</Label>
+                      <Label className="text-xs">
+                        {r.label}
+                        {r.context && (
+                          <span className="ml-1.5 text-[10px] font-normal text-amber-700/80">({r.context})</span>
+                        )}
+                      </Label>
                       <Input value={values[r.key] ?? ''} onChange={(e) => set(r.key, e.target.value)} />
                     </div>
                   ))}

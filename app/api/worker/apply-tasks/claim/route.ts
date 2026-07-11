@@ -206,7 +206,12 @@ export async function GET(req: Request) {
         phase: 'CLAIMED',
         worker_id: workerId,
         lease_until: new Date(Date.now() + LEASE_MS),
-        attempt_count: { increment: 1 },
+        // A task parked with LOCAL_WORKER_RESTART_RETRY never got to actually run
+        // its attempt — it was orphaned by an app/worker restart, which happens
+        // often on this dev machine. Charging that against MAX_ATTEMPTS burns the
+        // retry budget on an infra artifact instead of a real failure. Only
+        // phases that reflect an actual execution outcome consume the budget.
+        ...(task.phase === 'LOCAL_WORKER_RESTART_RETRY' ? {} : { attempt_count: { increment: 1 } }),
       },
     });
     if (updated.count === 1) {

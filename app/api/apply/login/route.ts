@@ -37,7 +37,11 @@ export async function POST(req: Request) {
           // wall — a saved session is exactly what unblocks them. Broader than an
           // exact provider match because most jobs are labeled 'Generic'; the worker
           // simply won't apply cookies whose domain doesn't match, so this is safe.
-          const AUTH_PHASE = ['LOGIN', 'AUTH', 'ACCOUNT', 'VERIF', 'EMAIL_', '2FA', 'MFA', 'HANDOFF', 'SESSION_IMPORTED'];
+          // Must include SESSION/CAPTCHA/ROBOT: PORTAL_SESSION_NEEDED (set when the
+          // worker hits a CAPTCHA/robot check during account automation) didn't match
+          // any keyword here, so jobs stayed BLOCKED_HUMAN forever even after a
+          // correct cookie import.
+          const AUTH_PHASE = ['LOGIN', 'AUTH', 'ACCOUNT', 'VERIF', 'EMAIL_', '2FA', 'MFA', 'HANDOFF', 'SESSION_IMPORTED', 'SESSION_NEEDED', 'CAPTCHA', 'ROBOT'];
           const stuck = await prisma.applyTask.findMany({
             where: { user_id: user.id, status: { in: [ApplyTaskStatus.BLOCKED_HUMAN, ApplyTaskStatus.FAILED, ApplyTaskStatus.SUBMIT_UNVERIFIED] } },
             select: { id: true, phase: true, provider: true, apply_run_id: true },
@@ -45,7 +49,7 @@ export async function POST(req: Request) {
           const targets = stuck.filter((t) =>
             t.provider === provider ||
             AUTH_PHASE.some((p) => String(t.phase ?? '').toUpperCase().includes(p)) ||
-            /login|auth|verif|konto|account|kod|code|2fa|email/i.test(String(t.phase ?? '')),
+            /login|auth|verif|konto|account|kod|code|2fa|email|session|captcha|robot/i.test(String(t.phase ?? '')),
           );
           let requeued = 0;
           if (targets.length > 0) {

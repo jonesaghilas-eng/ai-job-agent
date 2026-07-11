@@ -190,6 +190,20 @@ function clearStaleProfileLocks(profileKey = 'shared'): void {
  * Acquire a browser context. Prefer the managed cloud browser (persistent login +
  * anti-bot) when configured; otherwise fall back to a local persistent profile.
  */
+// tsx/esbuild transpiles this file with keepNames: every inner `const helper = () =>`
+// in a page.evaluate closure gets wrapped in a __name(...) call that only exists in
+// the Node module scope. Playwright serializes the closure with fn.toString(), so in
+// the page __name is undefined and the evaluate throws ReferenceError — silently, when
+// the call site has .catch(). Defining the shim in every document makes all serialized
+// closures work as written. (String script so the shim itself can't be transformed.)
+const NAME_SHIM_SCRIPT = String.raw`globalThis.__name = globalThis.__name || ((fn, name) => { try { Object.defineProperty(fn, 'name', { value: name, configurable: true }); } catch (e) {} return fn; });`;
+
+// For pages we did not create (Stagehand's own browser): inject the shim into the
+// CURRENT document right before running serialized-closure evaluates on it.
+async function ensurePageNameShim(page: { evaluate(fn: string): Promise<unknown> }): Promise<void> {
+  await page.evaluate(NAME_SHIM_SCRIPT).catch(() => {});
+}
+
 async function acquire(headless: boolean, contextId?: string, runtime: BrowserRuntime = 'local', profileKey = 'shared'): Promise<Session> {
   if (runtime === 'browserbase') {
     const ctxId = contextId || BB_CONTEXT_ID;
@@ -201,6 +215,7 @@ async function acquire(headless: boolean, contextId?: string, runtime: BrowserRu
     });
     const browser: Browser = await chromium.connectOverCDP(session.connectUrl);
     const context = browser.contexts()[0] ?? (await browser.newContext());
+    await context.addInitScript(NAME_SHIM_SCRIPT);
     const debug = await bb.sessions.debug(session.id).catch(() => null);
     const liveViewUrl = debug?.debuggerFullscreenUrl;
     console.log(`Connected to cloud browser (session ${session.id}).`);
@@ -237,6 +252,7 @@ async function acquire(headless: boolean, contextId?: string, runtime: BrowserRu
       ...(stagehandLocalReady ? [`--remote-debugging-port=${STAGEHAND_CDP_PORT}`] : []),
     ],
   });
+  await context.addInitScript(NAME_SHIM_SCRIPT);
   // Drop the obvious navigator.webdriver automation tell that anti-bot scripts key on.
   await context.addInitScript(() => {
     try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch { /* noop */ }
@@ -353,6 +369,21 @@ async function reportSkipped(jobKey: string, reason: string, detail?: string): P
     await api('/api/worker/skipped', { method: 'POST', body: JSON.stringify({ jobKey, reason, detail }) });
   } catch (e) {
     console.error('reportSkipped error:', e instanceof Error ? e.message : e);
+  }
+}
+
+async function notifyUser(
+  jobKey: string,
+  kind: 'completed' | 'unverified' | 'blocked' | 'failed' | 'skipped',
+  detail?: string,
+): Promise<void> {
+  try {
+    await api('/api/worker/notify', {
+      method: 'POST',
+      body: JSON.stringify({ jobKey, kind, detail: detail?.slice(0, 1200) }),
+    });
+  } catch (e) {
+    console.error(`[job ${jobKey}] notify user failed:`, e instanceof Error ? e.message : e);
   }
 }
 
@@ -641,6 +672,16 @@ async function reportTask(
         body: JSON.stringify({ jobKey: item.jobKey, step: 'Slutrapport', detail: summary, data: { answers, status, phase } }),
       });
     } catch { /* telemetry must never break the worker */ }
+    // Always notify the user on Telegram when a job reaches a terminal state.
+    // The worker itself has no Telegram token, so it asks the app to send.
+    const notifyKind: Record<string, 'completed' | 'unverified' | 'blocked' | 'failed' | 'skipped'> = {
+      SUBMITTED_VERIFIED: 'completed',
+      SUBMIT_UNVERIFIED: 'unverified',
+      BLOCKED_HUMAN: 'blocked',
+      FAILED: 'failed',
+      SKIPPED: 'skipped',
+    };
+    void notifyUser(item.jobKey, notifyKind[status], summary).catch(() => {});
     // Self-improvement: record which engine produced this outcome on this provider
     // so future runs pick the historically successful engine order.
     const engine = /STAGEHAND/i.test(phase) ? 'stagehand' : /SKYVERN/i.test(phase) ? 'skyvern' : 'playwright';
@@ -1135,7 +1176,7 @@ function absolutizeUrl(raw: string, baseUrl: string): string | undefined {
 }
 
 function isJobClosedText(value: string | null | undefined): boolean {
-  return /(job closed|already been filled|has been filled|filled \("|no longer accepting applications|not currently accepting applications|position (has been )?filled|jobbet .*tillsatt|jobbet .*tillsatts|tjänsten är tillsatt|tjänsten har tillsatts|tillsatts|tillsatt|ansökning(en)? (är )?stängd|tar inte emot ansökningar|sista ansökningsdag har passerat|annonsen är stängd|jobbannonsen är inte längre tillgänglig|annonsen är inte längre tillgänglig|positionen är inte längre)/i.test(value ?? '');
+  return /(job closed|already been filled|has been filled|filled \("|no longer accepting applications|not currently accepting applications|position (has been )?filled|jobbet .*tillsatt|jobbet .*tillsatts|tjänsten är tillsatt|tjänsten har tillsatts|tillsatts|tillsatt|ansökning(en)? (är )?stängd|tar inte emot ansökningar|sista ansökningsdag har passerat|annonsen är stängd|jobbannonsen är inte längre tillgänglig|annonsen är inte längre tillgänglig|positionen är inte längre|sidan kunde inte hittas|sidan har tagits bort|annonsen kunde inte hittas|page not found|job not found)/i.test(value ?? '');
 }
 
 async function extractEmbeddedApplicationInfo(page: Page): Promise<EmbeddedApplicationInfo> {
@@ -1198,7 +1239,7 @@ async function extractFieldCandidates(
   // like it contained zero fields.
   const metas = await root.evaluate(String.raw`(() => {
     const elements = Array.from(document.querySelectorAll('input, textarea, select, [contenteditable="true"]'));
-    const text = (node) => (node && node.textContent ? node.textContent.replace(/\\s+/g, ' ').trim() : '');
+    const text = (node) => (node && node.textContent ? node.textContent.replace(/\s+/g, ' ').trim() : '');
     return elements.map((el) => {
       const e = el;
       const tag = e.tagName.toLowerCase();
@@ -1218,7 +1259,7 @@ async function extractFieldCandidates(
       if (type !== 'file' && !visible) return null;
       if (['hidden', 'submit', 'button', 'image', 'reset'].includes(type)) return null;
       const labelledBy = (e.getAttribute('aria-labelledby') || '')
-        .split(/\\s+/)
+        .split(/\s+/)
         .map((id) => text(document.getElementById(id)))
         .filter(Boolean)
         .join(' ');
@@ -1230,7 +1271,7 @@ async function extractFieldCandidates(
         labelledBy ||
         e.getAttribute('aria-label') ||
         e.getAttribute('title') ||
-        e.getAttribute('autocomplete') ||
+        (/^(off|on)$/i.test(e.getAttribute('autocomplete') || '') ? '' : e.getAttribute('autocomplete')) ||
         (e.labels && e.labels[0]?.textContent?.trim()) ||
         idLabel ||
         parentText.slice(0, 180) ||
@@ -1238,7 +1279,7 @@ async function extractFieldCandidates(
         e.getAttribute('name') ||
         e.id ||
         '';
-      const meaningfulLabel = label.replace(/[\\s:._-]+/g, '').trim();
+      const meaningfulLabel = label.replace(/[\s:._-]+/g, '').trim();
       if ((type === 'checkbox' || type === 'radio') && !e.required && !e.getAttribute('aria-required') && meaningfulLabel.length < 4) return null;
       if ((type === 'checkbox' || type === 'radio') && /chakra-switch__input|cookie|cookies/i.test([e.className || '', label].join(' ')) && !/villkor|integritet|privacy|gdpr|samtycke|consent|terms/i.test(label)) return null;
       const options =
@@ -1290,42 +1331,52 @@ export async function extractFields(
     // than native inputs. Treat each group as one field so the mapper sees the
     // actual question and options, and fill() can click the selected option.
     const customGroups = await root.$$('[role="radiogroup"], [role="list"]');
-    for (const group of customGroups) {
-      const meta = await group.evaluate((node) => {
-        const text = (element: Element | null) => element?.textContent?.replace(/\s+/g, ' ').trim() || '';
-        const visible = (element: Element) => {
+    if (customGroups.length > 0) {
+      // String evaluator for the same reason as extractFieldCandidates — with the
+      // extra twist that tsx/esbuild wraps inner helper arrows in a __name(...)
+      // call that doesn't exist inside the page, so a serialized closure throws
+      // and .catch() silently dropped every group. querySelectorAll returns the
+      // same document order as $$ above, so metas[i] belongs to customGroups[i].
+      const groupMetas = await root.evaluate(String.raw`(() => {
+        const text = (element) => (element && element.textContent ? element.textContent.replace(/\s+/g, ' ').trim() : '');
+        const visible = (element) => {
           const rect = element.getBoundingClientRect();
           const style = window.getComputedStyle(element);
           return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
         };
-        const controls = Array.from(node.querySelectorAll('[role="radio"], [role="checkbox"]')).filter(visible);
-        if (!controls.length) return null;
-        const roles = new Set(controls.map((control) => control.getAttribute('role')));
-        if (roles.size !== 1) return null;
-        const container = node.closest('[role="listitem"], fieldset, .field, .form-group, .form-field, .form-row') || node.parentElement;
-        const labelledBy = (node.getAttribute('aria-labelledby') || '')
-          .split(/\s+/).map((id) => text(document.getElementById(id))).filter(Boolean).join(' ');
-        const question = labelledBy
-          || text(container?.querySelector('.M7eMe, legend, [role="heading"], .question, .label') ?? null)
-          || text(container).replace(text(node), '').replace(/Obligatorisk|Required/gi, '').trim();
-        const options = controls.map((control) =>
-          control.getAttribute('aria-label')
-          || control.getAttribute('data-value')
-          || text(control.closest('label, [role="listitem"], div')),
-        ).map((value) => value.replace(/\s+/g, ' ').trim()).filter(Boolean);
-        const required = node.getAttribute('aria-required') === 'true'
-          || container?.getAttribute('aria-required') === 'true'
-          || /\*|Obligatorisk|Required/i.test(text(container));
-        return {
-          type: roles.has('radio') ? 'custom_radio' : 'custom_checkbox',
-          label: question || options.join(' / '),
-          options,
-          required,
-        };
-      }).catch(() => null);
-      if (!meta || !meta.options.length) continue;
-      fields.push({ name: `field_${kept.length}`, ...meta });
-      kept.push(group);
+        return Array.from(document.querySelectorAll('[role="radiogroup"], [role="list"]')).map((node) => {
+          const controls = Array.from(node.querySelectorAll('[role="radio"], [role="checkbox"]')).filter(visible);
+          if (!controls.length) return null;
+          const roles = new Set(controls.map((control) => control.getAttribute('role')));
+          if (roles.size !== 1) return null;
+          const container = node.closest('[role="listitem"], fieldset, .field, .form-group, .form-field, .form-row') || node.parentElement;
+          const labelledBy = (node.getAttribute('aria-labelledby') || '')
+            .split(/\s+/).map((id) => text(document.getElementById(id))).filter(Boolean).join(' ');
+          const question = labelledBy
+            || text(container ? container.querySelector('.M7eMe, legend, [role="heading"], .question, .label') : null)
+            || text(container).replace(text(node), '').replace(/Obligatorisk|Required/gi, '').trim();
+          const options = controls.map((control) =>
+            control.getAttribute('aria-label')
+            || control.getAttribute('data-value')
+            || text(control.closest('label, [role="listitem"], div')),
+          ).map((value) => value.replace(/\s+/g, ' ').trim()).filter(Boolean);
+          const required = node.getAttribute('aria-required') === 'true'
+            || (container ? container.getAttribute('aria-required') === 'true' : false)
+            || /\*|Obligatorisk|Required/i.test(text(container));
+          return {
+            type: roles.has('radio') ? 'custom_radio' : 'custom_checkbox',
+            label: question || options.join(' / '),
+            options,
+            required: Boolean(required),
+          };
+        });
+      })()`).catch(() => null) as ({ type: string; label: string; options: string[]; required: boolean } | null)[] | null;
+      for (let i = 0; i < customGroups.length; i++) {
+        const meta = groupMetas?.[i];
+        if (!meta || !meta.options.length) continue;
+        fields.push({ name: `field_${kept.length}`, ...meta });
+        kept.push(customGroups[i]);
+      }
     }
   }
   return { fields, handles: kept, fileHandles };
@@ -1603,7 +1654,7 @@ async function stabilizeAfterCvUpload(page: Page): Promise<{ radioChecked: numbe
       const body = document.body?.innerText || '';
       const disabledNext = Array.from(document.querySelectorAll('button'))
         .some((button) => /nästa|next|continue|fortsätt/i.test(button.textContent || '') && (button as HTMLButtonElement).disabled);
-      return /\\b\\d{1,3}%\\b|laddar|uploading|tolkar|parsing/i.test(body) || disabledNext;
+      return /\b\d{1,3}%\b|laddar|uploading|tolkar|parsing/i.test(body) || disabledNext;
     }).catch(() => false);
     if (!stillUploading) break;
     await page.waitForTimeout(1500);
@@ -2767,15 +2818,44 @@ export async function requiredStillMissing(page: Page): Promise<MissingField[]> 
       const style = window.getComputedStyle(el);
       return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
     };
+    // Name/id (e.g. "radio_40806") is a technical identifier, not a question —
+    // it must never be presented to the user as if it were one. Only fall back
+    // to it when every readable source is empty, and never CONCATENATE it onto
+    // real text (that produced chips like "Ja Ja radio_40806" in the profile UI).
     const labelFor = (el) => {
       const e = el;
-      return [
+      const readable = [
         e.getAttribute('aria-label') || '',
         e.id ? text(document.querySelector('label[for="' + CSS.escape(e.id) + '"]')) : '',
         text(e.closest('label')),
         text(e.closest('.field, .form-group, .form-field, .form-row, fieldset, div')),
-        e.name || e.id || '',
-      ].filter(Boolean).join(' ').slice(0, 180);
+      ].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim().slice(0, 180);
+      return readable || e.name || e.id || '';
+    };
+    // The question for a radio GROUP lives outside any single option's own
+    // label ("Ja"/"Nej") — look for a legend/heading, then fall back to the
+    // group container's text with every option's own text subtracted out.
+    const radioGroupQuestion = (name) => {
+      if (!name) return '';
+      const radios = Array.from(document.querySelectorAll('input[type="radio"][name="' + CSS.escape(name) + '"]'));
+      if (!radios.length) return '';
+      const first = radios[0];
+      const container = first.closest('fieldset')
+        || first.closest('[role="group"], .field, .form-group, .form-field, .form-row')
+        || first.parentElement;
+      const legend = container ? text(container.querySelector('legend, [role="heading"], .question, .label, .M7eMe')) : '';
+      if (legend) return legend;
+      if (!container) return '';
+      let leftover = text(container);
+      for (const radio of radios) {
+        const optionText = [
+          radio.getAttribute('aria-label') || '',
+          radio.id ? text(document.querySelector('label[for="' + CSS.escape(radio.id) + '"]')) : '',
+          text(radio.closest('label')),
+        ].filter(Boolean).join(' ').trim();
+        if (optionText) leftover = leftover.replace(optionText, '');
+      }
+      return leftover.replace(/Obligatorisk|Required/gi, '').replace(/\s+/g, ' ').trim();
     };
     const missing = [];
     const elements = Array.from(document.querySelectorAll('input, textarea, select, [contenteditable="true"]'));
@@ -2792,7 +2872,10 @@ export async function requiredStillMissing(page: Page): Promise<MissingField[]> 
         if (radioGroups.has(key)) continue;
         radioGroups.add(key);
         const checked = Array.from(document.querySelectorAll('input[type="radio"][name="' + CSS.escape(el.name || '') + '"]')).some((radio) => radio.checked);
-        if (!checked) missing.push({ label, name: key, reason: 'required_radio_empty', required: true });
+        if (!checked) {
+          const question = radioGroupQuestion(key) || label;
+          missing.push({ label: question.slice(0, 180), name: key, reason: 'required_radio_empty', required: true });
+        }
       } else if (type === 'checkbox') {
         const lower = label.toLowerCase();
         if (!el.checked && !/newsletter|marketing|nyhetsbrev|erbjudanden|kampanj/.test(lower)) {
@@ -3177,16 +3260,17 @@ type StagehandOwnedResult = {
   capacityError?: boolean;
 };
 
-async function dismissCookieBannerStagehand(page: StagehandOwnedPage): Promise<boolean> {
-  return page.evaluate(() => {
-    const visible = (element: Element) => {
+async function dismissCookieBanner(page: { evaluate(fn: string) : Promise<unknown> }): Promise<boolean> {
+  // String evaluator: tsx/esbuild's __name wrapper breaks serialized closures in
+  // the page (see extractFieldCandidates), which made this silently return false.
+  const clicked = await page.evaluate(String.raw`(() => {
+    const visible = (element) => {
       const rect = element.getBoundingClientRect();
       const style = window.getComputedStyle(element);
       return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
     };
-    const normalize = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim();
-    const choices = Array.from(document.querySelectorAll('button, [role="button"], input[type="button"]'))
-      .filter(visible) as HTMLElement[];
+    const normalize = (value) => value.toLowerCase().replace(/\s+/g, ' ').trim();
+    const choices = Array.from(document.querySelectorAll('button, [role="button"], input[type="button"]')).filter(visible);
     const labels = [
       'neka alla icke-nödvändiga cookies', 'reject non-essential cookies', 'only necessary cookies',
       'acceptera alla cookies', 'godkänn alla cookies', 'accept all cookies', 'accept all',
@@ -3198,7 +3282,8 @@ async function dismissCookieBannerStagehand(page: StagehandOwnedPage): Promise<b
       return true;
     }
     return false;
-  }).catch(() => false);
+  })()`).catch(() => false);
+  return clicked === true;
 }
 
 type SkyvernRunStatus = 'created' | 'queued' | 'running' | 'timed_out' | 'failed' | 'terminated' | 'completed' | 'canceled';
@@ -3296,6 +3381,7 @@ function stagehandDeepseekModel(item: QueueItem): { modelName: string; apiKey: s
 }
 
 async function visibleValidationErrorsStagehand(page: StagehandOwnedPage): Promise<string[]> {
+  await ensurePageNameShim(page);
   return page.evaluate(() => {
     const visible = (el: Element) => {
       const rect = el.getBoundingClientRect();
@@ -3337,6 +3423,7 @@ async function visibleValidationErrorsStagehand(page: StagehandOwnedPage): Promi
 }
 
 async function countFillableFieldsStagehand(page: StagehandOwnedPage): Promise<number> {
+  await ensurePageNameShim(page);
   return page.evaluate(() => {
     const visible = (el: Element) => {
       const rect = el.getBoundingClientRect();
@@ -3367,6 +3454,7 @@ async function stagehandPageStillNeedsWork(page: StagehandOwnedPage): Promise<bo
 }
 
 async function verifySubmittedStagehand(page: StagehandOwnedPage, beforeUrl: string): Promise<boolean> {
+  await ensurePageNameShim(page);
   const deadline = Date.now() + 18_000;
   while (Date.now() < deadline) {
     const url = page.url();
@@ -3531,6 +3619,7 @@ async function repairAndSubmitStagehandPage(page: StagehandOwnedPage, item: Queu
 }
 
 async function captureStagehand(page: StagehandOwnedPage, extra?: Record<string, unknown>): Promise<Record<string, unknown>> {
+  await ensurePageNameShim(page);
   const diag: Record<string, unknown> = { ...(extra ?? {}) };
   try { diag.url = page.url(); } catch { /* ignore */ }
   try { diag.title = await page.title(); } catch { /* ignore */ }
@@ -3726,6 +3815,13 @@ const SKYVERN_MIN_RERUN_MS = Number(process.env.SKYVERN_MIN_RERUN_MS ?? String(6
 let skyvernGlobalCooldownUntil = 0;
 let stagehandGlobalCooldownUntil = 0;
 
+// Daily free-tier quotas don't recover in minutes — a short cooldown just burns
+// the whole queue against a wall that stands until the provider's daily reset.
+function llmCapacityCooldownMs(message: string): number {
+  if (/per.?day|daily|free_tier_requests|insufficient balance|accessdenied\.unpurchased/i.test(message)) return 6 * 60 * 60 * 1000;
+  return 15 * 60 * 1000;
+}
+
 function isLlmCapacityError(message: string): boolean {
   return /429|402|503|quota|rate.?limit|resource_exhausted|service.?unavailable|high demand|insufficient balance|accessdenied\.unpurchased/i.test(message);
 }
@@ -3897,8 +3993,8 @@ async function runSkyvernFallback(args: {
       stepCount: current.step_count,
     });
     if (isLlmCapacityError(reason)) {
-      skyvernGlobalCooldownUntil = Date.now() + 15 * 60 * 1000;
-      await report(args.item.jobKey, 'Skyvern pausad efter modellkvot', 'Fallback-motorn försöker inte igen förrän kvotens cooldown har löpt ut.');
+      skyvernGlobalCooldownUntil = Date.now() + llmCapacityCooldownMs(reason);
+      await report(args.item.jobKey, 'Skyvern pausad efter modellkvot', `Fallback-motorn pausar till ${new Date(skyvernGlobalCooldownUntil).toISOString()}.`);
     }
     if (clickedSubmit) {
       await api('/api/worker/unverified-submission', {
@@ -3922,7 +4018,7 @@ async function runSkyvernFallback(args: {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (isLlmCapacityError(message)) {
-      skyvernGlobalCooldownUntil = Date.now() + 15 * 60 * 1000;
+      skyvernGlobalCooldownUntil = Date.now() + llmCapacityCooldownMs(message);
     }
     await report(args.item.jobKey, 'Skyvern fallback misslyckades', message);
     await deadLetter(args.item.jobKey, 'skyvern_fallback_error', message, {
@@ -3995,10 +4091,22 @@ async function runLocalStagehandOwnedFullApply(args: {
         acceptDownloads: true,
         downloadsPath: path.join(os.tmpdir(), 'nexus-stagehand-downloads'),
         ignoreDefaultArgs: ['--enable-automation'],
+        // 15s default is too tight on this 8GB machine: chrome-err.log showed the
+        // DevTools port opening AFTER the worker had already given up (ECONNREFUSED),
+        // and the cleanup then killed Chrome mid-start ("parent died").
+        connectTimeoutMs: 60_000,
         args: [
           '--disable-blink-features=AutomationControlled',
           '--no-sandbox',
           '--disable-dev-shm-usage',
+          // Slim startup: no GCM registration, component updates or sync churn
+          // (these showed up as errors in chrome-err.log and slow the CDP port).
+          '--disable-background-networking',
+          '--disable-component-update',
+          '--disable-sync',
+          '--disable-default-apps',
+          '--no-first-run',
+          '--mute-audio',
         ],
       },
       selfHeal: true,
@@ -4009,8 +4117,24 @@ async function runLocalStagehandOwnedFullApply(args: {
       disablePino: true,
       logger,
     };
-    stagehand = new Stagehand(stagehandConfig as unknown as ConstructorParameters<typeof Stagehand>[0]) as unknown as StagehandClient;
-    await stagehand.init();
+    // One retry on connection-shaped init failures: a cold Chrome start under
+    // memory pressure can outlast even the raised timeout; the second attempt
+    // starts against warmed caches and almost always connects.
+    for (let attempt = 1; ; attempt++) {
+      stagehand = new Stagehand(stagehandConfig as unknown as ConstructorParameters<typeof Stagehand>[0]) as unknown as StagehandClient;
+      try {
+        await stagehand.init();
+        break;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const connectFailure = /ECONNREFUSED|Timed out waiting for CDP|websocket probe timeout|\/json\/version/i.test(message);
+        await stagehand?.close({ force: true }).catch(() => {});
+        if (!connectFailure || attempt >= 2) throw error;
+        await report(args.item.jobKey, 'Stagehand-browsern startade långsamt — försöker igen', message.slice(0, 160));
+        await stopStagehandProfileBrowser(profileDir);
+        await sleep(3000);
+      }
+    }
     const context = (stagehand as unknown as { context?: { pages?: () => StagehandOwnedPage[]; activePage?: () => StagehandOwnedPage | undefined; newPage?: (url?: string) => Promise<StagehandOwnedPage>; addInitScript?: (fn: () => void) => Promise<void> } }).context;
     await context?.addInitScript?.(() => {
       try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch { /* noop */ }
@@ -4023,7 +4147,7 @@ async function runLocalStagehandOwnedFullApply(args: {
     await ownedPage.goto(beforeUrl, { waitUntil: 'domcontentloaded', timeoutMs: 45_000 });
     await ownedPage.waitForLoadState('domcontentloaded', 15_000).catch(() => {});
     await ownedPage.waitForTimeout(1200);
-    if (await dismissCookieBannerStagehand(ownedPage)) {
+    if (await dismissCookieBanner(ownedPage)) {
       await report(args.item.jobKey, 'Cookie-banner hanterad', 'Stagehand fortsätter på formuläret utan att använda ett agentsteg.');
       await ownedPage.waitForTimeout(700);
     }
@@ -4194,6 +4318,12 @@ async function runLocalStagehandOwnedFullApply(args: {
     const reason = validationErrors.length
       ? `Stagehand stoppades av validering: ${validationErrors.join(' · ').slice(0, 240)}`
       : String(result.message || 'Stagehand kunde inte verifiera inskickad ansökan').slice(0, 300);
+    // Quota errors surface here as a failed result, not an exception — without
+    // this the cooldown never trips and every queued job re-burns the dead quota.
+    if (isLlmCapacityError(String(result.message ?? ''))) {
+      stagehandGlobalCooldownUntil = Date.now() + llmCapacityCooldownMs(String(result.message ?? ''));
+      await report(args.item.jobKey, 'Stagehand pausad efter modellkvot', `Agentmotorn pausar till ${new Date(stagehandGlobalCooldownUntil).toISOString()}.`);
+    }
     await report(args.item.jobKey, 'Lokal Stagehand kunde inte verifiera submit', reason);
     await deadLetter(args.item.jobKey, 'local_stagehand_owned_unverified', reason, await captureStagehand(ownedPage, {
       applyUrl: args.item.applyUrl,
@@ -4208,8 +4338,8 @@ async function runLocalStagehandOwnedFullApply(args: {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (isLlmCapacityError(message)) {
-      stagehandGlobalCooldownUntil = Date.now() + 15 * 60 * 1000;
-      await report(args.item.jobKey, 'Stagehand pausad efter modellkvot', 'Agentmotorn försöker inte samma kvotblockerade modell för varje jobb.');
+      stagehandGlobalCooldownUntil = Date.now() + llmCapacityCooldownMs(message);
+      await report(args.item.jobKey, 'Stagehand pausad efter modellkvot', `Agentmotorn pausar till ${new Date(stagehandGlobalCooldownUntil).toISOString()}.`);
     }
     await report(args.item.jobKey, 'Lokal Stagehand-superagent misslyckades', message);
     // Preserve submit evidence through the error path — see sawSubmitEvidence above.
@@ -4589,18 +4719,51 @@ async function stopForHardVerificationBlocker(args: {
  * personal-info fields (short labels), never per-job free-text like motivation /
  * cover-letter prompts, and never truth-gated fields (personnummer, BankID, …).
  */
+// A raw field id/name leaking as a "question" (radio_40806, field_12, cb-3) is
+// worse than no chip at all — it reads as noise the user can't act on.
+function looksLikeRawFieldId(label: string): boolean {
+  return label.split(/\s+/).some((word) => /^[a-z]{0,6}[_-]\d{2,}$/i.test(word) || /^(radio|checkbox|field|input|cb|opt)[_-]?\d+$/i.test(word));
+}
+
+// Strip raw ids and option-only text so we don't store "Ja Ja radio_40806" as a
+// question. If the label is just an option value, it's not a user-facing question.
+function cleanFieldLabel(label: string): string | null {
+  let out = label
+    .replace(/\*/g, '')
+    .replace(/\b(obligatorisk[t]?|krävs|required|valfri[tt]?|optional)\b/gi, '')
+    // Remove raw field ids like radio_40806, field_12, cb-3 anywhere in the text.
+    .replace(/\b[a-z]{0,6}[_-]\d{2,}\b/gi, '')
+    .replace(/\b(?:radio|checkbox|field|input|cb|opt)[_-]?\d+\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  // Container text often carries the question twice (visible label + aria text)
+  // plus trailing autocomplete helper text — seen live as
+  // "Vad gör du i dagsläget? Vad gör du i dagsläget? Menade du". Keep one copy
+  // and drop the helper fragment.
+  const doubled = out.match(/^(.{6,}?[?.!]?)\s+\1(?=\s|$)/i);
+  if (doubled) out = (doubled[1] + out.slice(doubled[0].length)).replace(/\s+/g, ' ').trim();
+  out = out.replace(/\s*\b(menade du|did you mean)\b.*$/i, '').trim();
+  // If after stripping we only have option text (Ja/Nej/Ingen/etc), drop it.
+  const optionOnly = /^(ja|nej|ingen|ja,\s*inom\s*\w+|vill inte uppge|vet ej|other|annat)$/i;
+  if (optionOnly.test(out)) return null;
+  // Drop generic placeholders the browser puts in empty inputs.
+  const generic = /^(ditt svar|ditt svar\.\.\.|skriv här|ange|välj|select|svar)$/i;
+  if (generic.test(out)) return null;
+  return out || null;
+}
+
 async function requestProfileFields(jobKey: string, missing: MissingField[]): Promise<void> {
   const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 40);
   const seen = new Set<string>();
   const fields = missing
     .filter((m) => !requiresHumanTruth([m]))
-    .map((m) => (m.label || m.name || '')
-      .replace(/\*/g, '')
-      .replace(/\b(obligatorisk[t]?|krävs|required|valfri[tt]?|optional)\b/gi, '')
-      .replace(/\s+/g, ' ')
-      .trim())
-    .filter((label) => label.length >= 2 && label.length <= 60
-      && !/berätta|beskriv|varför|motivera|why|describe|tell us|cover ?letter|personligt ?brev|meddelande|message|fritext|free ?text/i.test(label))
+    .map((m) => cleanFieldLabel(m.label || m.name || ''))
+    .filter((label): label is string =>
+      Boolean(label) &&
+      (label as string).length >= 3 &&
+      (label as string).length <= 60 &&
+      !looksLikeRawFieldId(label as string) &&
+      !/berätta|beskriv|varför|motivera|why|describe|tell us|cover ?letter|personligt ?brev|meddelande|message|fritext|free ?text/i.test(label as string))
     .map((label) => ({ key: slug(label), label }))
     .filter((f) => f.key && !seen.has(f.key) && seen.add(f.key));
   if (fields.length === 0) return;
@@ -5207,6 +5370,13 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
         }
       }
 
+      // Consent walls (Synsam et al.) hide both the form AND any "job removed"
+      // message — dismiss before reading, or every step looks empty.
+      if (await dismissCookieBanner(page)) {
+        await report(item.jobKey, 'Cookie-banner hanterad', 'Stängde samtyckesdialogen innan formulärläsning.');
+        await page.waitForLoadState('domcontentloaded', { timeout: 10_000 }).catch(() => {});
+        await page.waitForTimeout(1500);
+      }
       let { fields, handles, fileHandles } = await extractFields(page);
       if (fields.length === 0 && fileHandles.length === 0) {
         // SPA portals render fields late — wait them out before judging the form
