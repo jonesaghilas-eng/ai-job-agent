@@ -19,7 +19,20 @@ export async function GET() {
 
     // Only real LLM keys — the ApiKey table also holds non-LLM secrets (Telegram
     // token, session cookies) which must not be mistaken for the provider key.
-    const key = await prisma.apiKey.findFirst({ where: { user_id: user.id, is_active: true, provider: { in: Object.keys(PROVIDERS) } } });
+    const preferredProvider = user.default_provider && isProviderId(user.default_provider)
+      ? user.default_provider
+      : null;
+    const key =
+      (preferredProvider
+        ? await prisma.apiKey.findFirst({
+            where: { user_id: user.id, is_active: true, provider: preferredProvider },
+            orderBy: { updated_at: 'desc' },
+          })
+        : null) ??
+      (await prisma.apiKey.findFirst({
+        where: { user_id: user.id, is_active: true, provider: { in: Object.keys(PROVIDERS) } },
+        orderBy: { updated_at: 'desc' },
+      }));
 
     // Models the user can pick from for THIS run (cover-letter model). Derived from
     // their active key's provider, de-duped by id. Scoring stays on a JSON-safe

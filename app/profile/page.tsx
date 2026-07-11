@@ -1,11 +1,11 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { toast } from 'sonner';
-import { Save, ArrowLeft, Globe, Loader2, AlertTriangle, RefreshCw, ShieldCheck, Clock, UserPlus, KeyRound, ExternalLink } from 'lucide-react';
+import { Save, ArrowLeft, Globe, Loader2, AlertTriangle, RefreshCw, ShieldCheck, Clock, UserPlus, KeyRound, ExternalLink, Cpu, Database, Brain, HardDrive, Contact, Bot, PlugZap, Wrench } from 'lucide-react';
 import Link from 'next/link';
 import { PageHeader } from '@/components/ui/page-header';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
@@ -15,6 +15,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ProfileGraph } from '@/components/app/profile-graph';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 
 const schema = z.object({
   name: z.string().max(120),
@@ -123,31 +124,38 @@ export default function ProfilePage() {
   );
 
   return (
-    <div className="mx-auto max-w-3xl px-5 py-10 sm:px-8">
+    <div className="mx-auto max-w-5xl px-5 py-7 sm:px-7">
       <PageHeader
-        eyebrow="Inställningar"
-        title="Avancerade Inställningar"
-        description="Finjustera hur AI:n filtrerar, poängsätter och skriver. Grundläggande strategi (CV, yrke, styrkor) sätts i Onboarding."
+        eyebrow="Konto"
+        title="Profil & automation"
+        description="All information och alla kopplingar som agenten behöver för att söka, fylla i och verifiera ansökningar."
         actions={
           <Button variant="outline" render={<Link href="/onboarding" />}>
-            <ArrowLeft className="h-4 w-4" /> Tillbaka till Onboarding
+            <ArrowLeft className="h-4 w-4" /> Uppdatera strategi
           </Button>
         }
       />
 
-      {/* Show active search strategy from onboarding */}
-      {activeQueries.length > 0 && (
-        <div className="mb-6 rounded-lg border border-brand/20 bg-brand/5 px-4 py-3">
-          <p className="text-sm font-medium text-brand">Aktiva söktermer (satta via Onboarding)</p>
-          <p className="mt-1 text-sm text-muted-foreground">{activeQueries.join(', ')}</p>
-          <p className="mt-1 text-xs text-muted-foreground">Vill du ändra dessa? Gör om din Onboarding.</p>
-        </div>
-      )}
+      <Tabs defaultValue="strategy" className="gap-6">
+        <TabsList className="h-auto w-full justify-start gap-1 overflow-x-auto bg-transparent p-0" variant="line">
+          <TabsTrigger value="strategy" className="h-10 px-3"><Contact /> Profil & urval</TabsTrigger>
+          <TabsTrigger value="application" className="h-10 px-3"><Bot /> Ansökningsdata</TabsTrigger>
+          <TabsTrigger value="integrations" className="h-10 px-3"><PlugZap /> Kopplingar</TabsTrigger>
+          <TabsTrigger value="system" className="h-10 px-3"><Wrench /> System</TabsTrigger>
+        </TabsList>
 
-      {loading ? (
-        <div className="space-y-4"><Skeleton className="h-11 w-full" /><Skeleton className="h-48 w-full" /></div>
-      ) : (
-        <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
+        <TabsContent value="strategy" className="space-y-6">
+          {activeQueries.length > 0 && (
+            <div className="rounded-lg border border-brand/20 bg-brand/5 px-4 py-3">
+              <p className="text-sm font-medium text-brand">Aktiva söktermer</p>
+              <p className="mt-1 text-sm text-muted-foreground">{activeQueries.join(', ')}</p>
+            </div>
+          )}
+
+          {loading ? (
+            <div className="space-y-4"><Skeleton className="h-11 w-full" /><Skeleton className="h-48 w-full" /></div>
+          ) : (
+            <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
           <Card>
             <CardHeader>
               <CardTitle>Ditt namn</CardTitle>
@@ -207,19 +215,102 @@ export default function ProfilePage() {
             </CardContent>
           </Card>
 
-          <Button type="submit" disabled={isSubmitting}><Save aria-hidden="true" /> {isSubmitting ? 'Sparar…' : 'Spara inställningar'}</Button>
-        </form>
-      )}
+              <Button type="submit" disabled={isSubmitting}><Save aria-hidden="true" /> {isSubmitting ? 'Sparar…' : 'Spara profil'}</Button>
+            </form>
+          )}
+          {!loading && <ProfileGraph />}
+        </TabsContent>
 
-      <div className="mt-6"><TelegramCard /></div>
-      <div className="mt-6"><ApplicationInfoCard /></div>
-      <div className="mt-6"><GmailVerificationCard /></div>
-      <div className="mt-6"><LoginSessionsCard /></div>
-      <div className="mt-6"><ApplyAccountCard /></div>
-      <div className="mt-6"><ApplyBrowserCard /></div>
+        <TabsContent value="application" className="space-y-6">
+          <ApplicationInfoCard />
+          <ApplyAccountCard />
+          <LoginSessionsCard />
+        </TabsContent>
 
-      {!loading && <div className="mt-6"><ProfileGraph /></div>}
+        <TabsContent value="integrations" className="space-y-6">
+          <GmailVerificationCard />
+          <TelegramCard />
+          <ApplyBrowserCard />
+        </TabsContent>
+
+        <TabsContent value="system">
+          <LocalSystemCard />
+        </TabsContent>
+      </Tabs>
     </div>
+  );
+}
+
+type LocalSystemStatus = {
+  machine: { totalMemory: number; freeMemory: number; loadAverage: number; cpuCount: number };
+  services: {
+    database: string; worker: string; stagehand: string; stagehandProvider: string | null;
+    stagehandModel: string | null; skyvern: string; skyvernMemory: string | null;
+    gmailOAuth: string; gmail: string;
+  };
+  storage: { jobs: number; applications: number; events: number; profileNodes: number; browserProfileBytes: number };
+};
+
+function formatBytes(value: number) {
+  if (!value) return '0 MB';
+  return `${(value / 1024 / 1024).toFixed(value > 1024 ** 3 ? 1 : 0)} MB`;
+}
+
+function LocalSystemCard() {
+  const [status, setStatus] = useState<LocalSystemStatus | null>(null);
+  const [loading, setLoading] = useState(true);
+  const refresh = () => {
+    setLoading(true);
+    fetch('/api/local/system')
+      .then((r) => r.ok ? r.json() : null)
+      .then((data) => setStatus(data?.success ? data : null))
+      .catch(() => setStatus(null))
+      .finally(() => setLoading(false));
+  };
+  useEffect(() => {
+    let active = true;
+    fetch('/api/local/system')
+      .then((r) => r.ok ? r.json() : null)
+      .then((data) => { if (active) setStatus(data?.success ? data : null); })
+      .catch(() => { if (active) setStatus(null); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, []);
+  if (!loading && !status) return null;
+  const ready = status?.services.stagehand === 'ready';
+  const gmail = status?.services.gmail === 'connected';
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <CardTitle className="flex items-center gap-2"><Cpu className="size-5" /> Lokal motor</CardTitle>
+            <CardDescription>Realtidsstatus för databasen, minnet och browser-agenterna på den här Macen.</CardDescription>
+          </div>
+          <Button size="icon" variant="ghost" title="Uppdatera status" onClick={refresh} disabled={loading}>
+            <RefreshCw className={`size-4 ${loading ? 'animate-spin' : ''}`} />
+          </Button>
+        </div>
+      </CardHeader>
+      <CardContent>
+        {loading && !status ? <Skeleton className="h-32 w-full" /> : status && (
+          <div className="space-y-4">
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="rounded-md border p-3"><Database className="mb-2 size-4 text-emerald-600" /><p className="text-sm font-medium">Postgres ansluten</p><p className="text-xs text-muted-foreground">{status.storage.jobs} jobb · {status.storage.applications} ansökningar</p></div>
+              <div className="rounded-md border p-3"><Brain className={`mb-2 size-4 ${ready ? 'text-emerald-600' : 'text-amber-600'}`} /><p className="text-sm font-medium">Stagehand {ready ? 'redo' : 'saknar modell'}</p><p className="truncate text-xs text-muted-foreground">{status.services.stagehandProvider ?? 'ingen'} · {status.services.stagehandModel ?? 'ingen modell'}</p></div>
+              <div className="rounded-md border p-3"><Cpu className="mb-2 size-4 text-blue-600" /><p className="text-sm font-medium">Skyvern {status.services.skyvern === 'running' ? 'aktiv' : 'sover'}</p><p className="text-xs text-muted-foreground">Startas vid behov{status.services.skyvernMemory ? ` · ${status.services.skyvernMemory}` : ''}</p></div>
+              <div className="rounded-md border p-3"><HardDrive className="mb-2 size-4 text-violet-600" /><p className="text-sm font-medium">Browserprofil {formatBytes(status.storage.browserProfileBytes)}</p><p className="text-xs text-muted-foreground">Cookies och portalinloggningar lokalt</p></div>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-muted-foreground">
+              <span>RAM: {formatBytes(status.machine.totalMemory - status.machine.freeMemory)} / {formatBytes(status.machine.totalMemory)}</span>
+              <span>CPU-belastning: {status.machine.loadAverage.toFixed(1)}</span>
+              <span>{status.storage.events} händelser · {status.storage.profileNodes} minnesnoder</span>
+              <span className={gmail ? 'text-emerald-700' : 'text-amber-700'}>Gmail: {gmail ? 'ansluten' : 'behöver engångsgodkännande'}</span>
+            </div>
+          </div>
+        )}
+      </CardContent>
+    </Card>
   );
 }
 
@@ -466,39 +557,100 @@ function TelegramCard() {
  * + email-verification loop without the user pasting codes.
  */
 function GmailVerificationCard() {
-  const [connected, setConnected] = useState<boolean | null>(null);
+  type GmailStatus = {
+    configured: boolean;
+    connected: boolean;
+    healthy: boolean;
+    email?: string | null;
+    canRead?: boolean;
+    canSend?: boolean;
+    needsReconnect?: boolean;
+    error?: string;
+  };
+  const [status, setStatus] = useState<GmailStatus | null>(null);
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    fetch('/api/session').then((r) => r.json()).then((d) => setConnected(Boolean(d?.gmailConnected))).catch(() => setConnected(false));
+  const refresh = useCallback(async () => {
+    const response = await fetch('/api/gmail/status', { cache: 'no-store' });
+    const data = await response.json();
+    if (response.ok && data.success) setStatus(data as GmailStatus);
   }, []);
 
-  async function connect() {
+  useEffect(() => {
+    const initial = window.setTimeout(() => void refresh(), 0);
+    const onFocus = () => {
+      if (document.visibilityState === 'visible') void refresh();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    const reason = new URLSearchParams(window.location.search).get('gmail');
+    if (reason === 'connected') toast.success('Gmail är kopplat och redo att verifieras.');
+    else if (reason) toast.error(`Gmail kunde inte kopplas: ${reason.replaceAll('_', ' ')}`);
+    return () => {
+      window.clearTimeout(initial);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+    };
+  }, [refresh]);
+
+  function connect() {
     setBusy(true);
     location.href = '/api/gmail/connect?next=/profile';
   }
 
+  async function testConnection() {
+    setBusy(true);
+    try {
+      await refresh();
+      toast.success('Gmail-kontrollen är klar.');
+    } catch {
+      toast.error('Kunde inte kontrollera Gmail.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const statusLabel = !status
+    ? 'Kontrollerar Gmail…'
+    : !status.configured
+      ? 'Google OAuth saknas'
+      : status.healthy
+        ? `Redo${status.email ? ` · ${status.email}` : ''}`
+        : status.connected
+          ? 'Kopplad men behörigheten behöver förnyas'
+          : 'Inte kopplad';
+
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="flex items-center gap-2"><ShieldCheck className="size-4" /> Automatisk 2FA & verifiering (Gmail)</CardTitle>
+        <CardTitle className="flex items-center gap-2"><ShieldCheck className="size-4" /> Gmail-verifiering</CardTitle>
         <CardDescription>
-          Koppla Gmail med läsbehörighet så läser agenten själv verifieringskoder och magic-länkar från din inbox — då klarar den
-          konton som kräver e-postbekräftelse (skapa konto → få kod → fylla i → fortsätta) helt automatiskt, utan att du klistrar in något.
-          Den söker bara efter verifieringsmejl, och du kan när som helst återkalla i ditt Google-konto.
+          Läser verifieringskoder och arbetsgivares kvitton, och skickar e-postansökningar från ditt eget konto när jobbet kräver det.
         </CardDescription>
       </CardHeader>
-      <CardContent>
-        <div className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2">
-          <p className="text-sm">
-            {connected
-              ? <span className="text-amber-800">Gmail är kopplat. Fungerar inte auto-2FA? Din koppling saknar troligen <b>läsbehörighet</b> — koppla om och godkänn läsning.</span>
-              : <span className="text-muted-foreground">Ej kopplat. Koppla för att aktivera automatisk verifiering.</span>}
-          </p>
-          <Button size="sm" variant={connected ? 'outline' : 'default'} disabled={busy} onClick={() => void connect()}>
+      <CardContent className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/20 px-3 py-3">
+          <div>
+            <p className={status?.healthy ? 'text-sm font-medium text-emerald-700' : status?.connected ? 'text-sm font-medium text-amber-700' : 'text-sm font-medium'}>{statusLabel}</p>
+            {status?.error && <p className="mt-1 max-w-2xl text-xs text-destructive">{status.error}</p>}
+            {status?.connected && (
+              <div className="mt-2 flex flex-wrap gap-2 text-xs">
+                <span className={status.canRead ? 'text-emerald-700' : 'text-destructive'}>{status.canRead ? 'Läsning godkänd' : 'Läsning saknas'}</span>
+                <span className={status.canSend ? 'text-emerald-700' : 'text-destructive'}>{status.canSend ? 'Skicka godkänd' : 'Skicka saknas'}</span>
+              </div>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {status?.connected && (
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void testConnection()}>
+                {busy ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />} Testa
+              </Button>
+            )}
+            <Button size="sm" variant={status?.connected ? 'outline' : 'default'} disabled={busy || status?.configured === false} onClick={connect}>
             {busy ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
-            {connected ? 'Koppla om (läs)' : 'Koppla Gmail'}
-          </Button>
+              {status?.connected ? 'Koppla om' : 'Koppla Gmail'}
+            </Button>
+          </div>
         </div>
       </CardContent>
     </Card>

@@ -16,7 +16,7 @@ export async function GET() {
       });
 
       const jobKeys = jobs.map((job) => job.id);
-      const [latestErrors, recentEvents, latestReports] = await Promise.all([
+      const [latestErrors, recentEvents, latestReports, verifiedTasks, verifiedIntents, verifiedEvents] = await Promise.all([
         prisma.jobEvent.findMany({
           where: { user_id: user.id, job_key: { in: jobKeys }, type: 'ERROR' },
           orderBy: { occurred_at: 'desc' },
@@ -34,6 +34,29 @@ export async function GET() {
           take: 200,
           select: { job_key: true, type: true, payload: true, occurred_at: true, source: true },
         }),
+        prisma.applyTask.findMany({
+          where: { job_id: { in: jobKeys }, status: 'SUBMITTED_VERIFIED' },
+          select: { job_id: true },
+        }),
+        prisma.submissionIntent.findMany({
+          where: { job_key: { in: jobKeys }, status: 'VERIFIED' },
+          select: { job_key: true },
+        }),
+        prisma.jobEvent.findMany({
+          where: {
+            job_key: { in: jobKeys },
+            OR: [
+              { type: 'SUBMITTED' },
+              { source: 'gmail-confirmation' },
+            ],
+          },
+          select: { job_key: true },
+        }),
+      ]);
+      const verifiedJobKeys = new Set([
+        ...verifiedTasks.map((task) => task.job_id),
+        ...verifiedIntents.map((intent) => intent.job_key),
+        ...verifiedEvents.map((event) => event.job_key),
       ]);
       const recentByJob = new Map<string, typeof recentEvents>();
       for (const event of recentEvents) {
@@ -59,9 +82,15 @@ export async function GET() {
 
       const enriched = jobs.map((job) => {
         const latest = latestErrorByJob.get(job.id);
+        const submission_verification = verifiedJobKeys.has(job.id)
+          ? 'VERIFIED'
+          : job.status === 'APPLIED'
+            ? 'HISTORICAL_UNVERIFIED'
+            : 'NONE';
         return latest
           ? {
               ...job,
+              submission_verification,
               latest_error: {
                 payload: latest.payload,
                 occurred_at: latest.occurred_at,
@@ -69,7 +98,7 @@ export async function GET() {
               },
               recent_events: recentByJob.get(job.id) ?? [],
             }
-          : { ...job, recent_events: recentByJob.get(job.id) ?? [] };
+          : { ...job, submission_verification, recent_events: recentByJob.get(job.id) ?? [] };
       });
 
       return NextResponse.json({ success: true, jobs: enriched });

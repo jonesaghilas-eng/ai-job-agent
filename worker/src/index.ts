@@ -9,10 +9,11 @@
 import { chromium, type Browser, type BrowserContext, type ElementHandle, type Frame, type Page } from 'playwright';
 import Browserbase from '@browserbasehq/sdk';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const APP_URL = (process.env.APP_URL ?? '').replace(/\/$/, '');
 const WORKER_SECRET = process.env.WORKER_SECRET ?? '';
@@ -146,6 +147,13 @@ const SKYVERN_MAX_STEPS = Number(process.env.SKYVERN_MAX_STEPS ?? '25');
 const SKYVERN_TIMEOUT_MS = Number(process.env.SKYVERN_TIMEOUT_MS ?? String(20 * 60 * 1000));
 const SKYVERN_POLL_MS = Number(process.env.SKYVERN_POLL_MS ?? '10000');
 const SKYVERN_PROXY_LOCATION = process.env.SKYVERN_PROXY_LOCATION ?? 'RESIDENTIAL';
+const SKYVERN_LOCAL_MANAGED = process.env.SKYVERN_LOCAL_MANAGED === 'true';
+const SKYVERN_LOCAL_IDLE_MS = Number(process.env.SKYVERN_LOCAL_IDLE_MS ?? String(5 * 60 * 1000));
+const SKYVERN_COMPOSE_FILE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../skyvern-local/docker-compose.yml');
+const DOCKER_BIN = fs.existsSync('/Applications/Docker.app/Contents/Resources/bin/docker')
+  ? '/Applications/Docker.app/Contents/Resources/bin/docker'
+  : 'docker';
+let skyvernIdleTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Login mode doesn't need the app; the normal worker does.
 if (IS_MAIN && !LOGIN_MODE && (!APP_URL || !WORKER_SECRET)) {
@@ -169,6 +177,13 @@ function safeProfileKey(value: string): string {
 
 function localProfileKey(item: QueueItem): string {
   return item.userId || item.applyAccount?.email || 'unknown-user';
+}
+
+function clearStaleProfileLocks(profileKey = 'shared'): void {
+  const profileDir = path.join(USER_DATA_DIR, safeProfileKey(profileKey));
+  for (const name of ['SingletonLock', 'SingletonSocket', 'SingletonCookie', 'DevToolsActivePort']) {
+    try { fs.rmSync(path.join(profileDir, name), { force: true }); } catch { /* best effort */ }
+  }
 }
 
 /**
@@ -369,7 +384,7 @@ async function sweepGmailConfirmationsIfDue(): Promise<void> {
       );
     }
     if (sweep && sweep.verified === 0 && (sweep.needsReconnect?.length ?? 0) > 0) {
-      // Until the user reconnects Gmail with gmail.readonly, repeated sweeps only
+      // Until the user reconnects Gmail with gmail.modify/readonly, repeated sweeps only
       // burn calls and log noise. The manual UI button still works immediately.
       nextGmailConfirmationSweepAt = Date.now() + 60 * 60 * 1000;
     } else {
@@ -960,6 +975,10 @@ async function visibleValidationErrors(page: Page): Promise<string[]> {
       '.gfield_validation_message',
       '.validation_message',
       '.error',
+      '[class*="error" i]',
+      '[class*="invalid" i]',
+      '[class*="critical" i]',
+      '[data-error]',
       '.invalid-feedback',
       '[role="alert"]',
       '[aria-invalid="true"]',
@@ -1006,9 +1025,9 @@ export interface QueueItem {
   // One-job answers supplied from a waitpoint (verification code, magic link text).
   // These are never reusable profile facts.
   transientAnswers?: Record<string, string>;
-  // The job owner's DeepSeek key (decrypted server-side) so the local DOM-assist can
+  // The job owner's browser-agent model key (decrypted server-side) so the local DOM-assist can
   // run on the user's own model without any secret set on the worker.
-  stagehandLlm?: { apiKey: string; baseUrl?: string; model?: string } | null;
+  stagehandLlm?: { apiKey: string; baseUrl?: string; model?: string; provider?: string } | null;
   // Self-improvement memory: per-provider outcome counts per engine, plumbed from
   // the owner's preferences. Written back via /api/worker/engine-outcome.
   engineStats?: Record<string, Record<string, { ok: number; fail: number; lastAt: string }>>;
@@ -1116,7 +1135,7 @@ function absolutizeUrl(raw: string, baseUrl: string): string | undefined {
 }
 
 function isJobClosedText(value: string | null | undefined): boolean {
-  return /(job closed|already been filled|has been filled|filled \("|no longer accepting applications|not currently accepting applications|position (has been )?filled|jobbet .*tillsatt|jobbet .*tillsatts|tjänsten är tillsatt|tjänsten har tillsatts|tillsatts|tillsatt|ansökning(en)? (är )?stängd|tar inte emot ansökningar|sista ansökningsdag har passerat|annonsen är stängd|positionen är inte längre)/i.test(value ?? '');
+  return /(job closed|already been filled|has been filled|filled \("|no longer accepting applications|not currently accepting applications|position (has been )?filled|jobbet .*tillsatt|jobbet .*tillsatts|tjänsten är tillsatt|tjänsten har tillsatts|tillsatts|tillsatt|ansökning(en)? (är )?stängd|tar inte emot ansökningar|sista ansökningsdag har passerat|annonsen är stängd|jobbannonsen är inte längre tillgänglig|annonsen är inte längre tillgänglig|positionen är inte längre)/i.test(value ?? '');
 }
 
 async function extractEmbeddedApplicationInfo(page: Page): Promise<EmbeddedApplicationInfo> {
@@ -1173,7 +1192,11 @@ async function extractFieldCandidates(
   root: Page | Frame,
 ): Promise<{ handles: ElementHandle[]; metas: ({ type: string; label: string; options?: string[]; required?: boolean } | null)[] }> {
   const handles = await root.$$('input, textarea, select, [contenteditable="true"]');
-  const metas = await root.evaluate(`(() => {
+  // String.raw is essential here: a normal template literal turns regex escapes
+  // such as \s and \b into different characters before Playwright evaluates the
+  // script in the page. That made this evaluator throw and every real form look
+  // like it contained zero fields.
+  const metas = await root.evaluate(String.raw`(() => {
     const elements = Array.from(document.querySelectorAll('input, textarea, select, [contenteditable="true"]'));
     const text = (node) => (node && node.textContent ? node.textContent.replace(/\\s+/g, ' ').trim() : '');
     return elements.map((el) => {
@@ -1229,7 +1252,7 @@ async function extractFieldCandidates(
   return { handles, metas };
 }
 
-async function extractFields(
+export async function extractFields(
   page: Page,
 ): Promise<{ fields: RawField[]; handles: ElementHandle[]; fileHandles: ElementHandle[] }> {
   const fields: RawField[] = [];
@@ -1256,8 +1279,53 @@ async function extractFields(
         if (looksCv && !looksNonCv) fileHandles.push(h);
         continue;
       } // CV upload, handled separately
+      if (!meta.required && /^(andra svar|other answer|other response)$/i.test(meta.label.trim())) {
+        continue;
+      }
       fields.push({ name: `field_${kept.length}`, label: meta.label, type: meta.type, options: meta.options, required: meta.required });
       kept.push(h);
+    }
+
+    // Google Forms and many React ATS widgets expose choices through ARIA rather
+    // than native inputs. Treat each group as one field so the mapper sees the
+    // actual question and options, and fill() can click the selected option.
+    const customGroups = await root.$$('[role="radiogroup"], [role="list"]');
+    for (const group of customGroups) {
+      const meta = await group.evaluate((node) => {
+        const text = (element: Element | null) => element?.textContent?.replace(/\s+/g, ' ').trim() || '';
+        const visible = (element: Element) => {
+          const rect = element.getBoundingClientRect();
+          const style = window.getComputedStyle(element);
+          return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+        };
+        const controls = Array.from(node.querySelectorAll('[role="radio"], [role="checkbox"]')).filter(visible);
+        if (!controls.length) return null;
+        const roles = new Set(controls.map((control) => control.getAttribute('role')));
+        if (roles.size !== 1) return null;
+        const container = node.closest('[role="listitem"], fieldset, .field, .form-group, .form-field, .form-row') || node.parentElement;
+        const labelledBy = (node.getAttribute('aria-labelledby') || '')
+          .split(/\s+/).map((id) => text(document.getElementById(id))).filter(Boolean).join(' ');
+        const question = labelledBy
+          || text(container?.querySelector('.M7eMe, legend, [role="heading"], .question, .label') ?? null)
+          || text(container).replace(text(node), '').replace(/Obligatorisk|Required/gi, '').trim();
+        const options = controls.map((control) =>
+          control.getAttribute('aria-label')
+          || control.getAttribute('data-value')
+          || text(control.closest('label, [role="listitem"], div')),
+        ).map((value) => value.replace(/\s+/g, ' ').trim()).filter(Boolean);
+        const required = node.getAttribute('aria-required') === 'true'
+          || container?.getAttribute('aria-required') === 'true'
+          || /\*|Obligatorisk|Required/i.test(text(container));
+        return {
+          type: roles.has('radio') ? 'custom_radio' : 'custom_checkbox',
+          label: question || options.join(' / '),
+          options,
+          required,
+        };
+      }).catch(() => null);
+      if (!meta || !meta.options.length) continue;
+      fields.push({ name: `field_${kept.length}`, ...meta });
+      kept.push(group);
     }
   }
   return { fields, handles: kept, fileHandles };
@@ -1337,6 +1405,9 @@ function actionScore(meta: { label: string; href?: string | null }, labels: stri
   if (/linkedin|google|facebook|apple|indeed|oauth|social|sso|single sign/.test(haystack)) {
     score -= 120;
   }
+  if (/x\.com\/intent|twitter\.com\/intent|facebook\.com\/sharer|linkedin\.com\/share|share=|\bdel(a|ning)?\b|\bshare\b/.test(haystack)) {
+    score -= 1000;
+  }
   if (/cancel|avbryt|back|tillbaka|withdraw|unsubscribe/.test(haystack)) score -= 200;
   return score;
 }
@@ -1371,6 +1442,7 @@ async function findAction(page: Page, labels: string[]): Promise<ElementHandle |
       // Never treat save-job / job-alert / newsletter buttons as apply actions —
       // "Spara"-widget clicks masqueraded as submits on easyapply pages.
       if (/spara jobb|bevaka|jobbevakning|jobbagent|job ?alert|prenumerera|subscribe|nyhetsbrev|newsletter/i.test(meta.label)) continue;
+      if (/x\.com\/intent|twitter\.com\/intent|facebook\.com\/sharer|linkedin\.com\/share|share=|\bdel(a|ning)?\b|\bshare\b/i.test(`${meta.label} ${meta.href ?? ''}`)) continue;
       if (!includesAny(`${meta.label} ${meta.href ?? ''}`, labels)) continue;
       const score = actionScore(meta, labels);
       if (!best || score > best.score) best = { handle: h, score };
@@ -1560,7 +1632,37 @@ async function fill(handles: ElementHandle[], fields: RawField[], answers: Field
       // Bring it into view first — fixes "element not interactable / obscured".
       await h.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
       const tag = await h.evaluate((el) => (el as HTMLElement).tagName.toLowerCase());
-      if (tag === 'select') {
+      if (field.type === 'custom_radio' || field.type === 'custom_checkbox') {
+        const selected = await h.evaluate((groupNode, data) => {
+          const group = groupNode as Element;
+          const norm = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim();
+          const text = (element: Element | null) => element?.textContent?.replace(/\s+/g, ' ').trim() || '';
+          const wanted = norm(data.answer);
+          const controls = Array.from(group.querySelectorAll(
+            data.type === 'custom_radio' ? '[role="radio"]' : '[role="checkbox"]',
+          ));
+          const options = controls.map((control) => ({
+            control: control as HTMLElement,
+            label: norm(control.getAttribute('aria-label') || control.getAttribute('data-value') || text(control.closest('label, [role="listitem"], div'))),
+          }));
+          const targets = data.type === 'custom_checkbox'
+            ? wanted.split(/[,;|]/).map((value) => value.trim()).filter(Boolean)
+            : [wanted];
+          let clicked = 0;
+          for (const target of targets) {
+            const match = options.find((option) => option.label === target)
+              || options.find((option) => option.label.includes(target) || target.includes(option.label))
+              || (/^(true|yes|ja|1)$/.test(target) ? options.find((option) => /^(ja|yes)$/.test(option.label)) : undefined)
+              || (/^(false|no|nej|0)$/.test(target) ? options.find((option) => /^(nej|no)$/.test(option.label)) : undefined);
+            if (!match) continue;
+            if (match.control.getAttribute('aria-checked') !== 'true') match.control.click();
+            clicked++;
+            if (data.type === 'custom_radio') break;
+          }
+          return clicked > 0;
+        }, { answer: a.value, type: field.type }).catch(() => false);
+        if (!selected) throw new Error('custom_choice_failed');
+      } else if (tag === 'select') {
         let selected = false;
         await h.selectOption({ label: a.value }).then(() => { selected = true; }).catch(() => {});
         if (!selected) await h.selectOption(a.value).then(() => { selected = true; }).catch(() => {});
@@ -1743,7 +1845,7 @@ async function fillAuthBySemanticLabel(page: Page, args: {
         e.getAttribute('autocomplete') || '',
         e.getAttribute('name') || '',
         e.id || '',
-        e.id ? text(document.querySelector(`label[for="${CSS.escape(e.id)}"]`)) : '',
+        e.id ? text(document.querySelector('label[for="' + CSS.escape(e.id) + '"]')) : '',
         text(e.closest('label')),
         text(e.closest('.field, .form-group, .form-field, .form-row, fieldset, div')),
       ].filter(Boolean).join(' ').toLowerCase();
@@ -2261,17 +2363,18 @@ async function fillLabeledText(
  * Finds a question container with an eligibility keyword and clicks its "Ja"/"Yes"
  * clickable. Grounded, known-safe affirmatives only.
  */
-async function clickEligibilityChoices(root: Page | Frame): Promise<number> {
+async function clickEligibilityChoices(root: Page | Frame, profile: Record<string, string>): Promise<number> {
   return root
-    .evaluate(() => {
+    .evaluate((profileMap) => {
       const norm = (v: string) => (v || '').toLowerCase().replace(/\s+/g, ' ').trim();
       const visible = (el: Element) => {
         const r = el.getBoundingClientRect();
         const s = window.getComputedStyle(el);
         return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
       };
-      const ELIGIBLE = /fyllt 18|18 ?år|över 18|minst 18|myndig|arbetstillstånd|rätt att arbeta|right to work|18 ?years|införstådd|schemat är förlagd|schemat är förlagt|dag,? kväll|kan du arbeta (dag|kväll|helg)/;
+      const ELIGIBLE = /fyllt 18|18 ?år|över 18|minst 18|myndig|arbetstillstånd|rätt att arbeta|right to work|18 ?years|införstådd|schemat är förlagd|schemat är förlagt|dag,? kväll|kan du arbeta (dag|kväll|helg)|talar du.*svenska|flytande svenska|fluent.*swedish/;
       const yes = /^(ja|yes)$/;
+      const knownLanguages = norm(profileMap.languages || profileMap.language || '');
       let clicked = 0;
       // Look at plausible question groups (fieldset / .field / form-row).
       const groups = Array.from(document.querySelectorAll('fieldset, .field, .form-group, .form-field, .form-row, [role="group"], li, div'));
@@ -2279,6 +2382,7 @@ async function clickEligibilityChoices(root: Page | Frame): Promise<number> {
       for (const g of groups) {
         const gtext = norm(g.textContent || '');
         if (!ELIGIBLE.test(gtext) || gtext.length > 400) continue;
+        if (/talar du.*svenska|flytande svenska|fluent.*swedish/.test(gtext) && !/svenska|swedish/.test(knownLanguages)) continue;
         // Already answered? (a checked radio or aria-pressed/aria-checked yes)
         const answered = g.querySelector('input[type=radio]:checked, [aria-checked="true"], [aria-pressed="true"]');
         if (answered) continue;
@@ -2296,7 +2400,7 @@ async function clickEligibilityChoices(root: Page | Frame): Promise<number> {
         }
       }
       return clicked;
-    })
+    }, profile)
     .catch(() => 0);
 }
 
@@ -2434,7 +2538,7 @@ async function autonomousDomSweep(page: Page, item: QueueItem): Promise<number> 
     changed += await checkRequiredAccountBoxes(root);
     changed += await selectAutonomousOptions(root);
     changed += await checkAutonomousRadios(root);
-    changed += await clickEligibilityChoices(root);
+    changed += await clickEligibilityChoices(root, item.applyProfile ?? {});
     changed += await fillCommonApplicationAnswers(root);
   }
   // Cascading dropdowns (Hemort: land -> stad -> kommun) populate their dependent
@@ -2652,55 +2756,97 @@ async function aggressiveAutofillRequired(page: Page): Promise<FilledField[]> {
     }
     return filled;
   }).catch(() => [] as FilledField[])));
-  return all.flat();
+  return all.flat() as FilledField[];
 }
 
-async function requiredStillMissing(page: Page): Promise<MissingField[]> {
-  const all = await Promise.all(pageRoots(page).map((root) => root.evaluate(() => {
-    const text = (node: Element | null) => node?.textContent?.replace(/\s+/g, ' ').trim() || '';
-    const visible = (el: Element) => {
+export async function requiredStillMissing(page: Page): Promise<MissingField[]> {
+  const all = await Promise.all(pageRoots(page).map((root) => root.evaluate(String.raw`(() => {
+    const text = (node) => node?.textContent?.replace(/\s+/g, ' ').trim() || '';
+    const visible = (el) => {
       const rect = el.getBoundingClientRect();
       const style = window.getComputedStyle(el);
       return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
     };
-    const labelFor = (el: Element) => {
-      const e = el as HTMLInputElement;
+    const labelFor = (el) => {
+      const e = el;
       return [
         e.getAttribute('aria-label') || '',
-        e.id ? text(document.querySelector(`label[for="${CSS.escape(e.id)}"]`)) : '',
+        e.id ? text(document.querySelector('label[for="' + CSS.escape(e.id) + '"]')) : '',
         text(e.closest('label')),
         text(e.closest('.field, .form-group, .form-field, .form-row, fieldset, div')),
         e.name || e.id || '',
       ].filter(Boolean).join(' ').slice(0, 180);
     };
-    const missing: MissingField[] = [];
-    const elements = Array.from(document.querySelectorAll('input, textarea, select, [contenteditable="true"]')) as Array<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>;
-    const radioGroups = new Set<string>();
+    const missing = [];
+    const elements = Array.from(document.querySelectorAll('input, textarea, select, [contenteditable="true"]'));
+    const radioGroups = new Set();
     for (const el of elements) {
       if (!visible(el) || el.disabled) continue;
-      const type = ((el as HTMLInputElement).type || el.tagName).toLowerCase();
+      const type = (el.type || el.tagName).toLowerCase();
       if (['hidden', 'submit', 'button', 'image', 'reset', 'file'].includes(type)) continue;
       const label = labelFor(el);
       const required = el.required || el.getAttribute('aria-required') === 'true' || /\*/.test(label);
       if (!required) continue;
       if (type === 'radio') {
-        const key = (el as HTMLInputElement).name || el.id;
+        const key = el.name || el.id;
         if (radioGroups.has(key)) continue;
         radioGroups.add(key);
-        const checked = Array.from(document.querySelectorAll(`input[type="radio"][name="${CSS.escape((el as HTMLInputElement).name)}"]`)).some((radio) => (radio as HTMLInputElement).checked);
+        const checked = Array.from(document.querySelectorAll('input[type="radio"][name="' + CSS.escape(el.name || '') + '"]')).some((radio) => radio.checked);
         if (!checked) missing.push({ label, name: key, reason: 'required_radio_empty', required: true });
       } else if (type === 'checkbox') {
         const lower = label.toLowerCase();
-        if (!(el as HTMLInputElement).checked && !/newsletter|marketing|nyhetsbrev|erbjudanden|kampanj/.test(lower)) {
+        if (!el.checked && !/newsletter|marketing|nyhetsbrev|erbjudanden|kampanj/.test(lower)) {
           missing.push({ label, name: el.name || el.id, reason: 'required_checkbox_empty', required: true });
         }
-      } else if (!String((el as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement).value || '').trim()) {
+      } else if (!String(el.value || '').trim()) {
         missing.push({ label, name: el.name || el.id, reason: 'required_empty', required: true });
       }
     }
+    for (const group of Array.from(document.querySelectorAll('[role="radiogroup"], [role="list"]'))) {
+      // Some accessibility containers have a zero-sized bounding box while
+      // their option controls are visible. Judge visibility from the controls,
+      // otherwise required ARIA questions disappear from the missing-field gate.
+      const controls = Array.from(group.querySelectorAll('[role="radio"], [role="checkbox"]')).filter(visible);
+      if (!controls.length) continue;
+      const roles = new Set(controls.map((control) => control.getAttribute('role')));
+      if (roles.size !== 1) continue;
+      const container = group.closest('[role="listitem"], fieldset, .field, .form-group, .form-field, .form-row') || group.parentElement;
+      const required = group.getAttribute('aria-required') === 'true'
+        || container?.getAttribute('aria-required') === 'true'
+        || /\*|Obligatorisk|Required/i.test(text(container));
+      if (!required || controls.some((control) => control.getAttribute('aria-checked') === 'true')) continue;
+      const label = text(container?.querySelector('.M7eMe, legend, [role="heading"], .question, .label') ?? null)
+        || text(container).replace(text(group), '').replace(/Obligatorisk|Required/gi, '').trim()
+        || 'Obligatoriskt val';
+      missing.push({ label: label.slice(0, 180), reason: 'required_custom_choice_empty', required: true });
+    }
+    // React portals such as Qwio render required Ja/Nej questions as ordinary
+    // buttons with aria-pressed, without radiogroup/required attributes.
+    const customSeen = new Set();
+    for (const button of Array.from(document.querySelectorAll('button[aria-pressed]'))) {
+      if (!visible(button)) continue;
+      const container = button.closest('fieldset, [role="group"], .field, .form-group, .form-field, .form-row, [class*="screening"], div');
+      if (!container || customSeen.has(container)) continue;
+      const choices = Array.from(container.querySelectorAll('button[aria-pressed]')).filter(visible);
+      const choiceText = choices.map((choice) => text(choice).toLowerCase());
+      if (choices.length < 2 || !choiceText.some((value) => /^(ja|yes)$/.test(value)) || !choiceText.some((value) => /^(nej|no)$/.test(value))) continue;
+      customSeen.add(container);
+      if (choices.some((choice) => choice.getAttribute('aria-pressed') === 'true')) continue;
+      const ownText = text(container);
+      const optionText = choices.map((choice) => text(choice)).join(' ');
+      const label = ownText.replace(optionText, '').trim() || 'Obligatorisk Ja/Nej-fråga';
+      missing.push({ label: label.slice(0, 180), reason: 'required_custom_choice_empty', required: true });
+    }
+    const pageText = text(document.body);
+    if (/videofråga|video question|ladda upp video|record (a )?video/i.test(pageText) && /måste anges|required|obligatorisk/i.test(pageText)) {
+      missing.push({ label: 'Obligatoriskt videosvar', reason: 'required_video_answer_missing', required: true });
+    }
     return missing;
-  }).catch(() => [] as MissingField[])));
-  return all.flat();
+  })()`).catch((error) => {
+    console.error('[requiredStillMissing] evaluator failed:', error instanceof Error ? error.message : String(error));
+    return [] as MissingField[];
+  })));
+  return all.flat() as MissingField[];
 }
 
 async function checkRequiredAccountBoxes(root: Page | Frame): Promise<number> {
@@ -3028,7 +3174,32 @@ type StagehandOwnedResult = {
   submitted: boolean;
   clickedSubmit?: boolean;
   reason?: string;
+  capacityError?: boolean;
 };
+
+async function dismissCookieBannerStagehand(page: StagehandOwnedPage): Promise<boolean> {
+  return page.evaluate(() => {
+    const visible = (element: Element) => {
+      const rect = element.getBoundingClientRect();
+      const style = window.getComputedStyle(element);
+      return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+    };
+    const normalize = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim();
+    const choices = Array.from(document.querySelectorAll('button, [role="button"], input[type="button"]'))
+      .filter(visible) as HTMLElement[];
+    const labels = [
+      'neka alla icke-nödvändiga cookies', 'reject non-essential cookies', 'only necessary cookies',
+      'acceptera alla cookies', 'godkänn alla cookies', 'accept all cookies', 'accept all',
+    ];
+    for (const label of labels) {
+      const button = choices.find((candidate) => normalize(candidate.textContent || candidate.getAttribute('value') || '').includes(label));
+      if (!button) continue;
+      button.click();
+      return true;
+    }
+    return false;
+  }).catch(() => false);
+}
 
 type SkyvernRunStatus = 'created' | 'queued' | 'running' | 'timed_out' | 'failed' | 'terminated' | 'completed' | 'canceled';
 type SkyvernRunResponse = {
@@ -3057,6 +3228,34 @@ function localStagehandProfileDir(item: QueueItem): string {
   return path.join(USER_DATA_DIR, `${safeProfileKey(localProfileKey(item))}-stagehand`);
 }
 
+async function stopStagehandProfileBrowser(profileDir: string): Promise<void> {
+  const pidFile = path.join(profileDir, 'chrome.pid');
+  let pid = 0;
+  try {
+    pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    if (Number.isInteger(pid) && pid > 1) process.kill(pid, 'SIGTERM');
+  } catch {
+    // Missing/stale pid is expected after a clean Stagehand close.
+  }
+  if (pid > 1) {
+    for (let attempt = 0; attempt < 20; attempt++) {
+      try {
+        process.kill(pid, 0);
+        await sleep(100);
+      } catch {
+        pid = 0;
+        break;
+      }
+    }
+    if (pid > 1) {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* already stopped */ }
+    }
+  }
+  for (const name of ['SingletonLock', 'SingletonCookie', 'SingletonSocket', 'chrome.pid']) {
+    try { fs.unlinkSync(path.join(profileDir, name)); } catch { /* already absent */ }
+  }
+}
+
 function stagehandLocalKey(item: QueueItem): string {
   return item.stagehandLlm?.apiKey || STAGEHAND_LLM_API_KEY;
 }
@@ -3068,8 +3267,21 @@ function stagehandLocalKey(item: QueueItem): string {
  * agent runs died with MissingLLMConfigurationError. The native "deepseek/<model>"
  * route makes Stagehand build its own v3 client via @ai-sdk/deepseek internally.
  */
-function stagehandDeepseekModel(item: QueueItem): { modelName: string; apiKey: string; baseURL: string } {
+function stagehandDeepseekModel(item: QueueItem): { modelName: string; apiKey: string; baseURL?: string } {
   const raw = item.stagehandLlm?.model || STAGEHAND_LOCAL_MODEL;
+  if (item.stagehandLlm?.provider === 'google' || raw.startsWith('google/')) {
+    return {
+      modelName: raw.startsWith('google/') ? raw : `google/${raw}`,
+      apiKey: stagehandLocalKey(item),
+    };
+  }
+  if (item.stagehandLlm?.provider === 'openrouter' || raw.startsWith('qwen/') || raw.startsWith('deepseek/')) {
+    return {
+      modelName: raw,
+      apiKey: stagehandLocalKey(item),
+      baseURL: item.stagehandLlm?.baseUrl || 'https://openrouter.ai/api/v1',
+    };
+  }
   // IMPORTANT: always route through the "deepseek/" provider — including Qwen
   // (DashScope). Stagehand instantiates "openai/..." via @ai-sdk/openai whose
   // default is the OpenAI *Responses* API, which DashScope's compatible-mode
@@ -3098,6 +3310,10 @@ async function visibleValidationErrorsStagehand(page: StagehandOwnedPage): Promi
       '.gfield_validation_message',
       '.validation_message',
       '.error',
+      '[class*="error" i]',
+      '[class*="invalid" i]',
+      '[class*="critical" i]',
+      '[data-error]',
       '.invalid-feedback',
       '[role="alert"]',
       '[aria-invalid="true"]',
@@ -3380,6 +3596,46 @@ async function skyvernFetch<T>(pathPart: string, init?: RequestInit): Promise<T>
   throw lastError;
 }
 
+function runDockerCompose(args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(DOCKER_BIN, ['compose', '-f', SKYVERN_COMPOSE_FILE, ...args], {
+      stdio: 'ignore',
+    });
+    child.once('error', reject);
+    child.once('exit', (code) => code === 0 ? resolve() : reject(new Error(`docker compose exited ${code}`)));
+  });
+}
+
+async function ensureLocalSkyvern(): Promise<void> {
+  if (!SKYVERN_LOCAL_MANAGED) return;
+  if (skyvernIdleTimer) {
+    clearTimeout(skyvernIdleTimer);
+    skyvernIdleTimer = null;
+  }
+  const heartbeat = `${SKYVERN_BASE_URL}/api/v1/heartbeat`;
+  if ((await fetch(heartbeat, { signal: AbortSignal.timeout(2500) }).catch(() => null))?.ok) return;
+  console.log(`[${stamp()}] [resources] Startar lokal Skyvern-vision vid behov.`);
+  await runDockerCompose(['up', '-d', 'postgres', 'skyvern']);
+  const deadline = Date.now() + 3 * 60 * 1000;
+  while (Date.now() < deadline) {
+    const response = await fetch(heartbeat, { signal: AbortSignal.timeout(3000) }).catch(() => null);
+    if (response?.ok) return;
+    await sleep(3000);
+  }
+  throw new Error('Local Skyvern did not become healthy within 180 seconds');
+}
+
+function scheduleLocalSkyvernShutdown(): void {
+  if (!SKYVERN_LOCAL_MANAGED) return;
+  if (skyvernIdleTimer) clearTimeout(skyvernIdleTimer);
+  skyvernIdleTimer = setTimeout(() => {
+    skyvernIdleTimer = null;
+    void runDockerCompose(['stop', 'skyvern-ui', 'skyvern', 'postgres'])
+      .then(() => console.log(`[${stamp()}] [resources] Lokal Skyvern stoppad efter inaktivitet.`))
+      .catch((error) => console.log(`[${stamp()}] [resources] Kunde inte stoppa Skyvern: ${error instanceof Error ? error.message : error}`));
+  }, Math.max(60_000, SKYVERN_LOCAL_IDLE_MS));
+}
+
 /** Signed, short-lived public CV link (validated by /api/cv-public with the same
  *  WORKER_SECRET HMAC). Self-hosted Skyvern can't take file uploads (its
  *  /upload_file storage is cloud-only), but its upload ACTION downloads from a
@@ -3467,6 +3723,12 @@ function skyvernOutputClickedSubmit(output: Record<string, unknown> | null | und
 // outcome of the first run doesn't change because we ask again 20 minutes later.
 const skyvernRunsByJob = new Map<string, number>();
 const SKYVERN_MIN_RERUN_MS = Number(process.env.SKYVERN_MIN_RERUN_MS ?? String(6 * 60 * 60 * 1000));
+let skyvernGlobalCooldownUntil = 0;
+let stagehandGlobalCooldownUntil = 0;
+
+function isLlmCapacityError(message: string): boolean {
+  return /429|402|503|quota|rate.?limit|resource_exhausted|service.?unavailable|high demand|insufficient balance|accessdenied\.unpurchased/i.test(message);
+}
 
 async function runSkyvernFallback(args: {
   item: QueueItem;
@@ -3476,6 +3738,9 @@ async function runSkyvernFallback(args: {
 }): Promise<SkyvernFallbackResult> {
   if (!SKYVERN_ENABLED) {
     return { attempted: false, submitted: false, reason: 'skyvern_disabled' };
+  }
+  if (Date.now() < skyvernGlobalCooldownUntil) {
+    return { attempted: false, submitted: false, reason: `skyvern_rate_limit_cooldown_until_${new Date(skyvernGlobalCooldownUntil).toISOString()}` };
   }
   // Both memory (fast) and the DB-backed timestamp (survives worker deploys).
   const persisted = args.item.skyvernLastRunAt ? Date.parse(args.item.skyvernLastRunAt) : 0;
@@ -3487,6 +3752,7 @@ async function runSkyvernFallback(args: {
   skyvernRunsByJob.set(args.item.jobKey, Date.now());
   const provider = args.provider || providerForUrl(args.item.applyUrl);
   try {
+    await ensureLocalSkyvern();
     await report(args.item.jobKey, 'Skyvern fallback startar', `${provider} · ${args.reason}`);
     let cv: { s3Uri?: string; presignedUrl?: string; filename?: string } | null = null;
     try {
@@ -3630,6 +3896,10 @@ async function runSkyvernFallback(args: {
       errors: current.errors,
       stepCount: current.step_count,
     });
+    if (isLlmCapacityError(reason)) {
+      skyvernGlobalCooldownUntil = Date.now() + 15 * 60 * 1000;
+      await report(args.item.jobKey, 'Skyvern pausad efter modellkvot', 'Fallback-motorn försöker inte igen förrän kvotens cooldown har löpt ut.');
+    }
     if (clickedSubmit) {
       await api('/api/worker/unverified-submission', {
         method: 'POST',
@@ -3651,6 +3921,9 @@ async function runSkyvernFallback(args: {
     return { attempted: true, submitted: false, clickedSubmit, runId, appUrl: current.app_url, reason };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    if (isLlmCapacityError(message)) {
+      skyvernGlobalCooldownUntil = Date.now() + 15 * 60 * 1000;
+    }
     await report(args.item.jobKey, 'Skyvern fallback misslyckades', message);
     await deadLetter(args.item.jobKey, 'skyvern_fallback_error', message, {
       applyUrl: args.item.applyUrl,
@@ -3658,6 +3931,8 @@ async function runSkyvernFallback(args: {
       stageReport: args.stageReport,
     });
     return { attempted: true, submitted: false, reason: message };
+  } finally {
+    scheduleLocalSkyvernShutdown();
   }
 }
 
@@ -3670,6 +3945,13 @@ async function runLocalStagehandOwnedFullApply(args: {
   if (!STAGEHAND_ENABLED || !STAGEHAND_LOCAL || !STAGEHAND_LOCAL_OWNED) {
     await report(args.item.jobKey, 'Lokal Stagehand ej aktiv', 'STAGEHAND_ENABLED/STAGEHAND_LOCAL/STAGEHAND_LOCAL_OWNED är avstängt.');
     return { attempted: false, submitted: false, reason: 'stagehand_local_owned_disabled' };
+  }
+  if (Date.now() < stagehandGlobalCooldownUntil) {
+    return {
+      attempted: false,
+      submitted: false,
+      reason: `stagehand_model_cooldown_until_${new Date(stagehandGlobalCooldownUntil).toISOString()}`,
+    };
   }
   const localKey = stagehandLocalKey(args.item);
   if (!localKey) {
@@ -3686,11 +3968,15 @@ async function runLocalStagehandOwnedFullApply(args: {
   let sawSubmitEvidence = false;
   const provider = args.provider || providerForUrl(args.item.applyUrl);
   const beforeUrl = normalizeApplyUrl(args.item.applyUrl);
+  const profileDir = localStagehandProfileDir(args.item);
 
   try {
     ensureStagehandChromePath();
     const { Stagehand } = await import('@browserbasehq/stagehand');
-    const profileDir = localStagehandProfileDir(args.item);
+    // A worker crash used to orphan Chrome and its SingletonLock. Clean that
+    // exact per-user profile before launch so the next application self-heals.
+    await stopStagehandProfileBrowser(profileDir);
+    await sleep(500);
     fs.mkdirSync(profileDir, { recursive: true });
     const logger = (line: { message?: string; category?: string }) => {
       if (line?.message && /error|warn|captcha|action|agent/i.test(line.message)) {
@@ -3737,6 +4023,10 @@ async function runLocalStagehandOwnedFullApply(args: {
     await ownedPage.goto(beforeUrl, { waitUntil: 'domcontentloaded', timeoutMs: 45_000 });
     await ownedPage.waitForLoadState('domcontentloaded', 15_000).catch(() => {});
     await ownedPage.waitForTimeout(1200);
+    if (await dismissCookieBannerStagehand(ownedPage)) {
+      await report(args.item.jobKey, 'Cookie-banner hanterad', 'Stagehand fortsätter på formuläret utan att använda ett agentsteg.');
+      await ownedPage.waitForTimeout(700);
+    }
     agentCv = await prepareCvForBrowserAgent(args.item.jobKey).catch(() => null);
     if (agentCv) {
       await report(args.item.jobKey, 'CV tillgängligt för Stagehand', agentCv.filename);
@@ -3800,10 +4090,29 @@ async function runLocalStagehandOwnedFullApply(args: {
           throw new Error(`local Stagehand exceeded ${Math.round(STAGEHAND_OWNED_DEADLINE_MS / 1000)}s deadline — handing over to fallback chain`);
         })(),
       ]);
-    } finally {
-      clearInterval(heartbeat);
-    }
-    await ownedPage.waitForLoadState('networkidle', 20_000).catch(() => {});
+      } finally {
+        clearInterval(heartbeat);
+      }
+      // Stagehand reports provider quota failures as a normal agent result in
+      // some adapters. Do not spend another continuation attempt, inspect form
+      // validation, or start Skyvern with the same exhausted provider. Move to
+      // the next configured LLM immediately.
+      if (isLlmCapacityError(String(result.message ?? ''))) {
+        const capacityReason = String(result.message ?? 'LLM capacity exhausted');
+        await report(
+          args.item.jobKey,
+          'Stagehand kvotfel — provar fallback-LLM',
+          `${args.item.stagehandLlm?.provider || 'unknown'}: ${capacityReason.slice(0, 160)}`,
+        );
+        return {
+          attempted: true,
+          submitted: false,
+          clickedSubmit: false,
+          reason: capacityReason,
+          capacityError: true,
+        };
+      }
+      await ownedPage.waitForLoadState('networkidle', 20_000).catch(() => {});
     await ownedPage.waitForTimeout(2000);
     const actionText = JSON.stringify(result.actions ?? []).slice(0, 5000);
     // Only count a REAL final-submit phrase. A bare "Ansök"/"Apply" click usually just
@@ -3898,11 +4207,17 @@ async function runLocalStagehandOwnedFullApply(args: {
     return { attempted: true, submitted: false, clickedSubmit, reason };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    if (isLlmCapacityError(message)) {
+      stagehandGlobalCooldownUntil = Date.now() + 15 * 60 * 1000;
+      await report(args.item.jobKey, 'Stagehand pausad efter modellkvot', 'Agentmotorn försöker inte samma kvotblockerade modell för varje jobb.');
+    }
     await report(args.item.jobKey, 'Lokal Stagehand-superagent misslyckades', message);
     // Preserve submit evidence through the error path — see sawSubmitEvidence above.
     return { attempted: true, submitted: false, clickedSubmit: sawSubmitEvidence, reason: message };
   } finally {
     await stagehand?.close({ force: true }).catch(() => {});
+    await sleep(500);
+    await stopStagehandProfileBrowser(profileDir);
     if (agentCv?.path) fs.unlink(agentCv.path, () => {});
   }
 }
@@ -4131,8 +4446,8 @@ export async function attemptAccountAutomation(page: Page, item: QueueItem): Pro
 }
 
 export async function clickSubmit(page: Page): Promise<{ clicked: boolean; strategy: string }> {
-  if (await clickAction(page, SUBMIT_ACTIONS)) return { clicked: true, strategy: 'label' };
-
+  // Prefer an actual form submit control. Many SPAs use the same visible label
+  // for the CTA that merely opens a drawer and for the final submit button.
   for (const root of pageRoots(page)) {
     const submit = root.locator('form button[type=submit], form input[type=submit], button[type=submit], input[type=submit]').first();
     if ((await submit.count().catch(() => 0)) > 0) {
@@ -4146,6 +4461,8 @@ export async function clickSubmit(page: Page): Promise<{ clicked: boolean; strat
       if (clicked) return { clicked: true, strategy: 'type_submit' };
     }
   }
+
+  if (await clickAction(page, SUBMIT_ACTIONS)) return { clicked: true, strategy: 'label' };
 
   for (const root of pageRoots(page)) {
     const requested = await root.evaluate(() => {
@@ -4218,7 +4535,7 @@ function requiresHumanTruth(missing: MissingField[]): boolean {
     // CAPTCHA is deliberately NOT here: it should retry/diagnose through the
     // browser chain instead of being treated as missing truthful user data.
     // Identity/authorization walls (BankID, 2FA, personnummer, references) require a human.
-    return /bankid|2fa|two.?factor|mfa|verification|verifiering|kod|code|personnummer|social security|ssn|national id|passnummer|passport|referens|reference/.test(text);
+    return /bankid|2fa|two.?factor|mfa|verification|verifiering|kod|code|personnummer|social security|ssn|national id|passnummer|passport|referens|reference|videofråga|video question|videosvar|camera|kamera/.test(text);
   });
 }
 
@@ -5515,6 +5832,48 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
                 }
               }
               const finalValidationErrors = await visibleValidationErrors(page);
+              if (finalValidationErrors.length > 0) {
+                const finalMissing = await requiredStillMissing(page);
+                const reason = `submit validation unresolved: ${finalValidationErrors.join(' · ').slice(0, 240)}`;
+                await api('/api/worker/submit-failed', {
+                  method: 'POST',
+                  body: JSON.stringify({ jobKey: item.jobKey, reason }),
+                }).catch(() => {});
+                await deadLetter(item.jobKey, 'submit_validation_unresolved', reason, await capture(page, {
+                  applyUrl: item.applyUrl,
+                  provider,
+                  stageReport,
+                  validationErrors,
+                  finalValidationErrors,
+                  finalMissing,
+                }));
+                if (requiresHumanTruth(finalMissing)) {
+                  await parkWaitpoint({
+                    item,
+                    kind: 'ANSWER_QUESTION',
+                    summary: `Portalen kräver ett steg som inte kan skapas från sparad profil: ${finalMissing.map((field) => field.label).join(' · ').slice(0, 260)}`,
+                    filled: allFilled,
+                    missing: finalMissing,
+                    provider,
+                    stageReport,
+                  }).catch(() => null);
+                  await reportTask(item, 'BLOCKED_HUMAN', 'REQUIRED_HUMAN_INPUT_AFTER_SUBMIT', {
+                    provider,
+                    stageReport,
+                    lastError: reason,
+                  });
+                  await report(item.jobKey, 'Exakt komplettering krävs', finalMissing.map((field) => field.label).join(' · ').slice(0, 240));
+                } else {
+                  await requestProfileFields(item.jobKey, finalMissing);
+                  await reportTask(item, 'RETRY_SCHEDULED', 'SUBMIT_VALIDATION_RETRY', {
+                    provider,
+                    stageReport,
+                    lastError: reason,
+                  });
+                  await report(item.jobKey, 'Validering kvar — återköar autonomt', finalValidationErrors.join(' · ').slice(0, 240));
+                }
+                return;
+              }
               await deadLetter(item.jobKey, 'submit_unverified', 'submit clicked but no success signal detected', await capture(page, {
                 applyUrl: item.applyUrl,
                 provider,
@@ -5861,13 +6220,45 @@ async function main() {
     }
   }
 
-  // Local mode: one persistent profile reused across jobs.
-  const session = await acquire(HEADLESS);
-  process.on('SIGTERM', () => session.close().then(() => process.exit(0)));
-  process.on('SIGINT', () => session.close().then(() => process.exit(0)));
-  while (true) {
-    await tick(session.context);
-    await sleep(POLL_INTERVAL_MS);
+  // Local mode: supervise the persistent browser. Previously a failed Chromium
+  // launch rejected main(), while the process-level unhandledRejection handler
+  // kept Node alive with no tick loop. launchd then saw a "healthy" worker that
+  // could never claim another task. Keep reacquiring until shutdown instead.
+  let currentSession: Session | null = null;
+  let stopping = false;
+  const stop = async () => {
+    stopping = true;
+    await currentSession?.close().catch(() => {});
+    process.exit(0);
+  };
+  process.once('SIGTERM', () => { void stop(); });
+  process.once('SIGINT', () => { void stop(); });
+
+  let browserFailures = 0;
+  while (!stopping) {
+    try {
+      currentSession = await acquire(HEADLESS);
+      browserFailures = 0;
+      let browserClosed = false;
+      currentSession.context.once('close', () => { browserClosed = true; });
+      while (!stopping && !browserClosed) {
+        await tick(currentSession.context);
+        await sleep(POLL_INTERVAL_MS);
+      }
+      if (!stopping) console.error('[browser-supervisor] Chromium stängdes oväntat; startar om.');
+    } catch (error) {
+      browserFailures += 1;
+      console.error(
+        `[browser-supervisor] Kunde inte starta Chromium (försök ${browserFailures}):`,
+        error instanceof Error ? error.message : error,
+      );
+    } finally {
+      await currentSession?.close().catch(() => {});
+      currentSession = null;
+    }
+    if (stopping) break;
+    clearStaleProfileLocks('shared');
+    await sleep(Math.min(30_000, 2_000 * Math.max(1, browserFailures)));
   }
 }
 

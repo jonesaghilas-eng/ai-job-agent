@@ -6,18 +6,18 @@ export interface NavItem {
   href: string;
   label: string;
   icon: LucideIcon;
-  group: 'main' | 'account';
+  group: 'workspace' | 'activity' | 'account';
 }
 
 export const NAV_ITEMS: NavItem[] = [
-  { href: '/', label: 'Overview', icon: LayoutDashboard, group: 'main' },
-  { href: '/onboarding', label: 'Strategi', icon: Target, group: 'main' },
-  { href: '/session', label: 'Kör agenten', icon: Play, group: 'main' },
-  { href: '/applications', label: 'Ansökningar', icon: ListChecks, group: 'main' },
-  { href: '/runs', label: 'Runs', icon: History, group: 'main' },
-  { href: '/insights', label: 'Insights', icon: BarChart3, group: 'main' },
-  { href: '/profile', label: 'Profile', icon: User, group: 'account' },
-  { href: '/settings', label: 'Settings', icon: Settings, group: 'account' },
+  { href: '/', label: 'Översikt', icon: LayoutDashboard, group: 'workspace' },
+  { href: '/session', label: 'Kör agenten', icon: Play, group: 'workspace' },
+  { href: '/applications', label: 'Ansökningar', icon: ListChecks, group: 'workspace' },
+  { href: '/onboarding', label: 'Strategi', icon: Target, group: 'workspace' },
+  { href: '/runs', label: 'Historik', icon: History, group: 'activity' },
+  { href: '/insights', label: 'Insikter', icon: BarChart3, group: 'activity' },
+  { href: '/profile', label: 'Profil', icon: User, group: 'account' },
+  { href: '/settings', label: 'Inställningar', icon: Settings, group: 'account' },
 ];
 
 export function isActive(pathname: string, href: string): boolean {

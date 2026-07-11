@@ -20,7 +20,7 @@ type ApiKey = { id: string; provider: string; label: string | null; masked: stri
 type Profile = { default_provider: string | null; default_model: string | null; premium_model: string | null };
 
 const keySchema = z.object({
-  provider: z.enum(['anthropic', 'openai', 'xai', 'deepseek', 'alibaba']),
+  provider: z.enum(['anthropic', 'openai', 'xai', 'deepseek', 'alibaba', 'google']),
   label: z.string().max(60).optional(),
   apiKey: z.string().min(8, 'That key looks too short.'),
 });
@@ -47,14 +47,13 @@ export default function SettingsPage() {
       if (k.success) setKeys(k.keys);
       if (p.success) setProfile(p.profile);
     } catch {
-      toast.error('Could not load settings.');
+      toast.error('Kunde inte läsa inställningarna.');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     void load();
   }, []);
 
@@ -78,23 +77,23 @@ export default function SettingsPage() {
       const data = await res.json().catch(() => null);
       if (res.ok && data?.success) {
         reset({ provider: values.provider, label: '', apiKey: '' });
-        toast.success('Key saved and encrypted.');
+        toast.success('Nyckeln är sparad och krypterad.');
         await load();
         return;
       }
       if (res.status === 401) {
-        toast.error('You are signed out — reload the page and sign in, then save again.');
+        toast.error('Du är utloggad. Ladda om sidan och försök igen.');
         return;
       }
-      toast.error(data?.error ?? `Could not save key (HTTP ${res.status}).`);
+      toast.error(data?.error ?? `Kunde inte spara nyckeln (HTTP ${res.status}).`);
     } catch (err) {
-      toast.error(err instanceof Error ? `Could not save key: ${err.message}` : 'Could not save key — network error.');
+      toast.error(err instanceof Error ? `Kunde inte spara nyckeln: ${err.message}` : 'Kunde inte spara nyckeln — nätverksfel.');
     }
   };
 
   // Surface validation blocks: without this, an invalid field silently prevents
   // submit (the provider field has no inline error slot) and looks like a no-op.
-  const onInvalid = () => toast.error('Check the form — pick a provider and paste a key (at least 8 characters).');
+  const onInvalid = () => toast.error('Kontrollera formuläret och klistra in en giltig nyckel.');
 
   const toggleActive = async (id: string, is_active: boolean) => {
     await fetch('/api/keys', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, is_active }) });
@@ -103,7 +102,7 @@ export default function SettingsPage() {
 
   const deleteKey = async (id: string) => {
     await fetch(`/api/keys?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
-    toast.success('Key removed.');
+    toast.success('Nyckeln är borttagen.');
     await load();
   };
 
@@ -112,30 +111,30 @@ export default function SettingsPage() {
     const data = await res.json();
     if (data.success) {
       setProfile(data.profile);
-      toast.success('Model preferences saved.');
+      toast.success('Modellvalen är sparade.');
     }
   };
 
   const models = activeProvider ? PROVIDERS[activeProvider].models : [];
 
   return (
-    <div className="mx-auto max-w-3xl px-5 py-10 sm:px-8">
+    <div className="mx-auto max-w-4xl px-5 py-7 sm:px-7">
       <PageHeader
-        eyebrow="Configuration"
-        title="Settings"
-        description="Connect any provider. Keys are encrypted at rest and used via the AI Gateway — never exposed to the browser."
+        eyebrow="Konfiguration"
+        title="Inställningar"
+        description="AI-leverantörer, krypterade nycklar och modellval för agentens olika arbetssteg."
       />
 
       <Card className="mb-6">
         <CardHeader>
-          <CardTitle className="flex items-center gap-2"><KeyRound className="size-4 text-brand" aria-hidden="true" /> Add an API key</CardTitle>
-          <CardDescription>Paste a key from any supported provider — the engine adapts automatically.</CardDescription>
+          <CardTitle className="flex items-center gap-2"><KeyRound className="size-4 text-brand" aria-hidden="true" /> Lägg till API-nyckel</CardTitle>
+          <CardDescription>Nyckeln krypteras lokalt och används aldrig direkt i webbläsaren.</CardDescription>
         </CardHeader>
         <CardContent>
           <form onSubmit={handleSubmit(addKey, onInvalid)} className="grid gap-4">
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
-                <Label htmlFor="provider" className="mb-1.5 block">Provider</Label>
+                <Label htmlFor="provider" className="mb-1.5 block">Leverantör</Label>
                 <Controller
                   control={control}
                   name="provider"
@@ -149,21 +148,21 @@ export default function SettingsPage() {
                   )}
                 />
                 <a href={PROVIDERS[provider].consoleUrl} target="_blank" rel="noreferrer" className="mt-1.5 inline-flex items-center gap-1 text-xs text-brand hover:underline">
-                  Get a key <ExternalLink className="size-3" aria-hidden="true" />
+                  Hämta nyckel <ExternalLink className="size-3" aria-hidden="true" />
                 </a>
               </div>
               <div>
-                <Label htmlFor="label" className="mb-1.5 block">Label (optional)</Label>
-                <Input id="label" {...register('label')} placeholder="e.g. Personal DeepSeek" />
+                <Label htmlFor="label" className="mb-1.5 block">Namn (valfritt)</Label>
+                <Input id="label" {...register('label')} placeholder="Till exempel Personlig DeepSeek" />
               </div>
             </div>
             <div>
-              <Label htmlFor="apiKey" className="mb-1.5 block">API key</Label>
+              <Label htmlFor="apiKey" className="mb-1.5 block">API-nyckel</Label>
               <Input id="apiKey" type="password" autoComplete="off" {...register('apiKey')} placeholder={PROVIDERS[provider].keyHint} aria-invalid={Boolean(errors.apiKey)} />
               {errors.apiKey && <p className="mt-1 text-xs text-destructive">{errors.apiKey.message}</p>}
             </div>
             <div>
-              <Button type="submit" disabled={isSubmitting}><Plus aria-hidden="true" /> {isSubmitting ? 'Saving…' : 'Save key'}</Button>
+              <Button type="submit" disabled={isSubmitting}><Plus aria-hidden="true" /> {isSubmitting ? 'Sparar…' : 'Spara nyckel'}</Button>
             </div>
           </form>
         </CardContent>
@@ -171,14 +170,14 @@ export default function SettingsPage() {
 
       <Card className="mb-6">
         <CardHeader>
-          <CardTitle>Your keys</CardTitle>
-          <CardDescription>Stored encrypted (AES-256-GCM). Only a masked hint is shown.</CardDescription>
+          <CardTitle>Dina nycklar</CardTitle>
+          <CardDescription>Krypterade med AES-256-GCM. Endast en maskerad del visas.</CardDescription>
         </CardHeader>
         <CardContent>
           {loading ? (
             <div className="space-y-3"><Skeleton className="h-12 w-full" /><Skeleton className="h-12 w-full" /></div>
           ) : keys.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No keys yet. Add one above to activate the agent.</p>
+            <p className="text-sm text-muted-foreground">Inga nycklar ännu. Lägg till en ovan för att aktivera agenten.</p>
           ) : (
             <ul className="divide-y divide-border">
               {keys.map((k) => (

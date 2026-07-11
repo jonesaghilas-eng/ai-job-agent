@@ -1,0 +1,229 @@
+import AppKit
+import Foundation
+import OSLog
+
+@MainActor
+final class LocalRuntime: ObservableObject {
+  @Published private(set) var state: RuntimeState = .starting(message: "Kontrollerar den lokala tjänsten")
+  @Published private(set) var browserState: BrowserState = .idle
+  @Published private(set) var reloadToken = UUID()
+  @Published private(set) var currentURL: URL
+
+  private let log = Logger(subsystem: "com.nexus.desktop", category: "runtime")
+  // Health checks reach the local Next server directly. The UI itself uses the
+  // private `nexus://` scheme handled by LocalServerSchemeHandler so WebKit does
+  // not reject loopback HTTP navigation on this macOS installation.
+  private let healthBaseURL = URL(string: "http://127.0.0.1:3210")!
+  private let browserBaseURL = URL(string: "nexus://app")!
+  private var recoveryProcess: Process?
+  private var healthTask: Task<Void, Never>?
+  private var monitorTask: Task<Void, Never>?
+  private var recoveryStartedAt: Date?
+
+  init() {
+    currentURL = browserBaseURL.appendingPathComponent("applications")
+  }
+
+  deinit {
+    healthTask?.cancel()
+    monitorTask?.cancel()
+  }
+
+  func start(forceRestart: Bool = false) {
+    healthTask?.cancel()
+    monitorTask?.cancel()
+    browserState = .idle
+    state = .starting(message: forceRestart ? "Startar om Nexus" : "Kontrollerar den lokala tjänsten")
+    recoveryStartedAt = Date()
+
+    healthTask = Task { [weak self] in
+      guard let self else { return }
+
+      if forceRestart {
+        await runRecoveryCommand(.kickstart)
+      }
+
+      if await isHealthy() {
+        becomeReady()
+        return
+      }
+
+      state = .starting(message: "Väcker den lokala tjänsten")
+      await runRecoveryCommand(launchAgentExists ? .kickstart : .bootstrap)
+      await waitUntilHealthy()
+    }
+  }
+
+  func reload() {
+    browserState = .loading
+    reloadToken = UUID()
+  }
+
+  func openApplications() {
+    navigate(to: "applications")
+  }
+
+  func openProfile() {
+    navigate(to: "profile")
+  }
+
+  func openDiagnostics() {
+    NSWorkspace.shared.open(repositoryURL.appendingPathComponent(".nexus-local"))
+  }
+
+  func updateBrowserState(_ newState: BrowserState) {
+    browserState = newState
+  }
+
+  private func navigate(to path: String) {
+    currentURL = browserBaseURL.appendingPathComponent(path)
+    browserState = .loading
+    reloadToken = UUID()
+  }
+
+  private func waitUntilHealthy() async {
+    for attempt in 1...90 {
+      guard !Task.isCancelled else { return }
+
+      if await isHealthy() {
+        becomeReady()
+        return
+      }
+
+      let elapsed = Int(Date().timeIntervalSince(recoveryStartedAt ?? Date()))
+      state = .starting(message: startupMessage(attempt: attempt, elapsed: elapsed))
+      try? await Task.sleep(for: .seconds(1))
+    }
+
+    state = .unavailable(
+      message: "Den lokala tjänsten svarade inte inom 90 sekunder. Öppna diagnostiken för loggar eller försök starta om."
+    )
+  }
+
+  private func startupMessage(attempt: Int, elapsed: Int) -> String {
+    if attempt < 10 { return "Startar API och worker" }
+    if attempt < 35 { return "Förbereder databas och lokal arbetsyta (\(elapsed) s)" }
+    return "Bygger klart den lokala tjänsten (\(elapsed) s)"
+  }
+
+  private func becomeReady() {
+    log.info("Local runtime is ready")
+    state = .ready
+    browserState = .loading
+    reloadToken = UUID()
+    startHealthMonitorIfNeeded()
+  }
+
+  private func startHealthMonitorIfNeeded() {
+    guard monitorTask == nil else { return }
+
+    monitorTask = Task { [weak self] in
+      guard let self else { return }
+
+      while !Task.isCancelled {
+        try? await Task.sleep(for: .seconds(5))
+        guard !Task.isCancelled else { return }
+
+        guard !(await isHealthy()) else { continue }
+
+        log.warning("Local runtime became unavailable; requesting launchd recovery")
+        state = .starting(message: "Återansluter till den lokala tjänsten")
+        recoveryStartedAt = Date()
+        await runRecoveryCommand(.kickstart)
+        await waitUntilHealthy()
+      }
+    }
+  }
+
+  private func isHealthy() async -> Bool {
+    var request = URLRequest(url: healthBaseURL.appendingPathComponent("api/health"))
+    request.timeoutInterval = 2
+
+    do {
+      let (_, response) = try await URLSession.shared.data(for: request)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      if code != 200 {
+        recordDiagnostic("health status=\(code)")
+      }
+      return code == 200
+    } catch {
+      recordDiagnostic("health error=\(error.localizedDescription)")
+      return false
+    }
+  }
+
+  private func recordDiagnostic(_ message: String) {
+    let timestamp = ISO8601DateFormatter().string(from: Date())
+    let file = repositoryURL.appendingPathComponent(".nexus-local/runtime.log")
+    let data = "[\(timestamp)] \(message)\n".data(using: .utf8)
+    guard let data else { return }
+    if FileManager.default.fileExists(atPath: file.path), let handle = try? FileHandle(forWritingTo: file) {
+      defer { try? handle.close() }
+      _ = try? handle.seekToEnd()
+      try? handle.write(contentsOf: data)
+    } else {
+      try? data.write(to: file, options: .atomic)
+    }
+  }
+
+  private enum RecoveryCommand {
+    case kickstart
+    case bootstrap
+  }
+
+  private func runRecoveryCommand(_ command: RecoveryCommand) async {
+    guard recoveryProcess == nil else { return }
+
+    let process = Process()
+    switch command {
+    case .kickstart:
+      process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+      process.arguments = ["kickstart", "-k", "gui/\(getuid())/com.nexus.desktop.local"]
+    case .bootstrap:
+      process.executableURL = URL(fileURLWithPath: "/bin/bash")
+      process.arguments = [repositoryURL.appendingPathComponent("mac-app/run-local-stack.sh").path]
+    }
+
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+
+    await withCheckedContinuation { continuation in
+      // `launchctl kickstart` can exit before the next line after `run()`.
+      // Installing the handler first avoids a lost completion and a desktop
+      // window stuck indefinitely at "Startar Nexus".
+      process.terminationHandler = { [weak self] _ in
+        Task { @MainActor in
+          self?.recoveryProcess = nil
+          continuation.resume()
+        }
+      }
+
+      do {
+        try process.run()
+        recoveryProcess = process
+      } catch {
+        recoveryProcess = nil
+        log.error("Recovery command failed: \(error.localizedDescription, privacy: .public)")
+        continuation.resume()
+      }
+    }
+  }
+
+  private var launchAgentExists: Bool {
+    FileManager.default.fileExists(
+      atPath: FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/LaunchAgents/com.nexus.desktop.local.plist").path
+    )
+  }
+
+  private var repositoryURL: URL {
+    if let configured = ProcessInfo.processInfo.environment["NEXUS_REPO"], !configured.isEmpty {
+      return URL(fileURLWithPath: configured, isDirectory: true)
+    }
+
+    return Bundle.main.bundleURL
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+  }
+}

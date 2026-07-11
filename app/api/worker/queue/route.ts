@@ -190,6 +190,7 @@ export async function GET(req: Request) {
         apiKey: string;
         baseUrl: string;
         model: string;
+        provider: string;
       } | null = null;
       try {
         const llm = await resolveLlmForUser(
@@ -200,12 +201,28 @@ export async function GET(req: Request) {
             apiKey: llm.score.apiKey,
             baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
             model: llm.score.model.replace('alibaba/', ''),
+            provider: 'alibaba',
           };
         } else if (llm && llm.score.provider === 'deepseek' && llm.score.apiKey) {
           stagehandLlm = {
             apiKey: llm.score.apiKey,
             baseUrl: 'https://api.deepseek.com/v1',
             model: 'deepseek-chat',
+            provider: 'deepseek',
+          };
+        } else if (llm && llm.score.provider === 'google' && llm.score.apiKey) {
+          stagehandLlm = {
+            apiKey: llm.score.apiKey,
+            baseUrl: '',
+            model: llm.score.model,
+            provider: 'google',
+          };
+        } else if (llm && llm.score.provider === 'openrouter' && llm.score.apiKey) {
+          stagehandLlm = {
+            apiKey: llm.score.apiKey,
+            baseUrl: 'https://openrouter.ai/api/v1',
+            model: llm.score.model,
+            provider: 'openrouter',
           };
         }
       } catch {

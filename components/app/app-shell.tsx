@@ -10,6 +10,8 @@ import { NAV_ITEMS, isActive } from './nav';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
+import { NexusMark } from './nexus-mark';
+import { RuntimeStatus } from './runtime-status';
 
 function openCommand() {
   window.dispatchEvent(new Event('nexus:command'));
@@ -18,6 +20,7 @@ function openCommand() {
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const reduceMotion = useReducedMotion();
+  const currentPage = NAV_ITEMS.find((item) => isActive(pathname, item.href));
 
   // Sign-in is fully chrome-less (no nav at all).
   if (pathname.startsWith('/signin')) {
@@ -30,10 +33,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return (
       <div className="min-h-screen bg-gradient-to-b from-accent/30 via-background to-background">
         <header className="flex h-14 items-center px-6">
-          <Link href="/" className="flex items-center gap-2 font-display text-lg">
-            <span className="grid size-7 place-items-center rounded-md bg-foreground text-background">N</span>
-            Nexus
-          </Link>
+          <Link href="/"><NexusMark /></Link>
         </header>
         <main className="px-4 pb-20 pt-2">{children}</main>
       </div>
@@ -45,7 +45,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <Sidebar />
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-30 flex h-14 items-center gap-3 border-b border-border bg-background/80 px-4 backdrop-blur md:px-6">
+        <header className="sticky top-0 z-30 flex h-14 items-center gap-3 border-b border-border bg-background/92 px-4 backdrop-blur md:px-5">
           {/* Mobile menu */}
           <Sheet>
             <SheetTrigger
@@ -57,7 +57,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </SheetTrigger>
             <SheetContent side="left" className="w-72 p-0">
               <SheetHeader className="border-b border-border px-5 py-4">
-                <SheetTitle className="font-display text-lg">Nexus</SheetTitle>
+                <SheetTitle><NexusMark /></SheetTitle>
               </SheetHeader>
               <nav className="flex flex-col gap-1 p-3" aria-label="Primary">
                 {NAV_ITEMS.map(({ href, label, icon: Icon }) => (
@@ -80,11 +80,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </SheetContent>
           </Sheet>
 
+          <span className="hidden min-w-28 text-sm font-semibold text-foreground md:block">{currentPage?.label ?? 'Nexus'}</span>
+
           {/* Command palette trigger */}
           <button
             type="button"
             onClick={openCommand}
-            className="flex h-9 w-full max-w-xs cursor-pointer items-center gap-2 rounded-md border border-border bg-card px-3 text-sm text-muted-foreground transition-colors hover:bg-accent/50"
+            className="flex h-9 w-full max-w-sm cursor-pointer items-center gap-2 rounded-md border border-border bg-card px-3 text-sm text-muted-foreground shadow-sm transition-colors hover:border-foreground/20 hover:bg-accent/50"
           >
             <Search className="size-4" aria-hidden="true" />
             Search…
@@ -92,6 +94,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               ⌘K
             </kbd>
           </button>
+          <div className="ml-auto"><RuntimeStatus /></div>
         </header>
 
         <main className="min-w-0 flex-1">

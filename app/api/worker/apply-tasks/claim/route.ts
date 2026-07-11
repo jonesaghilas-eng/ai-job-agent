@@ -26,6 +26,24 @@ export async function GET(req: Request) {
   );
 
   await runAsOperator(async () => {
+    // The desktop runtime has exactly one local worker. After an app/worker
+    // restart, a lease owned by the previous PID is an orphan immediately; do
+    // not wait 15 minutes while a second task starts beside it.
+    if (process.env.NEXUS_LOCAL_MODE === 'true') {
+      await prisma.applyTask.updateMany({
+        where: {
+          status: ApplyTaskStatus.BROWSER_RUNNING,
+          worker_id: { not: workerId },
+        },
+        data: {
+          status: ApplyTaskStatus.RETRY_SCHEDULED,
+          phase: 'LOCAL_WORKER_RESTART_RETRY',
+          lease_until: null,
+          worker_id: null,
+          next_attempt_at: now,
+        },
+      });
+    }
     // A BROWSER_RUNNING task with a NULL lease is orphaned (lease expired mid-run,
     // the update route re-set BROWSER_RUNNING without re-arming the lease, then the
     // worker died) — sweep those too once they're a lease window old, or they hang forever.
@@ -101,8 +119,15 @@ export async function GET(req: Request) {
   );
 
   const claimed: typeof tasks = [];
-  const usedProviders = new Set<string>();
-  const usedUsers = new Set<string>();
+  const active = await prisma.applyTask.findMany({
+    where: {
+      status: ApplyTaskStatus.BROWSER_RUNNING,
+      lease_until: { gt: now },
+    },
+    select: { provider: true, user_id: true },
+  });
+  const usedProviders = new Set(active.map((task) => task.provider || 'Generic'));
+  const usedUsers = new Set(active.map((task) => task.user_id).filter(Boolean));
   for (const task of tasks) {
     if (claimed.length >= limit) break;
     const taskJob = taskJobById.get(task.job_id);
@@ -297,6 +322,7 @@ export async function GET(req: Request) {
         apiKey: string;
         baseUrl: string;
         model: string;
+        provider: string;
       } | null = null;
       try {
         const llm = await resolveLlmForUser(
@@ -307,12 +333,28 @@ export async function GET(req: Request) {
             apiKey: llm.score.apiKey,
             baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
             model: llm.score.model.replace('alibaba/', ''),
+            provider: 'alibaba',
           };
         } else if (llm && llm.score.provider === 'deepseek' && llm.score.apiKey) {
           stagehandLlm = {
             apiKey: llm.score.apiKey,
             baseUrl: 'https://api.deepseek.com/v1',
             model: 'deepseek-chat',
+            provider: 'deepseek',
+          };
+        } else if (llm && llm.score.provider === 'google' && llm.score.apiKey) {
+          stagehandLlm = {
+            apiKey: llm.score.apiKey,
+            baseUrl: '',
+            model: llm.score.model,
+            provider: 'google',
+          };
+        } else if (llm && llm.score.provider === 'openrouter' && llm.score.apiKey) {
+          stagehandLlm = {
+            apiKey: llm.score.apiKey,
+            baseUrl: 'https://openrouter.ai/api/v1',
+            model: llm.score.model,
+            provider: 'openrouter',
           };
         }
       } catch {
@@ -324,7 +366,10 @@ export async function GET(req: Request) {
           contextId: p.browserbase_context_id || null,
           autoSubmit: true,
           browserHealth: p.browser_health,
-          applyProfile: p.apply_profile,
+          applyProfile: {
+            ...p.apply_profile,
+            languages: p.languages.join(', '),
+          },
           engineStats: p.apply_engine_stats,
           stagehandLlm,
           applyAccount: {

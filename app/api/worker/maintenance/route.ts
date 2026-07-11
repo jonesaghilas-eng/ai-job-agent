@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { runAsOperator, runWithTenant, setOperator } from '@/lib/tenant';
-import { ApplyTaskStatus, refreshApplyRunCounts } from '@/lib/apply/run';
+import { ApplyTaskStatus, backfillApprovedApplyTasks, refreshApplyRunCounts } from '@/lib/apply/run';
 import { findInboxVerification } from '@/lib/apply/gmail-verification';
 import { GmailSendError } from '@/lib/apply/gmail';
 import { resolveWaitpoint, WaitpointNotOpenError } from '@/lib/waitpoint';
@@ -58,6 +58,7 @@ export async function POST(req: Request) {
   const staleBefore = new Date(now.getTime() - LEASE_MS);
 
   const result = await runAsOperator(async () => {
+    const durableBackfill = await backfillApprovedApplyTasks({ limit, dryRun });
     const staleTasks = await prisma.applyTask.findMany({
       where: {
         status: { in: [ApplyTaskStatus.BROWSER_RUNNING, ApplyTaskStatus.PREPARING] },
@@ -269,6 +270,7 @@ export async function POST(req: Request) {
     }
 
     return {
+      durableBackfill,
       staleTasks: staleTasks.length,
       staleSubmissionIntents: staleIntentJobs.length,
       refreshedRuns: runIds.length,

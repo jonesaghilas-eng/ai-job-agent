@@ -148,6 +148,7 @@ export async function createApplyRun(args: {
   const run = await prisma.$transaction(async (tx) => {
     const created = await tx.applyRun.create({
       data: {
+        user_id: args.user.id,
         status: ApplyRunStatus.RUNNING,
         mode: args.mode ?? 'FULL_AUTOPILOT',
         speed_profile: args.speedProfile ?? 'AGGRESSIVE_HUMAN',
@@ -228,4 +229,67 @@ export async function createApplyRun(args: {
       emailResults,
     },
   };
+}
+
+/**
+ * Bridge legacy APPROVED jobs into the durable runner.
+ *
+ * Older UI/batch paths only changed Job/Application status. The browser worker
+ * claims ApplyTask rows, so those jobs otherwise looked approved while the
+ * durable queue stayed empty. This sweep is deliberately idempotent: any job
+ * that has ever received an ApplyTask is left to that task's retry lifecycle.
+ */
+export async function backfillApprovedApplyTasks(args?: {
+  limit?: number;
+  dryRun?: boolean;
+}) {
+  const limit = Math.min(Math.max(args?.limit ?? 100, 1), 500);
+  const approved = await prisma.job.findMany({
+    where: {
+      status: 'APPROVED',
+      apply_method: { in: ['FORM', 'EXTERNAL'] },
+      OR: [{ apply_target: { not: null } }, { url: { not: '' } }],
+    },
+    orderBy: [{ score: 'desc' }, { created_at: 'asc' }],
+    take: limit,
+    select: { id: true, user_id: true },
+  });
+  if (approved.length === 0) return { candidates: 0, queued: 0, runIds: [] as string[] };
+
+  const existing = await prisma.applyTask.findMany({
+    where: { job_id: { in: approved.map((job) => job.id) } },
+    select: { job_id: true },
+  });
+  const existingJobIds = new Set(existing.map((task) => task.job_id));
+  const candidates = approved.filter((job) => !existingJobIds.has(job.id) && Boolean(job.user_id));
+  if (args?.dryRun || candidates.length === 0) {
+    return { candidates: candidates.length, queued: 0, runIds: [] as string[] };
+  }
+
+  const byUser = new Map<string, string[]>();
+  for (const job of candidates) {
+    const ids = byUser.get(job.user_id) ?? [];
+    ids.push(job.id);
+    byUser.set(job.user_id, ids);
+  }
+
+  const users = await prisma.user.findMany({
+    where: { id: { in: [...byUser.keys()] } },
+  });
+  const runIds: string[] = [];
+  let queued = 0;
+  for (const user of users) {
+    const jobIds = byUser.get(user.id) ?? [];
+    if (jobIds.length === 0) continue;
+    const created = await createApplyRun({
+      user,
+      jobIds,
+      maxJobs: jobIds.length,
+      mode: 'FULL_AUTOPILOT',
+      speedProfile: 'AGGRESSIVE_HUMAN',
+    });
+    runIds.push(created.run.id);
+    queued += created.summary.browserQueued;
+  }
+  return { candidates: candidates.length, queued, runIds };
 }

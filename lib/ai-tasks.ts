@@ -72,15 +72,39 @@ export interface ResolvedLlm {
   cover: LlmConfig;
 }
 
-export async function resolveLlmForUser(user: User): Promise<ResolvedLlm | null> {
+type LlmUser = Pick<User, 'id' | 'default_provider' | 'default_model' | 'premium_model'>;
+
+export async function resolveLlmForUser(user: LlmUser): Promise<ResolvedLlm | null> {
   // IMPORTANT: only consider real LLM-provider keys. The ApiKey table also holds
   // non-LLM secrets (Telegram bot token, session cookies, apply-account password);
   // without this filter the newest of THOSE would be picked and LLM resolution
   // (Telegram agent, scoring, cover letters) would silently break.
-  const key = await prisma.apiKey.findFirst({
-    where: { user_id: user.id, is_active: true, provider: { in: Object.keys(PROVIDERS) } },
-    orderBy: { updated_at: 'desc' },
-  });
+  const preferredProvider =
+    user.default_provider && user.default_provider in PROVIDERS
+      ? (user.default_provider as ProviderId)
+      : null;
+  // A newly-added key must not silently replace the provider selected in the
+  // profile. That previously made an OpenAI import disable DeepSeek-powered
+  // Stagehand even though DeepSeek was still the configured default.
+  const key =
+    (preferredProvider
+      ? await prisma.apiKey.findFirst({
+          where: {
+            user_id: user.id,
+            is_active: true,
+            provider: preferredProvider,
+          },
+          orderBy: { updated_at: 'desc' },
+        })
+      : null) ??
+    (await prisma.apiKey.findFirst({
+      where: {
+        user_id: user.id,
+        is_active: true,
+        provider: { in: Object.keys(PROVIDERS) },
+      },
+      orderBy: { updated_at: 'desc' },
+    }));
   if (!key) return null;
 
   const provider = key.provider as ProviderId;
@@ -112,7 +136,11 @@ export async function resolveLlmForUser(user: User): Promise<ResolvedLlm | null>
   // old "deepseek-v4-flash") that would otherwise 404 at the provider.
   const isValid = (m: string | null): m is string =>
     !!m && providerFromModel(m) === provider && modelsForProvider.includes(m);
-  const scoreModel = isValid(user.default_model) ? user.default_model : cheapest;
+  const isStructuredModel = (m: string | null): m is string =>
+    isValid(m) && !/reasoner|\br1\b/i.test(m);
+  // Scoring and strategy use structured output. Reasoning-only models are kept
+  // for explicit reranking/letter work, never selected as the bulk score model.
+  const scoreModel = isStructuredModel(user.default_model) ? user.default_model : cheapest;
   const coverModel = isValid(user.premium_model) ? user.premium_model : strongest;
 
   const base = { provider, apiKey, userId: user.id };

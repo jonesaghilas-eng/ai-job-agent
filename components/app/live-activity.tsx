@@ -176,16 +176,16 @@ export function LiveActivity({ className = '' }: { className?: string }) {
 
   return (
     <div className={`space-y-3 ${className}`}>
-      <div className="overflow-hidden rounded-xl border border-border bg-card">
+      <div className="overflow-hidden rounded-lg border border-border bg-card shadow-sm">
         <div className="border-b border-border px-4 py-3">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <p className="flex items-center gap-2 text-sm font-medium">
                 <Activity className="size-4 text-brand" aria-hidden="true" />
-                Operativ visualisering
+                Agentflöde
               </p>
               <p className="mt-1 text-xs text-muted-foreground">
-                Byggd från riktiga run-, job-, waitpoint- och worker-events. Inte en fristående status-text.
+                Manus, arbetskö och resultat — direkt från riktiga worker-events.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -222,8 +222,6 @@ export function LiveActivity({ className = '' }: { className?: string }) {
           isLoading={isLoading}
         />
 
-        <MissionPanel run={run} worker={worker} waitpointCount={waitpoints.length} />
-
         {waitpoints.length > 0 && (
           <div className="border-b border-amber-200 bg-amber-50/80 px-4 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -248,43 +246,45 @@ export function LiveActivity({ className = '' }: { className?: string }) {
 
         <Worklist data={worklist} />
 
-        <div className="grid gap-0 md:grid-cols-2">
-          <ActivityColumn
-            title="Sökning & scoring"
-            subtitle="Det agenten faktiskt hämtar, poängsätter och skriver."
-            empty={run ? 'Startar sökning och scoring…' : 'Inget sökflöde pågår.'}
-            isLoading={isLoading}
-            feed={sourcingFeed}
-          />
-          <ActivityColumn
-            title="Ansökningar & worker"
-            subtitle="Det som faktiskt skickar mejl, fyller formulär, skapar konton och fortsätter genom mjuka fel."
-            empty={
-              worker.queued || worker.waiting || worker.failed
-                ? 'Worker-status finns, men inga nya events ännu.'
-                : 'Välj jobb i Ansökningar för att starta worker-flödet.'
-            }
-            isLoading={isLoading}
-            feed={applyFeed}
-            footer={
-              <div className="border-t border-border">
-                <div className="grid grid-cols-4 gap-2 p-2 text-xs">
-                  <Metric icon={Globe} label="Kö" value={worker.queued} compact />
-                  <Metric icon={MousePointerClick} label="Aktiv" value={worker.active} compact />
-                  <Metric icon={Clock} label="Hårda blockers" value={worker.waiting} compact />
-                  <Metric icon={ShieldAlert} label="Patchkö" value={worker.failed} compact />
+        <details className="group border-t border-border">
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium hover:bg-muted/40">
+            <span>Teknisk aktivitetslogg</span>
+            <span className="text-xs font-normal text-muted-foreground">{feed.length} events · öppna för diagnostik</span>
+          </summary>
+          <div className="grid border-t border-border md:grid-cols-2">
+            <ActivityColumn
+              title="Sökning & poängsättning"
+              subtitle="Jobb som hämtas, poängsätts och får utkast."
+              empty={run ? 'Startar sökflödet…' : 'Inget sökflöde pågår.'}
+              isLoading={isLoading}
+              feed={sourcingFeed}
+            />
+            <ActivityColumn
+              title="Formulär & submit"
+              subtitle="Formulär, dokument, konton och verifiering."
+              empty={worker.queued || worker.waiting || worker.failed ? 'Väntar på nästa worker-event.' : 'Ingen ansökningsworker aktiv.'}
+              isLoading={isLoading}
+              feed={applyFeed}
+              footer={
+                <div className="border-t border-border">
+                  <div className="grid grid-cols-4 gap-2 p-2 text-xs">
+                    <Metric icon={Globe} label="Kö" value={worker.queued} compact />
+                    <Metric icon={MousePointerClick} label="Aktiv" value={worker.active} compact />
+                    <Metric icon={Clock} label="Blockers" value={worker.waiting} compact />
+                    <Metric icon={ShieldAlert} label="Patchkö" value={worker.failed} compact />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowDetails((v) => !v)}
+                    className="w-full border-t border-border px-2 py-1.5 text-xs text-muted-foreground hover:bg-muted/50"
+                  >
+                    {showDetails ? 'Visa bara milstolpar' : `Visa alla detaljsteg (${applyFeedAll.length})`}
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setShowDetails((v) => !v)}
-                  className="w-full border-t border-border px-2 py-1.5 text-xs text-muted-foreground hover:bg-muted/50"
-                >
-                  {showDetails ? 'Visa bara milstolpar' : `Visa alla detaljsteg (${applyFeedAll.length})`}
-                </button>
-              </div>
-            }
-          />
-        </div>
+              }
+            />
+          </div>
+        </details>
       </div>
     </div>
   );
@@ -489,95 +489,6 @@ function ScriptCard({
       </p>
       <p className="mt-1 truncate text-sm font-medium" title={title}>{title}</p>
       <p className="mt-1 line-clamp-3 text-xs leading-relaxed text-muted-foreground">{body}</p>
-    </div>
-  );
-}
-
-function MissionPanel({
-  run,
-  worker,
-  waitpointCount,
-}: {
-  run: ActivityData['activeRun'];
-  worker: NonNullable<ActivityData['worker']>;
-  waitpointCount: number;
-}) {
-  const task = worker.currentTask ?? null;
-  const taskCounts = worker.tasks ?? {
-    queued: worker.queued,
-    running: worker.busy ? 1 : 0,
-    retrying: 0,
-    blocked: worker.waiting,
-    unverified: 0,
-    verified: 0,
-    failed: worker.failed,
-  };
-  const jobName = task?.job ? `${task.job.title} · ${task.job.company}` : null;
-  const hasApplyWork = taskCounts.queued + taskCounts.running + taskCounts.retrying + taskCounts.blocked + taskCounts.unverified > 0;
-
-  const mission = run
-    ? 'Hitta relevanta jobb, poängsätta dem mot profilen och skapa ansökningsunderlag.'
-    : hasApplyWork
-      ? 'Färdigställa valda ansökningar: fylla formulär, ladda upp CV, skapa/logga in konto vid behov, skicka och verifiera.'
-      : 'Ingen aktiv körning. Välj jobb i Ansökningar eller starta en sökning för att ge agenten ett uppdrag.';
-
-  const now = worker.busy && task
-    ? `${statusLabel(task.status)}: ${jobName ?? 'valt jobb'} · ${phaseLabel(task.phase)}`
-    : task
-      ? `${statusLabel(task.status)}: ${jobName ?? 'jobb i pipeline'} · ${phaseLabel(task.phase)}`
-      : run
-        ? `${run.phase ? (PHASE[run.phase] ?? run.phase) : 'Arbetar'} · ${run.fetched} hämtade, ${run.scored} poängsatta`
-        : waitpointCount > 0
-          ? `${waitpointCount} hård blocker väntar på åtgärd`
-          : 'Idle';
-
-  const continuation = hasApplyWork
-    ? 'Fortföljer med lease + retry: mjuka fel återköas, Stagehand används som fallback, maintenance städar fastnade tasks.'
-    : run
-      ? 'Fortföljer tills tidsbudgeten är slut: hämta fler jobb, poängsätt, ranka och skriv utkast.'
-      : 'När ett uppdrag startas visas nästa handling här innan worker-events börjar rulla.';
-
-  const done = hasApplyWork
-    ? 'Klar först när varje task är verifierad submit, osäker submit, hård blocker, patchkö eller hoppad. APPLIED sätts bara vid portal/Gmail-bekräftelse.'
-    : run
-      ? 'Sökflödet är klart när sessionens tidsbudget är slut och resultatet är sparat i pipeline.'
-      : 'Färdigstatus visas här när en run finns.';
-
-  // IDLE = one calm line, not four near-empty cards eating half the screen.
-  const idle = !run && !hasApplyWork && !task && waitpointCount === 0;
-  if (idle) {
-    return (
-      <div className="border-b border-border bg-muted/25 px-4 py-2">
-        <p className="text-xs text-muted-foreground">
-          <span className="font-medium text-foreground">Vilar.</span> Välj jobb i listan nedan och tryck Ansök — eller starta en sökning — så visas uppdraget här.
-        </p>
-      </div>
-    );
-  }
-  return (
-    <div className="border-b border-border bg-muted/25 px-4 py-3">
-      <div className="grid gap-2 md:grid-cols-4">
-        <MissionItem label="Uppdrag" value={mission} />
-        <MissionItem label="Nu" value={now} strong={worker.busy === true || Boolean(run)} />
-        <MissionItem label="Fortföljer så här" value={continuation} />
-        <MissionItem label="Klar när" value={done} />
-      </div>
-      {task && (
-        <div className="mt-2 flex flex-wrap gap-2 text-xs text-muted-foreground">
-          <span className="rounded-full border border-border bg-background px-2 py-1">Provider: {task.provider ?? 'Generic'}</span>
-          <span className="rounded-full border border-border bg-background px-2 py-1">Försök: {task.attemptCount}</span>
-          <span className="rounded-full border border-border bg-background px-2 py-1">Uppdaterad: {relTime(task.updatedAt)}</span>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function MissionItem({ label, value, strong = false }: { label: string; value: string; strong?: boolean }) {
-  return (
-    <div className="rounded-lg border border-border bg-background px-3 py-2">
-      <p className="text-[11px] font-medium uppercase tracking-[0.12em] text-muted-foreground">{label}</p>
-      <p className={`mt-1 text-xs leading-relaxed ${strong ? 'font-medium text-foreground' : 'text-muted-foreground'}`}>{value}</p>
     </div>
   );
 }

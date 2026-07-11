@@ -4,7 +4,7 @@
  * browser bundle. The runtime engine in `lib/ai.ts` re-exports these.
  */
 
-export type ProviderId = 'anthropic' | 'openai' | 'xai' | 'deepseek' | 'alibaba';
+export type ProviderId = 'anthropic' | 'openai' | 'xai' | 'deepseek' | 'alibaba' | 'google' | 'openrouter';
 
 export type ModelTier = 'cheap' | 'balanced' | 'premium';
 
@@ -78,6 +78,29 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
       { id: 'alibaba/qwen-vl-plus', label: 'Qwen VL Plus (Vision)', tier: 'balanced' },
       { id: 'alibaba/qwen-max', label: 'Qwen Max', tier: 'premium' },
       { id: 'alibaba/qwen-plus', label: 'Qwen Plus', tier: 'balanced' },
+    ],
+  },
+  google: {
+    id: 'google',
+    label: 'Google AI (Gemini)',
+    keyHint: 'AIza…',
+    consoleUrl: 'https://aistudio.google.com/app/api-keys',
+    models: [
+      { id: 'google/gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash Lite', tier: 'cheap' },
+      { id: 'google/gemini-2.5-flash', label: 'Gemini 2.5 Flash', tier: 'balanced' },
+      { id: 'google/gemini-2.5-pro', label: 'Gemini 2.5 Pro', tier: 'premium' },
+    ],
+  },
+  openrouter: {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    keyHint: 'sk-or-v1-…',
+    consoleUrl: 'https://openrouter.ai/settings/keys',
+    models: [
+      { id: 'deepseek/deepseek-v4-flash', label: 'DeepSeek V4 Flash', tier: 'cheap' },
+      { id: 'qwen/qwen3-coder', label: 'Qwen3 Coder', tier: 'balanced' },
+      { id: 'deepseek/deepseek-v4-pro', label: 'DeepSeek V4 Pro', tier: 'premium' },
+      { id: 'qwen/qwen3.7-max', label: 'Qwen3.7 Max', tier: 'premium' },
     ],
   },
 };

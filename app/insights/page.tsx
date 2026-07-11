@@ -10,41 +10,41 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Skeleton } from '@/components/ui/skeleton';
 
 const actionLabel = (a: string) =>
-  ({ SCORE_JOB: 'Scoring', BUILD_STRATEGY: 'Strategy', GENERATE_COVER_LETTER: 'Cover letter', CRITIQUE_COVER_LETTER: 'Critique' } as Record<string, string>)[a] ?? a;
+  ({ SCORE_JOB: 'Poängsättning', BUILD_STRATEGY: 'Strategi', GENERATE_COVER_LETTER: 'Personligt brev', CRITIQUE_COVER_LETTER: 'Kvalitetskontroll' } as Record<string, string>)[a] ?? a;
 
 export default function InsightsPage() {
   const { data, isLoading, isError } = useInsights();
   const ins = data?.insights;
 
   return (
-    <div className="mx-auto max-w-5xl px-5 py-10 sm:px-8">
+    <div className="mx-auto max-w-5xl px-5 py-7 sm:px-7">
       <PageHeader
-        eyebrow="Transparency"
-        title="Insights"
-        description="What the agent actually did — every model call, latency and score, audited."
+        eyebrow="Transparens"
+        title="Insikter"
+        description="Modellanrop, svarstid och poängsättning från verkliga körningar."
       />
 
       {isError ? (
-        <EmptyState icon={BarChart3} title="Couldn't load insights" description="Please try again in a moment." />
+        <EmptyState icon={BarChart3} title="Kunde inte läsa insikter" description="Försök igen om en stund." />
       ) : isLoading ? (
         <div className="space-y-6">
           <Skeleton className="h-28 w-full" />
           <Skeleton className="h-64 w-full" />
         </div>
       ) : !ins || ins.totalCalls === 0 ? (
-        <EmptyState icon={BarChart3} title="No AI activity yet" description="Run the agent to generate audited insights." />
+        <EmptyState icon={BarChart3} title="Ingen AI-aktivitet ännu" description="Kör agenten för att skapa mätbar historik." />
       ) : (
         <div className="space-y-8">
           <div className="grid grid-cols-2 gap-y-7 rounded-xl border border-border bg-card px-6 py-7 sm:grid-cols-3 sm:gap-x-6">
-            <Metric label="AI calls" value={ins.totalCalls} />
-            <Metric label="Avg latency" value={ins.avgLatencyMs} suffix=" ms" className="sm:border-l sm:border-border sm:pl-6" />
-            <Metric label="Models used" value={ins.byModel.length} className="sm:border-l sm:border-border sm:pl-6" />
+            <Metric label="AI-anrop" value={ins.totalCalls} />
+            <Metric label="Svarstid i snitt" value={ins.avgLatencyMs} suffix=" ms" className="sm:border-l sm:border-border sm:pl-6" />
+            <Metric label="Modeller använda" value={ins.byModel.length} className="sm:border-l sm:border-border sm:pl-6" />
           </div>
 
           <Card>
             <CardHeader>
               <CardTitle className="text-[13px] font-medium uppercase tracking-[0.12em] text-muted-foreground">
-                Match-score distribution
+                Fördelning av matchpoäng
               </CardTitle>
             </CardHeader>
             <CardContent>
@@ -55,7 +55,7 @@ export default function InsightsPage() {
           <Card>
             <CardHeader>
               <CardTitle className="text-[13px] font-medium uppercase tracking-[0.12em] text-muted-foreground">
-                Calls by step
+                Anrop per steg
               </CardTitle>
             </CardHeader>
             <CardContent>
@@ -63,7 +63,7 @@ export default function InsightsPage() {
                 {ins.byAction.map((a) => (
                   <li key={a.action} className="flex items-center justify-between py-3 text-sm">
                     <span className="font-medium">{actionLabel(a.action)}</span>
-                    <span className="tabular-nums text-muted-foreground">{a.count} calls · {a.avgLatencyMs} ms avg</span>
+                    <span className="tabular-nums text-muted-foreground">{a.count} anrop · {a.avgLatencyMs} ms i snitt</span>
                   </li>
                 ))}
               </ul>

@@ -11,6 +11,7 @@ export type Job = {
   location: string | null;
   score: number | null;
   status: string;
+  submission_verification?: 'VERIFIED' | 'HISTORICAL_UNVERIFIED' | 'NONE';
   strategy_json: string | null;
   apply_method: string | null;
   apply_target: string | null;

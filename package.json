@@ -12,6 +12,7 @@
   "dependencies": {
     "@ai-sdk/anthropic": "^3.0.87",
     "@ai-sdk/deepseek": "^2.0.40",
+    "@ai-sdk/google": "^3.0.91",
     "@ai-sdk/openai": "^3.0.75",
     "@ai-sdk/xai": "^3.0.98",
     "@base-ui/react": "^1.6.0",

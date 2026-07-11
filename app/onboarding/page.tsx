@@ -57,7 +57,7 @@ const KEY_STEP = 1 + QUESTION_STEPS.length;
 const TOTAL_STEPS = KEY_STEP + 1; // CV + question groups + AI key
 
 // Ordered so the recommended (cheapest, JSON-safe) provider is first.
-const PROVIDER_ORDER: ProviderId[] = ['deepseek', 'openai', 'anthropic', 'xai'];
+const PROVIDER_ORDER: ProviderId[] = ['deepseek', 'openai', 'google', 'anthropic', 'xai'];
 
 export default function OnboardingPage() {
   const router = useRouter();

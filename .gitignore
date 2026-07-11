@@ -50,3 +50,6 @@ worker/nexus-profile/
 worker/*.png
 worker/test-apply.mjs
 .nexus-local/
+.nexus-recovery/
+mac-app/.build/
+mac-app/dist/

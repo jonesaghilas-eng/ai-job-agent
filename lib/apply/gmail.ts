@@ -18,6 +18,8 @@ export function userHasGmail(user: Pick<User, 'gmail_refresh_token'>): boolean {
   return Boolean(user.gmail_refresh_token);
 }
 
+const accessTokenCache = new Map<string, { token: string; expiresAt: number }>();
+
 export class GmailSendError extends Error {
   constructor(
     message: string,
@@ -35,13 +37,16 @@ export function gmailErrorMessage(error: unknown): string {
       return 'Gmail API är inte aktiverat i Google Cloud-projektet. Aktivera Gmail API och försök igen om några minuter.';
     }
     if (error.reason === 'permission_denied') {
-      return 'Gmail saknar behörighet att skicka/läsa kvitton. Koppla Gmail igen och kontrollera att gmail.send + gmail.readonly är godkända.';
+      return 'Gmail saknar behörighet att skicka eller läsa kvitton. Koppla Gmail igen och godkänn gmail.send samt gmail.modify/readonly.';
     }
   }
   return error instanceof Error ? error.message : 'Gmail send failed';
 }
 
 export async function accessTokenFor(refreshTokenCipher: string): Promise<string> {
+  const cached = accessTokenCache.get(refreshTokenCipher);
+  if (cached && cached.expiresAt > Date.now() + 60_000) return cached.token;
+
   const refresh_token = decryptSecret(refreshTokenCipher);
   const res = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
@@ -56,8 +61,12 @@ export async function accessTokenFor(refreshTokenCipher: string): Promise<string
   if (!res.ok) {
     throw new Error(`Gmail token refresh failed (${res.status}): ${await res.text()}`);
   }
-  const json = (await res.json()) as { access_token?: string };
+  const json = (await res.json()) as { access_token?: string; expires_in?: number };
   if (!json.access_token) throw new Error('Gmail token refresh returned no access_token');
+  accessTokenCache.set(refreshTokenCipher, {
+    token: json.access_token,
+    expiresAt: Date.now() + Math.max(60, json.expires_in ?? 3600) * 1000,
+  });
   return json.access_token;
 }
 

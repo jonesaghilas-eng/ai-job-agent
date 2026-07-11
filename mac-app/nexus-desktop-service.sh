@@ -7,8 +7,8 @@ RUNTIME_ENV="$STATE_DIR/runtime.env"
 APP_PORT="${NEXUS_LOCAL_PORT:-3210}"
 APP_URL="http://127.0.0.1:${APP_PORT}"
 DATABASE_URL="postgresql://nexus:nexus@127.0.0.1:54329/nexus"
-LOCAL_EMAIL="${NEXUS_LOCAL_USER_EMAIL:-local-user@example.com}"
-LOCAL_NAME="${NEXUS_LOCAL_USER_NAME:-Local User}"
+LOCAL_EMAIL="${NEXUS_LOCAL_USER_EMAIL:-jones.aghilas@gmail.com}"
+LOCAL_NAME="${NEXUS_LOCAL_USER_NAME:-Jones Dabbab}"
 
 # shellcheck disable=SC1090
 source "$RUNTIME_ENV"
@@ -132,11 +132,14 @@ run_pair() {
     export SKYVERN_LOCAL_MANAGED=true
     export SKYVERN_LOCAL_IDLE_MS="${SKYVERN_LOCAL_IDLE_MS:-300000}"
     cd worker
-    exec "$REPO/node_modules/.bin/tsx" src/index.ts
+    exec "$REPO/worker/node_modules/.bin/tsx" src/index.ts
   ) >> "$STATE_DIR/worker.log" 2>&1 &
   worker_pid=$!
 
   while kill -0 "$next_pid" >/dev/null 2>&1 && kill -0 "$worker_pid" >/dev/null 2>&1 && kill -0 "$poller_pid" >/dev/null 2>&1; do
+    if ! docker compose -f mac-app/docker-compose.local.yml exec -T postgres pg_isready -U nexus -d nexus >/dev/null 2>&1; then
+      break
+    fi
     sleep 5
   done
   pkill -P "$next_pid" >/dev/null 2>&1 || true

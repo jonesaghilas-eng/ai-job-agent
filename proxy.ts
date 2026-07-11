@@ -32,6 +32,10 @@ const CANONICAL_HOST = process.env.CANONICAL_HOST;
 export async function proxy(req: NextRequest) {
   const { pathname } = req.nextUrl;
 
+  // Nexus Desktop runs a single-user local workspace. Authentication is resolved
+  // server-side by lib/auth.ts and never calls Supabase in this mode.
+  if (process.env.NEXUS_LOCAL_MODE === 'true') return NextResponse.next();
+
   const host = req.headers.get('host');
   if (
     CANONICAL_HOST &&

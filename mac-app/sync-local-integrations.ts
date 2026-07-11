@@ -27,7 +27,7 @@ function replaceEnv(source: string, updates: Record<string, string>) {
 
 async function main() {
   const databaseUrl = process.env.LOCAL_DATABASE_URL ?? 'postgresql://nexus:nexus@127.0.0.1:54329/nexus';
-  const email = (process.env.NEXUS_LOCAL_USER_EMAIL ?? 'local-user@example.com').toLowerCase();
+  const email = (process.env.NEXUS_LOCAL_USER_EMAIL ?? 'jones.aghilas@gmail.com').toLowerCase();
   const pool = new Pool({ connectionString: databaseUrl, max: 1 });
   const prisma = new PrismaClient({ adapter: new PrismaPg(pool) });
   try {

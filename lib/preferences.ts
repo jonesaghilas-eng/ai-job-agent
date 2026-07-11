@@ -23,6 +23,12 @@ export interface BrowserProviderHealth {
 }
 
 export interface Preferences {
+  google_profile: {
+    email: string;
+    name: string;
+    picture: string;
+    synced_at: string;
+  };
   queries: string[]; // one or more role searches
   locations: string[];
   remote: RemoteMode;
@@ -40,6 +46,7 @@ export interface Preferences {
   notes: string; // freeform extra guidance for the AI
   current_role: string; // what the candidate does today (grounding)
   strategy: string; // AI-synthesized positioning: how to present this candidate truthfully
+  compiled_profile: string; // concise CV/profile synthesis used by scoring and form automation
   work_authorization: string; // eligibility — a HARD constraint, always injected
   must_not_claim: string; // anti-hallucination guardrail — a HARD constraint, always injected
   auto_apply: boolean; // true → auto-send email applications during a run (else draft for review)
@@ -77,6 +84,7 @@ export interface Preferences {
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
+  google_profile: { email: '', name: '', picture: '', synced_at: '' },
   queries: [],
   locations: [],
   remote: 'any',
@@ -94,6 +102,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   notes: '',
   current_role: '',
   strategy: '',
+  compiled_profile: '',
   work_authorization: '',
   must_not_claim: '',
   auto_apply: false,
@@ -203,6 +212,18 @@ export function parsePreferences(json: string | null | undefined): Preferences {
   const resolvedQueries = queries.length ? queries : legacyQuery.length ? legacyQuery : DEFAULT_PREFERENCES.queries;
 
   return {
+    google_profile: (() => {
+      const value = p.google_profile;
+      const profile = value && typeof value === 'object' && !Array.isArray(value)
+        ? value as Record<string, unknown>
+        : {};
+      return {
+        email: typeof profile.email === 'string' ? profile.email.trim() : '',
+        name: typeof profile.name === 'string' ? profile.name.trim() : '',
+        picture: typeof profile.picture === 'string' ? profile.picture.trim() : '',
+        synced_at: typeof profile.synced_at === 'string' ? profile.synced_at : '',
+      };
+    })(),
     queries: resolvedQueries,
     locations: strArray(p.locations),
     remote: REMOTE.includes(p.remote as RemoteMode) ? (p.remote as RemoteMode) : 'any',
@@ -220,6 +241,7 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     notes: typeof p.notes === 'string' ? p.notes.trim() : '',
     current_role: typeof p.current_role === 'string' ? p.current_role.trim() : '',
     strategy: typeof p.strategy === 'string' ? p.strategy.trim() : '',
+    compiled_profile: typeof p.compiled_profile === 'string' ? p.compiled_profile.trim() : '',
     work_authorization: typeof p.work_authorization === 'string' ? p.work_authorization.trim() : '',
     must_not_claim: typeof p.must_not_claim === 'string' ? p.must_not_claim.trim() : '',
     auto_apply: p.auto_apply === true,
@@ -248,6 +270,7 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
   const p = (incoming ?? {}) as Record<string, unknown>;
   const pick = <T>(v: unknown, fallback: T, ok: (x: unknown) => boolean): T => (ok(v) ? (v as T) : fallback);
   return {
+    google_profile: current.google_profile,
     queries: Array.isArray(p.queries) ? strArray(p.queries) : current.queries,
     locations: Array.isArray(p.locations) ? strArray(p.locations) : current.locations,
     remote: REMOTE.includes(p.remote as RemoteMode) ? (p.remote as RemoteMode) : current.remote,
@@ -270,6 +293,7 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
     notes: pick(p.notes, current.notes, (x) => typeof x === 'string'),
     current_role: pick(p.current_role, current.current_role, (x) => typeof x === 'string'),
     strategy: pick(p.strategy, current.strategy, (x) => typeof x === 'string'),
+    compiled_profile: pick(p.compiled_profile, current.compiled_profile, (x) => typeof x === 'string'),
     work_authorization: pick(p.work_authorization, current.work_authorization, (x) => typeof x === 'string'),
     must_not_claim: pick(p.must_not_claim, current.must_not_claim, (x) => typeof x === 'string'),
     auto_apply: typeof p.auto_apply === 'boolean' ? p.auto_apply : current.auto_apply,

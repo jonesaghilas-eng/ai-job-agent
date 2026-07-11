@@ -55,6 +55,7 @@ export async function GET(req: Request) {
         scopes,
         hasGmailSend: scopes.includes('https://www.googleapis.com/auth/gmail.send'),
         hasGmailReadonly: scopes.includes('https://www.googleapis.com/auth/gmail.readonly'),
+        hasGmailModify: scopes.includes('https://www.googleapis.com/auth/gmail.modify'),
         hasMailGoogleReadonly: scopes.includes('https://mail.google.com/'),
         expiresIn: tokenJson?.expires_in ?? null,
         audience: tokenJson?.audience ?? tokenJson?.issued_to ?? null,

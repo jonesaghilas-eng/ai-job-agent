@@ -14,6 +14,7 @@ const TENANT_MODELS = new Set([
   'SubmissionIntent',
   'ApplyRun',
   'ApplyTask',
+  'ProfileNode',
   'RunCost',
   'DeadLetter',
   'SourceRun',

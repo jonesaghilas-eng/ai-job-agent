@@ -5,6 +5,7 @@ import { usePathname } from 'next/navigation';
 import { cn } from '@/lib/utils';
 import { NAV_ITEMS, isActive } from './nav';
 import { UserMenu } from './user-menu';
+import { NexusMark } from './nexus-mark';
 
 function NavLink({ href, label, icon: Icon, pathname }: typeof NAV_ITEMS[number] & { pathname: string }) {
   const active = isActive(pathname, href);
@@ -27,26 +28,28 @@ function NavLink({ href, label, icon: Icon, pathname }: typeof NAV_ITEMS[number]
 
 export function Sidebar() {
   const pathname = usePathname();
-  const main = NAV_ITEMS.filter((i) => i.group === 'main');
+  const workspace = NAV_ITEMS.filter((i) => i.group === 'workspace');
+  const activity = NAV_ITEMS.filter((i) => i.group === 'activity');
   const account = NAV_ITEMS.filter((i) => i.group === 'account');
 
   return (
-    <aside className="sticky top-0 hidden h-screen w-64 shrink-0 flex-col border-r border-border bg-sidebar px-3 py-5 md:flex">
-      <Link href="/" className="mb-8 flex items-center gap-2.5 px-2">
-        <span className="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-          <span className="font-display text-sm leading-none">N</span>
-        </span>
-        <span className="font-display text-lg">Nexus</span>
+    <aside className="sticky top-0 hidden h-screen w-[236px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar px-3 py-4 md:flex">
+      <Link href="/" className="mb-7 rounded-lg px-2 py-1.5 focus-visible:ring-2 focus-visible:ring-ring">
+        <NexusMark />
       </Link>
 
       <nav className="flex flex-1 flex-col gap-1" aria-label="Primary">
-        {main.map((item) => (
+        <p className="mb-1 px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70">Arbetsyta</p>
+        {workspace.map((item) => (
           <NavLink key={item.href} {...item} pathname={pathname} />
         ))}
 
-        <p className="mt-6 mb-1 px-3 text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground/70">
-          Account
-        </p>
+        <p className="mb-1 mt-6 px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70">Uppföljning</p>
+        {activity.map((item) => (
+          <NavLink key={item.href} {...item} pathname={pathname} />
+        ))}
+
+        <p className="mb-1 mt-6 px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70">Konto</p>
         {account.map((item) => (
           <NavLink key={item.href} {...item} pathname={pathname} />
         ))}

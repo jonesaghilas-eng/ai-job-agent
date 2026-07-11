@@ -9,7 +9,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 
 function duration(run: Run) {
-  if (!run.ended_at) return run.status === 'RUNNING' ? 'running…' : '—';
+  if (!run.ended_at) return run.status === 'RUNNING' ? 'pågår…' : '—';
   const ms = new Date(run.ended_at).getTime() - new Date(run.started_at).getTime();
   if (ms < 1000) return '<1s';
   if (ms < 60000) return `${Math.round(ms / 1000)}s`;
@@ -26,30 +26,30 @@ export default function RunsPage() {
   const runs = data?.runs ?? [];
 
   return (
-    <div className="mx-auto max-w-5xl px-5 py-10 sm:px-8">
-      <PageHeader eyebrow="Activity" title="Runs" description="Every agent sweep — durable, resumable, audited." />
+    <div className="mx-auto max-w-5xl px-5 py-7 sm:px-7">
+      <PageHeader eyebrow="Aktivitet" title="Historik" description="Varje agentkörning, med modell, tidsåtgång och resultat." />
 
       {isError ? (
-        <EmptyState icon={History} title="Couldn't load runs" description="Please try again in a moment." />
+        <EmptyState icon={History} title="Kunde inte läsa historiken" description="Försök igen om en stund." />
       ) : isLoading ? (
         <div className="space-y-2">
           {Array.from({ length: 5 }).map((_, i) => <Skeleton key={i} className="h-14 w-full" />)}
         </div>
       ) : runs.length === 0 ? (
-        <EmptyState icon={History} title="No runs yet" description="Trigger a run to see history here." />
+        <EmptyState icon={History} title="Ingen historik ännu" description="Starta agenten för att skapa den första körningen." />
       ) : (
         <div className="overflow-hidden rounded-xl border border-border bg-card">
           <Table>
             <TableHeader>
               <TableRow>
                 <TableHead>Status</TableHead>
-                <TableHead>Started</TableHead>
-                <TableHead>Duration</TableHead>
-                <TableHead>Model</TableHead>
-                <TableHead>Instruction</TableHead>
-                <TableHead className="text-right">Sourced</TableHead>
-                <TableHead className="text-right">Scored</TableHead>
-                <TableHead className="text-right">Drafted</TableHead>
+                <TableHead>Startad</TableHead>
+                <TableHead>Tid</TableHead>
+                <TableHead>Modell</TableHead>
+                <TableHead>Instruktion</TableHead>
+                <TableHead className="text-right">Hittade</TableHead>
+                <TableHead className="text-right">Poängsatta</TableHead>
+                <TableHead className="text-right">Utkast</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -57,7 +57,7 @@ export default function RunsPage() {
                 <TableRow key={run.id}>
                   <TableCell><Badge variant={variant(run.status)}>{run.status.toLowerCase()}</Badge></TableCell>
                   <TableCell className="text-sm text-muted-foreground">
-                    {new Date(run.started_at).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' })}
+                    {new Date(run.started_at).toLocaleString('sv-SE', { dateStyle: 'medium', timeStyle: 'short' })}
                   </TableCell>
                   <TableCell className="text-sm tabular-nums text-muted-foreground">{duration(run)}</TableCell>
                   <TableCell className="text-xs text-muted-foreground">{shortModel(run.letter_model)}</TableCell>

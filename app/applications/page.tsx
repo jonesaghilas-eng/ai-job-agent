@@ -39,10 +39,10 @@ const statusVariant = (status: string): 'default' | 'secondary' | 'destructive' 
 
 const NON_APPLIABLE_STATUSES = ['APPLIED', 'APPROVED', 'REJECTED', 'DISCARDED'];
 
-function statusLabel(status: string): string {
+function statusLabel(status: string, verification?: Job['submission_verification']): string {
   const labels: Record<string, string> = {
     APPROVED: 'köad för worker',
-    APPLIED: 'bekräftat skickad',
+    APPLIED: verification === 'VERIFIED' ? 'verifierat skickad' : 'historiskt markerad',
     SUBMIT_UNVERIFIED: 'osäker submit',
     DRAFTED: 'utkast',
     REJECTED: 'avböjd',
@@ -513,9 +513,9 @@ export default function ApplicationsPage() {
       {
         accessorKey: 'status',
         header: 'Status',
-        cell: ({ getValue }) => {
+        cell: ({ getValue, row }) => {
           const s = getValue() as string;
-          return <Badge variant={statusVariant(s)}>{statusLabel(s)}</Badge>;
+          return <Badge variant={statusVariant(s)}>{statusLabel(s, row.original.submission_verification)}</Badge>;
         },
       },
       {
@@ -567,18 +567,18 @@ export default function ApplicationsPage() {
   });
 
   return (
-    <div className="mx-auto max-w-6xl px-5 py-10 sm:px-8">
+    <div className="mx-auto max-w-[1400px] px-5 py-7 sm:px-7">
       <PageHeader
         eyebrow="Pipeline"
         title="Ansökningar"
-        description="Hitta, granska och ansök — allt på ett ställe."
+        description="Styr urvalet, följ workern och se verifierade resultat i en sammanhängande pipeline."
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex w-full flex-wrap items-center gap-2 lg:w-auto lg:justify-end">
             <Input
-              placeholder="Search roles or companies…"
+              placeholder="Sök roll eller företag…"
               value={globalFilter}
               onChange={(e) => setGlobalFilter(e.target.value)}
-              className="h-9 w-56"
+              className="h-9 min-w-52 flex-1 lg:w-60 lg:flex-none"
             />
             {unscoredCount > 0 && (
               <Button size="sm" variant="outline" disabled={scoring} onClick={scoreAll}>
@@ -1394,6 +1394,9 @@ function JobDrawer({ job, task, profileRequests, onClose }: { job: Job | null; t
                 )}
                 {job.status === 'APPLIED' && (
                   <>
+                    {job.submission_verification === 'HISTORICAL_UNVERIFIED' && (
+                      <span className="text-xs text-amber-700">Migrerad historisk status — ingen lokal portal- eller Gmail-verifiering finns.</span>
+                    )}
                     <span className="text-xs text-muted-foreground">Hörde du tillbaka?</span>
                     <Button variant="outline" disabled={busy} onClick={() => recordOutcome('rejection')}>
                       <X aria-hidden="true" /> Avslag
