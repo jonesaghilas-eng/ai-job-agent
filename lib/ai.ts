@@ -3,7 +3,6 @@ import { createDeepSeek } from '@ai-sdk/deepseek';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createXai } from '@ai-sdk/xai';
-import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import type { z } from 'zod';
 import { type ProviderId } from './providers';
 
@@ -76,17 +75,11 @@ export function resolveModel(cfg: LlmConfig): LanguageModel {
       return createAnthropic({ apiKey: cfg.apiKey })(id);
     case 'xai':
       return createXai({ apiKey: cfg.apiKey })(id);
-    case 'google':
-      return createGoogleGenerativeAI({ apiKey: cfg.apiKey })(id);
     case 'openrouter':
-      return createOpenAI({
-        apiKey: cfg.apiKey,
-        baseURL: 'https://openrouter.ai/api/v1',
-        headers: {
-          'HTTP-Referer': process.env.OPENROUTER_SITE_URL ?? 'http://127.0.0.1:3210',
-          'X-OpenRouter-Title': process.env.OPENROUTER_APP_TITLE ?? 'Nexus AI Job Agent',
-        },
-      }).chat(id);
+      // OpenRouter is an OpenAI-compatible gateway; the model id carries the
+      // upstream provider/model slug (e.g. "qwen/qwen3.7-plus") after we strip
+      // our own "openrouter/" prefix.
+      return createOpenAI({ apiKey: cfg.apiKey, baseURL: 'https://openrouter.ai/api/v1' })(id);
     default:
       throw new Error(`Unsupported provider: ${cfg.provider}`);
   }

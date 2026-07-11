@@ -13,6 +13,8 @@ import {
   type LlmConfig,
   type ProviderId,
 } from './ai';
+import { priceFor } from './budget';
+import type { ModelOption } from './providers';
 
 /**
  * Provider-agnostic AI tasks (scoring, cover-letter drafting).
@@ -72,40 +74,61 @@ export interface ResolvedLlm {
   cover: LlmConfig;
 }
 
-type LlmUser = Pick<User, 'id' | 'default_provider' | 'default_model' | 'premium_model'>;
+/** Rough intelligence estimate for curated OpenRouter models (real benchmark when known). */
+function estimateModelIntelligence(modelId: string): number {
+  const id = modelId.toLowerCase();
+  if (/qwen[-_. ]*3\.?7[-_. ]*max/.test(id)) return 45;
+  if (/qwen[-_. ]*3\.?7[-_. ]*plus/.test(id)) return 39;
+  if (/qwen[-_. ]*3\.?6[-_. ]*plus/.test(id)) return 39.6;
+  if (/qwen[-_. ]*3\.?6[-_. ]*35b[-_. ]*a3b/.test(id)) return 31.6;
+  if (/qwen[-_. ]*3\.?5[-_. ]*9b/.test(id)) return 21.4;
+  if (/qwen[-_. ]*3\.?5[-_. ]*plus/.test(id)) return 33;
+  if (/qwen[-_. ]*3\.?5[-_. ]*flash/.test(id)) return 20;
+  if (/qwen[-_. ]*3\.?5[-_. ]*27b/.test(id)) return 26;
+  if (/qwen[-_. ]*3\.?5[-_. ]*122b[-_. ]*a10b/.test(id)) return 32.3;
+  if (/deepseek[-_. ]*v4[-_. ]*pro/.test(id)) return 44.3;
+  if (/deepseek[-_. ]*v4[-_. ]*flash/.test(id)) return 40.3;
+  if (/deepseek[-_. ]*r1/.test(id)) return 45;
+  if (/glm[-_. ]*5\.?2/.test(id)) return 51.1;
+  if (/glm[-_. ]*5/.test(id)) return 40;
+  return 30;
+}
 
-export async function resolveLlmForUser(user: LlmUser): Promise<ResolvedLlm | null> {
+/** Pick the OpenRouter vision model with the best intelligence-per-dollar above a floor. */
+function pickBestValueVisionModel(models: ModelOption[], minIntel: number): string | null {
+  const visionModels = models.filter((m) => {
+    if (!/vision|vl|qwen3\.[567]|qwen2\.5/.test(m.label.toLowerCase()) && !/qwen[-_. ]*3\.[567]|qwen[-_. ]*2\.5/.test(m.id.toLowerCase())) {
+      return false;
+    }
+    return estimateModelIntelligence(m.id) >= minIntel;
+  });
+  if (visionModels.length === 0) return null;
+  visionModels.sort((a, b) => {
+    const intelA = estimateModelIntelligence(a.id);
+    const intelB = estimateModelIntelligence(b.id);
+    const priceA = priceFor(a.id).in + priceFor(a.id).out;
+    const priceB = priceFor(b.id).in + priceFor(b.id).out;
+    return (intelB / priceB) - (intelA / priceA);
+  });
+  return visionModels[0].id;
+}
+
+export async function resolveLlmForUser(user: User): Promise<ResolvedLlm | null> {
   // IMPORTANT: only consider real LLM-provider keys. The ApiKey table also holds
   // non-LLM secrets (Telegram bot token, session cookies, apply-account password);
   // without this filter the newest of THOSE would be picked and LLM resolution
   // (Telegram agent, scoring, cover letters) would silently break.
-  const preferredProvider =
-    user.default_provider && user.default_provider in PROVIDERS
-      ? (user.default_provider as ProviderId)
-      : null;
-  // A newly-added key must not silently replace the provider selected in the
-  // profile. That previously made an OpenAI import disable DeepSeek-powered
-  // Stagehand even though DeepSeek was still the configured default.
-  const key =
-    (preferredProvider
-      ? await prisma.apiKey.findFirst({
-          where: {
-            user_id: user.id,
-            is_active: true,
-            provider: preferredProvider,
-          },
-          orderBy: { updated_at: 'desc' },
-        })
-      : null) ??
-    (await prisma.apiKey.findFirst({
-      where: {
-        user_id: user.id,
-        is_active: true,
-        provider: { in: Object.keys(PROVIDERS) },
-      },
-      orderBy: { updated_at: 'desc' },
-    }));
-  if (!key) return null;
+  const keys = await prisma.apiKey.findMany({
+    where: { user_id: user.id, is_active: true, provider: { in: Object.keys(PROVIDERS) } },
+    orderBy: { updated_at: 'desc' },
+  });
+  if (keys.length === 0) return null;
+
+  // Prefer the user's explicit default provider if it has an active key; otherwise
+  // fall back to the most recently touched key. This makes the agent predictable
+  // and lets the user steer which provider is "the right AI" for them.
+  const preferred = keys.find((k) => k.provider === user.default_provider);
+  const key = preferred ?? keys[0];
 
   const provider = key.provider as ProviderId;
   const info = PROVIDERS[provider];
@@ -119,44 +142,97 @@ export async function resolveLlmForUser(user: LlmUser): Promise<ResolvedLlm | nu
   }
 
   const modelsForProvider = info.models.map((m) => m.id);
-  // Price/performance sweet-spot: the first balanced non-reasoner model for the
-  // active provider. Used for both scoring and cover-letter drafting so we never
-  // default to the cheapest model just because it is cheap.
-  const valueModel =
-    info.models.find((m) => m.tier === 'balanced' && !/reasoner|r1/i.test(m.id))?.id ??
-    info.models.find((m) => m.tier === 'cheap' && !/reasoner|r1/i.test(m.id))?.id ??
-    info.models.find((m) => !/reasoner|r1/i.test(m.id))?.id ??
-    info.models[0]?.id ??
-    modelsForProvider[0];
+
+  // Pick the best-value model for each task. The goal is "right AI, best price":
+  //   - scoring: highest-volume, cheapest model that still returns valid JSON.
+  //   - cover letters: cheapest vision-capable (or otherwise strongest non-reasoner)
+  //     model, because the pipeline uses structured strategy + critique JSON.
   const cheapest =
-    info.models.find((m) => m.tier === 'cheap')?.id ??
+    [...info.models]
+      .filter((m) => m.tier === 'cheap')
+      .sort((a, b) => priceFor(a.id).in + priceFor(a.id).out - (priceFor(b.id).in + priceFor(b.id).out))[0]
+      ?.id ??
     info.models[info.models.length - 1]?.id ??
     modelsForProvider[0];
-  // Cover-letter pipeline still includes structured strategy/critique calls, so
-  // don't auto-pick R1/reasoner models as the default cover config. Users can
-  // explicitly choose R1 for the text-only letter step in a session.
-  const strongest =
-    info.models.find((m) => m.tier === 'premium' && !/reasoner|r1/i.test(m.id))?.id ??
-    info.models.find((m) => m.tier === 'balanced' && !/reasoner|r1/i.test(m.id))?.id ??
-    cheapest;
+
+  // For OpenRouter we want the best-value vision model for the cover pipeline:
+  // do the job well first, then pick the most price-worthy option. The floor of
+  // 35 keeps cover-letter quality high; scoring uses the cheapest model separately.
+  const coverAuto =
+    provider === 'openrouter'
+      ? pickBestValueVisionModel(info.models, 35)
+      : info.models.find((m) => m.tier === 'premium' && !/reasoner|r1/i.test(m.id))?.id ??
+        info.models.find((m) => m.tier === 'balanced' && !/reasoner|r1/i.test(m.id))?.id;
+  const strongest = coverAuto ?? cheapest;
 
   // Honor the user's explicit picks only if they're a REAL model for the active
   // provider (in the registry). This rejects stale/invalid saved ids (e.g. an
   // old "deepseek-v4-flash") that would otherwise 404 at the provider.
   const isValid = (m: string | null): m is string =>
     !!m && providerFromModel(m) === provider && modelsForProvider.includes(m);
-  const isStructuredModel = (m: string | null): m is string =>
-    isValid(m) && !/reasoner|r1/i.test(m);
-  // Scoring and strategy use structured output. Reasoning-only models are kept
-  // for explicit reranking/letter work, never selected as the bulk score model.
-  const scoreModel = isStructuredModel(user.default_model) ? user.default_model : valueModel;
-  const coverModel = isValid(user.premium_model) ? user.premium_model : valueModel;
+  const scoreModel = isValid(user.default_model) ? user.default_model : cheapest;
+  const coverModel = isValid(user.premium_model) ? user.premium_model : strongest;
+
+  // Order fallbacks by tier (cheap → balanced → premium) so the agent downgrades
+  // sensibly on rate-limit/cost rather than jumping to the most expensive model.
+  const tierRank = (id: string) => {
+    const tier = info.models.find((m) => m.id === id)?.tier;
+    return tier === 'cheap' ? 0 : tier === 'balanced' ? 1 : 2;
+  };
+  const fallbackModels = (primary: string) =>
+    modelsForProvider
+      .filter((m) => m !== primary)
+      .sort((a, b) => tierRank(a) - tierRank(b));
 
   const base = { provider, apiKey, userId: user.id };
   return {
-    score: { ...base, model: scoreModel, fallbackModels: modelsForProvider.filter((m) => m !== scoreModel) },
-    cover: { ...base, model: coverModel, fallbackModels: modelsForProvider.filter((m) => m !== coverModel) },
+    score: { ...base, model: scoreModel, fallbackModels: fallbackModels(scoreModel) },
+    cover: { ...base, model: coverModel, fallbackModels: fallbackModels(coverModel) },
   };
+}
+
+/**
+ * Build a Stagehand LLM config from the user's resolved model. Stagehand's v3
+ * agent needs a native provider route; we always route through the `deepseek/`
+ * provider (which uses plain Chat Completions, not OpenAI's Responses API) and
+ * point it at the correct baseURL. For OpenRouter this means the upstream model
+ * slug (e.g. "qwen/qwen3.7-plus") is sent to OpenRouter's /v1/chat/completions.
+ */
+export async function stagehandLlmConfigForUser(
+  user: User,
+): Promise<{ apiKey: string; baseUrl: string; model: string } | null> {
+  const llm = await resolveLlmForUser(user);
+  if (!llm) return null;
+
+  if (llm.score.provider === 'alibaba' && llm.score.apiKey) {
+    return {
+      apiKey: llm.score.apiKey,
+      baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
+      model: llm.score.model.replace('alibaba/', ''),
+    };
+  }
+
+  if (llm.score.provider === 'deepseek' && llm.score.apiKey) {
+    return {
+      apiKey: llm.score.apiKey,
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-chat',
+    };
+  }
+
+  if (llm.score.provider === 'openrouter' && llm.score.apiKey) {
+    // Stagehand builds a @ai-sdk/deepseek client when the model starts with
+    // "deepseek/". We keep that prefix so it uses Chat Completions, but the
+    // actual model id after the prefix is the OpenRouter upstream slug.
+    const upstream = llm.score.model.replace('openrouter/', '');
+    return {
+      apiKey: llm.score.apiKey,
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: `deepseek/${upstream}`,
+    };
+  }
+
+  return null;
 }
 
 /** The provider's deep-reasoning model (e.g. DeepSeek R1), if it has one — else null. */

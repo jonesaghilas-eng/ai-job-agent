@@ -4,7 +4,7 @@ import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { parsePreferences } from '@/lib/preferences';
 import { ensureApplyAccountCredentials } from '@/lib/apply-account';
-import { resolveLlmForUser } from '@/lib/ai-tasks';
+import { stagehandLlmConfigForUser } from '@/lib/ai-tasks';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -186,48 +186,9 @@ export async function GET(req: Request) {
       );
       // Same LLM/profile plumbing as apply-tasks/claim — jobs served through THIS
       // legacy route must not silently lose the Stagehand layer or profile facts.
-      let stagehandLlm: {
-        apiKey: string;
-        baseUrl: string;
-        model: string;
-        provider: string;
-      } | null = null;
-      try {
-        const llm = await resolveLlmForUser(
-          u as Parameters<typeof resolveLlmForUser>[0],
-        );
-        if (llm && llm.score.provider === 'alibaba' && llm.score.apiKey) {
-          stagehandLlm = {
-            apiKey: llm.score.apiKey,
-            baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
-            model: llm.score.model.replace('alibaba/', ''),
-            provider: 'alibaba',
-          };
-        } else if (llm && llm.score.provider === 'deepseek' && llm.score.apiKey) {
-          stagehandLlm = {
-            apiKey: llm.score.apiKey,
-            baseUrl: 'https://api.deepseek.com/v1',
-            model: 'deepseek-chat',
-            provider: 'deepseek',
-          };
-        } else if (llm && llm.score.provider === 'google' && llm.score.apiKey) {
-          stagehandLlm = {
-            apiKey: llm.score.apiKey,
-            baseUrl: '',
-            model: llm.score.model,
-            provider: 'google',
-          };
-        } else if (llm && llm.score.provider === 'openrouter' && llm.score.apiKey) {
-          stagehandLlm = {
-            apiKey: llm.score.apiKey,
-            baseUrl: 'https://openrouter.ai/api/v1',
-            model: llm.score.model,
-            provider: 'openrouter',
-          };
-        }
-      } catch {
-        stagehandLlm = null;
-      }
+      const stagehandLlm = await stagehandLlmConfigForUser(
+        u as Parameters<typeof stagehandLlmConfigForUser>[0],
+      ).catch(() => null);
       return [
         u.id,
         {

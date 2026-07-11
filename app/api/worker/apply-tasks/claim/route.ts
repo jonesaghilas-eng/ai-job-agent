@@ -5,7 +5,7 @@ import { runAsOperator, setOperator } from '@/lib/tenant';
 import { parsePreferences } from '@/lib/preferences';
 import { ensureApplyAccountCredentials } from '@/lib/apply-account';
 import { ApplyTaskStatus } from '@/lib/apply/run';
-import { resolveLlmForUser } from '@/lib/ai-tasks';
+import { stagehandLlmConfigForUser } from '@/lib/ai-tasks';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -26,24 +26,6 @@ export async function GET(req: Request) {
   );
 
   await runAsOperator(async () => {
-    // The desktop runtime has exactly one local worker. After an app/worker
-    // restart, a lease owned by the previous PID is an orphan immediately; do
-    // not wait 15 minutes while a second task starts beside it.
-    if (process.env.NEXUS_LOCAL_MODE === 'true') {
-      await prisma.applyTask.updateMany({
-        where: {
-          status: ApplyTaskStatus.BROWSER_RUNNING,
-          worker_id: { not: workerId },
-        },
-        data: {
-          status: ApplyTaskStatus.RETRY_SCHEDULED,
-          phase: 'LOCAL_WORKER_RESTART_RETRY',
-          lease_until: null,
-          worker_id: null,
-          next_attempt_at: now,
-        },
-      });
-    }
     // A BROWSER_RUNNING task with a NULL lease is orphaned (lease expired mid-run,
     // the update route re-set BROWSER_RUNNING without re-arming the lease, then the
     // worker died) — sweep those too once they're a lease window old, or they hang forever.
@@ -119,15 +101,8 @@ export async function GET(req: Request) {
   );
 
   const claimed: typeof tasks = [];
-  const active = await prisma.applyTask.findMany({
-    where: {
-      status: ApplyTaskStatus.BROWSER_RUNNING,
-      lease_until: { gt: now },
-    },
-    select: { provider: true, user_id: true },
-  });
-  const usedProviders = new Set(active.map((task) => task.provider || 'Generic'));
-  const usedUsers = new Set(active.map((task) => task.user_id).filter(Boolean));
+  const usedProviders = new Set<string>();
+  const usedUsers = new Set<string>();
   for (const task of tasks) {
     if (claimed.length >= limit) break;
     const taskJob = taskJobById.get(task.job_id);
@@ -206,12 +181,7 @@ export async function GET(req: Request) {
         phase: 'CLAIMED',
         worker_id: workerId,
         lease_until: new Date(Date.now() + LEASE_MS),
-        // A task parked with LOCAL_WORKER_RESTART_RETRY never got to actually run
-        // its attempt — it was orphaned by an app/worker restart, which happens
-        // often on this dev machine. Charging that against MAX_ATTEMPTS burns the
-        // retry budget on an infra artifact instead of a real failure. Only
-        // phases that reflect an actual execution outcome consume the budget.
-        ...(task.phase === 'LOCAL_WORKER_RESTART_RETRY' ? {} : { attempt_count: { increment: 1 } }),
+        attempt_count: { increment: 1 },
       },
     });
     if (updated.count === 1) {
@@ -321,60 +291,19 @@ export async function GET(req: Request) {
       const credentials = await ensureApplyAccountCredentials(u).catch(
         () => null,
       );
-      // Hand the worker the user's own DeepSeek key so the local DOM-assist runs on
-      // their model (no secret on the worker). Only DeepSeek keys drive that layer.
-      let stagehandLlm: {
-        apiKey: string;
-        baseUrl: string;
-        model: string;
-        provider: string;
-      } | null = null;
-      try {
-        const llm = await resolveLlmForUser(
-          u as Parameters<typeof resolveLlmForUser>[0],
-        );
-        if (llm && llm.score.provider === 'alibaba' && llm.score.apiKey) {
-          stagehandLlm = {
-            apiKey: llm.score.apiKey,
-            baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
-            model: llm.score.model.replace('alibaba/', ''),
-            provider: 'alibaba',
-          };
-        } else if (llm && llm.score.provider === 'deepseek' && llm.score.apiKey) {
-          stagehandLlm = {
-            apiKey: llm.score.apiKey,
-            baseUrl: 'https://api.deepseek.com/v1',
-            model: 'deepseek-chat',
-            provider: 'deepseek',
-          };
-        } else if (llm && llm.score.provider === 'google' && llm.score.apiKey) {
-          stagehandLlm = {
-            apiKey: llm.score.apiKey,
-            baseUrl: '',
-            model: llm.score.model,
-            provider: 'google',
-          };
-        } else if (llm && llm.score.provider === 'openrouter' && llm.score.apiKey) {
-          stagehandLlm = {
-            apiKey: llm.score.apiKey,
-            baseUrl: 'https://openrouter.ai/api/v1',
-            model: llm.score.model,
-            provider: 'openrouter',
-          };
-        }
-      } catch {
-        stagehandLlm = null;
-      }
+      // Hand the worker the user's own LLM key so the local DOM-assist runs on
+      // their cheapest capable model (no secret on the worker). Supports DeepSeek,
+      // Alibaba/Qwen and OpenRouter.
+      const stagehandLlm = await stagehandLlmConfigForUser(
+        u as Parameters<typeof stagehandLlmConfigForUser>[0],
+      ).catch(() => null);
       return [
         u.id,
         {
           contextId: p.browserbase_context_id || null,
           autoSubmit: true,
           browserHealth: p.browser_health,
-          applyProfile: {
-            ...p.apply_profile,
-            languages: p.languages.join(', '),
-          },
+          applyProfile: p.apply_profile,
           engineStats: p.apply_engine_stats,
           stagehandLlm,
           applyAccount: {

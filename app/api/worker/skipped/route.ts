@@ -20,11 +20,12 @@ export async function POST(req: Request) {
   }
   if (!body.jobKey) return NextResponse.json({ success: false, error: 'Missing jobKey' }, { status: 400 });
 
-  const out = await withJobOwner(body.jobKey, async () => {
+  const out = await withJobOwner(body.jobKey, async (userId) => {
     const tasks = await prisma.applyTask.findMany({
       where: { job_id: body.jobKey!, status: { notIn: [ApplyTaskStatus.SUBMITTED_VERIFIED, ApplyTaskStatus.SKIPPED] } },
       select: { id: true, apply_run_id: true },
     });
+    const job = await prisma.job.findUnique({ where: { id: body.jobKey! }, select: { title: true, company: true } });
     await prisma.$transaction(async (tx) => {
       await tx.job.updateMany({
         where: { id: body.jobKey!, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED'] } },
@@ -49,6 +50,13 @@ export async function POST(req: Request) {
       type: JobEventType.WORKER_STEP,
       payload: { step: 'Autopilot hoppade över jobbet', detail: body.detail ?? body.reason ?? 'worker_skipped' },
       source: 'worker',
+    });
+    await notifyWorkerEvent({
+      userId,
+      kind: 'skipped',
+      title: job?.title,
+      company: job?.company,
+      detail: body.detail ?? body.reason,
     });
   });
 

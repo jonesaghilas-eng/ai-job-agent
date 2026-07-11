@@ -5,6 +5,7 @@ import { PrismaClient } from '@prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { Pool } from 'pg';
 import { decryptSecret } from '../lib/crypto';
+import { selectSkyvernModel } from './openrouter-model-router';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const runtimePath = path.join(repo, '.nexus-local', 'runtime.env');
@@ -25,9 +26,15 @@ function replaceEnv(source: string, updates: Record<string, string>) {
   return `${lines.join('\n')}\n`;
 }
 
+const logs: string[] = [];
+const log = (msg: string) => {
+  logs.push(msg);
+  console.log(msg);
+};
+
 async function main() {
   const databaseUrl = process.env.LOCAL_DATABASE_URL ?? 'postgresql://nexus:nexus@127.0.0.1:54329/nexus';
-  const email = (process.env.NEXUS_LOCAL_USER_EMAIL ?? 'jones.aghilas@gmail.com').toLowerCase();
+  const email = (process.env.NEXUS_LOCAL_USER_EMAIL ?? 'local-user@example.com').toLowerCase();
   const pool = new Pool({ connectionString: databaseUrl, max: 1 });
   const prisma = new PrismaClient({ adapter: new PrismaPg(pool) });
   try {
@@ -41,29 +48,35 @@ async function main() {
       where: { user_id: user.id, provider: 'google', is_active: true },
       orderBy: { updated_at: 'desc' },
     });
-    const runtimeOpenRouter = process.env.OPENROUTER_API_KEY?.trim();
-    if (!openrouter && !runtimeOpenRouter && !gemini) {
-      throw new Error('No active OpenRouter or Google/Gemini key is available for local Skyvern');
-    }
+    const alibaba = await prisma.apiKey.findFirst({
+      where: { user_id: user.id, provider: 'alibaba', is_active: true },
+      orderBy: { updated_at: 'desc' },
+    });
+    if (!openrouter && !gemini && !alibaba) throw new Error('No active OpenRouter, Google/Gemini or Alibaba/Qwen key is available for local Skyvern');
 
     const target = path.join(repo, 'skyvern-local', '.env');
     const existing = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : '';
     let next: string;
     let skyvernModel: string;
     let sourceLabel: string;
-    if (openrouter || runtimeOpenRouter) {
-      const apiKey = openrouter ? decryptSecret(openrouter.ciphertext) : runtimeOpenRouter!;
+    if (openrouter) {
+      const apiKey = decryptSecret(openrouter.ciphertext);
+      const model = await selectSkyvernModel(apiKey, {
+        requireVision: true,
+        minContext: 32_768,
+        // Default balanced: do the job as well as possible, then pick the most
+        // price-worthy model above the capability floor. Override via env vars.
+        minIntelligence: Number(process.env.NEXUS_OPENROUTER_MIN_INTEL ?? '25'),
+        maxUsdPer1MTokens: Number(process.env.NEXUS_OPENROUTER_MAX_PRICE ?? '0'),
+        mode: (process.env.NEXUS_OPENROUTER_MODE ?? 'balanced') as 'economy' | 'balanced' | 'quality',
+        log,
+      });
       skyvernModel = 'OPENAI_COMPATIBLE';
-      sourceLabel = openrouter?.label ?? 'OpenRouter runtime key';
+      sourceLabel = openrouter.label ?? 'OpenRouter key';
       next = replaceEnv(existing, {
         ENABLE_OPENAI_COMPATIBLE: 'true',
         OPENAI_COMPATIBLE_MODEL_KEY: 'OPENAI_COMPATIBLE',
-        // qwen3.7-max has NO vision endpoint on OpenRouter ("No endpoints found
-        // that support image input") and Skyvern always sends screenshots.
-        // qwen3-vl-8b-instruct is the dedicated vision-language tier — ~4x
-        // cheaper than qwen3.7-plus and purpose-built for UI grounding; verified
-        // live (completed a real Skyvern run in 1 step).
-        OPENAI_COMPATIBLE_MODEL_NAME: 'qwen/qwen3-vl-8b-instruct',
+        OPENAI_COMPATIBLE_MODEL_NAME: model.id,
         OPENAI_COMPATIBLE_API_KEY: apiKey,
         OPENAI_COMPATIBLE_API_BASE: 'https://openrouter.ai/api/v1',
         OPENAI_COMPATIBLE_SUPPORTS_VISION: 'true',
@@ -72,10 +85,10 @@ async function main() {
         ENABLE_GEMINI: gemini ? 'true' : 'false',
         GEMINI_API_KEY: gemini ? decryptSecret(gemini.ciphertext) : '',
       });
-    } else {
-      const apiKey = decryptSecret(gemini!.ciphertext);
+    } else if (gemini) {
+      const apiKey = decryptSecret(gemini.ciphertext);
       skyvernModel = 'GEMINI_2.5_FLASH_LITE';
-      sourceLabel = gemini!.label ?? 'Google key';
+      sourceLabel = gemini.label ?? 'Google key';
       next = replaceEnv(existing, {
         ENABLE_OPENAI_COMPATIBLE: 'false',
         OPENAI_COMPATIBLE_MODEL_KEY: '',
@@ -88,10 +101,29 @@ async function main() {
         ENABLE_GEMINI: 'true',
         GEMINI_API_KEY: apiKey,
       });
+    } else {
+      const apiKey = decryptSecret(alibaba!.ciphertext);
+      skyvernModel = 'OPENAI_COMPATIBLE';
+      sourceLabel = alibaba!.label ?? 'Alibaba/Qwen key';
+      next = replaceEnv(existing, {
+        ENABLE_OPENAI_COMPATIBLE: 'true',
+        OPENAI_COMPATIBLE_MODEL_KEY: 'OPENAI_COMPATIBLE',
+        OPENAI_COMPATIBLE_MODEL_NAME: 'qwen/qwen3.7-plus',
+        OPENAI_COMPATIBLE_API_KEY: apiKey,
+        OPENAI_COMPATIBLE_API_BASE: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+        OPENAI_COMPATIBLE_SUPPORTS_VISION: 'true',
+        LLM_KEY: skyvernModel,
+        SECONDARY_LLM_KEY: skyvernModel,
+        ENABLE_GEMINI: 'false',
+        GEMINI_API_KEY: '',
+      });
     }
     fs.writeFileSync(target, next, { mode: 0o600 });
     fs.chmodSync(target, 0o600);
-    console.log(JSON.stringify({ success: true, skyvernModel, sourceLabel }));
+    const modelId = openrouter
+      ? (next.match(/^OPENAI_COMPATIBLE_MODEL_NAME=(.*)$/m)?.[1] ?? 'unknown')
+      : skyvernModel;
+    console.log(JSON.stringify({ success: true, skyvernModel, sourceLabel, modelId, logs }));
   } finally {
     await prisma.$disconnect();
     await pool.end();

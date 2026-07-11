@@ -20,7 +20,24 @@ const PRICES: { match: RegExp; price: Price }[] = [
   { match: /opus/i, price: { in: 5, out: 25 } },
   { match: /sonnet/i, price: { in: 3, out: 15 } },
   { match: /haiku/i, price: { in: 1, out: 5 } },
+  // DeepSeek via direct API or OpenRouter — extremely cheap.
+  { match: /deepseek[-_. ]*v4[-_. ]*flash/i, price: { in: 0.077, out: 0.154 } },
+  { match: /deepseek[-_. ]*v4[-_. ]*pro/i, price: { in: 0.435, out: 0.87 } },
+  { match: /deepseek[-_. ]*r1[-_. ]*distill/i, price: { in: 0.2, out: 0.5 } },
+  { match: /deepseek[-_. ]*r1/i, price: { in: 1.5, out: 5 } },
   { match: /deepseek/i, price: { in: 0.28, out: 0.42 } },
+  // Qwen via OpenRouter/Alibaba — cheap vision-capable models.
+  { match: /qwen[-_. ]*3\.?7[-_. ]*max/i, price: { in: 1.25, out: 3.75 } },
+  { match: /qwen[-_. ]*3\.?7[-_. ]*plus/i, price: { in: 0.32, out: 1.28 } },
+  { match: /qwen[-_. ]*3\.?6[-_. ]*plus/i, price: { in: 0.325, out: 1.95 } },
+  { match: /qwen[-_. ]*3\.?6[-_. ]*35b[-_. ]*a3b/i, price: { in: 0.14, out: 1.0 } },
+  { match: /qwen[-_. ]*3\.?5[-_. ]*flash[-_. ]*02[-_. ]*23/i, price: { in: 0.065, out: 0.26 } },
+  { match: /qwen[-_. ]*3\.?5[-_. ]*9b/i, price: { in: 0.1, out: 0.15 } },
+  { match: /qwen[-_. ]*3\.?5[-_. ]*plus[-_. ]*02[-_. ]*15/i, price: { in: 0.26, out: 1.56 } },
+  { match: /qwen/i, price: { in: 0.5, out: 1.5 } },
+  // Zhipu GLM
+  { match: /glm[-_. ]*5\.?2/i, price: { in: 0.392, out: 1.232 } },
+  { match: /glm/i, price: { in: 0.6, out: 1.92 } },
   { match: /gemini[-_. ]*(2\.?5[-_. ]*)?flash/i, price: { in: 0.1, out: 0.4 } },
   { match: /gemini/i, price: { in: 1.25, out: 5 } },
   { match: /grok/i, price: { in: 3, out: 15 } },
@@ -28,7 +45,7 @@ const PRICES: { match: RegExp; price: Price }[] = [
 ];
 const DEFAULT_PRICE: Price = { in: 3, out: 15 };
 
-function priceFor(model: string): Price {
+export function priceFor(model: string): Price {
   return PRICES.find((p) => p.match.test(model))?.price ?? DEFAULT_PRICE;
 }
 

@@ -4,7 +4,7 @@
  * browser bundle. The runtime engine in `lib/ai.ts` re-exports these.
  */
 
-export type ProviderId = 'anthropic' | 'openai' | 'xai' | 'deepseek' | 'alibaba' | 'google' | 'openrouter';
+export type ProviderId = 'anthropic' | 'openai' | 'xai' | 'deepseek' | 'alibaba' | 'openrouter';
 
 export type ModelTier = 'cheap' | 'balanced' | 'premium';
 
@@ -80,28 +80,25 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
       { id: 'alibaba/qwen-plus', label: 'Qwen Plus', tier: 'balanced' },
     ],
   },
-  google: {
-    id: 'google',
-    label: 'Google AI (Gemini)',
-    keyHint: 'AIza…',
-    consoleUrl: 'https://aistudio.google.com/app/api-keys',
-    models: [
-      { id: 'google/gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash Lite', tier: 'cheap' },
-      { id: 'google/gemini-2.5-flash', label: 'Gemini 2.5 Flash', tier: 'balanced' },
-      { id: 'google/gemini-2.5-pro', label: 'Gemini 2.5 Pro', tier: 'premium' },
-    ],
-  },
   openrouter: {
     id: 'openrouter',
-    label: 'OpenRouter',
+    label: 'OpenRouter (best-price Chinese models)',
     keyHint: 'sk-or-v1-…',
     consoleUrl: 'https://openrouter.ai/settings/keys',
-    // Price/performance default is Qwen3 Coder; fast and premium alternatives follow.
     models: [
-      { id: 'qwen/qwen3-coder', label: 'Qwen3 Coder', tier: 'balanced' },
-      { id: 'deepseek/deepseek-v4-flash', label: 'DeepSeek V4 Flash', tier: 'cheap' },
-      { id: 'qwen/qwen3.7-max', label: 'Qwen3.7 Max', tier: 'premium' },
-      { id: 'deepseek/deepseek-v4-pro', label: 'DeepSeek V4 Pro', tier: 'premium' },
+      // Vision-capable Qwen models — great for browser-agent work.
+      { id: 'openrouter/qwen/qwen3.7-plus', label: 'Qwen 3.7 Plus (vision, balanced)', tier: 'balanced' },
+      { id: 'openrouter/qwen/qwen3.7-max', label: 'Qwen 3.7 Max (vision, strong)', tier: 'premium' },
+      { id: 'openrouter/qwen/qwen3.6-plus', label: 'Qwen 3.6 Plus (vision)', tier: 'balanced' },
+      { id: 'openrouter/qwen/qwen3.6-35b-a3b', label: 'Qwen 3.6 35B A3B (vision, best value)', tier: 'balanced' },
+      { id: 'openrouter/qwen/qwen3.5-9b', label: 'Qwen 3.5 9B (vision, ultra-cheap)', tier: 'cheap' },
+      { id: 'openrouter/qwen/qwen3.5-flash-02-23', label: 'Qwen 3.5 Flash (vision, ultra-cheap)', tier: 'cheap' },
+      // DeepSeek: extremely cheap text models; ideal for scoring/reranking.
+      { id: 'openrouter/deepseek/deepseek-v4-flash', label: 'DeepSeek V4 Flash', tier: 'cheap' },
+      { id: 'openrouter/deepseek/deepseek-v4-pro', label: 'DeepSeek V4 Pro', tier: 'premium' },
+      { id: 'openrouter/deepseek/deepseek-r1', label: 'DeepSeek R1 (reasoner)', tier: 'premium' },
+      // Zhipu GLM — another strong Chinese option.
+      { id: 'openrouter/z-ai/glm-5.2', label: 'GLM 5.2', tier: 'balanced' },
     ],
   },
 };
