@@ -446,6 +446,29 @@ let lastMaintenanceSweepAt = 0;
 let nextMaintenanceSweepAt = 0;
 let maintenanceSweepRunning = false;
 
+// Auto-trigger: ping /api/worker/trigger-agent periodically so sourcing keeps
+// the queue fed without manual "Kör agenten". The route itself decides whether
+// the queue is hungry — this is just the heartbeat.
+const AUTO_TRIGGER_EVERY_MS = Number(process.env.AUTO_TRIGGER_EVERY_MS ?? String(180 * 60 * 1000));
+let lastAutoTriggerAt = 0;
+let autoTriggerRunning = false;
+async function triggerAgentIfDue(): Promise<void> {
+  if (AUTO_TRIGGER_EVERY_MS <= 0 || autoTriggerRunning) return;
+  const now = Date.now();
+  if (now - lastAutoTriggerAt < AUTO_TRIGGER_EVERY_MS) return;
+  lastAutoTriggerAt = now;
+  autoTriggerRunning = true;
+  try {
+    const res = await api<{ triggered?: boolean; reason?: string }>('/api/worker/trigger-agent', { method: 'POST', body: '{}' });
+    if (res?.triggered) console.log(`[${stamp()}] [auto-trigger] Sourcing startad — kön var hungrig.`);
+    else idleLog(`[auto-trigger] Ingen sourcing behövdes (${res?.reason ?? 'okänt'}).`);
+  } catch (e) {
+    console.error('[auto-trigger] misslyckades:', e instanceof Error ? e.message : e);
+  } finally {
+    autoTriggerRunning = false;
+  }
+}
+
 async function maintenanceSweepIfDue(): Promise<void> {
   if (MAINTENANCE_SWEEP_MS <= 0) return;
   if (maintenanceSweepRunning) return;
@@ -6266,6 +6289,7 @@ async function tick(shared: BrowserContext | null): Promise<void> {
     await maintenanceSweepIfDue();
     await sweepGmailConfirmationsIfDue();
     await sendDigestIfDue();
+    await triggerAgentIfDue();
     // Discreet mode: keep the cheap sweeps (Gmail verify, digest) running, but do
     // not open browsers / apply during quiet hours or once the daily cap is hit.
     await refreshRuntimeSettingsIfDue();

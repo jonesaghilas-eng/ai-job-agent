@@ -2,6 +2,8 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
 import { extractCvText } from '@/lib/cv';
+import { polishCvText } from '@/lib/cv-polish';
+import { resolveLlmForUser } from '@/lib/ai-tasks';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -49,10 +51,15 @@ export async function POST(req: Request) {
   }
 
   const user = await getCurrentUser();
+  // Raw PDF text layers are often one glued run without structure ("profilen
+  // ser katastrofal ut") — polish before storing so every downstream consumer
+  // (profile view, scoring, cover letters) sees a clean CV.
+  const llm = await resolveLlmForUser(user);
+  const { text: polishedText } = await polishCvText(text, llm ? llm.score : null);
   await prisma.user.update({
     where: { id: user.id },
     data: {
-      cv_text: text,
+      cv_text: polishedText,
       // Keep the original file so applications attach the candidate's real CV.
       cv_file: cvBase64,
       cv_filename: file.name,

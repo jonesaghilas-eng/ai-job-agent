@@ -19,6 +19,8 @@ import { getCurrentUser } from '@/lib/auth';
 import { runWithTenant } from '@/lib/tenant';
 import { budgetOk } from '@/lib/budget';
 import { parsePreferences, searchQueries, preferenceSummary } from '@/lib/preferences';
+import { buildSearchQueries, sourceLevelFilter } from '@/lib/search-strategy';
+import { bootstrapPreferencesIfNeeded } from '@/lib/preferences-bootstrap';
 import { profileHighlights } from '@/lib/profile';
 import { buildOutcomeSummary } from '@/lib/learning';
 
@@ -176,9 +178,16 @@ export async function POST(req: Request) {
     const initialGenerated = run.jobs_ranked;
 
     // Per-user advanced preferences drive sourcing (which role searches to run),
-    // scoring (wants/dealbreakers) and tailoring (tone/guidance).
+    // scoring (wants/dealbreakers) and tailoring (tone/guidance). If the user
+    // has a CV but empty preferences, bootstrap a minimal set from the CV so
+    // the agent runs out of the box.
+    const bootstrap = await bootstrapPreferencesIfNeeded(user);
+    if (bootstrap.bootstrapped) user = bootstrap.user;
     const prefs = parsePreferences(user.preferences_json);
-    const queries = overrideQueries.length ? overrideQueries : searchQueries(prefs);
+    // Synonym-expanded strategy queries (Swedish/English variants, skill→role,
+    // location combos); plain stored queries only as fallback.
+    const strategyQueries = buildSearchQueries(prefs);
+    const queries = overrideQueries.length ? overrideQueries : strategyQueries.length ? strategyQueries : searchQueries(prefs);
     const prefSummary = preferenceSummary(prefs);
     // The user's optional steer for this run, threaded into scoring + letters.
     const sessionSteer = instructions
@@ -265,9 +274,12 @@ export async function POST(req: Request) {
           const batch = await fetchAllSources(q, PAGE, pageOffset);
           foundCount += batch.length;
           if (batch.length === 0) break; // source exhausted for this query
-          // Keep right-city, not-yet-seen-this-cycle candidates…
+          // Keep right-city, not-yet-seen-this-cycle candidates that pass the
+          // cheap dealbreaker filter (excluded keywords/companies) — certainties
+          // are dropped here so they never cost AI scoring.
+          const passesDealbreakers = sourceLevelFilter(prefs);
           const candidates = batch.filter(
-            (jd) => !seenUrls.has(jd.url) && locationAllowed(prefs.locations, prefs.remote, jd.location, jd.description),
+            (jd) => !seenUrls.has(jd.url) && passesDealbreakers(jd) && locationAllowed(prefs.locations, prefs.remote, jd.location, jd.description),
           );
           // …and skip the ones already saved to the board so we add NEW jobs.
           const urls = candidates.map((c) => c.url);
