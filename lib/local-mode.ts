@@ -10,5 +10,6 @@ function requireLocalEnv(name: string): string {
   return value.trim();
 }
 
-export const LOCAL_USER_EMAIL = requireLocalEnv('NEXUS_LOCAL_USER_EMAIL').toLowerCase();
-export const LOCAL_USER_NAME = requireLocalEnv('NEXUS_LOCAL_USER_NAME');
+/** Lazy accessors so Next.js build does not fail when the env vars are not set yet. */
+export const LOCAL_USER_EMAIL = (): string => requireLocalEnv('NEXUS_LOCAL_USER_EMAIL').toLowerCase();
+export const LOCAL_USER_NAME = (): string => requireLocalEnv('NEXUS_LOCAL_USER_NAME');
