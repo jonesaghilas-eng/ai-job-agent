@@ -6,10 +6,25 @@ STATE_DIR="$REPO/.nexus-local"
 RUNTIME_ENV="$STATE_DIR/runtime.env"
 APP_PORT="${NEXUS_LOCAL_PORT:-3210}"
 APP_URL="http://127.0.0.1:${APP_PORT}"
-DATABASE_URL="postgresql://nexus:nexus@127.0.0.1:54329/nexus"
-LOCAL_EMAIL="${NEXUS_LOCAL_USER_EMAIL:-jones.aghilas@gmail.com}"
-LOCAL_NAME="${NEXUS_LOCAL_USER_NAME:-Jones Dabbab}"
+DATABASE_URL="file:$STATE_DIR/nexus-v3.db"
 LAUNCH_LABEL="com.nexus.desktop.local"
+
+# Load .env.local only for local development; desktop launchd sets these explicitly.
+if [ -f "$REPO/.env.local" ]; then
+  # shellcheck disable=SC1090
+  set -a
+  # shellcheck disable=SC1090
+  source "$REPO/.env.local"
+  set +a
+fi
+
+if [ -z "${NEXUS_LOCAL_USER_EMAIL:-}" ] || [ -z "${NEXUS_LOCAL_USER_NAME:-}" ]; then
+  echo "Missing required local identity. Set NEXUS_LOCAL_USER_EMAIL and NEXUS_LOCAL_USER_NAME in .env.local or in the launch environment." >&2
+  exit 1
+fi
+
+LOCAL_EMAIL="$NEXUS_LOCAL_USER_EMAIL"
+LOCAL_NAME="$NEXUS_LOCAL_USER_NAME"
 LAUNCH_AGENT="$HOME/Library/LaunchAgents/${LAUNCH_LABEL}.plist"
 LEGACY_HUB="$HOME/Library/LaunchAgents/com.nexus.hub.plist"
 AGENT_CRON_LABEL="com.nexus.agent-cron"
@@ -48,11 +63,10 @@ fi
 
 # shellcheck disable=SC1090
 source "$RUNTIME_ENV"
+# shellcheck disable=SC1091
+source "$REPO/mac-app/load-keychain-secrets.sh"
 
-LOCAL_EMAIL="${NEXUS_LOCAL_USER_EMAIL:-$LOCAL_EMAIL}"
-LOCAL_NAME="${NEXUS_LOCAL_USER_NAME:-$LOCAL_NAME}"
-
-export PATH="/Applications/Docker.app/Contents/Resources/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin:$PATH"
 export DATABASE_URL APP_URL WORKER_SECRET APP_ENCRYPTION_KEY
 : "${GOOGLE_CLIENT_ID:=}"
 : "${GOOGLE_CLIENT_SECRET:=}"
@@ -74,58 +88,39 @@ export NEXT_PUBLIC_NEXUS_LOCAL_USER_NAME="$LOCAL_NAME"
 
 cd "$REPO"
 
+# Stop any previously running stack before rebuilding, so that `next build` does
+# not detect a concurrent `next-server` or `next build` process and fail.
+launchctl bootout "gui/$(id -u)" "$LEGACY_HUB" >/dev/null 2>&1 || true
+launchctl bootout "gui/$(id -u)" "$LAUNCH_AGENT" >/dev/null 2>&1 || true
+launchctl bootout "gui/$(id -u)" "$AGENT_CRON_PLIST" >/dev/null 2>&1 || true
+pkill -f "next build" >/dev/null 2>&1 || true
+pkill -f "next-server" >/dev/null 2>&1 || true
+pkill -f "$REPO/mac-app/nexus-desktop-service.sh" >/dev/null 2>&1 || true
+for _ in $(seq 1 20); do
+  if ! pgrep -f "next build" >/dev/null 2>&1 && \
+     ! pgrep -f "next-server" >/dev/null 2>&1 && \
+     ! pgrep -f "$REPO/mac-app/nexus-desktop-service.sh" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.25
+done
+pkill -9 -f "next build" >/dev/null 2>&1 || true
+pkill -9 -f "next-server" >/dev/null 2>&1 || true
+pkill -9 -f "$REPO/mac-app/nexus-desktop-service.sh" >/dev/null 2>&1 || true
+for pid in $(lsof -nP -tiTCP:"$APP_PORT" -sTCP:LISTEN 2>/dev/null || true); do
+  kill -9 "$pid" >/dev/null 2>&1 || true
+done
+
 if [ -f "$STATE_DIR/paused" ]; then
   mv "$STATE_DIR/paused" "$STATE_DIR/paused.disabled.$(date '+%Y%m%d-%H%M%S')"
 fi
 
-database_ready() {
-  local candidate
-  for candidate in "$(command -v pg_isready 2>/dev/null || true)" "/opt/homebrew/opt/postgresql@16/bin/pg_isready" "/usr/local/opt/postgresql@16/bin/pg_isready"; do
-    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
-      "$candidate" -q -h 127.0.0.1 -p 54329 -U nexus -d nexus && return 0
-    fi
-  done
-  return 1
-}
-
-ensure_postgres() {
-  # Prefer an already-running local Postgres on 54329 (e.g. Homebrew service).
-  if database_ready; then
-    printf '[%s] Using existing Postgres on 127.0.0.1:54329\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.out.log"
-    return 0
-  fi
-
-  if ! command -v docker >/dev/null 2>&1; then
-    echo 'Docker Desktop is required for Nexus Desktop local Postgres.' >&2
-    exit 1
-  fi
-
-  if ! docker info >/dev/null 2>&1; then
-    open -gja Docker >/dev/null 2>&1 || true
-    for _ in $(seq 1 60); do
-      docker info >/dev/null 2>&1 && break
-      sleep 2
-    done
-  fi
-
-  if ! docker info >/dev/null 2>&1; then
-    echo 'Docker Desktop did not start in time.' >&2
-    exit 1
-  fi
-
-  docker compose -f mac-app/docker-compose.local.yml up -d
-  for _ in $(seq 1 30); do
-    if database_ready; then
-      return 0
-    fi
-    sleep 1
-  done
-  database_ready
-}
-
-ensure_postgres
-
-npx prisma db push >/dev/null
+if [ ! -f "$STATE_DIR/nexus-v3.db" ]; then
+  npx prisma db push >/dev/null
+else
+  "$REPO/mac-app/backup-local-data.sh"
+fi
+"$REPO/mac-app/apply-local-migrations.sh" >/dev/null
 
 if ! npx tsx mac-app/sync-local-integrations.ts > "$STATE_DIR/integrations.log" 2>&1; then
   printf '[%s] Skyvern integration sync skipped; see integrations.log\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.err.log"
@@ -145,7 +140,7 @@ if [ "$needs_build" = "0" ]; then
 else
   # Next's generated type graph is not portable across interrupted restores or
   # framework upgrades. A forced desktop rebuild must start from a clean output
-  # directory; persisted user data lives in Postgres, never in `.next-local`.
+  # directory; persisted user data lives in SQLite, never in `.next-local`.
   rm -rf "$REPO/.next-local"
   env \
     DATABASE_URL="$DATABASE_URL" APP_URL="$APP_URL" WORKER_SECRET="$WORKER_SECRET" APP_ENCRYPTION_KEY="$APP_ENCRYPTION_KEY" \
@@ -158,6 +153,19 @@ if [ ! -f "$REPO/.next-local/BUILD_ID" ]; then
   echo 'Local Next.js bundle missing after build. See build.log' >&2
   exit 1
 fi
+
+# Next.js standalone output does not automatically copy static/public into the
+# standalone directory. Without this, all CSS/JS/font requests 404 and the UI
+# renders as unstyled, broken HTML.
+STANDALONE_DIR="$REPO/.next-local/standalone/.next-local"
+if [ -d "$REPO/.next-local/standalone" ]; then
+  rm -rf "$STANDALONE_DIR/static" "$REPO/.next-local/standalone/public"
+  cp -R "$REPO/.next-local/static" "$STANDALONE_DIR/static"
+  if [ -d "$REPO/public" ]; then
+    cp -R "$REPO/public" "$REPO/.next-local/standalone/public"
+  fi
+fi
+
 printf 'desktop\n' > "$STATE_DIR/next-build-mode"
 
 mkdir -p "$HOME/Library/LaunchAgents"

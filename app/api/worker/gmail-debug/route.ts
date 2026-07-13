@@ -1,13 +1,13 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { accessTokenFor } from '@/lib/apply/gmail';
+import { checkWorkerAuth } from '@/lib/worker-auth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-function authorized(req: Request): boolean {
-  const secret = process.env.WORKER_SECRET;
-  return Boolean(secret && req.headers.get('authorization') === `Bearer ${secret}`);
+function authorized(req: Request): Response | null {
+  return checkWorkerAuth(req);
 }
 
 function redact(value: string): string {
@@ -15,7 +15,8 @@ function redact(value: string): string {
 }
 
 export async function GET(req: Request) {
-  if (!authorized(req)) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
+  const unauthorized = authorized(req);
+  if (unauthorized) return unauthorized;
 
   const url = new URL(req.url);
   const email = url.searchParams.get('email')?.toLowerCase().trim();

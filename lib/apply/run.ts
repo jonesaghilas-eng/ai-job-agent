@@ -2,6 +2,7 @@ import type { Prisma, User } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { recordEvent, JobEventType } from '@/lib/events';
 import { WaitpointKind } from '@/lib/waitpoint';
+import { parsePreferences } from '@/lib/preferences';
 import { applyTiered, type TierResult } from './tiered';
 
 export const ApplyRunStatus = {
@@ -25,13 +26,22 @@ export const ApplyTaskStatus = {
 
 export type ApplyTaskStatus = (typeof ApplyTaskStatus)[keyof typeof ApplyTaskStatus];
 
-const TERMINAL = new Set<string>([
+export const TERMINAL = new Set<string>([
   ApplyTaskStatus.SUBMITTED_VERIFIED,
   ApplyTaskStatus.SUBMIT_UNVERIFIED,
   ApplyTaskStatus.BLOCKED_HUMAN,
   ApplyTaskStatus.FAILED,
   ApplyTaskStatus.SKIPPED,
 ]);
+
+const ACTIVE_OR_UNCERTAIN_TASK_STATUSES = [
+  ApplyTaskStatus.QUEUED,
+  ApplyTaskStatus.PREPARING,
+  ApplyTaskStatus.BROWSER_RUNNING,
+  ApplyTaskStatus.RETRY_SCHEDULED,
+  ApplyTaskStatus.BLOCKED_HUMAN,
+  ApplyTaskStatus.SUBMIT_UNVERIFIED,
+];
 
 export function providerForApplyUrl(url: string | null | undefined): string {
   const u = (url ?? '').toLowerCase();
@@ -78,39 +88,54 @@ export async function refreshApplyRunCounts(applyRunId: string) {
   });
 }
 
-async function preauthorizeBrowserJob(tx: Prisma.TransactionClient, jobId: string, applyUrl: string) {
+async function preauthorizeBrowserJobs(
+  tx: Prisma.TransactionClient,
+  jobs: { id: string; apply_target: string | null; url: string }[],
+  autoSubmit: boolean,
+) {
+  const jobIds = jobs.map((j) => j.id);
+  if (jobIds.length === 0) return;
   await tx.job.updateMany({
-    where: { id: jobId, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED'] } },
+    where: { id: { in: jobIds }, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED'] } },
     data: { status: 'APPROVED', last_error: null, retry_count: 0, next_retry_at: null },
   });
-  const latest = await tx.application.findFirst({
-    where: { job_id: jobId },
-    orderBy: { timestamp: 'desc' },
+  const latestApps = await tx.application.findMany({
+    where: { job_id: { in: jobIds } },
+    orderBy: [{ job_id: 'asc' }, { timestamp: 'desc' }],
+    distinct: ['job_id'],
     select: { id: true },
   });
-  if (latest) {
-    await tx.application.update({ where: { id: latest.id }, data: { status: 'APPROVED' } });
+  if (latestApps.length > 0) {
+    await tx.application.updateMany({
+      where: { id: { in: latestApps.map((a) => a.id) } },
+      data: { status: 'APPROVED' },
+    });
   }
   await tx.waitpoint.updateMany({
-    where: { job_key: jobId, kind: WaitpointKind.CONFIRM_SUBMIT, status: 'OPEN' },
+    where: { job_key: { in: jobIds }, kind: WaitpointKind.CONFIRM_SUBMIT, status: 'OPEN' },
     data: { status: 'EXPIRED' },
   });
-  await tx.waitpoint.create({
-    data: {
-      job_key: jobId,
-      kind: WaitpointKind.CONFIRM_SUBMIT,
-      status: 'RESOLVED',
-      resolution: { confirmed: true, mode: 'full_autopilot_run' },
-      resolved_at: new Date(),
-      prompt: {
-        summary: 'Full autopilot är godkänd för det här jobbet: fyll formulär, ladda upp CV och skicka om inga blockerare uppstår.',
-        applyUrl,
-        filled: [],
-        missing: [],
-        provider: providerForApplyUrl(applyUrl),
-        stageReport: [],
-      },
-    },
+  await tx.waitpoint.createMany({
+    data: jobs.map((job) => {
+      const applyUrl = job.apply_target || job.url;
+      return {
+        job_key: job.id,
+        kind: WaitpointKind.CONFIRM_SUBMIT,
+        status: autoSubmit ? 'RESOLVED' : 'OPEN',
+        resolution: autoSubmit ? { confirmed: true, mode: 'full_autopilot_run' } : undefined,
+        resolved_at: autoSubmit ? new Date() : undefined,
+        prompt: {
+          summary: autoSubmit
+            ? 'Full autopilot är godkänd för det här jobbet: fyll formulär, ladda upp CV och skicka om inga blockerare uppstår.'
+            : 'Granska och godkänn ansökan innan den skickas. Agenten fyller formuläret men klickar inte slutligt skicka utan ditt godkännande.',
+          applyUrl,
+          filled: [],
+          missing: [],
+          provider: providerForApplyUrl(applyUrl),
+          stageReport: [],
+        },
+      };
+    }),
   });
 }
 
@@ -145,26 +170,38 @@ export async function createApplyRun(args: {
   const emailJobs = jobs.filter((job) => job.apply_method === 'EMAIL' && Boolean(job.apply_target));
   const skipped = jobs.filter((job) => !browserJobs.some((b) => b.id === job.id) && !emailJobs.some((e) => e.id === job.id));
 
-  const run = await prisma.$transaction(async (tx) => {
+  const prefs = parsePreferences(args.user.preferences_json);
+  const autoSubmit = prefs.auto_submit === true;
+
+  const transactionResult = await prisma.$transaction(async (tx) => {
     const created = await tx.applyRun.create({
       data: {
         user_id: args.user.id,
         status: ApplyRunStatus.RUNNING,
         mode: args.mode ?? 'FULL_AUTOPILOT',
         speed_profile: args.speedProfile ?? 'AGGRESSIVE_HUMAN',
-        total: browserJobs.length,
+        total: 0,
         settings_json: JSON.stringify({
           source: args.jobIds?.length ? 'selected_jobs' : 'autopilot_backlog',
           requested: jobs.length,
           emailJobs: emailJobs.length,
           skipped: skipped.length,
+          autoSubmit,
         }),
       },
     });
 
+    const queuedJobs: typeof browserJobs = [];
     for (const job of browserJobs) {
+      // SQLite serializes writers; the partial unique index installed by the
+      // local migration is the final cross-command duplicate guard.
+      const existing = await tx.applyTask.findFirst({
+        where: { job_id: job.id, status: { in: ACTIVE_OR_UNCERTAIN_TASK_STATUSES } },
+        select: { id: true },
+      });
+      if (existing) continue;
+
       const applyUrl = job.apply_target || job.url;
-      await preauthorizeBrowserJob(tx, job.id, applyUrl);
       await tx.applyTask.create({
         data: {
           user_id: args.user.id,
@@ -181,28 +218,41 @@ export async function createApplyRun(args: {
           },
         },
       });
+      queuedJobs.push(job);
     }
 
-    for (const job of skipped) {
-      await tx.applyTask.create({
-        data: {
-          user_id: args.user.id,
-          apply_run_id: created.id,
-          job_id: job.id,
-          status: ApplyTaskStatus.SKIPPED,
-          phase: 'UNSUPPORTED_APPLY_METHOD',
-          provider: providerForApplyUrl(job.apply_target || job.url),
-          last_error: 'Jobbet saknar automatiserbar apply-metod eller apply-url.',
-          stage_report: { jobTitle: job.title, company: job.company },
-        },
+    await preauthorizeBrowserJobs(tx, queuedJobs, autoSubmit);
+
+    if (skipped.length > 0) {
+      await tx.applyTask.createMany({
+        data: skipped.map((job) => {
+          const applyUrl = job.apply_target || job.url;
+          return {
+            user_id: args.user.id,
+            apply_run_id: created.id,
+            job_id: job.id,
+            status: ApplyTaskStatus.SKIPPED,
+            phase: 'UNSUPPORTED_APPLY_METHOD',
+            provider: providerForApplyUrl(applyUrl),
+            last_error: 'Jobbet saknar automatiserbar apply-metod eller apply-url.',
+            stage_report: { jobTitle: job.title, company: job.company },
+          };
+        }),
       });
     }
 
-    return created;
+    await tx.applyRun.update({
+      where: { id: created.id },
+      data: { total: queuedJobs.length + skipped.length },
+    });
+    return { created, queuedJobs };
   }, { timeout: 20_000, maxWait: 10_000 });
 
+  const run = transactionResult.created;
+  const queuedBrowserJobs = transactionResult.queuedJobs;
+
   await Promise.all(
-    browserJobs.map((job) =>
+    queuedBrowserJobs.map((job) =>
       recordEvent({
         jobKey: job.id,
         type: JobEventType.QUEUED,
@@ -223,7 +273,7 @@ export async function createApplyRun(args: {
     run: refreshed,
     summary: {
       requested: jobs.length,
-      browserQueued: browserJobs.length,
+      browserQueued: queuedBrowserJobs.length,
       emailHandled: emailResults.length,
       skipped: skipped.length,
       emailResults,

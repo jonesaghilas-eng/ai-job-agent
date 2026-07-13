@@ -6,19 +6,16 @@
   <string>com.nexus.agent-cron</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/bin/curl</string>
-    <string>-fsS</string>
-    <string>-X</string>
-    <string>POST</string>
-    <string>http://127.0.0.1:3210/api/run-agent</string>
+    <string>/bin/bash</string>
+    <string>__NEXUS_REPO__/mac-app/nexus-agent-cron.sh</string>
   </array>
   <key>StartInterval</key>
   <integer>14400</integer>
   <key>RunAtLoad</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>/dev/null</string>
+  <string>__NEXUS_REPO__/.nexus-local/cron-stdout.log</string>
   <key>StandardErrorPath</key>
-  <string>/dev/null</string>
+  <string>__NEXUS_REPO__/.nexus-local/cron-stderr.log</string>
 </dict>
 </plist>

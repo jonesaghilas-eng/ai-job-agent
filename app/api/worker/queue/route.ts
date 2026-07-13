@@ -126,9 +126,12 @@ export async function GET(req: Request) {
   if (gaveUp.length > 0) {
     const alreadyLogged = new Set(
       (await prisma.jobEvent.findMany({
-        where: { job_key: { in: gaveUp }, type: 'ERROR', payload: { path: ['step'], equals: 'Gav upp efter max försök' } },
-        select: { job_key: true },
-      })).map((e) => e.job_key),
+        where: { job_key: { in: gaveUp }, type: 'ERROR' },
+        select: { job_key: true, payload: true },
+      })).filter((event) => {
+        const payload = event.payload as Record<string, unknown> | null;
+        return payload?.step === 'Gav upp efter max försök';
+      }).map((e) => e.job_key),
     );
     const toLog = gaveUp.filter((id) => !alreadyLogged.has(id));
     if (toLog.length > 0) {
@@ -193,7 +196,7 @@ export async function GET(req: Request) {
         u.id,
         {
           contextId: p.browserbase_context_id || null,
-        autoSubmit: true,
+          autoSubmit: p.auto_submit === true,
           browserHealth: p.browser_health,
           applyProfile: p.apply_profile,
           stagehandLlm,
@@ -215,24 +218,27 @@ export async function GET(req: Request) {
   );
   const prefsByUser = new Map(prefsEntries);
 
-  const queue = ready.map((c) => ({
-    userId: c.user_id,
-    jobKey: c.id,
-    applyUrl: c.apply_target ?? c.url,
-    title: c.title,
-    company: c.company,
-    contextId: prefsByUser.get(c.user_id)?.contextId ?? null,
-    autoSubmit: true,
-    browserHealth: prefsByUser.get(c.user_id)?.browserHealth ?? [],
-    applyProfile: prefsByUser.get(c.user_id)?.applyProfile ?? {},
-    stagehandLlm: prefsByUser.get(c.user_id)?.stagehandLlm ?? null,
-    applyAccount: prefsByUser.get(c.user_id)?.applyAccount ?? {
-      email: null,
-      password: null,
-      autoCreate: false,
-    },
-    readyToSubmit: confirmed.has(c.id),
-  }));
+  const queue = ready.map((c) => {
+    const userAutoSubmit = prefsByUser.get(c.user_id)?.autoSubmit ?? false;
+    return {
+      userId: c.user_id,
+      jobKey: c.id,
+      applyUrl: c.apply_target ?? c.url,
+      title: c.title,
+      company: c.company,
+      contextId: prefsByUser.get(c.user_id)?.contextId ?? null,
+      autoSubmit: userAutoSubmit,
+      browserHealth: prefsByUser.get(c.user_id)?.browserHealth ?? [],
+      applyProfile: prefsByUser.get(c.user_id)?.applyProfile ?? {},
+      stagehandLlm: prefsByUser.get(c.user_id)?.stagehandLlm ?? null,
+      applyAccount: prefsByUser.get(c.user_id)?.applyAccount ?? {
+        email: null,
+        password: null,
+        autoCreate: false,
+      },
+      readyToSubmit: userAutoSubmit && confirmed.has(c.id),
+    };
+  });
 
   return NextResponse.json({ success: true, queue });
 }

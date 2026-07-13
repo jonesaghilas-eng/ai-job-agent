@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { runAsOperator, setOperator } from '@/lib/tenant';
@@ -43,29 +44,51 @@ export async function GET(req: Request) {
       select: { id: true, attempt_count: true },
       take: 50,
     });
-    await Promise.all(
-      stale.map((task) =>
-        prisma.applyTask.update({
-          where: { id: task.id },
-          data:
-            task.attempt_count >= MAX_ATTEMPTS
-              ? {
-                  status: ApplyTaskStatus.FAILED,
-                  phase: 'LEASE_EXPIRED',
-                  lease_until: null,
-                  worker_id: null,
-                  last_error: 'Worker lease expired after max attempts',
-                }
-              : {
-                  status: ApplyTaskStatus.RETRY_SCHEDULED,
-                  phase: 'LEASE_EXPIRED_RETRY',
-                  lease_until: null,
-                  worker_id: null,
-                  next_attempt_at: now,
-                },
-        }),
-      ),
-    );
+    const failedIds = stale.filter((t) => t.attempt_count >= MAX_ATTEMPTS).map((t) => t.id);
+    const retryIds = stale.filter((t) => t.attempt_count < MAX_ATTEMPTS).map((t) => t.id);
+    await Promise.all([
+      failedIds.length > 0
+        ? prisma.applyTask.updateMany({
+            where: { id: { in: failedIds }, status: ApplyTaskStatus.BROWSER_RUNNING },
+            data: {
+              status: ApplyTaskStatus.FAILED,
+              phase: 'LEASE_EXPIRED',
+              lease_until: null,
+              worker_id: null,
+              last_error: 'Worker lease expired after max attempts',
+            },
+          })
+        : Promise.resolve(),
+      retryIds.length > 0
+        ? prisma.applyTask.updateMany({
+            where: { id: { in: retryIds }, status: ApplyTaskStatus.BROWSER_RUNNING },
+            data: {
+              status: ApplyTaskStatus.RETRY_SCHEDULED,
+              phase: 'LEASE_EXPIRED_RETRY',
+              lease_until: null,
+              worker_id: null,
+              next_attempt_at: now,
+            },
+          })
+        : Promise.resolve(),
+    ]);
+
+    // Keep queue state truthful. Tasks at the retry ceiling used to remain
+    // QUEUED forever even though the claim query could never select them.
+    await prisma.applyTask.updateMany({
+      where: {
+        status: { in: [ApplyTaskStatus.QUEUED, ApplyTaskStatus.RETRY_SCHEDULED] },
+        attempt_count: { gte: MAX_ATTEMPTS },
+      },
+      data: {
+        status: ApplyTaskStatus.FAILED,
+        phase: 'MAX_ATTEMPTS_EXHAUSTED',
+        lease_until: null,
+        worker_id: null,
+        next_attempt_at: null,
+        last_error: 'Retry budget exhausted; requires an explicit retry or new information',
+      },
+    });
   });
 
   const tasks = await prisma.applyTask.findMany({
@@ -103,17 +126,19 @@ export async function GET(req: Request) {
   const claimed: typeof tasks = [];
   const usedProviders = new Set<string>();
   const usedUsers = new Set<string>();
+  // Batch park non-claimable tasks instead of issuing one UPDATE per row.
+  const parkGroups = new Map<string, { ids: string[]; data: Prisma.ApplyTaskUpdateManyMutationInput }>();
+  const claimCandidates: typeof tasks = [];
   for (const task of tasks) {
-    if (claimed.length >= limit) break;
     const taskJob = taskJobById.get(task.job_id);
     // Portal needs a session the user hasn't connected → don't run the browser and
     // hit the same wall; park it (BLOCKED_HUMAN) and move on to applyable jobs.
     const company = (taskJob?.company ?? '').toLowerCase();
     if (company && task.user_id && sessionNeededByUser.get(task.user_id)?.has(company)) {
-      await prisma.applyTask.update({
-        where: { id: task.id },
-        data: { status: ApplyTaskStatus.BLOCKED_HUMAN, phase: 'PORTAL_SESSION_NEEDED', lease_until: null, worker_id: null, next_attempt_at: null, last_error: 'Väntar på att du kopplar din inloggning för den här portalen' },
-      }).catch(() => {});
+      const key = 'BLOCKED_HUMAN|PORTAL_SESSION_NEEDED';
+      const group = parkGroups.get(key) ?? { ids: [], data: { status: ApplyTaskStatus.BLOCKED_HUMAN, phase: 'PORTAL_SESSION_NEEDED', lease_until: null, worker_id: null, next_attempt_at: null, last_error: 'Väntar på att du kopplar din inloggning för den här portalen' } };
+      group.ids.push(task.id);
+      parkGroups.set(key, group);
       continue;
     }
     // SUBMIT_UNVERIFIED jobs are also non-claimable: a submit was clicked without
@@ -136,35 +161,41 @@ export async function GET(req: Request) {
           : taskJob?.status === 'SUBMIT_UNVERIFIED'
             ? ApplyTaskStatus.SUBMIT_UNVERIFIED
             : ApplyTaskStatus.SKIPPED;
-      await prisma.applyTask
-        .update({
-          where: { id: task.id },
-          data: {
-            status: parkStatus,
-            phase:
-              taskJob?.status === 'APPLIED'
-                ? 'JOB_ALREADY_APPLIED'
-                : taskJob?.status === 'SUBMIT_UNVERIFIED'
-                  ? 'JOB_SUBMIT_UNVERIFIED_PARKED'
-                  : !taskJob
-                    ? 'JOB_NOT_FOUND'
-                    : !taskJob.apply_method ||
-                        !['FORM', 'EXTERNAL'].includes(taskJob.apply_method)
-                      ? 'JOB_APPLY_METHOD_NOT_BROWSER_RUNNABLE'
-                      : 'JOB_APPLY_URL_MISSING',
-            lease_until: null,
-            worker_id: null,
-            next_attempt_at: null,
-            last_error: !taskJob
-              ? 'Job row was not found for apply task'
-              : !hasRunnableTarget
-                ? 'Apply task is not browser-runnable: missing FORM/EXTERNAL method or application URL'
-                : null,
-          },
-        })
-        .catch(() => {});
+      const phase =
+        taskJob?.status === 'APPLIED'
+          ? 'JOB_ALREADY_APPLIED'
+          : taskJob?.status === 'SUBMIT_UNVERIFIED'
+            ? 'JOB_SUBMIT_UNVERIFIED_PARKED'
+            : !taskJob
+              ? 'JOB_NOT_FOUND'
+              : !taskJob.apply_method ||
+                  !['FORM', 'EXTERNAL'].includes(taskJob.apply_method)
+                ? 'JOB_APPLY_METHOD_NOT_BROWSER_RUNNABLE'
+                : 'JOB_APPLY_URL_MISSING';
+      const lastError = !taskJob
+        ? 'Job row was not found for apply task'
+        : !hasRunnableTarget
+          ? 'Apply task is not browser-runnable: missing FORM/EXTERNAL method or application URL'
+          : null;
+      const key = `${parkStatus}|${phase}|${lastError ?? ''}`;
+      const group = parkGroups.get(key) ?? { ids: [], data: { status: parkStatus, phase, lease_until: null, worker_id: null, next_attempt_at: null, last_error: lastError } };
+      group.ids.push(task.id);
+      parkGroups.set(key, group);
       continue;
     }
+    claimCandidates.push(task);
+  }
+
+  await Promise.all(
+    [...parkGroups.values()].map((group) =>
+      group.ids.length > 0
+        ? prisma.applyTask.updateMany({ where: { id: { in: group.ids } }, data: group.data }).catch(() => {})
+        : Promise.resolve(),
+    ),
+  );
+
+  for (const task of claimCandidates) {
+    if (claimed.length >= limit) break;
     const provider = task.provider || 'Generic';
     if (usedProviders.has(provider)) continue;
     if (task.user_id && usedUsers.has(task.user_id)) continue;
@@ -301,7 +332,7 @@ export async function GET(req: Request) {
         u.id,
         {
           contextId: p.browserbase_context_id || null,
-          autoSubmit: true,
+          autoSubmit: p.auto_submit === true,
           browserHealth: p.browser_health,
           applyProfile: p.apply_profile,
           engineStats: p.apply_engine_stats,
@@ -340,8 +371,8 @@ export async function GET(req: Request) {
         title: job.title,
         company: job.company,
         contextId: prefs?.contextId ?? null,
-        autoSubmit: true,
-        readyToSubmit: true,
+        autoSubmit: prefs?.autoSubmit ?? false,
+        readyToSubmit: prefs?.autoSubmit === true,
         browserHealth: prefs?.browserHealth ?? [],
         applyProfile: prefs?.applyProfile ?? {},
         transientAnswers: transientAnswersByJob.get(job.id) ?? {},

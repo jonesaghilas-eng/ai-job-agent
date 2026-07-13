@@ -1,18 +1,40 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Never allow an external `bash -x` invocation to echo runtime secrets loaded
+# below. Operational logs may describe failures, but must not contain keys.
+set +x
 
 REPO="${NEXUS_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 STATE_DIR="$REPO/.nexus-local"
 RUNTIME_ENV="$STATE_DIR/runtime.env"
 APP_PORT="${NEXUS_LOCAL_PORT:-3210}"
 APP_URL="http://127.0.0.1:${APP_PORT}"
-DATABASE_URL="postgresql://nexus:nexus@127.0.0.1:54329/nexus"
-LOCAL_EMAIL="${NEXUS_LOCAL_USER_EMAIL:-jones.aghilas@gmail.com}"
-LOCAL_NAME="${NEXUS_LOCAL_USER_NAME:-Jones Dabbab}"
+DATABASE_URL="file:$STATE_DIR/nexus-v3.db"
+
+# Load .env.local only for local development; desktop launchd sets these explicitly.
+if [ -f "$REPO/.env.local" ]; then
+  # shellcheck disable=SC1090
+  set -a
+  # shellcheck disable=SC1090
+  source "$REPO/.env.local"
+  set +a
+fi
+
+if [ -z "${NEXUS_LOCAL_USER_EMAIL:-}" ] || [ -z "${NEXUS_LOCAL_USER_NAME:-}" ]; then
+  echo "Missing required local identity. Set NEXUS_LOCAL_USER_EMAIL and NEXUS_LOCAL_USER_NAME in .env.local or in the launch environment." >&2
+  exit 1
+fi
+
+LOCAL_EMAIL="$NEXUS_LOCAL_USER_EMAIL"
+LOCAL_NAME="$NEXUS_LOCAL_USER_NAME"
 
 # shellcheck disable=SC1090
 source "$RUNTIME_ENV"
-export PATH="/Applications/Docker.app/Contents/Resources/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+# shellcheck disable=SC1091
+source "$REPO/mac-app/load-keychain-secrets.sh"
+# Keep native Node modules ABI-compatible with the Node/npm used to install
+# dependencies. /usr/local/bin is the pinned Nexus runtime on this machine.
+export PATH="/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin:$PATH"
 export DATABASE_URL APP_URL WORKER_SECRET APP_ENCRYPTION_KEY
 : "${GOOGLE_CLIENT_ID:=}"
 : "${GOOGLE_CLIENT_SECRET:=}"
@@ -26,9 +48,8 @@ export GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET AI_GATEWAY_API_KEY OPENROUTER_API_K
 export BROWSERBASE_API_KEY BROWSERBASE_PROJECT_ID OPENAI_API_KEY
 export PG_POOL_MAX
 export NEXUS_LOCAL_MODE=true
-NEXUS_LOCAL_USER_EMAIL="${NEXUS_LOCAL_USER_EMAIL:-$LOCAL_EMAIL}"
-NEXUS_LOCAL_USER_NAME="${NEXUS_LOCAL_USER_NAME:-$LOCAL_NAME}"
-export NEXUS_LOCAL_USER_EMAIL NEXUS_LOCAL_USER_NAME
+export NEXUS_LOCAL_USER_EMAIL="$LOCAL_EMAIL"
+export NEXUS_LOCAL_USER_NAME="$LOCAL_NAME"
 export NEXT_PUBLIC_NEXUS_LOCAL_MODE=true
 export NEXT_PUBLIC_NEXUS_LOCAL_USER_EMAIL="$NEXUS_LOCAL_USER_EMAIL"
 export NEXT_PUBLIC_NEXUS_LOCAL_USER_NAME="$NEXUS_LOCAL_USER_NAME"
@@ -41,7 +62,10 @@ while [ -f "$PAUSE_FILE" ]; do
   sleep 30
 done
 
-if [ ! -f "$REPO/.next-local/BUILD_ID" ]; then
+# Prefer standalone output (no npm/node_modules needed at runtime). Fall back to
+# the classic `next start` when standalone hasn't been built yet.
+STANDALONE_SERVER="$REPO/.next-local/standalone/server.js"
+if [ ! -f "$STANDALONE_SERVER" ] && [ ! -f "$REPO/.next-local/BUILD_ID" ]; then
   printf '[%s] Missing local Next bundle; attempting one automatic rebuild\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.err.log"
   if "$REPO/mac-app/run-local-stack.sh" >> "$STATE_DIR/desktop-service.out.log" 2>&1; then
     printf '[%s] Automatic rebuild succeeded; starting service\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.out.log"
@@ -127,45 +151,75 @@ rotate_log "$STATE_DIR/poller.log"
 rotate_log "$STATE_DIR/desktop-service.out.log"
 rotate_log "$STATE_DIR/desktop-service.err.log"
 
-database_ready() {
-  local candidate
-  for candidate in "$(command -v pg_isready 2>/dev/null || true)" "/opt/homebrew/opt/postgresql@16/bin/pg_isready" "/usr/local/opt/postgresql@16/bin/pg_isready"; do
-    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
-      "$candidate" -q -h 127.0.0.1 -p 54329 -U nexus -d nexus && return 0
+wait_for_api() {
+  local url="${APP_URL}/api/health"
+  for _ in $(seq 1 60); do
+    if curl -fsS "$url" >/dev/null 2>&1; then
+      return 0
     fi
+    sleep 0.5
   done
   return 1
 }
 
-ensure_database() {
-  # Prefer an already-running local Postgres on 54329 (e.g. Homebrew service).
-  if database_ready; then
-    return 0
-  fi
+start_poller() {
+  (
+    export APP_URL="$APP_URL"
+    export WORKER_SECRET="$WORKER_SECRET"
+    export NEXUS_STATE_DIR="$STATE_DIR"
+    export TELEGRAM_POLL_INTERVAL_MS="${TELEGRAM_POLL_INTERVAL_MS:-1000}"
+    cd "$REPO"
+    exec "$REPO/node_modules/.bin/tsx" mac-app/telegram-poller.ts
+  ) >> "$STATE_DIR/poller.log" 2>&1 &
+  poller_pid=$!
+}
 
-  if ! docker info >/dev/null 2>&1; then
-    open -gja Docker >/dev/null 2>&1 || true
-    for _ in $(seq 1 90); do
-      docker info >/dev/null 2>&1 && break
-      sleep 2
-    done
-  fi
-  docker info >/dev/null 2>&1 || return 1
-  docker compose -f mac-app/docker-compose.local.yml up -d >/dev/null 2>&1 || return 1
-  for _ in $(seq 1 30); do
-    if database_ready; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
+start_worker() {
+  local local_app_url="$APP_URL"
+  local local_database_url="$DATABASE_URL"
+  local local_worker_secret="$WORKER_SECRET"
+  (
+    set -a
+    [ -f worker/.env ] && source worker/.env
+    set +a
+    export APP_URL="$local_app_url"
+    export DATABASE_URL="$local_database_url"
+    export WORKER_SECRET="$local_worker_secret"
+    export USER_DATA_DIR="$STATE_DIR/worker-profile"
+    export SKYVERN_LOCAL_MANAGED=true
+    export SKYVERN_LOCAL_IDLE_MS="${SKYVERN_LOCAL_IDLE_MS:-300000}"
+    cd worker
+    exec "$REPO/worker/node_modules/.bin/tsx" src/index.ts
+  ) >> "$STATE_DIR/worker.log" 2>&1 &
+  worker_pid=$!
 }
 
 run_pair() {
   pkill -f "$REPO/worker/node_modules/tsx.*src/index.ts" >/dev/null 2>&1 || true
+  # A poller orphaned by an interrupted launchd restart otherwise competes for
+  # Telegram getUpdates and produces a permanent 409 conflict loop.
+  pkill -f "$REPO/node_modules/.bin/tsx mac-app/telegram-poller.ts" >/dev/null 2>&1 || true
+  pkill -f "node.*mac-app/telegram-poller" >/dev/null 2>&1 || true
   pkill -f "$STATE_DIR/worker-profile/.*-stagehand" >/dev/null 2>&1 || true
+  # Wait for the old Telegram poller to fully release the getUpdates session
+  # before starting a new one; Telegram punishes overlapping getUpdates calls
+  # with a 409 conflict that can persist for many seconds.
+  for _ in $(seq 1 20); do
+    if ! pgrep -f "telegram-poller\.ts" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.25
+  done
+  # Remove stale lock file so the new poller can start immediately.
+  rm -f "$STATE_DIR/telegram-poller.pid"
   clear_app_port
-  "$REPO/node_modules/.bin/next" start --hostname 127.0.0.1 --port "$APP_PORT" >> "$STATE_DIR/next.log" 2>&1 &
+  if [ -f "$STANDALONE_SERVER" ]; then
+    # v3: standalone output — no npm/node_modules needed, runs with the system Node.
+    # The standalone server reads PORT from the environment (no --port flag).
+    PORT="$APP_PORT" HOSTNAME="127.0.0.1" node "$STANDALONE_SERVER" >> "$STATE_DIR/next.log" 2>&1 &
+  else
+    "$REPO/node_modules/.bin/next" start --hostname 127.0.0.1 --port "$APP_PORT" >> "$STATE_DIR/next.log" 2>&1 &
+  fi
   next_launcher_pid=$!
 
   next_pid=""
@@ -183,36 +237,41 @@ run_pair() {
     return 1
   fi
 
-  (
-    export APP_URL="$APP_URL"
-    export WORKER_SECRET="$WORKER_SECRET"
-    cd "$REPO"
-    exec "$REPO/node_modules/.bin/tsx" mac-app/telegram-poller.ts
-  ) >> "$STATE_DIR/poller.log" 2>&1 &
-  poller_pid=$!
+  if ! wait_for_api; then
+    printf '[%s] Next.js port open but /api/health did not become ready; see next.log\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.err.log"
+    kill_tree "$next_launcher_pid"
+    next_launcher_pid=""
+    next_pid=""
+    return 1
+  fi
 
-  local_app_url="$APP_URL"
-  local_database_url="$DATABASE_URL"
-  local_worker_secret="$WORKER_SECRET"
-  (
-    set -a
-    [ -f worker/.env ] && source worker/.env
-    set +a
-    export APP_URL="$local_app_url"
-    export DATABASE_URL="$local_database_url"
-    export WORKER_SECRET="$local_worker_secret"
-    export USER_DATA_DIR="$STATE_DIR/worker-profile"
-    export SKYVERN_LOCAL_MANAGED=true
-    export SKYVERN_LOCAL_IDLE_MS="${SKYVERN_LOCAL_IDLE_MS:-300000}"
-    cd worker
-    exec "$REPO/worker/node_modules/.bin/tsx" src/index.ts
-  ) >> "$STATE_DIR/worker.log" 2>&1 &
-  worker_pid=$!
+  start_poller
+  start_worker
 
   # Docker/Homebrew owns database health and restart policy. Probing Postgres
   # through `docker compose exec` here used to fail transiently under load and
   # restart an otherwise healthy API/worker/poller trio every ~30 seconds.
-  while kill -0 "$next_pid" >/dev/null 2>&1 && kill -0 "$worker_pid" >/dev/null 2>&1 && kill -0 "$poller_pid" >/dev/null 2>&1; do
+  # The API is the desktop shell's critical process. Worker and Telegram are
+  # independently restartable auxiliaries; one crash must not tear down the UI
+  # or interrupt in-flight asset/API requests.
+  local worker_backoff=3
+  local poller_backoff=3
+  while kill -0 "$next_pid" >/dev/null 2>&1; do
+    if ! kill -0 "$worker_pid" >/dev/null 2>&1; then
+      wait "$worker_pid" >/dev/null 2>&1 || true
+      printf '[%s] worker exited; restarting independently in %ss\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$worker_backoff" >> "$STATE_DIR/desktop-service.err.log"
+      sleep "$worker_backoff"
+      start_worker
+      worker_backoff=$(( worker_backoff < 30 ? worker_backoff * 2 : 30 ))
+    fi
+    if ! kill -0 "$poller_pid" >/dev/null 2>&1; then
+      wait "$poller_pid" >/dev/null 2>&1 || true
+      printf '[%s] Telegram poller exited; restarting independently in %ss\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$poller_backoff" >> "$STATE_DIR/desktop-service.err.log"
+      sleep "$poller_backoff"
+      rm -f "$STATE_DIR/telegram-poller.pid"
+      start_poller
+      poller_backoff=$(( poller_backoff < 30 ? poller_backoff * 2 : 30 ))
+    fi
     sleep 5
   done
   cleanup_children
@@ -225,12 +284,18 @@ run_pair() {
 
 restart_backoff=3
 max_backoff=60
+pair_started_at=0
 while true; do
-  until ensure_database; do
-    printf '[%s] Waiting for Docker/Postgres\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.err.log"
-    sleep 10
-  done
+  pair_started_at=$(date +%s)
   run_pair
+  pair_ended_at=$(date +%s)
+  runtime=$((pair_ended_at - pair_started_at))
+  # If the trio was stable for a while, reset backoff so intermittent hiccups
+  # recover quickly. Short crash loops keep backing off.
+  if [ "$runtime" -ge 60 ] && [ "$restart_backoff" -gt 3 ]; then
+    restart_backoff=3
+    printf '[%s] trio was stable for %ss; resetting restart backoff\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$runtime" >> "$STATE_DIR/desktop-service.out.log"
+  fi
   printf '[%s] API/worker/poller trio exited; restarting in %ss (logs preserved)\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$restart_backoff" >> "$STATE_DIR/desktop-service.err.log"
   sleep "$restart_backoff"
   restart_backoff=$(( restart_backoff * 2 ))
