@@ -131,6 +131,18 @@ async function mockFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
     return Response.json({ success: true, queue: claimQueue });
   }
 
+  if (url.pathname === '/api/worker/budget') {
+    return Response.json({
+      success: true,
+      withinBudget: true,
+      tight: false,
+      runUsd: 0,
+      runCap: 2,
+      dayUsd: 0,
+      dayCap: 10,
+    });
+  }
+
   if (url.pathname === '/api/worker/queue') {
     return Response.json({ success: true, queue: [] });
   }

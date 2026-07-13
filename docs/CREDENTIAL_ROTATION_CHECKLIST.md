@@ -1,31 +1,62 @@
 # Credential Rotation Checklist
 
-This checklist covers the credentials that have been exposed in the working tree or hardcoded in the codebase. Rotate them before using Nexus in production.
+This checklist covers every credential and key referenced in `.env.example` and `worker/.env.example`. Rotate or replace them before using Nexus in production. No credentials are rotated automatically here.
 
-## Exposed credentials
+## Legend
 
-1. **OpenRouter API key**
-   - Previously located in `.env.local` (now removed).
-   - Rotate at: https://openrouter.ai/keys
-   - After rotation, store the new key in macOS Keychain via `mac-app/migrate-secrets-to-keychain.sh` or set it in `.env.local` (not committed).
+- **Must be rotated before production** — these secrets grant access to paid APIs, cloud providers, or sensitive data. Any value that ever existed in `.env.local`, `worker/.env`, or runtime files before installation must be replaced.
+- **Used in staging** — public identifiers or non-secret configuration values that may be checked into staging but should still be reviewed before production.
+- **Optional for local-only** — only needed for specific local integrations; can be left unset if the feature is not used.
 
-2. **Skyvern API key (JWT)**
-   - Previously located in `worker/.env` (now removed).
-   - Rotate at: https://skyvern.com/ or your local Skyvern instance.
-   - After rotation, store the new key in macOS Keychain or set it in `worker/.env` (not committed).
-   - Note: Skyvern is disabled by default (`SKYVERN_ENABLED=false` in `worker/.env.example`). Only enable it if you run a local Skyvern stack.
+## Provider API keys
 
-## Hardcoded local identity (removed)
+| Credential | Source files | Rotation status |
+|------------|--------------|-----------------|
+| **OpenRouter API key** (`OPENROUTER_API_KEY`) | `.env.example`, `mac-app/migrate-secrets-to-keychain.sh` | Must be rotated before production |
+| **OpenAI API key** (`OPENAI_API_KEY`) | `.env.example`, `mac-app/migrate-secrets-to-keychain.sh` | Must be rotated before production |
+| **AI Gateway API key** (`AI_GATEWAY_API_KEY`) | `.env.example`, `mac-app/migrate-secrets-to-keychain.sh` | Must be rotated before production |
+| **Stagehand LLM API key** (`STAGEHAND_LLM_API_KEY`) | `worker/.env.example` | Must be rotated before production (if used) |
+| **Stagehand LLM base URL** (`STAGEHAND_LLM_BASE_URL`) | `worker/.env.example` | Optional for local-only |
 
-The following hardcoded values have been removed from the source and scripts:
+## Browser / agent cloud keys
 
-- `jonesaghilas@gmail.com` / `Jones Dabbab` in `lib/local-mode.ts`
-- `jones.aghilas@gmail.com` / `Jones Dabbab` in `mac-app/run-local-stack.sh`
-- `jones.aghilas@gmail.com` / `Jones Dabbab` in `mac-app/nexus-desktop-service.sh`
-- `jonesaghilas@gmail.com` / `Jones Dabbab` in `components/app/user-menu.tsx`
-- `/Users/zina` in `mac-app/com.nexus.agent-cron.plist`
+| Credential | Source files | Rotation status |
+|------------|--------------|-----------------|
+| **Skyvern API key** (`SKYVERN_API_KEY`) | `.env.example`, `worker/.env.example`, `mac-app/migrate-secrets-to-keychain.sh` | Must be rotated before production |
+| **Skyvern base URL** (`SKYVERN_BASE_URL`) | `worker/.env.example` | Optional for local-only (public endpoint) |
+| **Browserbase API key** (`BROWSERBASE_API_KEY`) | `.env.example`, `worker/.env.example`, `mac-app/migrate-secrets-to-keychain.sh` | Must be rotated before production |
+| **Browserbase project ID** (`BROWSERBASE_PROJECT_ID`) | `.env.example`, `worker/.env.example` | Used in staging (public identifier) |
+| **Browserbase context ID** (`BROWSERBASE_CONTEXT_ID`) | `worker/.env.example` | Optional for local-only (generated context) |
 
-Set `NEXUS_LOCAL_USER_EMAIL` and `NEXUS_LOCAL_USER_NAME` in `.env.local` (or in the launchd environment) before running the app.
+## Gmail OAuth
+
+| Credential | Source files | Rotation status |
+|------------|--------------|-----------------|
+| **Gmail OAuth client ID** (`GOOGLE_CLIENT_ID`) | `.env.example` | Used in staging (public identifier) |
+| **Gmail OAuth client secret** (`GOOGLE_CLIENT_SECRET`) | `.env.example`, `mac-app/migrate-secrets-to-keychain.sh` | Must be rotated before production |
+| **Gmail refresh token** (`gmail_refresh_token`) | Stored encrypted in `User` table | Must be rotated before production if the database or key is leaked |
+
+## Notifications
+
+| Credential | Source files | Rotation status |
+|------------|--------------|-----------------|
+| **Telegram bot token** (`TELEGRAM_BOT_TOKEN`) | `.env.example` | Must be rotated before production (if Telegram is used) |
+| **Resend API key** (`RESEND_API_KEY`) | `.env.example` | Must be rotated before production (if email apply is used) |
+| **Notify webhook URL** (`NOTIFY_WEBHOOK_URL`) | `.env.example` | Optional for local-only (rotate if the URL contains a secret token) |
+
+## Worker / app secrets
+
+| Credential | Source files | Rotation status |
+|------------|--------------|-----------------|
+| **Worker shared secret** (`WORKER_SECRET`) | `.env.example` (commented), `mac-app/migrate-secrets-to-keychain.sh` | Must be rotated before production |
+| **App encryption key** (`APP_ENCRYPTION_KEY`) | `.env.example` (commented), `mac-app/migrate-secrets-to-keychain.sh` | Must be rotated before production; existing encrypted data must be re-encrypted after rotation |
+
+## External sources
+
+| Credential | Source files | Rotation status |
+|------------|--------------|-----------------|
+| **Adzuna app ID** (`ADZUNA_APP_ID`) | `.env.example` | Used in staging (public identifier) |
+| **Adzuna app key** (`ADZUNA_APP_KEY`) | `.env.example` | Must be rotated before production (if Adzuna is used) |
 
 ## General rotation steps
 
@@ -39,6 +70,8 @@ Set `NEXUS_LOCAL_USER_EMAIL` and `NEXUS_LOCAL_USER_NAME` in `.env.local` (or in 
 
 ## Secrets currently managed by Keychain
 
+Service name in Keychain: `com.nexus.desktop.secret`.
+
 - `WORKER_SECRET`
 - `APP_ENCRYPTION_KEY`
 - `GOOGLE_CLIENT_SECRET`
@@ -48,4 +81,14 @@ Set `NEXUS_LOCAL_USER_EMAIL` and `NEXUS_LOCAL_USER_NAME` in `.env.local` (or in 
 - `OPENAI_API_KEY`
 - `SKYVERN_API_KEY`
 
-Service name in Keychain: `com.nexus.desktop.secret`.
+## Hardcoded local identity (removed)
+
+The following hardcoded values have been removed from the source and scripts:
+
+- `jonesaghilas@gmail.com` / `Jones Dabbab` in `lib/local-mode.ts`
+- `jones.aghilas@gmail.com` / `Jones Dabbab` in `mac-app/run-local-stack.sh`
+- `jones.aghilas@gmail.com` / `Jones Dabbab` in `mac-app/nexus-desktop-service.sh`
+- `jonesaghilas@gmail.com` / `Jones Dabbab` in `components/app/user-menu.tsx`
+- `/Users/zina` in `mac-app/com.nexus.agent-cron.plist`
+
+Set `NEXUS_LOCAL_USER_EMAIL` and `NEXUS_LOCAL_USER_NAME` in `.env.local` (or in the launchd environment) before running the app.

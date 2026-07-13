@@ -27,6 +27,7 @@ const log = logger('worker');
 
 // ── API & reporting ────────────────────────────────────────────────────────
 import { api } from './modules/api-client.js';
+import { checkBudget } from './modules/budget.js';
 import { reportWorkerMetrics } from './modules/health.js';
 import { initWorkerState, flushWorkerState } from './modules/worker-state.js';
 import {
@@ -1711,7 +1712,34 @@ export async function tick(shared: Session | null): Promise<Session | null> {
     }
     for (let i = 0; i < queue.length; i += WORKER_CONCURRENCY) {
       const batch = queue.slice(i, i + WORKER_CONCURRENCY);
-      const results = await Promise.allSettled(batch.map((item) => processJob(batchContext, item)));
+      const results = await Promise.allSettled(
+        batch.map(async (item) => {
+          try {
+            const budget = await checkBudget(item.applyRunId ?? 'worker');
+            if (!budget.withinBudget || budget.tight) {
+              log.warn({
+                message: 'Budget cap reached, skipping job',
+                jobKey: item.jobKey,
+                metadata: {
+                  runId: item.applyRunId ?? 'worker',
+                  reason: 'budget cap reached',
+                  runUsd: budget.runUsd,
+                  runCap: budget.runCap,
+                  dayUsd: budget.dayUsd,
+                  dayCap: budget.dayCap,
+                },
+              });
+              await reportTask(item, 'RETRY_SCHEDULED', 'BUDGET_EXHAUSTED', {
+                reason: 'budget cap reached',
+              });
+              return;
+            }
+          } catch (e) {
+            log.warn({ message: 'Budget check failed, proceeding without kill-switch', jobKey: item.jobKey, error: e });
+          }
+          return processJob(batchContext, item);
+        }),
+      );
       results.forEach((result, idx) => {
         if (result.status === 'rejected') {
           log.error({ message: 'processJob rejected', jobKey: batch[idx]?.jobKey, error: result.reason });

@@ -394,6 +394,7 @@ export async function reportTask(
     browserSessionId?: string | null;
     stageReport?: unknown;
     lastError?: string | null;
+    reason?: string;
   },
 ): Promise<void> {
   if (!item.applyTaskId) return;
@@ -412,7 +413,7 @@ export async function reportTask(
         liveViewUrl: detail?.liveViewUrl,
         browserSessionId: detail?.browserSessionId,
         stageReport: detail?.stageReport,
-        lastError: detail?.lastError,
+        lastError: detail?.lastError ?? detail?.reason ?? null,
       }),
     });
     lastTaskUpdate.set(taskKey, { status, phase });
