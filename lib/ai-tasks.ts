@@ -4,6 +4,7 @@ import type { User } from '@prisma/client';
 import { prisma } from './db';
 import { decryptSecret } from './crypto';
 import { recordCost } from './budget';
+import { logger } from './logger';
 import { QUALITY_BASELINE } from './preferences';
 import {
   PROVIDERS,
@@ -25,7 +26,8 @@ import type { ModelOption } from './providers';
  */
 
 export const PROMPTS = {
-  SCORE_V1: 'score_v2',
+  SEARCH_PLAN_V1: 'search_plan_v1',
+  SCORE_V1: 'score_v2_1',
   STRATEGY_V1: 'strategy_v1',
   COVER_LETTER_V1: 'cover_letter_v1',
   CRITIQUE_V1: 'critique_v1',
@@ -40,6 +42,8 @@ function generateAiCallId(jobId: string, action: string, promptVersion: string, 
 
 const scoreSchema = z.object({
   score: z.number().min(0).max(1),
+  quality_score: z.number().min(0).max(1),
+  legitimacy_risk: z.enum(['low', 'medium', 'high']),
   reasoning: z.string(),
 });
 
@@ -70,8 +74,11 @@ export const CRITIQUE_REVISE_THRESHOLD = 0.7;
  * cover letters, or null if the user has not configured a usable key yet.
  */
 export interface ResolvedLlm {
+  search: LlmConfig;
   score: LlmConfig;
+  rerank: LlmConfig;
   cover: LlmConfig;
+  browser: LlmConfig;
 }
 
 /** Rough intelligence estimate for curated OpenRouter models (real benchmark when known). */
@@ -113,7 +120,19 @@ function pickBestValueVisionModel(models: ModelOption[], minIntel: number): stri
   return visionModels[0].id;
 }
 
-export async function resolveLlmForUser(user: User): Promise<ResolvedLlm | null> {
+export type LlmUser = Pick<User, 'id' | 'default_provider' | 'default_model' | 'premium_model'>;
+
+const LLM_CACHE_TTL_MS = 60_000;
+const llmCache = new Map<string, { resolved: ResolvedLlm | null; expiresAt: number }>();
+
+export async function resolveLlmForUser(
+  user: LlmUser,
+): Promise<ResolvedLlm | null> {
+  const cacheKey = `${user.id}:${user.default_provider}:${user.default_model}:${user.premium_model}`;
+  const now = Date.now();
+  const cached = llmCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) return cached.resolved;
+
   // IMPORTANT: only consider real LLM-provider keys. The ApiKey table also holds
   // non-LLM secrets (Telegram bot token, session cookies, apply-account password);
   // without this filter the newest of THOSE would be picked and LLM resolution
@@ -164,14 +183,31 @@ export async function resolveLlmForUser(user: User): Promise<ResolvedLlm | null>
       : info.models.find((m) => m.tier === 'premium' && !/reasoner|r1/i.test(m.id))?.id ??
         info.models.find((m) => m.tier === 'balanced' && !/reasoner|r1/i.test(m.id))?.id;
   const strongest = coverAuto ?? cheapest;
+  const bestValueStructured = [...info.models]
+    .filter((m) => !/reasoner|r1/i.test(m.id))
+    .sort((a, b) => {
+      const valueA = estimateModelIntelligence(a.id) / (priceFor(a.id).in + priceFor(a.id).out);
+      const valueB = estimateModelIntelligence(b.id) / (priceFor(b.id).in + priceFor(b.id).out);
+      return valueB - valueA;
+    })[0]?.id ?? cheapest;
+  const strongestReranker = [...info.models]
+    .sort((a, b) => estimateModelIntelligence(b.id) - estimateModelIntelligence(a.id))[0]?.id ?? strongest;
 
   // Honor the user's explicit picks only if they're a REAL model for the active
   // provider (in the registry). This rejects stale/invalid saved ids (e.g. an
   // old "deepseek-v4-flash") that would otherwise 404 at the provider.
   const isValid = (m: string | null): m is string =>
     !!m && providerFromModel(m) === provider && modelsForProvider.includes(m);
-  const scoreModel = isValid(user.default_model) ? user.default_model : cheapest;
-  const coverModel = isValid(user.premium_model) ? user.premium_model : strongest;
+  // OpenRouter is task-routed automatically. Old manually saved picks should not
+  // pin high-volume scoring to a tiny model after the router has better pricing
+  // and capability data. Direct single-provider integrations still honor picks.
+  const scoreModel = provider === 'openrouter'
+    ? bestValueStructured
+    : isValid(user.default_model) ? user.default_model : bestValueStructured;
+  const coverModel = provider === 'openrouter'
+    ? strongest
+    : isValid(user.premium_model) ? user.premium_model : strongest;
+  const browserModel = coverAuto ?? strongest;
 
   // Order fallbacks by tier (cheap → balanced → premium) so the agent downgrades
   // sensibly on rate-limit/cost rather than jumping to the most expensive model.
@@ -185,10 +221,48 @@ export async function resolveLlmForUser(user: User): Promise<ResolvedLlm | null>
       .sort((a, b) => tierRank(a) - tierRank(b));
 
   const base = { provider, apiKey, userId: user.id };
-  return {
+  const resolved = {
+    search: { ...base, model: bestValueStructured, fallbackModels: fallbackModels(bestValueStructured) },
     score: { ...base, model: scoreModel, fallbackModels: fallbackModels(scoreModel) },
+    rerank: { ...base, model: strongestReranker, fallbackModels: fallbackModels(strongestReranker) },
     cover: { ...base, model: coverModel, fallbackModels: fallbackModels(coverModel) },
+    browser: { ...base, model: browserModel, fallbackModels: fallbackModels(browserModel) },
   };
+  llmCache.set(cacheKey, { resolved, expiresAt: now + LLM_CACHE_TTL_MS });
+  return resolved;
+}
+
+const searchPlanSchema = z.object({
+  roleFamilies: z.array(z.object({
+    role: z.string(),
+    queries: z.array(z.string()),
+    rationale: z.string(),
+    priority: z.number().min(1).max(100),
+  })).min(1).max(10),
+  queries: z.array(z.string()).min(1).max(60),
+  positiveSignals: z.array(z.string()).max(30),
+  qualityCriteria: z.array(z.string()).max(20),
+  excludedTerms: z.array(z.string()).max(30),
+  rationale: z.string(),
+});
+
+export type AiSearchPlan = z.infer<typeof searchPlanSchema>;
+
+export async function buildAiSearchPlan(
+  cfg: LlmConfig,
+  runId: string,
+  input: { cv: string; profile: string; currentQueries: string[]; exclusions: string[]; instructions?: string },
+): Promise<AiSearchPlan> {
+  const { object, usage, model: usedModel } = await runObject(cfg, {
+    schema: searchPlanSchema,
+    system:
+      'You design high-recall, high-precision searches for the Swedish job market. Build concise JobTech/Platsbanken search terms from the candidate CV, onboarding profile and explicit preferences. Group adjacent roles into honest role families. Do not invent qualifications or target unrelated occupations. Never generate a query that conflicts with an explicit exclusion. Define quality criteria that distinguish concrete, credible vacancies from vague advertising, perpetual high-volume funnels, misleading earning claims and fake/candidate-pool postings. Judge evidence in each ad rather than banning whole job categories. Queries should be short occupation phrases in Swedish or commonly used English, with selected location variants. Return a structured plan only.',
+    prompt:
+      `CURRENT TARGETS:\n${input.currentQueries.join('\n')}\n\nEXCLUSIONS:\n${input.exclusions.join('\n') || 'none'}\n\nPROFILE:\n${input.profile.slice(0, 10_000)}\n\nCV:\n${input.cv.slice(0, 14_000)}${input.instructions ? `\n\nSESSION STEER:\n${input.instructions}` : ''}`,
+    tags: ['search_plan', PROMPTS.SEARCH_PLAN_V1],
+  });
+  await recordCost({ runId, node: 'SEARCH_PLAN', model: usedModel, usage });
+  return object;
 }
 
 /**
@@ -200,35 +274,37 @@ export async function resolveLlmForUser(user: User): Promise<ResolvedLlm | null>
  */
 export async function stagehandLlmConfigForUser(
   user: User,
-): Promise<{ apiKey: string; baseUrl: string; model: string } | null> {
+): Promise<{ apiKey: string; baseUrl: string; model: string; provider?: string } | null> {
   const llm = await resolveLlmForUser(user);
   if (!llm) return null;
 
-  if (llm.score.provider === 'alibaba' && llm.score.apiKey) {
+  if (llm.browser.provider === 'alibaba' && llm.browser.apiKey) {
     return {
-      apiKey: llm.score.apiKey,
+      apiKey: llm.browser.apiKey,
       baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
-      model: llm.score.model.replace('alibaba/', ''),
+      model: llm.browser.model.replace('alibaba/', ''),
     };
   }
 
-  if (llm.score.provider === 'deepseek' && llm.score.apiKey) {
+  if (llm.browser.provider === 'deepseek' && llm.browser.apiKey) {
     return {
-      apiKey: llm.score.apiKey,
+      apiKey: llm.browser.apiKey,
       baseUrl: 'https://api.deepseek.com/v1',
       model: 'deepseek-chat',
     };
   }
 
-  if (llm.score.provider === 'openrouter' && llm.score.apiKey) {
-    // Stagehand builds a @ai-sdk/deepseek client when the model starts with
-    // "deepseek/". We keep that prefix so it uses Chat Completions, but the
-    // actual model id after the prefix is the OpenRouter upstream slug.
-    const upstream = llm.score.model.replace('openrouter/', '');
+  if (llm.browser.provider === 'openrouter' && llm.browser.apiKey) {
+    // Stagehand's resolveStagehandModel() adds the "deepseek/" prefix itself when
+    // it sees an OpenRouter base URL. We pass the upstream slug (e.g.
+    // "deepseek/deepseek-v4-flash" or "qwen/qwen3.7-plus") without extra prefixing
+    // so the model id doesn't double up to "deepseek/deepseek/...".
+    const upstream = llm.browser.model.replace('openrouter/', '');
     return {
-      apiKey: llm.score.apiKey,
+      apiKey: llm.browser.apiKey,
       baseUrl: 'https://openrouter.ai/api/v1',
-      model: `deepseek/${upstream}`,
+      model: upstream,
+      provider: 'openrouter',
     };
   }
 
@@ -255,13 +331,13 @@ export async function deepRerank(
   ctx = '',
 ): Promise<string[]> {
   const list = jobs.map((j, i) => `[${i}] ${j.title} @ ${j.company}\n${j.description.slice(0, 400)}`).join('\n\n');
-  const { text, usage } = await runText(cfg, {
+  const { text, usage, model: usedModel } = await runText(cfg, {
     system:
-      'You are a meticulous career analyst. Rank these jobs for THIS candidate from best to worst fit, grounded ONLY in the CV and context — never invent. Exclude clearly different occupations. Reply with ONLY the [index] numbers in order, best first, comma-separated (e.g. "2,0,5"). No other text.',
+      'You are a meticulous career analyst. Rank these jobs for THIS candidate from best to worst overall opportunity, grounded ONLY in the CV, context and each ad — never invent. Balance occupation fit with vacancy quality and credible hiring intent. Prefer concrete duties, plausible requirements, clear terms and a real named employer; lower vague advertising, perpetual volume funnels, misleading earning claims and fake/candidate-pool postings. Never reject a whole job category by stereotype. Exclude clearly different occupations. Reply with ONLY the [index] numbers in order, best first, comma-separated (e.g. "2,0,5"). No other text.',
     prompt: `CV:\n${cvText}\n\n${ctx ? `Context:\n${ctx}\n\n` : ''}Jobs:\n${list}`,
     tags: ['deep_rerank'],
   });
-  await recordCost({ runId, node: 'DEEP_RERANK', model: cfg.model, usage });
+  await recordCost({ runId, node: 'DEEP_RERANK', model: usedModel, usage });
 
   const idx = (text.match(/\d+/g) ?? []).map(Number).filter((n) => n >= 0 && n < jobs.length);
   const seen = new Set<number>();
@@ -274,16 +350,19 @@ export async function deepRerank(
 export async function scoreJob(
   cfg: LlmConfig,
   jobId: string,
-  jobDescription: string,
+  job: { title: string; description: string },
   cvText: string,
   runId: string,
   prefs = '',
-): Promise<{ score: number; reasoning: string }> {
+): Promise<{ score: number; quality_score: number; legitimacy_risk: 'low' | 'medium' | 'high'; reasoning: string }> {
   const start = Date.now();
   const action = 'SCORE_JOB';
   const promptVersion = PROMPTS.SCORE_V1;
+  const MAX_JOB_DESC = 8_000;
+  const MAX_CV = 12_000;
+  const jobText = `Job title: ${job.title}\nJob description:\n${job.description.slice(0, MAX_JOB_DESC)}`;
   const promptSnapshot =
-    `CV:\n${cvText}\n\nJob:\n${jobDescription}` +
+    `CV:\n${cvText.slice(0, MAX_CV)}\n\n${jobText}` +
     (prefs ? `\n\nCANDIDATE CONTEXT:\n${prefs}` : '');
   const aiCallId = generateAiCallId(jobId, action, promptVersion, runId);
 
@@ -294,6 +373,8 @@ export async function scoreJob(
       if (parsed.success) {
         return {
           score: parsed.data.score ?? 0,
+          quality_score: parsed.data.quality_score ?? parsed.data.score ?? 0,
+          legitimacy_risk: parsed.data.legitimacy_risk ?? 'medium',
           reasoning: parsed.data.reasoning ?? 'No reasoning',
         };
       }
@@ -302,18 +383,29 @@ export async function scoreJob(
     }
   }
 
-  const { object, usage } = await runObject(cfg, {
+  const { object, usage, model: usedModel } = await runObject(cfg, {
     schema: scoreSchema,
     system:
       'You are a STRICT recruitment analyst. Score how well this job fits THIS candidate from 0 to 1.\n\n' +
-      "OCCUPATION FIT IS THE GATE. First judge whether the job is the same kind of occupation/profession as the candidate's target roles and real experience (see CANDIDATE CONTEXT — 'Roles of interest' and 'Currently works as' — and the CV). If the job is a fundamentally different occupation (e.g. retail/shop assistant, factory/production, warehouse, driving, hospitality) from what the candidate does and is targeting, score it 0.2 or below no matter how generic the overlap (e.g. 'communication', 'teamwork'). Do NOT reward transferable-skill hand-waving across unrelated professions.\n\n" +
-      'For jobs in the right occupation, score on skills, seniority and domain, and weigh CANDIDATE CONTEXT heavily: reward matches to target roles, seniority, locations, industries, languages and must-haves and to the most relevant experience; strongly penalize stated dealbreakers, excluded companies, and every HARD CONSTRAINT (location, work authorization, must-not-claim); lean toward role types that led to past interviews and away from those that led to rejections.\n\n' +
+      'START WITH THE JOB TITLE. Read the title AND the description together. If the title alone points to a fundamentally different occupation (e.g. retail/shop assistant, factory/production, warehouse, driving, hospitality, kitchen, cleaner) than what the candidate targets and has done, score it 0.2 or below — no matter how generic the overlap (e.g. "communication", "teamwork"). Do NOT reward transferable-skill hand-waving across unrelated professions.\n\n' +
+      'For jobs in the right occupation, score on skills, seniority and domain, and weigh CANDIDATE CONTEXT heavily: reward matches to target roles, seniority, locations, industries, languages and must-haves and to the most relevant experience; strongly penalize stated dealbreakers, excluded companies, and every HARD CONSTRAINT (location, work authorization, must-not-claim); lean toward role types that led to past interviews and away from those that led to rejections. Separately judge job quality and legitimacy from the evidence in the ad: concrete employer and duties, plausible requirements, real terms and a credible hiring intent. A category such as sales is never bad by itself; lower quality only when the actual ad looks like vague advertising, a perpetual volume funnel, misleading income claims, a fake/candidate-pool post, or lacks a concrete job.\n\n' +
       QUALITY_BASELINE + '\n\n' +
-      'Be strict — when in doubt, score lower. reasoning: one or two sentences naming the occupation fit, the employer quality, and the main factor.',
+      'Overall score must combine candidate fit and job quality; a strong keyword match cannot rescue a dubious vacancy. quality_score evaluates the vacancy itself (0.5 = baseline). legitimacy_risk estimates whether this is a real, concrete hiring opportunity. Be strict but evidence-based. reasoning: one or two sentences naming occupation fit, vacancy quality and the decisive evidence.',
     prompt: promptSnapshot,
     tags: ['score', promptVersion],
   });
-  await recordCost({ runId, node: action, model: cfg.model, usage });
+
+  // Combine quality and legitimacy with the fit score, but keep the model's
+  // core judgment. The 0.5 baseline means quality_score 0.5 is a neutral multiplier;
+  // below 0.5 reduces the score, above 0.5 increases it. Legitimacy risk is a
+  // strong discount, not an automatic zero, so evidence-based real jobs are not
+  // accidentally discarded.
+  const qualityMultiplier = Math.max(0.5, Math.min(1.25, 0.5 + object.quality_score));
+  const legitimacyMultiplier =
+    object.legitimacy_risk === 'high' ? 0.3 : object.legitimacy_risk === 'medium' ? 0.75 : 1.0;
+  object.score = Math.max(0, Math.min(1, object.score * qualityMultiplier * legitimacyMultiplier));
+
+  await recordCost({ runId, node: action, model: usedModel, usage });
 
   await persistLog({
     aiCallId,
@@ -345,8 +437,10 @@ export async function buildStrategy(
   const start = Date.now();
   const action = 'BUILD_STRATEGY';
   const promptVersion = PROMPTS.STRATEGY_V1;
+  const MAX_JOB_DESC = 8_000;
+  const MAX_CV = 12_000;
   const promptSnapshot =
-    `CV:\n${cvText}\n\nJob: ${job.title}\nCompany: ${job.company}\nDesc:\n${job.description}` +
+    `CV:\n${cvText.slice(0, MAX_CV)}\n\nJob: ${job.title}\nCompany: ${job.company}\nDesc:\n${job.description.slice(0, MAX_JOB_DESC)}` +
     (prefs ? `\n\nCANDIDATE CONTEXT:\n${prefs}` : '');
   const aiCallId = generateAiCallId(jobId, action, promptVersion, runId);
 
@@ -360,14 +454,14 @@ export async function buildStrategy(
     }
   }
 
-  const { object, usage } = await runObject(cfg, {
+  const { object, usage, model: usedModel } = await runObject(cfg, {
     schema: strategySchema,
     system:
       'You are a senior career strategist. Read the job ad and the candidate CV, then produce a concrete application strategy: what this employer actually values, the candidate\'s strongest honest angle, the specific points to hit, and the right tone. Ground everything in the real CV — never invent experience.',
     prompt: promptSnapshot,
     tags: ['strategy', promptVersion],
   });
-  await recordCost({ runId, node: action, model: cfg.model, usage });
+  await recordCost({ runId, node: action, model: usedModel, usage });
 
   await persistLog({
     aiCallId,
@@ -396,8 +490,10 @@ export async function generateCoverLetter(
   const start = Date.now();
   const action = 'GENERATE_COVER_LETTER';
   const promptVersion = PROMPTS.COVER_LETTER_V1;
+  const MAX_JOB_DESC = 8_000;
+  const MAX_CV = 12_000;
   const promptSnapshot =
-    `CV:\n${cvText}\n\nJob: ${job.title}\nCompany: ${job.company}\nDesc:\n${job.description}\n\n` +
+    `CV:\n${cvText.slice(0, MAX_CV)}\n\nJob: ${job.title}\nCompany: ${job.company}\nDesc:\n${job.description.slice(0, MAX_JOB_DESC)}\n\n` +
     `STRATEGY:\n${JSON.stringify(strategy, null, 2)}` +
     (prefs ? `\n\nCANDIDATE CONTEXT (honor tone + guidance; use the relevant experience):\n${prefs}` : '');
   const aiCallId = generateAiCallId(jobId, action, promptVersion, runId);
@@ -407,13 +503,13 @@ export async function generateCoverLetter(
     return existingLog.raw_response;
   }
 
-  const { text, usage } = await runText(cfg, {
+  const { text, usage, model: usedModel } = await runText(cfg, {
     system:
       'Write a specific, non-generic cover letter that executes the provided STRATEGY: hit its key points, adopt its tone, and map the candidate\'s real experience to this job. Open with a concrete hook, avoid clichés, keep it under 300 words. Return only the letter text.',
     prompt: promptSnapshot,
     tags: ['cover_letter', promptVersion],
   });
-  await recordCost({ runId, node: action, model: cfg.model, usage });
+  await recordCost({ runId, node: action, model: usedModel, usage });
 
   await persistLog({
     aiCallId,
@@ -445,8 +541,9 @@ export async function critiqueCoverLetter(
   const start = Date.now();
   const action = 'CRITIQUE_COVER_LETTER';
   const promptVersion = PROMPTS.CRITIQUE_V1;
+  const MAX_JOB_DESC = 8_000;
   const promptSnapshot =
-    `Job: ${job.title} @ ${job.company}\nDesc:\n${job.description}\n\n` +
+    `Job: ${job.title} @ ${job.company}\nDesc:\n${job.description.slice(0, MAX_JOB_DESC)}\n\n` +
     `STRATEGY:\n${JSON.stringify(strategy)}\n\nLETTER:\n${coverLetter}`;
   const aiCallId = generateAiCallId(jobId, action, promptVersion, runId);
 
@@ -460,14 +557,14 @@ export async function critiqueCoverLetter(
     }
   }
 
-  const { object, usage } = await runObject(cfg, {
+  const { object, usage, model: usedModel } = await runObject(cfg, {
     schema: critiqueSchema,
     system:
       'You are a demanding hiring manager. Score how well the cover letter fits the ad and executes the strategy (0–1), list concrete weaknesses, and if the letter is weak provide a fully revised letter (else null). Never invent experience the CV does not support.',
     prompt: promptSnapshot,
     tags: ['critique', promptVersion],
   });
-  await recordCost({ runId, node: action, model: cfg.model, usage });
+  await recordCost({ runId, node: action, model: usedModel, usage });
 
   await persistLog({
     aiCallId,
@@ -484,7 +581,7 @@ export async function critiqueCoverLetter(
   return object;
 }
 
-async function persistLog(entry: {
+export async function persistLog(entry: {
   aiCallId: string;
   runId: string;
   jobId: string;
@@ -516,13 +613,38 @@ async function persistLog(entry: {
         : undefined;
     // Idempotency race: another worker logged the same call first. Safe to ignore.
     if (code === 'P2002') return;
-    // Best-effort observability must NEVER break a real apply/draft. A missing
-    // parent run (P2003 FK) or any other log-write failure is logged and swallowed
-    // — the AI result the caller needs has already been produced.
-    if (code === 'P2003') {
-      console.warn(`persistLog: skipped AI log (no parent run for ${entry.runId}).`);
-      return;
-    }
-    console.error('persistLog: failed to write AI log:', dbError instanceof Error ? dbError.message : dbError);
+    // A missing parent run (P2003 FK) is silently swallowed — the AI result the
+    // caller needs has already been produced.
+    if (code === 'P2003') return;
+
+    logger.error({
+      event: 'persist_log_failed',
+      runId: entry.runId,
+      aiCallId: entry.aiCallId,
+      action: entry.action,
+      error: dbError,
+    });
+
+    // Persist a dead-letter record for any unexpected failure so the gap is
+    // visible and can be re-driven or audited.
+    await prisma.deadLetter.create({
+      data: {
+        task_type: entry.action,
+        payload: {
+          aiCallId: entry.aiCallId,
+          runId: entry.runId,
+          jobId: entry.jobId,
+          action: entry.action,
+          promptVersion: entry.promptVersion,
+          modelVersion: entry.modelVersion,
+          promptSnapshot: entry.promptSnapshot,
+          rawResponse: entry.rawResponse,
+          latencyMs: entry.latencyMs,
+        },
+        last_error: dbError instanceof Error ? dbError.message : String(dbError),
+      },
+    }).catch((dlError) => {
+      logger.error({ event: 'dead_letter_failed', runId: entry.runId, aiCallId: entry.aiCallId, error: dlError });
+    });
   }
 }
