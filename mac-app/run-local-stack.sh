@@ -116,7 +116,10 @@ if [ -f "$STATE_DIR/paused" ]; then
 fi
 
 if [ ! -f "$STATE_DIR/nexus-v3.db" ]; then
-  npx prisma db push >/dev/null
+  # Fresh database: create an empty SQLite file and apply the deterministic
+  # migration baseline. `apply-local-migrations.sh` creates the ledger table
+  # and runs 000_baseline_schema.sql, then 001-005 etc.
+  touch "$STATE_DIR/nexus-v3.db"
 else
   "$REPO/mac-app/backup-local-data.sh"
 fi

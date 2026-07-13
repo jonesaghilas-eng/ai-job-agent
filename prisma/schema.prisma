@@ -4,33 +4,49 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
+  provider = "sqlite"
+}
+
+// Applied by mac-app/apply-local-migrations.sh. Mapping the ledger prevents
+// `prisma db push` from treating migration history as unknown disposable data.
+model NexusLocalMigration {
+  name       String   @id
+  applied_at DateTime @default(now())
+
+  @@map("_nexus_local_migrations")
 }
 
 model User {
   id               String   @id @default(uuid())
-  // Defaults: a user row is created on first Supabase (Google) sign-in keyed by
+  // Defaults: a user row is created on first launch keyed by
   // email, so the app fields must default rather than be required.
   name             String   @default("")
-  cv_text          String   @default("") @db.Text
+  cv_text          String   @default("")
   // The original uploaded CV, kept so the agent attaches the candidate's real
   // file to applications ("skicka iväg just ditt cv"), not just extracted text.
   cv_filename      String?
   cv_mime          String?
-  cv_file          String?  @db.Text // base64 of the original file
-  preferences_json String?  @db.Text
+  cv_file          String? // base64 of the original file
+  preferences_json String?
+  // ── v3: split preferences ──────────────────────────────────────────────
+  profile_settings_json String? // { autoApply, quietHours, dailyCap, speedProfile, ... }
+  profile_facts_json     String? // { name, email, phone, location, citizenship, ... }
+  profile_answers_json   String? // { reusable Q&A pairs for forms }
+  portal_sessions_json   String? // { provider -> { cookies, lastLogin, ... } }
+  engine_stats_json      String? // { playwright, stagehand, skyvern -> { attempts, successes, ... } }
   // Provider-agnostic model selection (full gateway ids, e.g. "deepseek/deepseek-v4-flash").
   default_provider String?  // 'anthropic' | 'openai' | 'xai' | 'deepseek'
   default_model    String?  // cheap, high-volume model used for scoring
   premium_model    String?  // stronger model used for cover letters
-  // Identity from Supabase Auth (mapped by email on each request).
+  // Identity mapped by email on each request.
   email            String?  @unique
   image            String?
   // Gmail send-as-user: the connected address + an AES-256-GCM-encrypted Google
   // refresh token (captured at "Connect Gmail" consent) so the agent can send
   // applications from the user's own Gmail. Never stored in plaintext.
   gmail_email          String?
-  gmail_refresh_token  String?  @db.Text
+  gmail_refresh_token  String?
+  gmail_last_sweep_at  DateTime? // v3: incremental Gmail cursor — only fetch messages newer than this
   created_at       DateTime @default(now())
   updated_at       DateTime @updatedAt
   apiKeys          ApiKey[]
@@ -42,7 +58,7 @@ model ApiKey {
   user       User     @relation(fields: [user_id], references: [id], onDelete: Cascade)
   provider   String   // 'anthropic' | 'openai' | 'xai' | 'deepseek'
   label      String?
-  ciphertext String   @db.Text // AES-256-GCM encrypted provider key (never plaintext)
+  ciphertext String // AES-256-GCM encrypted provider key (never plaintext)
   masked     String   // display hint, e.g. "sk-a…4f9c"
   is_active  Boolean  @default(true)
   created_at DateTime @default(now())
@@ -55,7 +71,7 @@ model AgentRun {
   id             String   @id @default(uuid())
   user_id        String   @default("") // tenant owner; scoped per user (no FK by design)
   status         String   @default("RUNNING") // RUNNING, COMPLETED, PARTIAL, FAILED
-  cursor_state   String?  @db.Text // JSON string representing execution state
+  cursor_state   String? // JSON string representing execution state
   time_budget_ms Int      @default(50000)
   started_at     DateTime @default(now())
   ended_at       DateTime?
@@ -63,9 +79,9 @@ model AgentRun {
   jobs_scored    Int      @default(0)
   jobs_ranked    Int      @default(0)
   // Per-session controls, archived with the run so every session is auditable.
-  instructions   String?  @db.Text // optional free-text steer the user gave this run
+  instructions   String? // optional free-text steer the user gave this run
   letter_model   String?  // the model chosen to write cover letters this run
-  params_json    String?  @db.Text // JSON: { limit, queries } used for the run
+  params_json    String? // JSON: { limit, queries } used for the run
   logs           AiLog[]
   jobs           Job[]
 
@@ -79,17 +95,17 @@ model Job {
   run            AgentRun?     @relation(fields: [run_id], references: [id])
   title          String
   company        String
-  description    String        @db.Text
+  description    String
   url            String        // unique per user, not globally — see @@unique below
   location       String?
   score          Float?
-  strategy_json  String?       @db.Text // AI strategy: what the employer wants + the candidate's angle
+  strategy_json  String? // AI strategy: what the employer wants + the candidate's angle
   apply_method   String?       // EMAIL | FORM | EXTERNAL — how to apply
   apply_target   String?       // email address or application URL
   status         String        @default("NEW") // NEW, FETCHED, SCORING, SCORED, RANKED, DRAFTING, DRAFTED, APPROVED, APPLIED, CANDIDATE_BACKLOG, SCORED_OLD, RETRY_PENDING, FAILED
   retry_count    Int           @default(0)
   next_retry_at  DateTime?
-  last_error     String?       @db.Text
+  last_error     String?
   created_at     DateTime      @default(now())
   updated_at     DateTime      @updatedAt
   applications   Application[]
@@ -107,8 +123,8 @@ model Application {
   user_id      String   @default("") // tenant owner
   job_id       String
   job          Job      @relation(fields: [job_id], references: [id])
-  cover_letter String   @db.Text
-  critique_json String? @db.Text // AI self-critique: score + issues for the drafted letter
+  cover_letter String
+  critique_json String? // AI self-critique: score + issues for the drafted letter
   status       String   @default("DRAFTED") // DRAFTED, APPROVED, SUBMITTED, REJECTED
   timestamp    DateTime @default(now())
   updated_at   DateTime @updatedAt
@@ -128,8 +144,8 @@ model AiLog {
   action           String   // e.g. "SCORE_JOB", "GENERATE_COVER_LETTER"
   prompt_version   String   // e.g. "score_v1"
   model_version    String
-  prompt_snapshot  String   @db.Text
-  raw_response     String   @db.Text
+  prompt_snapshot  String
+  raw_response     String
   latency_ms       Int
   created_at       DateTime @default(now())
 
@@ -157,6 +173,23 @@ model JobEvent {
   @@index([job_key, occurred_at])
   @@index([type, occurred_at])
   @@index([user_id])
+}
+
+model DeliveryOutbox {
+  id              String    @id @default(uuid())
+  user_id         String    @default("")
+  channel         String
+  dedupe_key      String    @unique
+  payload         Json
+  status          String    @default("PENDING")
+  attempt_count   Int       @default(0)
+  next_attempt_at DateTime  @default(now())
+  last_error      String?
+  created_at      DateTime  @default(now())
+  sent_at         DateTime?
+  updated_at      DateTime  @updatedAt
+
+  @@index([user_id, status, next_attempt_at])
 }
 
 // Human-in-the-loop pause point. The row is the source of truth; notifications
@@ -190,13 +223,35 @@ model SubmissionIntent {
   mode            String    // API_AUTO | BROWSER_ASSISTED | HUMAN_ONLY
   status          String    @default("PREPARED") // PREPARED | IN_FLIGHT | RECOVERING | VERIFIED | FAILED
   external_ref    String?   // provider message id / submission reference
-  last_error      String?   @db.Text
+  last_error      String?
   created_at      DateTime  @default(now())
   in_flight_at    DateTime?
   verified_at     DateTime?
 
+  evidences       SubmissionEvidence[]
+
   @@index([job_key])
   @@index([status])
+  @@index([user_id])
+}
+
+// ── v3 domain: SubmissionEvidence ─────────────────────────────────────────
+// Verifiable proof of submission. Each piece of evidence links to a
+// SubmissionIntent and provides structured proof that a submission was (or
+// wasn't) sent. Confidence and collection time allow weighted verification.
+model SubmissionEvidence {
+  id              String    @id @default(uuid())
+  user_id         String    @default("") // tenant owner
+  intent_id       String
+  intent          SubmissionIntent @relation(fields: [intent_id], references: [id], onDelete: Cascade)
+  evidence_type   String    // PORTAL_REF | THANK_YOU_PAGE | PORTAL_STATUS | GMAIL_MESSAGE | MANUAL
+  reference       String?   // portal reference number, Gmail message-id, URL, etc.
+  confidence      Float     @default(0.0) // 0.0-1.0
+  raw_snapshot    String?   // JSON: captured page text, headers, etc.
+  collected_at    DateTime  @default(now())
+  created_at      DateTime  @default(now())
+
+  @@index([intent_id])
   @@index([user_id])
 }
 
@@ -214,7 +269,7 @@ model ApplyRun {
   unverified_count Int        @default(0)
   blocked_count   Int         @default(0)
   failed_count    Int         @default(0)
-  settings_json   String?     @db.Text
+  settings_json   String?
   started_at      DateTime    @default(now())
   ended_at        DateTime?
   updated_at      DateTime    @updatedAt
@@ -237,14 +292,13 @@ model ApplyTask {
   next_attempt_at    DateTime?
   lease_until        DateTime?
   worker_id          String?
-  live_view_url      String?   @db.Text
+  live_view_url      String?
   browser_session_id String?
   stage_report       Json?
-  last_error         String?   @db.Text
+  last_error         String?
   created_at         DateTime  @default(now())
   updated_at         DateTime  @updatedAt
 
-  @@unique([apply_run_id, job_id])
   @@index([user_id, status])
   @@index([status, next_attempt_at])
   @@index([job_id])
@@ -298,7 +352,7 @@ model DeadLetter {
   task_type   String    // e.g. SCORING, DRAFTING
   payload     Json      // { jobId, ... } — enough to retry
   attempts    Int       @default(0)
-  last_error  String?   @db.Text
+  last_error  String?
   created_at  DateTime  @default(now())
   resolved_at DateTime?
 
@@ -315,7 +369,7 @@ model SourceRun {
   source      String
   status      String    // OK | FAILED
   fetched     Int       @default(0)
-  error       String?   @db.Text
+  error       String?
   started_at  DateTime  @default(now())
   finished_at DateTime?
 
