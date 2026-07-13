@@ -23,7 +23,7 @@ import type {
 
 // ── API & reporting ────────────────────────────────────────────────────────
 import { api } from './modules/api-client.js';
-import { initWorkerState } from './modules/worker-state.js';
+import { initWorkerState, flushWorkerState } from './modules/worker-state.js';
 import {
   report,
   reportTask,
@@ -158,6 +158,13 @@ const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS ?? '60000');
 const GMAIL_CONFIRMATION_SWEEP_MS = Number(process.env.GMAIL_CONFIRMATION_SWEEP_MS ?? String(15 * 60 * 1000));
 const MAINTENANCE_SWEEP_MS = Number(process.env.MAINTENANCE_SWEEP_MS ?? String(60 * 1000));
 const WORKER_CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY ?? (useBrowserbase ? '3' : '1')));
+const SHUTDOWN_TIMEOUT_MS = Number(process.env.NEXUS_SHUTDOWN_TIMEOUT_MS ?? '30000');
+
+// ── Shutdown state ─────────────────────────────────────────────────────────
+let shuttingDown = false;
+let inFlight = 0;
+let sharedSession: Session | null = null;
+let shutdownPromise: Promise<number> | null = null;
 
 // ── Discreet mode: quiet hours ─────────────────────────────────────────────
 let QUIET_HOURS = process.env.QUIET_HOURS ?? '23-7';
@@ -359,7 +366,7 @@ async function maintenanceSweepIfDue(): Promise<void> {
 
 // ── Job processing ─────────────────────────────────────────────────────────
 
-async function processJob(shared: BrowserContext | null, item: QueueItem): Promise<void> {
+async function processJobImpl(shared: BrowserContext | null, item: QueueItem): Promise<void> {
   const wallLeft = hardWallRemainingMs(item.jobKey);
   if (wallLeft > 0) {
     await report(item.jobKey, 'Hoppar över — parkerad',
@@ -1613,9 +1620,19 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
   }
 }
 
+export async function processJob(shared: BrowserContext | null, item: QueueItem): Promise<void> {
+  inFlight++;
+  try {
+    return await processJobImpl(shared, item);
+  } finally {
+    inFlight--;
+  }
+}
+
 // ── Poll loop ──────────────────────────────────────────────────────────────
 
-async function tick(shared: Session | null): Promise<Session | null> {
+export async function tick(shared: Session | null): Promise<Session | null> {
+  if (shuttingDown) return shared;
   try {
     await maintenanceSweepIfDue();
     void sweepGmailConfirmationsIfDue();
@@ -1725,6 +1742,31 @@ async function runLogin(): Promise<void> {
   console.log('Login session saved.');
 }
 
+// ── Graceful shutdown ──────────────────────────────────────────────────────
+
+export async function shutdown(signal?: string): Promise<number> {
+  if (shuttingDown && shutdownPromise) return shutdownPromise;
+  shuttingDown = true;
+  shutdownPromise = (async () => {
+    if (signal) console.log(`[shutdown] received ${signal}, finishing in-flight jobs...`);
+    const start = Date.now();
+    while (inFlight > 0 && Date.now() - start < SHUTDOWN_TIMEOUT_MS) {
+      await sleep(100);
+    }
+    if (inFlight > 0) {
+      console.error(`[shutdown] timeout reached with ${inFlight} in-flight job(s); force exiting.`);
+    }
+    if (sharedSession) {
+      try { await sharedSession.close(); } catch { /* ignore */ }
+      sharedSession = null;
+    }
+    try { await flushWorkerState(); } catch { /* ignore */ }
+    try { await flushReports(); } catch { /* ignore */ }
+    return inFlight > 0 ? 1 : 0;
+  })();
+  return shutdownPromise;
+}
+
 // ── Main ───────────────────────────────────────────────────────────────────
 
 async function main() {
@@ -1732,9 +1774,14 @@ async function main() {
   process.on('uncaughtException', (e) => console.error('uncaughtException:', e instanceof Error ? e.message : e));
 
   if (LOGIN_MODE) {
+    process.on('SIGTERM', () => { console.log('[login] SIGTERM ignored'); });
     await runLogin();
     return;
   }
+
+  process.on('SIGTERM', () => { void shutdown('SIGTERM').then((code) => process.exit(code)); });
+  process.on('SIGINT', () => { void shutdown('SIGINT').then((code) => process.exit(code)); });
+
   try {
     await initWorkerState();
   } catch (e) {
@@ -1751,11 +1798,13 @@ async function main() {
           : `local (${USER_DATA_DIR})`}.`,
   );
 
-  let sharedSession: Session | null = null;
-  while (true) {
+  while (!shuttingDown) {
     sharedSession = await tick(sharedSession);
+    if (shuttingDown) break;
     await sleep(POLL_INTERVAL_MS);
   }
+  const code = await shutdown();
+  process.exit(code);
 }
 
 if (IS_MAIN) {

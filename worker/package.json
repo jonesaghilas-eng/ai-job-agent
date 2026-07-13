@@ -8,7 +8,7 @@
     "start": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
     "lint": "cd .. && eslint worker/src",
-    "test": "APP_URL=http://localhost:3210 WORKER_SECRET=secret node --import tsx --test src/modules/worker-state.test.ts",
+    "test": "APP_URL=http://localhost:3210 WORKER_SECRET=secret node --import tsx --test 'src/**/*.test.ts'",
     "test:auth": "tsx src/auth-smoke.ts",
     "test:stagehand": "tsx src/stagehand-smoke.ts"
   },
