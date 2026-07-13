@@ -27,6 +27,7 @@ const log = logger('worker');
 
 // ── API & reporting ────────────────────────────────────────────────────────
 import { api } from './modules/api-client.js';
+import { reportWorkerMetrics } from './modules/health.js';
 import { initWorkerState, flushWorkerState } from './modules/worker-state.js';
 import {
   report,
@@ -154,6 +155,7 @@ export * from './modules/skyvern.js';
 export * from './modules/cv-handler.js';
 export * from './modules/submit-auth.js';
 export * from './modules/verification.js';
+export * from './modules/health.js';
 
 // ── Global constants ───────────────────────────────────────────────────────
 const APP_URL = (process.env.APP_URL ?? '').replace(/\/$/, '');
@@ -162,10 +164,13 @@ const GMAIL_CONFIRMATION_SWEEP_MS = Number(process.env.GMAIL_CONFIRMATION_SWEEP_
 const MAINTENANCE_SWEEP_MS = Number(process.env.MAINTENANCE_SWEEP_MS ?? String(60 * 1000));
 const WORKER_CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY ?? (useBrowserbase ? '3' : '1')));
 const SHUTDOWN_TIMEOUT_MS = Number(process.env.NEXUS_SHUTDOWN_TIMEOUT_MS ?? '30000');
+const METRICS_INTERVAL_MS = Number(process.env.METRICS_INTERVAL_MS ?? '30000');
+const WORKER_ID = `${os.hostname()}-${process.pid}`;
 
 // ── Shutdown state ─────────────────────────────────────────────────────────
 let shuttingDown = false;
 let inFlight = 0;
+let lastMetricsReportAt = 0;
 let sharedSession: Session | null = null;
 let shutdownPromise: Promise<number> | null = null;
 
@@ -1632,6 +1637,14 @@ export async function processJob(shared: BrowserContext | null, item: QueueItem)
   }
 }
 
+async function reportMetricsIfDue(): Promise<void> {
+  if (METRICS_INTERVAL_MS <= 0) return;
+  const now = Date.now();
+  if (now - lastMetricsReportAt < METRICS_INTERVAL_MS) return;
+  lastMetricsReportAt = now;
+  await reportWorkerMetrics(inFlight, WORKER_ID);
+}
+
 // ── Poll loop ──────────────────────────────────────────────────────────────
 
 export async function tick(shared: Session | null): Promise<Session | null> {
@@ -1647,7 +1660,7 @@ export async function tick(shared: Session | null): Promise<Session | null> {
     let queue: QueueItem[] = [];
     try {
       const claimed = await api<{ queue: QueueItem[] }>(`/api/worker/apply-tasks/claim?limit=${WORKER_CONCURRENCY}`, {
-        headers: { 'x-worker-id': `${os.hostname()}-${process.pid}` },
+        headers: { 'x-worker-id': WORKER_ID },
       });
       queue = claimed.queue;
       if (queue.length === 0) {
@@ -1709,6 +1722,8 @@ export async function tick(shared: Session | null): Promise<Session | null> {
   } catch (err) {
     log.error({ message: 'tick error', error: err });
     return shared;
+  } finally {
+    await reportMetricsIfDue();
   }
 }
 
@@ -1792,6 +1807,7 @@ async function main() {
   }
   console.log(
     `Nexus apply worker started. App: ${APP_URL}. Poll: ${POLL_INTERVAL_MS}ms. ` +
+    `Metrics: ${METRICS_INTERVAL_MS}ms. ` +
     `Browser: ${APPLY_BROWSER_MODE === 'tiered'
       ? `tiered local-first${useBrowserbase && BROWSERBASE_ESCALATION_ENABLED ? ' + Browserbase fallback' : ''}`
       : useBrowserbase
@@ -1800,6 +1816,12 @@ async function main() {
           ? 'Browserbase REQUIRED but not configured'
           : `local (${USER_DATA_DIR})`}.`,
   );
+
+  if (METRICS_INTERVAL_MS > 0) {
+    setInterval(() => {
+      void reportMetricsIfDue();
+    }, METRICS_INTERVAL_MS);
+  }
 
   while (!shuttingDown) {
     sharedSession = await tick(sharedSession);

@@ -122,6 +122,10 @@ async function mockFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
     return Response.json({ success: true, value: key ? (apiState.has(key) ? apiState.get(key) : null) : null });
   }
 
+  if (url.pathname === '/api/worker/metrics') {
+    return Response.json({ success: true });
+  }
+
   if (url.pathname === '/api/worker/apply-tasks/claim') {
     claimCount++;
     return Response.json({ success: true, queue: claimQueue });
