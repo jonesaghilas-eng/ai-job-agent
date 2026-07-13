@@ -16,6 +16,14 @@ model NexusLocalMigration {
   @@map("_nexus_local_migrations")
 }
 
+model WorkerState {
+  key        String   @id
+  value      String // JSON string
+  updated_at DateTime @updatedAt
+
+  @@map("WorkerState")
+}
+
 model User {
   id               String   @id @default(uuid())
   // Defaults: a user row is created on first launch keyed by

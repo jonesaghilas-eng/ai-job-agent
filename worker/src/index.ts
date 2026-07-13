@@ -23,6 +23,7 @@ import type {
 
 // ── API & reporting ────────────────────────────────────────────────────────
 import { api } from './modules/api-client.js';
+import { initWorkerState } from './modules/worker-state.js';
 import {
   report,
   reportTask,
@@ -398,7 +399,7 @@ async function processJob(shared: BrowserContext | null, item: QueueItem): Promi
         perJob = await acquire(true, item.contextId, 'browserbase', item.userId ?? item.jobKey);
         context = perJob.context;
       } catch (error) {
-        const acquireError = browserbaseAcquirePhase(error);
+        const acquireError = await browserbaseAcquirePhase(error);
         await report(
           item.jobKey,
           browserbaseEscalated ? acquireError.title : `${acquireError.title} — faller tillbaka lokalt`,
@@ -1733,6 +1734,11 @@ async function main() {
   if (LOGIN_MODE) {
     await runLogin();
     return;
+  }
+  try {
+    await initWorkerState();
+  } catch (e) {
+    console.error('[main] Failed to init worker state:', e instanceof Error ? e.message : e);
   }
   console.log(
     `Nexus apply worker started. App: ${APP_URL}. Poll: ${POLL_INTERVAL_MS}ms. ` +

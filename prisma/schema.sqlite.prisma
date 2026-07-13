@@ -1,0 +1,359 @@
+generator client {
+  provider        = "prisma-client-js"
+  output = "../generated/sqlite"
+  previewFeatures = ["driverAdapters"]
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+// Applied by mac-app/apply-local-migrations.sh. Mapping the ledger prevents
+// `prisma db push` from treating migration history as unknown disposable data.
+model NexusLocalMigration {
+  name       String   @id
+  applied_at DateTime @default(now())
+
+  @@map("_nexus_local_migrations")
+}
+
+model WorkerState {
+  key        String   @id
+  value      String // JSON string
+  updated_at DateTime @updatedAt
+
+  @@map("WorkerState")
+}
+
+model User {
+  id               String   @id @default(uuid())
+  // Defaults: a user row is created on first launch keyed by
+  // email, so the app fields must default rather than be required.
+  name             String   @default("")
+  cv_text          String   @default("")
+  // The original uploaded CV, kept so the agent attaches the candidate's real
+  // file to applications ("skicka iväg just ditt cv"), not just extracted text.
+  cv_filename      String?
+  cv_mime          String?
+  cv_file          String? // base64 of the original file
+  preferences_json String?
+  // Provider-agnostic model selection (full gateway ids, e.g. "deepseek/deepseek-v4-flash").
+  default_provider String?  // 'anthropic' | 'openai' | 'xai' | 'deepseek'
+  default_model    String?  // cheap, high-volume model used for scoring
+  premium_model    String?  // stronger model used for cover letters
+  // Identity mapped by email on each request.
+  email            String?  @unique
+  image            String?
+  // Gmail send-as-user: the connected address + an AES-256-GCM-encrypted Google
+  // refresh token (captured at "Connect Gmail" consent) so the agent can send
+  // applications from the user's own Gmail. Never stored in plaintext.
+  gmail_email          String?
+  gmail_refresh_token  String?
+  created_at       DateTime @default(now())
+  updated_at       DateTime @updatedAt
+  apiKeys          ApiKey[]
+}
+
+model ApiKey {
+  id         String   @id @default(uuid())
+  user_id    String
+  user       User     @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  provider   String   // 'anthropic' | 'openai' | 'xai' | 'deepseek'
+  label      String?
+  ciphertext String // AES-256-GCM encrypted provider key (never plaintext)
+  masked     String   // display hint, e.g. "sk-a…4f9c"
+  is_active  Boolean  @default(true)
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  @@index([user_id])
+}
+
+model AgentRun {
+  id             String   @id @default(uuid())
+  user_id        String   @default("") // tenant owner; scoped per user (no FK by design)
+  status         String   @default("RUNNING") // RUNNING, COMPLETED, PARTIAL, FAILED
+  cursor_state   String? // JSON string representing execution state
+  time_budget_ms Int      @default(50000)
+  started_at     DateTime @default(now())
+  ended_at       DateTime?
+  jobs_fetched   Int      @default(0)
+  jobs_scored    Int      @default(0)
+  jobs_ranked    Int      @default(0)
+  // Per-session controls, archived with the run so every session is auditable.
+  instructions   String? // optional free-text steer the user gave this run
+  letter_model   String?  // the model chosen to write cover letters this run
+  params_json    String? // JSON: { limit, queries } used for the run
+  logs           AiLog[]
+  jobs           Job[]
+
+  @@index([user_id])
+}
+
+model Job {
+  id             String        @id @default(uuid())
+  user_id        String        @default("") // tenant owner
+  run_id         String?
+  run            AgentRun?     @relation(fields: [run_id], references: [id])
+  title          String
+  company        String
+  description    String
+  url            String        // unique per user, not globally — see @@unique below
+  location       String?
+  score          Float?
+  strategy_json  String? // AI strategy: what the employer wants + the candidate's angle
+  apply_method   String?       // EMAIL | FORM | EXTERNAL — how to apply
+  apply_target   String?       // email address or application URL
+  status         String        @default("NEW") // NEW, FETCHED, SCORING, SCORED, RANKED, DRAFTING, DRAFTED, APPROVED, APPLIED, CANDIDATE_BACKLOG, SCORED_OLD, RETRY_PENDING, FAILED
+  retry_count    Int           @default(0)
+  next_retry_at  DateTime?
+  last_error     String?
+  created_at     DateTime      @default(now())
+  updated_at     DateTime      @updatedAt
+  applications   Application[]
+  logs           AiLog[]
+
+  @@unique([user_id, url])
+  @@index([run_id])
+  @@index([status])
+  @@index([next_retry_at])
+  @@index([user_id])
+}
+
+model Application {
+  id           String   @id @default(uuid())
+  user_id      String   @default("") // tenant owner
+  job_id       String
+  job          Job      @relation(fields: [job_id], references: [id])
+  cover_letter String
+  critique_json String? // AI self-critique: score + issues for the drafted letter
+  status       String   @default("DRAFTED") // DRAFTED, APPROVED, SUBMITTED, REJECTED
+  timestamp    DateTime @default(now())
+  updated_at   DateTime @updatedAt
+
+  @@index([job_id])
+  @@index([user_id])
+}
+
+model AiLog {
+  id               String   @id @default(uuid())
+  user_id          String   @default("") // tenant owner
+  ai_call_id       String   @unique // Idempotency key: hash(job_id + action + prompt_version + run_id)
+  run_id           String
+  run              AgentRun @relation(fields: [run_id], references: [id])
+  job_id           String?
+  job              Job?     @relation(fields: [job_id], references: [id])
+  action           String   // e.g. "SCORE_JOB", "GENERATE_COVER_LETTER"
+  prompt_version   String   // e.g. "score_v1"
+  model_version    String
+  prompt_snapshot  String
+  raw_response     String
+  latency_ms       Int
+  created_at       DateTime @default(now())
+
+  @@index([run_id])
+  @@index([job_id])
+  @@index([user_id])
+}
+
+// ── v2 core spine (Slice 1) ──────────────────────────────────────────────
+// No-discard event log: the system of record. Domain rows (Job/Application)
+// are projections of these. `job_key` is a stable identity (currently the
+// Job.id; content-hash dedup is a later slice) and is intentionally NOT a
+// foreign key so history survives row churn.
+model JobEvent {
+  id          String   @id @default(uuid())
+  user_id     String   @default("") // tenant owner
+  job_key     String
+  type        String   // OBSERVED|SCORED|RANKED|STRATEGY_SET|DRAFTED|CRITIQUED|QUEUED|
+                       // SUBMITTED|REJECTED|OUTCOME_RECORDED|ERROR|
+                       // WAITPOINT_CREATED|WAITPOINT_RESOLVED|WAITPOINT_EXPIRED
+  payload     Json
+  source      String?  // connector id, run id, or 'human'
+  occurred_at DateTime @default(now())
+
+  @@index([job_key, occurred_at])
+  @@index([type, occurred_at])
+  @@index([user_id])
+}
+
+model DeliveryOutbox {
+  id              String    @id @default(uuid())
+  user_id         String    @default("")
+  channel         String
+  dedupe_key      String    @unique
+  payload         Json
+  status          String    @default("PENDING")
+  attempt_count   Int       @default(0)
+  next_attempt_at DateTime  @default(now())
+  last_error      String?
+  created_at      DateTime  @default(now())
+  sent_at         DateTime?
+  updated_at      DateTime  @updatedAt
+
+  @@index([user_id, status, next_attempt_at])
+}
+
+// Human-in-the-loop pause point. The row is the source of truth; notifications
+// are a subscriber (lib/notify.ts), never a driver. Resolve is state-guarded:
+// OPEN -> RESOLVED only, so a resolve after expiry can't double-resume a run.
+model Waitpoint {
+  id          String    @id @default(uuid())
+  user_id     String    @default("") // tenant owner
+  job_key     String
+  kind        String    // APPROVE_DRAFT | ANSWER_QUESTION | SOLVE_CAPTCHA | CONFIRM_SUBMIT
+  prompt      Json
+  status      String    @default("OPEN") // OPEN | RESOLVED | EXPIRED
+  resolution  Json?
+  created_at  DateTime  @default(now())
+  resolved_at DateTime?
+  expires_at  DateTime?
+
+  @@index([status, created_at])
+  @@index([job_key])
+  @@index([user_id])
+}
+
+// External side-effect boundary. At-most-once IN our system; the outside world
+// (email, ATS) can't be exactly-once, so a crash-resumed IN_FLIGHT intent runs
+// a verify step instead of blind-retrying. idempotency_key is unique per job.
+model SubmissionIntent {
+  id              String    @id @default(uuid())
+  user_id         String    @default("") // tenant owner
+  job_key         String
+  idempotency_key String    @unique
+  mode            String    // API_AUTO | BROWSER_ASSISTED | HUMAN_ONLY
+  status          String    @default("PREPARED") // PREPARED | IN_FLIGHT | RECOVERING | VERIFIED | FAILED
+  external_ref    String?   // provider message id / submission reference
+  last_error      String?
+  created_at      DateTime  @default(now())
+  in_flight_at    DateTime?
+  verified_at     DateTime?
+
+  @@index([job_key])
+  @@index([status])
+  @@index([user_id])
+}
+
+// Durable autopilot layer for browser-based applications. One ApplyRun is the
+// user's selected batch; each ApplyTask is leased/retried independently so one
+// blocked job never kills the rest of a 50-100 job run.
+model ApplyRun {
+  id              String      @id @default(uuid())
+  user_id         String      @default("") // tenant owner
+  status          String      @default("RUNNING") // RUNNING | COMPLETED | PAUSED | FAILED
+  mode            String      @default("FULL_AUTOPILOT")
+  speed_profile   String      @default("AGGRESSIVE_HUMAN")
+  total           Int         @default(0)
+  submitted_count Int         @default(0)
+  unverified_count Int        @default(0)
+  blocked_count   Int         @default(0)
+  failed_count    Int         @default(0)
+  settings_json   String?
+  started_at      DateTime    @default(now())
+  ended_at        DateTime?
+  updated_at      DateTime    @updatedAt
+  tasks           ApplyTask[]
+
+  @@index([user_id])
+  @@index([status, started_at])
+}
+
+model ApplyTask {
+  id                 String    @id @default(uuid())
+  user_id            String    @default("") // tenant owner
+  apply_run_id       String
+  applyRun           ApplyRun  @relation(fields: [apply_run_id], references: [id], onDelete: Cascade)
+  job_id             String
+  status             String    @default("QUEUED") // QUEUED | PREPARING | BROWSER_RUNNING | RETRY_SCHEDULED | BLOCKED_HUMAN | SUBMIT_UNVERIFIED | SUBMITTED_VERIFIED | FAILED | SKIPPED
+  phase              String?
+  provider           String?
+  attempt_count      Int       @default(0)
+  next_attempt_at    DateTime?
+  lease_until        DateTime?
+  worker_id          String?
+  live_view_url      String?
+  browser_session_id String?
+  stage_report       Json?
+  last_error         String?
+  created_at         DateTime  @default(now())
+  updated_at         DateTime  @updatedAt
+
+  @@unique([apply_run_id, job_id])
+  @@index([user_id, status])
+  @@index([status, next_attempt_at])
+  @@index([job_id])
+  @@index([apply_run_id])
+}
+
+// ── v2 core spine (Slice 2) ──────────────────────────────────────────────
+// Personal profile graph: ONE store, five node kinds. CV variants and answer
+// templates are derived views over this, not separate tables. `relevance` is a
+// cached weighting recomputed against the job at selection time (lexical now,
+// embedding-upgradeable) so the right experience activates per job-type.
+model ProfileNode {
+  id         String   @id @default(uuid())
+  user_id    String
+  kind       String   // fact | preference | constraint | experience | answer
+  key        String?  // optional label (e.g. the question text for an `answer`)
+  value      Json     // { text: string, ... } — the claim/experience/answer
+  relevance  Float    @default(0)
+  source     String?  // 'cv_import' | 'manual' | run id
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  @@index([user_id, kind])
+}
+
+// Runtime cost accumulator. One row per real model call (the "DAG node"), so the
+// budget guard sums actual spend — including retries — rather than trusting a
+// static per-step estimate. Drives the per-run / per-day kill-switch.
+model RunCost {
+  id            String   @id @default(uuid())
+  user_id       String   @default("") // tenant owner
+  run_id        String
+  node          String   // the task/action, e.g. SCORE_JOB
+  model         String
+  input_tokens  Int      @default(0)
+  output_tokens Int      @default(0)
+  usd           Float    @default(0)
+  occurred_at   DateTime @default(now())
+
+  @@index([run_id])
+  @@index([occurred_at])
+  @@index([user_id])
+}
+
+// ── v2 resilience (Slice c) ──────────────────────────────────────────────
+// Dead-letter queue: tasks that exhausted retries land here instead of being
+// silently lost, so a human can see and re-drive them.
+model DeadLetter {
+  id          String    @id @default(uuid())
+  user_id     String    @default("") // tenant owner
+  task_type   String    // e.g. SCORING, DRAFTING
+  payload     Json      // { jobId, ... } — enough to retry
+  attempts    Int       @default(0)
+  last_error  String?
+  created_at  DateTime  @default(now())
+  resolved_at DateTime?
+
+  @@index([created_at])
+  @@index([resolved_at])
+  @@index([user_id])
+}
+
+// Per-source fetch health — drives the circuit breaker (skip a source that has
+// been failing) and surfaces source status in the UI.
+model SourceRun {
+  id          String    @id @default(uuid())
+  user_id     String    @default("") // tenant owner
+  source      String
+  status      String    // OK | FAILED
+  fetched     Int       @default(0)
+  error       String?
+  started_at  DateTime  @default(now())
+  finished_at DateTime?
+
+  @@index([source, started_at])
+  @@index([user_id])
+}
