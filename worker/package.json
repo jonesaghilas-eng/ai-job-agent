@@ -3,10 +3,14 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Nexus off-Vercel browser worker (Railway). Fills on-site application forms to the gate; the human commits the submit.",
+  "description": "Nexus local browser worker. Fills on-site application forms to the gate; the human commits the submit.",
   "scripts": {
     "start": "tsx src/index.ts",
-    "test:auth": "tsx src/auth-smoke.ts"
+    "typecheck": "tsc --noEmit",
+    "lint": "cd .. && eslint worker/src",
+    "test": "node --test src/**/*.test.ts",
+    "test:auth": "tsx src/auth-smoke.ts",
+    "test:stagehand": "tsx src/stagehand-smoke.ts"
   },
   "dependencies": {
     "@ai-sdk/deepseek": "^1.0.45",

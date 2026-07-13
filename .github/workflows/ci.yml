@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      - name: Type-check root
+        run: npm run typecheck
+
+      - name: Type-check worker
+        run: npm run typecheck:worker
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build (local mode)
+        env:
+          NEXUS_LOCAL_MODE: 'true'
+          NEXT_PUBLIC_NEXUS_LOCAL_MODE: 'true'
+        run: npm run build
+
+      - name: Run tests
+        run: npm test
+
+      - name: Audit dependencies
+        run: npm audit --audit-level=moderate
+
+      - name: Secret scan
+        run: |
+          if git ls-files | grep -E '\.env$|\.env\.local$|secret|token|key' | grep -v '\.env\.example$' | grep -v 'worker/\.env\.example$' | grep -v 'set-telegram-token' | grep -v 'set-autopilot' | grep -v 'apply-account' | grep -v 'api/keys' | grep -v 'worker-auth' | grep -v 'worker/settings' | grep -v 'workflow/' | grep -v '\.github/workflows'; then
+            echo 'Suspicious file detected in tracked files.' >&2
+            exit 1
+          fi
