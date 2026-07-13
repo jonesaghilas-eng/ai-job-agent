@@ -8,6 +8,7 @@ import {
   initWorkerState,
   flushWorkerState,
   WORKER_STATE_KEYS,
+  registerHydration,
 } from './worker-state.js';
 
 const apiState = new Map<string, unknown>();
@@ -119,5 +120,17 @@ describe('worker-state', () => {
     assert.strictEqual(await loadWorkerState<number>('skyvern:cooldown'), 1000);
     assert.strictEqual(await loadWorkerState<number>('stagehand:cooldown'), 2000);
     assert.strictEqual(await loadWorkerState<number>('browserbase:cooldown'), 3000);
+  });
+
+  it('initWorkerState triggers hydration callbacks for persisted state', async () => {
+    let hydrated: unknown;
+    registerHydration('skyvern:cooldown', (value) => {
+      hydrated = value;
+    });
+
+    apiState.set('skyvern:cooldown', 12345);
+    await initWorkerState();
+
+    assert.strictEqual(hydrated, 12345);
   });
 });
