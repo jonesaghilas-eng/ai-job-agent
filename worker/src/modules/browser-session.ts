@@ -11,6 +11,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { QueueItem, Session, BrowserRuntime } from './types.js';
 import { saveWorkerState, registerHydration } from './worker-state.js';
+import { logger } from './logger.js';
+
+const log = logger('browser-session');
 
 // ── Environment constants ──────────────────────────────────────────────────
 
@@ -100,7 +103,7 @@ export async function acquire(
     await context.addInitScript(NAME_SHIM_SCRIPT);
     const debug = await bb.sessions.debug(session.id).catch(() => null);
     const liveViewUrl = debug?.debuggerFullscreenUrl;
-    console.log(`Connected to cloud browser (session ${session.id}).`);
+    log.info(`Connected to cloud browser (session ${session.id}).`);
     return {
       context,
       sessionId: session.id,
@@ -222,7 +225,7 @@ export async function browserbaseAcquirePhase(error: unknown): Promise<{ phase: 
   const message = error instanceof Error ? error.message : String(error);
   if (/402|free plan|minutes limit|quota|payment|required|upgrade/i.test(message)) {
     browserbaseUnavailableUntil = Date.now() + 6 * 60 * 60 * 1000; // quota: back off 6h
-    console.log('Browserbase quota exhausted — running local-only for 6h.');
+    log.info('Browserbase quota exhausted — running local-only for 6h.');
   } else {
     browserbaseUnavailableUntil = Math.max(browserbaseUnavailableUntil, Date.now() + 10 * 60 * 1000); // transient: 10m
   }

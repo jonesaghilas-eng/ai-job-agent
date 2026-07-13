@@ -10,7 +10,7 @@ import path from 'node:path';
 import { resolveStagehandModel } from '../stagehand-model.js';
 import type { QueueItem, Session, StageReport } from './types.js';
 import { api } from './api-client.js';
-import { report, reportTask, stamp, deadLetter, capture, reportSkipped } from './reporter.js';
+import { report, reportTask, deadLetter, capture, reportSkipped } from './reporter.js';
 import { sleep, safeProfileKey, localProfileKey } from './browser-session.js';
 import { splitName } from './form-filler.js';
 import { normalizeApplyUrl, providerForUrl, isJobClosedText } from './url-utils.js';
@@ -18,6 +18,9 @@ import { isLlmCapacityError, llmCapacityCooldownMs } from './skyvern.js';
 import { markSubmittedByWorker } from './submit-auth.js';
 import { saveWorkerState, registerHydration } from './worker-state.js';
 import { isHardVerificationBlockerText } from './verification.js';
+import { logger } from './logger.js';
+
+const log = logger('stagehand');
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 const USER_DATA_DIR = process.env.USER_DATA_DIR ?? './nexus-profile';
@@ -174,9 +177,9 @@ export async function createStagehandClient(session: Session | null, item: Queue
   try {
     ensureStagehandChromePath();
     const { Stagehand } = await import('@browserbasehq/stagehand');
-    const logger = (line: { message?: string; category?: string }) => {
+    const stagehandLog = (line: { message?: string; category?: string }) => {
       if (line?.message && /error|warn|captcha|action/i.test(line.message)) {
-        console.log(`[job ${item.jobKey}] stagehand: ${line.message}`);
+        log.info({ message: `stagehand: ${line.message}`, jobKey: item.jobKey });
       }
     };
     const stgModel = localKey ? stagehandDeepseekModel(item) : STAGEHAND_MODEL;
@@ -196,7 +199,7 @@ export async function createStagehandClient(session: Session | null, item: Queue
         waitForCaptchaSolves: true,
         keepAlive: true,
         disablePino: true,
-        logger,
+        logger: stagehandLog,
       };
     } else {
       // LOCAL: attach to the worker's own Chromium via CDP (shared cookies/session)
@@ -209,7 +212,7 @@ export async function createStagehandClient(session: Session | null, item: Queue
         selfHeal: true,
         enableVisuals: isVision,
         disablePino: true,
-        logger,
+        logger: stagehandLog,
       };
     }
     const stagehand = new Stagehand(config as unknown as ConstructorParameters<typeof Stagehand>[0]) as unknown as StagehandClient;
@@ -732,9 +735,9 @@ export async function runLocalStagehandOwnedFullApply(args: {
     ensureStagehandChromePath();
     const { Stagehand } = await import('@browserbasehq/stagehand');
     const stgModel = stagehandDeepseekModel(args.item);
-    const logger = (line: { message?: string; category?: string }) => {
+    const ownedLog = (line: { message?: string; category?: string }) => {
       if (line?.message && /error|warn|captcha|action|submit/i.test(line.message)) {
-        console.log(`[job ${args.item.jobKey}] stagehand-owned: ${line.message}`);
+        log.info({ message: `stagehand-owned: ${line.message}`, jobKey: args.item.jobKey });
       }
       if (line?.message && /submit|skicka|send/i.test(line.message)) {
         sawSubmitEvidence = true;
@@ -753,7 +756,7 @@ export async function runLocalStagehandOwnedFullApply(args: {
       selfHeal: true,
       enableVisuals: false,
       disablePino: true,
-      logger,
+      logger: ownedLog,
     };
 
     stagehand = new Stagehand(config as unknown as ConstructorParameters<typeof Stagehand>[0]) as unknown as StagehandClient;

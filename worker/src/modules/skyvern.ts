@@ -13,11 +13,14 @@ import { api } from './api-client.js';
 import { report, reportTask, deadLetter } from './reporter.js';
 import { sleep } from './browser-session.js';
 import { normalizeApplyUrl, providerForUrl } from './url-utils.js';
+import { logger } from './logger.js';
 import { markSubmittedByWorker } from './submit-auth.js';
 import { stagehandVariables } from './stagehand.js';
 import { loadWorkerState, saveWorkerState, registerHydration } from './worker-state.js';
 
 // ── Constants ──────────────────────────────────────────────────────────────────
+const log = logger('skyvern');
+
 const SKYVERN_API_KEY = process.env.SKYVERN_API_KEY ?? '';
 // Cloud lives at https://api.skyvern.com and serves `/v1/...`. A SELF-HOSTED
 // Skyvern (see ../skyvern-local) ALSO serves the modern run API at the root
@@ -130,7 +133,7 @@ export async function ensureLocalSkyvern(): Promise<void> {
   const heartbeat = `${SKYVERN_BASE_URL}/api/v1/heartbeat`;
   const heartbeatInit = { signal: AbortSignal.timeout(2500), headers: { 'x-api-key': SKYVERN_API_KEY } } as RequestInit;
   if ((await fetch(heartbeat, heartbeatInit).catch(() => null))?.ok) return;
-  console.log(`[resources] Startar lokal Skyvern-vision vid behov.`);
+  log.info(`[resources] Startar lokal Skyvern-vision vid behov.`);
   await runDockerCompose(['up', '-d', 'postgres', 'skyvern']);
   const deadline = Date.now() + 3 * 60 * 1000;
   while (Date.now() < deadline) {
@@ -147,8 +150,8 @@ export function scheduleLocalSkyvernShutdown(): void {
   skyvernIdleTimer = setTimeout(() => {
     skyvernIdleTimer = null;
     void runDockerCompose(['stop', 'skyvern-ui', 'skyvern', 'postgres'])
-      .then(() => console.log(`[resources] Lokal Skyvern stoppad efter inaktivitet.`))
-      .catch((error) => console.log(`[resources] Kunde inte stoppa Skyvern: ${error instanceof Error ? error.message : error}`));
+      .then(() => log.info(`[resources] Lokal Skyvern stoppad efter inaktivitet.`))
+      .catch((error) => log.error({ message: '[resources] Kunde inte stoppa Skyvern', error }));
   }, Math.max(60_000, SKYVERN_LOCAL_IDLE_MS));
 }
 
@@ -340,7 +343,7 @@ export async function runSkyvernFallback(args: {
       } catch (pollError) {
         // A failed poll is NOT a failed run — the cloud browser keeps working.
         // Keep the last known status and try again until the deadline.
-        console.log(`[job ${args.item.jobKey}] skyvern poll error (tolerated): ${pollError instanceof Error ? pollError.message : pollError}`);
+        log.info({ message: `skyvern poll error (tolerated): ${pollError instanceof Error ? pollError.message : String(pollError)}`, jobKey: args.item.jobKey });
         continue;
       }
       const statusNow = String(current.status ?? 'unknown');

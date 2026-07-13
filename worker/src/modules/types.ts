@@ -1,0 +1,254 @@
+/**
+ * Shared types for the Nexus apply worker.
+ *
+ * Extracted from index.ts — all interfaces and type aliases used throughout
+ * the worker live here so they can be imported by every module without
+ * circular-reference hazards.
+ */
+
+import type { BrowserContext, ElementHandle, Frame, Page } from 'playwright';
+
+// ── Browser session ────────────────────────────────────────────────────────
+
+export interface Session {
+  context: BrowserContext;
+  sessionId?: string;
+  liveViewUrl?: string;
+  connectUrl?: string;
+  close: () => Promise<void>;
+}
+
+export type BrowserRuntime = 'local' | 'browserbase';
+
+// ── Browser health & cookies ───────────────────────────────────────────────
+
+export interface BrowserHealth {
+  provider: string;
+  status: 'unknown' | 'logged_in' | 'logged_out' | 'blocked';
+  loginUrl: string;
+  lastCheckedAt?: string | null;
+  detail?: string | null;
+}
+
+export interface BrowserCookie {
+  name: string;
+  value: string;
+  domain: string;
+  path?: string;
+  expires?: number;
+  httpOnly?: boolean;
+  secure?: boolean;
+  sameSite?: 'Strict' | 'Lax' | 'None';
+}
+
+// ── Apply account & queue item ─────────────────────────────────────────────
+
+export interface ApplyAccount {
+  name?: string | null;
+  email?: string | null;
+  phone?: string | null;
+  password?: string | null;
+  autoCreate?: boolean;
+}
+
+export interface QueueItem {
+  applyTaskId?: string;
+  applyRunId?: string;
+  attemptCount?: number;
+  phase?: string | null;
+  userId?: string;
+  jobKey: string;
+  applyUrl: string;
+  title: string;
+  company: string;
+  contextId?: string | null;
+  autoSubmit?: boolean;
+  readyToSubmit?: boolean;
+  browserHealth?: BrowserHealth[];
+  applyAccount?: ApplyAccount;
+  // Personal-info map the user filled in the Profile tab (phone, address, salary, …)
+  // used to fill form fields; grows as the agent requests missing fields.
+  applyProfile?: Record<string, string>;
+  // One-job answers supplied from a waitpoint (verification code, magic link text).
+  // These are never reusable profile facts.
+  transientAnswers?: Record<string, string>;
+  // The job owner's browser-agent model key (decrypted server-side) so the local DOM-assist can
+  // run on the user's own model without any secret set on the worker.
+  stagehandLlm?: { apiKey: string; baseUrl?: string; model?: string; provider?: string } | null;
+  // Self-improvement memory: per-provider outcome counts per engine, plumbed from
+  // the owner's preferences. Written back via /api/worker/engine-outcome.
+  engineStats?: Record<string, Record<string, { ok: number; fail: number; lastAt: string }>>;
+  // Persisted Skyvern recency (survives worker deploys) for the credit guard.
+  skyvernLastRunAt?: string | null;
+}
+
+// ── Form fields ────────────────────────────────────────────────────────────
+
+export interface RawField {
+  name: string;
+  label?: string;
+  type?: string;
+  options?: string[];
+  required?: boolean;
+}
+
+export interface FieldAnswer {
+  name: string;
+  value: string;
+  confident: boolean;
+  reason?: string;
+}
+
+export interface FilledField {
+  label: string;
+  value: string;
+}
+
+export interface MissingField {
+  label: string;
+  name?: string;
+  reason: string;
+  required?: boolean;
+}
+
+// ── Page classification ────────────────────────────────────────────────────
+
+export interface PageClassification {
+  provider: string;
+  pageKind: 'form' | 'login' | 'captcha' | 'confirmation' | 'external_listing' | 'unknown';
+  blockers: string[];
+}
+
+export interface StageReport {
+  step: number;
+  url: string;
+  provider: string;
+  pageKind: PageClassification['pageKind'];
+  fields: number;
+  uploads: number;
+  missing: number;
+}
+
+export interface EmbeddedApplicationInfo {
+  applicationUrl?: string;
+  closed?: boolean;
+  reason?: string;
+}
+
+// ── Run report ─────────────────────────────────────────────────────────────
+
+export interface RunReportData {
+  summary: string;
+  status: string;
+  statusLabel: string;
+  statusIcon: string;
+  verification: string;
+  engines: string[];
+  filledFields: string[];
+  agentFilled: boolean;
+  cv: string;
+  cvUploaded: boolean;
+  blockers: string[];
+  reason: string | null;
+  nextStep: string | null;
+  minutes: number;
+  answers: Array<{ q: string; a: string }>;
+  phase: string;
+  jobKey: string;
+  steps: Array<{ step: string; detail?: string; t: number }>;
+}
+
+// ── Inbox verification ─────────────────────────────────────────────────────
+
+export type InboxVerification =
+  | { found: false; reason?: string; detail?: string }
+  | {
+      found: true;
+      kind: 'code' | 'magic_link';
+      code?: string;
+      magicLink?: string;
+      subject?: string;
+      from?: string;
+    };
+
+// ── Stagehand ──────────────────────────────────────────────────────────────
+
+export type StagehandObserveResult = {
+  selector?: string;
+  description?: string;
+  method?: string;
+  arguments?: string[];
+};
+
+export type StagehandClient = {
+  init: () => Promise<void>;
+  close: (opts?: { force?: boolean }) => Promise<void>;
+  agent: (opts?: Record<string, unknown>) => {
+    execute: (opts: Record<string, unknown>) => Promise<{
+      success?: boolean;
+      completed?: boolean;
+      message?: string;
+      actions?: Array<Record<string, unknown>>;
+    }>;
+  };
+  // DOM layer (works with any text LLM incl. DeepSeek — no vision/CUA needed).
+  page?: {
+    observe: (instruction: string) => Promise<StagehandObserveResult[]>;
+    act: (action: string | StagehandObserveResult) => Promise<{ success?: boolean }>;
+    goto?: (url: string, opts?: Record<string, unknown>) => Promise<unknown>;
+    url?: () => string;
+  };
+};
+
+export type StagehandOwnedPage = {
+  goto: (url: string, opts?: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle'; timeoutMs?: number }) => Promise<unknown>;
+  url: () => string;
+  title: () => Promise<string>;
+  waitForLoadState: (state: 'load' | 'domcontentloaded' | 'networkidle', timeoutMs?: number) => Promise<void>;
+  waitForTimeout: (ms: number) => Promise<void>;
+  evaluate: <R = unknown, Arg = unknown>(fn: string | ((arg: Arg) => R | Promise<R>), arg?: Arg) => Promise<R>;
+  screenshot: (opts?: Record<string, unknown>) => Promise<Buffer>;
+};
+
+export type StagehandOwnedResult = {
+  attempted: boolean;
+  submitted: boolean;
+  clickedSubmit?: boolean;
+  reason?: string;
+  capacityError?: boolean;
+};
+
+// ── Skyvern ────────────────────────────────────────────────────────────────
+
+export type SkyvernRunStatus =
+  | 'created'
+  | 'queued'
+  | 'running'
+  | 'timed_out'
+  | 'failed'
+  | 'terminated'
+  | 'completed'
+  | 'canceled';
+
+export type SkyvernRunResponse = {
+  run_id?: string;
+  status?: SkyvernRunStatus;
+  output?: Record<string, unknown> | null;
+  failure_reason?: string | null;
+  app_url?: string | null;
+  recording_url?: string | null;
+  screenshot_urls?: string[] | null;
+  browser_session_id?: string | null;
+  browser_profile_id?: string | null;
+  step_count?: number | null;
+  errors?: unknown[] | null;
+};
+
+export type SkyvernFallbackResult = {
+  attempted: boolean;
+  submitted: boolean;
+  clickedSubmit?: boolean;
+  reason?: string;
+  runId?: string;
+  appUrl?: string | null;
+};

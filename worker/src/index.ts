@@ -21,6 +21,10 @@ import type {
   StagehandClient,
 } from './modules/types.js';
 
+// ── Logging ────────────────────────────────────────────────────────────────
+import { logger } from './modules/logger.js';
+const log = logger('worker');
+
 // ── API & reporting ────────────────────────────────────────────────────────
 import { api } from './modules/api-client.js';
 import { initWorkerState, flushWorkerState } from './modules/worker-state.js';
@@ -31,7 +35,6 @@ import {
   reportFailed,
   deadLetter,
   capture,
-  stamp,
   flushReports,
   getApplySessionCookies,
   answerSnapshots,
@@ -190,7 +193,7 @@ async function refreshRuntimeSettingsIfDue(): Promise<void> {
     if (typeof s.quietHours === 'string') QUIET_HOURS = s.quietHours;
     if (typeof s.dailyApplyCap === 'number' && s.dailyApplyCap > 0) setDailyApplyCap(s.dailyApplyCap);
     if (QUIET_HOURS !== prevQ || getDailyApplyCap() !== prevC) {
-      console.log(`[${stamp()}] [settings] Uppdaterat från appen: tysta timmar="${QUIET_HOURS || '24/7'}", dagligt tak=${getDailyApplyCap()}`);
+      log.info(`[settings] Uppdaterat från appen: tysta timmar="${QUIET_HOURS || '24/7'}", dagligt tak=${getDailyApplyCap()}`);
     }
   } catch { /* settings poll is best-effort; keep current values */ }
 }
@@ -199,7 +202,7 @@ async function refreshRuntimeSettingsIfDue(): Promise<void> {
 let lastIdleLog = 0;
 function idleLog(msg: string): void {
   const n = Date.now();
-  if (n - lastIdleLog > 10 * 60 * 1000) { lastIdleLog = n; console.log(msg); }
+  if (n - lastIdleLog > 10 * 60 * 1000) { lastIdleLog = n; log.info(msg); }
 }
 
 // ── Login mode constants ───────────────────────────────────────────────────
@@ -234,7 +237,7 @@ async function sweepGmailConfirmationsIfDue(): Promise<void> {
     });
     const sweep = res.sweep;
     if (sweep && (sweep.checked > 0 || sweep.verified > 0 || (sweep.errors?.length ?? 0) > 0)) {
-      console.log(
+      log.info(
         `Gmail confirmation sweep: checked=${sweep.checked}, matched=${sweep.matched}, ` +
         `verified=${sweep.verified}, noGmail=${sweep.skippedNoGmail}, reconnect=${sweep.needsReconnect?.length ?? 0}, ` +
         `errors=${sweep.errors?.length ?? 0}`,
@@ -248,7 +251,7 @@ async function sweepGmailConfirmationsIfDue(): Promise<void> {
       gmailConfirmationFailureStreak += 1;
       const delay = Math.min(6 * 60 * 60 * 1000, 15 * 60 * 1000 * (2 ** (gmailConfirmationFailureStreak - 1)));
       nextGmailConfirmationSweepAt = Date.now() + delay;
-      console.warn(`Gmail verification pausad i ${Math.round(delay / 60000)} min efter ${errorCount} fel.`);
+      log.warn(`Gmail verification pausad i ${Math.round(delay / 60000)} min efter ${errorCount} fel.`);
     } else if (sweep && sweep.checked > 0 && sweep.verified === 0) {
       gmailConfirmationFailureStreak = 0;
       nextGmailConfirmationSweepAt = Date.now() + 30 * 60 * 1000;
@@ -260,7 +263,7 @@ async function sweepGmailConfirmationsIfDue(): Promise<void> {
     gmailConfirmationFailureStreak += 1;
     const delay = Math.min(6 * 60 * 60 * 1000, 15 * 60 * 1000 * (2 ** (gmailConfirmationFailureStreak - 1)));
     nextGmailConfirmationSweepAt = Date.now() + delay;
-    console.error('gmail confirmation sweep failed:', e instanceof Error ? e.message : e);
+    log.error({ message: 'gmail confirmation sweep failed', error: e });
   } finally {
     gmailConfirmationSweepRunning = false;
   }
@@ -275,7 +278,7 @@ async function sendDigestIfDue(): Promise<void> {
   try {
     await api('/api/worker/digest', { method: 'POST', body: JSON.stringify({}) });
   } catch (e) {
-    console.error('digest poke failed:', e instanceof Error ? e.message : e);
+    log.error({ message: 'digest poke failed', error: e });
   }
 }
 
@@ -291,10 +294,10 @@ async function triggerAgentIfDue(): Promise<void> {
   autoTriggerRunning = true;
   try {
     const res = await api<{ triggered?: boolean; reason?: string }>('/api/worker/trigger-agent', { method: 'POST', body: '{}' });
-    if (res?.triggered) console.log(`[${stamp()}] [auto-trigger] Sourcing startad — kön var hungrig.`);
+    if (res?.triggered) log.info(`[auto-trigger] Sourcing startad — kön var hungrig.`);
     else idleLog(`[auto-trigger] Ingen sourcing behövdes (${res?.reason ?? 'okänt'}).`);
   } catch (e) {
-    console.error('[auto-trigger] misslyckades:', e instanceof Error ? e.message : e);
+    log.error({ message: '[auto-trigger] misslyckades', error: e });
   } finally {
     autoTriggerRunning = false;
   }
@@ -336,7 +339,7 @@ async function maintenanceSweepIfDue(): Promise<void> {
       (res.staleSubmissionIntents ?? 0) > 0 ||
       (inbox && (inbox.checked > 0 || inbox.found > 0 || (inbox.needsReconnect?.length ?? 0) > 0 || (inbox.errors?.length ?? 0) > 0))
     ) {
-      console.log(
+      log.info(
         `Maintenance sweep: staleTasks=${res.staleTasks ?? 0}, ` +
         `staleSubmissionIntents=${res.staleSubmissionIntents ?? 0}, refreshedRuns=${res.refreshedRuns ?? 0}, ` +
         `inboxChecked=${inbox?.checked ?? 0}, inboxFound=${inbox?.found ?? 0}, inboxRequeued=${inbox?.requeued ?? 0}, ` +
@@ -358,7 +361,7 @@ async function maintenanceSweepIfDue(): Promise<void> {
   } catch (e) {
     const delay = Math.min(6 * 60 * 60 * 1000, 30 * 60 * 1000);
     nextMaintenanceSweepAt = Date.now() + delay;
-    console.error('maintenance sweep failed:', e instanceof Error ? e.message : e);
+    log.error({ message: 'maintenance sweep failed', error: e });
   } finally {
     maintenanceSweepRunning = false;
   }
@@ -374,7 +377,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
     await reportTask(item, 'BLOCKED_HUMAN', 'HARD_WALL_COOLDOWN', { provider: providerForUrl(item.applyUrl) });
     return;
   }
-  console.log(`[${stamp()}] [job ${item.jobKey}] ${item.title} @ ${item.company} → ${item.applyUrl}`);
+  log.info({ message: `${item.title} @ ${item.company} → ${item.applyUrl}`, jobKey: item.jobKey });
   await reportTask(item, 'BROWSER_RUNNING', 'STARTING', { provider: providerForUrl(item.applyUrl) });
 
   const browserRuntime = chooseBrowserRuntime(item);
@@ -383,7 +386,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
   let context: BrowserContext;
   if (browserRuntime === 'browserbase' && REQUIRE_BROWSERBASE && !useBrowserbase) {
     const reason = 'browserbase_not_configured';
-    console.log(`[job ${item.jobKey}] Browserbase is required but BROWSERBASE_API_KEY is missing.`);
+    log.error({ message: 'Browserbase is required but BROWSERBASE_API_KEY is missing.', jobKey: item.jobKey });
     await report(item.jobKey, 'Apply-browser ej konfigurerad', 'Production kräver Browserbase med persistent cookies/login för externa formulär.');
     await reportFailed(item.jobKey, reason);
     await reportTask(item, item.applyTaskId ? 'FAILED' : 'RETRY_SCHEDULED', 'BROWSERBASE_NOT_CONFIGURED', {
@@ -482,7 +485,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
       } catch (e) {
         if (attempt === MAX_RETRIES) {
           const msg = e instanceof Error ? e.message : 'error';
-          console.log(`[job ${item.jobKey}] page load failed after ${MAX_RETRIES + 1} tries — skipping.`);
+          log.error({ message: `page load failed after ${MAX_RETRIES + 1} tries — skipping.`, jobKey: item.jobKey, error: msg });
           await deadLetter(item.jobKey, 'page_load', `page load failed after ${MAX_RETRIES + 1} tries: ${msg}`, { applyUrl: item.applyUrl });
           await reportFailed(item.jobKey, `page load: ${msg}`);
           await reportTask(item, 'RETRY_SCHEDULED', 'PAGE_LOAD_FAILED', {
@@ -1605,7 +1608,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
     return;
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'error';
-    console.error(`[job ${item.jobKey}] error:`, msg);
+    log.error({ message: 'process job error', jobKey: item.jobKey, error: msg });
     await deadLetter(item.jobKey, 'unexpected', msg, await capture(page, { applyUrl: item.applyUrl }));
     await reportFailed(item.jobKey, msg);
     await reportTask(item, 'RETRY_SCHEDULED', 'UNEXPECTED_ERROR', {
@@ -1652,7 +1655,7 @@ export async function tick(shared: Session | null): Promise<Session | null> {
         queue = legacy.queue;
       }
     } catch (e) {
-      console.error('durable task claim failed, falling back to legacy queue:', e instanceof Error ? e.message : e);
+      log.error({ message: 'durable task claim failed, falling back to legacy queue', error: e });
       const legacy = await api<{ queue: QueueItem[] }>('/api/worker/queue');
       queue = legacy.queue;
     }
@@ -1672,11 +1675,11 @@ export async function tick(shared: Session | null): Promise<Session | null> {
           if (t.FAILED) parts.push(`${t.FAILED} gav upp (stängda/döda formulär)`);
           if (parts.length) why = ` Läget: ${parts.join(' · ')}.`;
         } catch { /* diagnostics is best-effort */ }
-        console.log(`[${stamp()}] [status] Vaken — inga applybara jobb just nu.${why} Fyll på med "Kör agenten" eller godkänn fler i appen.`);
+        log.info(`[status] Vaken — inga applybara jobb just nu.${why} Fyll på med "Kör agenten" eller godkänn fler i appen.`);
       }
       return shared;
     }
-    console.log(`[${stamp()}] Plockade ${queue.length} jobb. Samtidighet: ${WORKER_CONCURRENCY}.`);
+    log.info(`Plockade ${queue.length} jobb. Samtidighet: ${WORKER_CONCURRENCY}.`);
     let batchSession = shared;
     let batchContext = shared?.context ?? null;
     if (!batchContext && !useBrowserbase) {
@@ -1689,7 +1692,7 @@ export async function tick(shared: Session | null): Promise<Session | null> {
           provider: providerForUrl(item.applyUrl),
           lastError: message,
         })));
-        console.error('[browser-on-demand] Kunde inte starta Chromium:', message);
+        log.error({ message: '[browser-on-demand] Kunde inte starta Chromium', error: message });
         return shared;
       }
     }
@@ -1698,13 +1701,13 @@ export async function tick(shared: Session | null): Promise<Session | null> {
       const results = await Promise.allSettled(batch.map((item) => processJob(batchContext, item)));
       results.forEach((result, idx) => {
         if (result.status === 'rejected') {
-          console.error('processJob rejected:', batch[idx]?.jobKey, result.reason instanceof Error ? result.reason.message : result.reason);
+          log.error({ message: 'processJob rejected', jobKey: batch[idx]?.jobKey, error: result.reason });
         }
       });
     }
     return batchSession;
   } catch (err) {
-    console.error('tick error:', err instanceof Error ? err.message : err);
+    log.error({ message: 'tick error', error: err });
     return shared;
   }
 }
@@ -1748,13 +1751,13 @@ export async function shutdown(signal?: string): Promise<number> {
   if (shuttingDown && shutdownPromise) return shutdownPromise;
   shuttingDown = true;
   shutdownPromise = (async () => {
-    if (signal) console.log(`[shutdown] received ${signal}, finishing in-flight jobs...`);
+    if (signal) log.info(`[shutdown] received ${signal}, finishing in-flight jobs...`);
     const start = Date.now();
     while (inFlight > 0 && Date.now() - start < SHUTDOWN_TIMEOUT_MS) {
       await sleep(100);
     }
     if (inFlight > 0) {
-      console.error(`[shutdown] timeout reached with ${inFlight} in-flight job(s); force exiting.`);
+      log.error({ message: `[shutdown] timeout reached with ${inFlight} in-flight job(s); force exiting.` });
     }
     if (sharedSession) {
       try { await sharedSession.close(); } catch { /* ignore */ }
@@ -1770,8 +1773,8 @@ export async function shutdown(signal?: string): Promise<number> {
 // ── Main ───────────────────────────────────────────────────────────────────
 
 async function main() {
-  process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e instanceof Error ? e.message : e));
-  process.on('uncaughtException', (e) => console.error('uncaughtException:', e instanceof Error ? e.message : e));
+  process.on('unhandledRejection', (e) => log.error({ message: 'unhandledRejection', error: e }));
+  process.on('uncaughtException', (e) => log.error({ message: 'uncaughtException', error: e }));
 
   if (LOGIN_MODE) {
     process.on('SIGTERM', () => { console.log('[login] SIGTERM ignored'); });
@@ -1785,7 +1788,7 @@ async function main() {
   try {
     await initWorkerState();
   } catch (e) {
-    console.error('[main] Failed to init worker state:', e instanceof Error ? e.message : e);
+    log.error({ message: '[main] Failed to init worker state', error: e });
   }
   console.log(
     `Nexus apply worker started. App: ${APP_URL}. Poll: ${POLL_INTERVAL_MS}ms. ` +
