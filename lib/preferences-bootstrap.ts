@@ -2,6 +2,7 @@ import type { User } from '@prisma/client';
 import { prisma } from './db';
 import { parsePreferences, sanitizePreferences, type Preferences } from './preferences';
 import { compileProfile, compileProfileHeuristic, renderCompiledProfile } from './profile-compiler';
+import { getApplyProfile } from './profile';
 
 function looksEmpty(prefs: Preferences): boolean {
   return (
@@ -46,18 +47,19 @@ function deriveSeniority(cv: string): string[] {
  * can refine later.
  */
 export async function bootstrapPreferencesIfNeeded(
-  user: Pick<User, 'id' | 'cv_text' | 'preferences_json' | 'default_provider' | 'default_model' | 'premium_model'>,
+  user: User,
 ): Promise<{ user: User; prefs: Preferences; bootstrapped: boolean }> {
   const prefs = parsePreferences(user.preferences_json);
   const cv = (user.cv_text ?? '').trim();
 
   if (!looksEmpty(prefs) || !cv) {
-    return { user: user as User, prefs, bootstrapped: false };
+    return { user, prefs, bootstrapped: false };
   }
 
-  const compiled = await compileProfile(user).catch((error) => {
+  const compiled = await compileProfile(user).catch(async (error) => {
     console.error('[bootstrap] profile compilation failed, using heuristic:', error);
-    return compileProfileHeuristic(user);
+    const applyProfile = await getApplyProfile(user);
+    return compileProfileHeuristic(user, applyProfile, []);
   });
 
   const locations = prefs.locations.length ? prefs.locations : deriveLocations(cv);

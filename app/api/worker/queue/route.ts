@@ -1,8 +1,10 @@
 import { NextResponse } from 'next/server';
+import { type User } from '@prisma/client';
 import { setOperator } from '@/lib/tenant';
 import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { parsePreferences } from '@/lib/preferences';
+import { getApplyProfile } from '@/lib/profile';
 import { ensureApplyAccountCredentials } from '@/lib/apply-account';
 import { stagehandLlmConfigForUser } from '@/lib/ai-tasks';
 
@@ -173,9 +175,13 @@ export async function GET(req: Request) {
     select: {
       id: true,
       name: true,
-      preferences_json: true,
       email: true,
       gmail_email: true,
+      cv_text: true,
+      cv_filename: true,
+      cv_mime: true,
+      cv_file: true,
+      preferences_json: true,
       default_provider: true,
       default_model: true,
       premium_model: true,
@@ -187,6 +193,8 @@ export async function GET(req: Request) {
       const credentials = await ensureApplyAccountCredentials(u).catch(
         () => null,
       );
+      // Source-of-truth profile: ProfileNode + User fields. apply_profile is fallback.
+      const applyProfile = await getApplyProfile(u as User);
       // Same LLM/profile plumbing as apply-tasks/claim — jobs served through THIS
       // legacy route must not silently lose the Stagehand layer or profile facts.
       const stagehandLlm = await stagehandLlmConfigForUser(
@@ -198,17 +206,18 @@ export async function GET(req: Request) {
           contextId: p.browserbase_context_id || null,
           autoSubmit: p.auto_submit === true,
           browserHealth: p.browser_health,
-          applyProfile: p.apply_profile,
+          applyProfile,
           stagehandLlm,
           applyAccount: {
             name: u.name || null,
             email:
               credentials?.email ||
+              applyProfile.email ||
               p.apply_account_email ||
               u.gmail_email ||
               u.email ||
               null,
-            phone: p.apply_phone || null,
+            phone: applyProfile.phone || p.apply_phone || null,
             password: credentials?.password ?? null,
             autoCreate: credentials?.autoCreate ?? p.apply_account_auto_create,
           },

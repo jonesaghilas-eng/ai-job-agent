@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { User, Job } from '@prisma/client';
 import { runObject } from './ai';
 import { resolveLlmForUser } from './ai-tasks';
-import { selectRelevant, ProfileKind } from './profile';
+import { selectRelevant, ProfileKind, getApplyProfile, nodeText, type ApplyProfile } from './profile';
 import { recordCost } from './budget';
 import { parsePreferences } from './preferences';
 
@@ -75,12 +75,12 @@ const APPLY_PROFILE_ALIASES: Array<{ key: string; patterns: RegExp[]; reason: st
   { key: 'reference', patterns: [/referens/i, /\breference\b/i], reason: 'apply_profile_reference' },
 ];
 
-function applyProfileAnswer(prefs: ReturnType<typeof parsePreferences>, label: string): { value: string; reason: string } | null {
+function applyProfileAnswer(applyProfile: ApplyProfile, label: string): { value: string; reason: string } | null {
   for (const alias of APPLY_PROFILE_ALIASES) {
-    const value = prefs.apply_profile[alias.key]?.trim();
+    const value = applyProfile[alias.key]?.trim();
     if (value && includesAny(label, alias.patterns)) return { value, reason: alias.reason };
   }
-  for (const [key, raw] of Object.entries(prefs.apply_profile)) {
+  for (const [key, raw] of Object.entries(applyProfile)) {
     const value = raw.trim();
     const words = key.replace(/_/g, ' ').trim().toLowerCase();
     if (value && words.length > 2 && label.includes(words)) return { value, reason: `apply_profile_${key}` };
@@ -101,15 +101,16 @@ function splitCandidateName(name?: string | null, email?: string | null): { full
 function deterministicFormAnswers(
   user: User,
   fields: FormField[],
+  applyProfile: ApplyProfile,
   opts: { applyAccountPassword?: string | null; failureReason?: string } = {},
 ): FormAnswers {
   const prefs = parsePreferences(user.preferences_json);
-  const contactEmail = prefs.apply_account_email || prefs.apply_profile.email || user.gmail_email || user.email || '';
+  const contactEmail = applyProfile.email || prefs.apply_account_email || user.gmail_email || user.email || '';
   const { fullName, firstName, lastName } = splitCandidateName(user.name, contactEmail);
   const cvPhone = user.cv_text.match(/(?:\+46|0046|0)\s?(?:\d[\s-]?){7,12}\d/)?.[0]?.replace(/\s+/g, ' ').trim() ?? '';
-  const phone = prefs.apply_phone || prefs.apply_profile.phone || cvPhone;
+  const phone = applyProfile.phone || prefs.apply_phone || cvPhone;
   const links = user.cv_text.match(/https?:\/\/[^\s)]+/gi) ?? [];
-  const linkedin = prefs.apply_profile.linkedin || (links.find((link) => /linkedin/i.test(link)) ?? '');
+  const linkedin = applyProfile.linkedin || (links.find((link) => /linkedin/i.test(link)) ?? '');
 
   return {
     answers: fields.map((field) => {
@@ -124,7 +125,7 @@ function deterministicFormAnswers(
         return { name: field.name, value: contactEmail, confident: true, reason: 'contact_email' };
       }
 
-      const profileAnswer = applyProfileAnswer(prefs, label);
+      const profileAnswer = applyProfileAnswer(applyProfile, label);
       if (profileAnswer) {
         if (field.options?.length) {
           const exact = chooseOption(field.options, [new RegExp(`^${profileAnswer.value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i')]);
@@ -148,11 +149,11 @@ function deterministicFormAnswers(
       }
 
       if (phone && (type === 'tel' || includesAny(label, [/telefon/i, /phone/i, /mobile/i, /mobil/i]))) {
-        return { name: field.name, value: phone, confident: true, reason: 'cv_phone' };
+        return { name: field.name, value: phone, confident: true, reason: 'profile_phone' };
       }
 
       if (linkedin && includesAny(label, [/linkedin/i])) {
-        return { name: field.name, value: linkedin, confident: true, reason: 'cv_linkedin' };
+        return { name: field.name, value: linkedin, confident: true, reason: 'profile_linkedin' };
       }
 
       if (firstName && includesAny(label, [/förnamn/i, /first\s*name/i, /given\s*name/i])) {
@@ -262,10 +263,11 @@ export async function mapFormFields(
   runId?: string | null,
 ): Promise<FormAnswers> {
   const llm = await resolveLlmForUser(user);
-  const deterministic = deterministicFormAnswers(user, fields, { applyAccountPassword: secrets?.applyAccountPassword });
+  const applyProfile = await getApplyProfile(user);
+  const deterministic = deterministicFormAnswers(user, fields, applyProfile, { applyAccountPassword: secrets?.applyAccountPassword });
   const prefs = parsePreferences(user.preferences_json);
-  const contactEmail = prefs.apply_account_email || user.gmail_email || user.email || '(unknown)';
-  if (!llm) return deterministicFormAnswers(user, fields, {
+  const contactEmail = applyProfile.email || prefs.apply_account_email || user.gmail_email || user.email || '(unknown)';
+  if (!llm) return deterministicFormAnswers(user, fields, applyProfile, {
     applyAccountPassword: secrets?.applyAccountPassword,
     failureReason: 'no_active_api_key',
   });
@@ -276,7 +278,7 @@ export async function mapFormFields(
     kind: ProfileKind.EXPERIENCE,
     limit: 8,
   });
-  const profile = relevant.map((r) => `- ${(r.node.value as { text?: string })?.text ?? ''}`).join('\n');
+  const profile = relevant.map((r) => `- ${nodeText(r.node)}`).join('\n');
 
   // Form mapping is a high-volume structured task. Use the fast/default model
   // (e.g. DeepSeek V3) instead of the premium/reasoning lane; unknown answers are
@@ -292,7 +294,7 @@ export async function mapFormFields(
         `Job: ${job.title} @ ${job.company}\n${job.description}\n\n` +
         `Application page context: ${JSON.stringify(pageContext ?? {})}\n\n` +
         `Candidate contact — name: ${user.name || '(unknown)'}, email: ${contactEmail}\n\n` +
-        `Candidate reusable application info (authoritative when relevant):\n${JSON.stringify(prefs.apply_profile)}\n\n` +
+        `Candidate reusable application info (authoritative when relevant):\n${JSON.stringify(applyProfile)}\n\n` +
         `Candidate profile:\n${profile || user.cv_text}\n\nCV:\n${user.cv_text}\n\n` +
         `Form fields (JSON):\n${JSON.stringify(fields)}`,
       tags: ['form_map'],
@@ -302,7 +304,7 @@ export async function mapFormFields(
     return mergeDeterministicAnswers(object, deterministic);
   } catch (error) {
     console.warn('form_map structured output failed; using deterministic fallback:', error instanceof Error ? error.message : error);
-    return deterministicFormAnswers(user, fields, {
+    return deterministicFormAnswers(user, fields, applyProfile, {
       applyAccountPassword: secrets?.applyAccountPassword,
       failureReason: 'ai_mapping_failed',
     });

@@ -5,7 +5,7 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { toast } from 'sonner';
-import { Save, ArrowLeft, Globe, Loader2, AlertTriangle, RefreshCw, ShieldCheck, Clock, UserPlus, KeyRound, ExternalLink, Cpu, Database, Brain, HardDrive, Contact, Bot, PlugZap, Wrench } from 'lucide-react';
+import { Save, ArrowLeft, Globe, Loader2, AlertTriangle, RefreshCw, ShieldCheck, Clock, UserPlus, KeyRound, ExternalLink, Cpu, Database, Brain, HardDrive, Contact, Bot, PlugZap, Wrench, Star, Check, User } from 'lucide-react';
 import Link from 'next/link';
 import { PageHeader } from '@/components/ui/page-header';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
@@ -17,6 +17,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { ProfileGraph } from '@/components/app/profile-graph';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { CvViewer } from '@/components/app/cv-viewer';
+import { ProfileSections } from '@/components/app/profile-sections';
 
 const schema = z.object({
   name: z.string().max(120),
@@ -86,7 +87,7 @@ export default function ProfilePage() {
           });
         }
       })
-      .catch(() => toast.error('Could not load profile.'))
+      .catch(() => toast.error('Kunde inte ladda profilen.'))
       .finally(() => setLoading(false));
   }, [reset]);
 
@@ -118,7 +119,7 @@ export default function ProfilePage() {
       }),
     });
     const data = await res.json();
-    toast[data.success ? 'success' : 'error'](data.success ? 'Profile saved.' : data.error ?? 'Could not save.');
+    toast[data.success ? 'success' : 'error'](data.success ? 'Profil sparad.' : data.error ?? 'Kunde inte spara.');
   };
 
   const field = (id: keyof Values, label: string, placeholder?: string) => (
@@ -144,6 +145,7 @@ export default function ProfilePage() {
       <Tabs defaultValue="strategy" className="gap-6">
         <TabsList className="h-auto w-full justify-start gap-1 overflow-x-auto bg-transparent p-0" variant="line">
           <TabsTrigger value="strategy" className="h-10 px-3"><Contact /> Profil & urval</TabsTrigger>
+          <TabsTrigger value="profile" className="h-10 px-3"><User /> Profil & ansökningsdata</TabsTrigger>
           <TabsTrigger value="application" className="h-10 px-3"><Bot /> Ansökningsdata</TabsTrigger>
           <TabsTrigger value="integrations" className="h-10 px-3"><PlugZap /> Kopplingar</TabsTrigger>
           <TabsTrigger value="system" className="h-10 px-3"><Wrench /> System</TabsTrigger>
@@ -224,6 +226,10 @@ export default function ProfilePage() {
             </form>
           )}
           {!loading && <ProfileGraph />}
+        </TabsContent>
+
+        <TabsContent value="profile" className="space-y-6">
+          <ProfileSections />
         </TabsContent>
 
         <TabsContent value="application" className="space-y-6">
@@ -420,7 +426,7 @@ function LoginSessionsCard() {
       </CardHeader>
       <CardContent className="space-y-2">
         <div className="mb-1 rounded-lg border border-brand/30 bg-brand/5 p-3">
-          <p className="text-sm font-medium">⭐ Enklast: ett-klicks-tillägg (rekommenderas)</p>
+          <p className="flex items-center gap-1.5 text-sm font-medium"><Star className="size-4 text-amber-500" aria-hidden="true" /> Enklast: ett-klicks-tillägg (rekommenderas)</p>
           <p className="mt-1 text-xs text-muted-foreground">
             Installera <b>Nexus Session Connector</b> (mappen <code>nexus-connector</code> i projektet — se dess README),
             klistra in din token en gång, och koppla sedan valfri portal med ett klick efter att du loggat in. Ingen copy-paste av cookies.
@@ -440,7 +446,7 @@ function LoginSessionsCard() {
             <div key={p.provider} className="rounded-lg border border-border px-3 py-2">
               <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
-                  <p className="text-sm font-medium">{p.provider} {connected && <span className="ml-1 text-xs font-normal text-emerald-600">✓ inloggad</span>}</p>
+                  <p className="flex items-center gap-1 text-sm font-medium">{p.provider} {connected && <span className="inline-flex items-center gap-1 text-xs font-normal text-emerald-600"><Check className="size-3" aria-hidden="true" /> inloggad</span>}</p>
                   <p className="truncate text-xs text-muted-foreground">{p.hint}</p>
                 </div>
                 <Button size="sm" variant={connected ? 'outline' : 'default'} disabled={busy !== null} onClick={() => { setImportFor(open ? null : p.provider); setPasted(''); }}>
@@ -572,7 +578,7 @@ function TelegramCard() {
           <p className="text-sm text-muted-foreground">Telegram-boten är inte konfigurerad än (operatören sätter TELEGRAM_BOT_TOKEN).</p>
         ) : state?.connected ? (
           <div className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2">
-            <span className="text-sm font-medium text-emerald-600">✓ Kopplat</span>
+            <span className="inline-flex items-center gap-1 text-sm font-medium text-emerald-600"><Check className="size-4" aria-hidden="true" /> Kopplat</span>
             <span className="flex gap-2">
               <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void call('test')}>Skicka testnotis</Button>
               <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void call('disconnect')}>Koppla från</Button>
@@ -1111,7 +1117,7 @@ function ApplyBrowserCard() {
         ) : !status.configured ? (
           <p className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-sm text-amber-900">
             Browserbase är inte aktiverat ännu. Saknas: {(status.missingEnv?.length ? status.missingEnv : ['BROWSERBASE_API_KEY']).join(', ')}.
-            Sätt nyckeln på Vercel och Railway för att använda persistent inloggad apply-browser med cookies.
+            Sätt nyckeln i .env.local för att använda persistent inloggad apply-browser med cookies.
           </p>
         ) : (
           <div className="space-y-4">

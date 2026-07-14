@@ -1,9 +1,10 @@
 import { NextResponse } from 'next/server';
-import { Prisma } from '@prisma/client';
+import { Prisma, type User } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { runAsOperator, setOperator } from '@/lib/tenant';
 import { parsePreferences } from '@/lib/preferences';
+import { getApplyProfile } from '@/lib/profile';
 import { ensureApplyAccountCredentials } from '@/lib/apply-account';
 import { ApplyTaskStatus } from '@/lib/apply/run';
 import { stagehandLlmConfigForUser } from '@/lib/ai-tasks';
@@ -320,9 +321,13 @@ export async function GET(req: Request) {
     select: {
       id: true,
       name: true,
-      preferences_json: true,
       email: true,
       gmail_email: true,
+      cv_text: true,
+      cv_filename: true,
+      cv_mime: true,
+      cv_file: true,
+      preferences_json: true,
       default_provider: true,
       default_model: true,
       premium_model: true,
@@ -334,6 +339,8 @@ export async function GET(req: Request) {
       const credentials = await ensureApplyAccountCredentials(u).catch(
         () => null,
       );
+      // Source-of-truth profile: ProfileNode + User fields. apply_profile is fallback.
+      const applyProfile = await getApplyProfile(u as User);
       // Hand the worker the user's own LLM key so the local DOM-assist runs on
       // their cheapest capable model (no secret on the worker). Supports DeepSeek,
       // Alibaba/Qwen and OpenRouter.
@@ -346,18 +353,19 @@ export async function GET(req: Request) {
           contextId: p.browserbase_context_id || null,
           autoSubmit: p.auto_submit === true,
           browserHealth: p.browser_health,
-          applyProfile: p.apply_profile,
+          applyProfile,
           engineStats: p.apply_engine_stats,
           stagehandLlm,
           applyAccount: {
             name: u.name || null,
             email:
               credentials?.email ||
+              applyProfile.email ||
               p.apply_account_email ||
               u.gmail_email ||
               u.email ||
               null,
-            phone: p.apply_phone || null,
+            phone: applyProfile.phone || p.apply_phone || null,
             password: credentials?.password ?? null,
             autoCreate: credentials?.autoCreate ?? p.apply_account_auto_create,
           },

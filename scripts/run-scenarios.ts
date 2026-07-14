@@ -203,7 +203,8 @@ async function main() {
 
   await ensureTestApplyPassword(user.id);
 
-  const results: Record<string, string | undefined>[] = [];
+  type ScenarioResult = Awaited<ReturnType<typeof runScenario>>;
+  const results: (ScenarioResult | { scenario: string; error: string })[] = [];
   for (const scenario of scenarios) {
     console.log(`\n=== Scenario ${scenario.toUpperCase()} ===`);
     try {
@@ -219,7 +220,7 @@ async function main() {
   console.log('\n=== RESULT TABLE ===');
   console.log('Scenario | Outcome | ApplyTask status | Notes');
   for (const r of results) {
-    if (r.error) {
+    if ('error' in r) {
       console.log(`${r.scenario} | ERROR | - | ${r.error}`);
       continue;
     }

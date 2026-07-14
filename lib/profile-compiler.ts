@@ -4,7 +4,7 @@ import { runObject } from './ai';
 import { resolveLlmForUser } from './ai-tasks';
 import { prisma } from './db';
 import { parsePreferences, sanitizePreferences } from './preferences';
-import { getProfileNodes, nodeText } from './profile';
+import { getProfileNodes, nodeText, getApplyProfile, type ApplyProfile } from './profile';
 
 const compiledProfileSchema = z.object({
   summary: z.string(),
@@ -23,17 +23,21 @@ export type CompiledProfile = z.infer<typeof compiledProfileSchema>;
 
 type CompilableUser = Pick<
   User,
-  'id' | 'cv_text' | 'preferences_json' | 'default_provider' | 'default_model' | 'premium_model'
+  'id' | 'name' | 'email' | 'gmail_email' | 'cv_text' | 'cv_filename' | 'cv_mime' | 'cv_file' | 'preferences_json' | 'default_provider' | 'default_model' | 'premium_model'
 >;
 
 export async function compileProfile(user: CompilableUser): Promise<CompiledProfile> {
   const prefs = parsePreferences(user.preferences_json);
   const nodes = await getProfileNodes(user.id);
   const llm = await resolveLlmForUser(user);
-  if (!llm) return compileProfileHeuristic(user, nodes.map(nodeText));
+  const applyProfile = await getApplyProfile(user as User);
+  if (!llm) return compileProfileHeuristic(user, applyProfile, nodes.map(nodeText));
 
   try {
-    const { object } = await runObject(llm.cover, {
+    // Profile compilation is a high-volume structured text task. Keep the
+    // vision/browser model out of this path; the fast structured model is both
+    // cheaper and substantially less prone to delaying the Strategy screen.
+    const { object } = await runObject(llm.search, {
       schema: compiledProfileSchema,
       system:
         'Du är en svensk karriärstrateg. Bygg en kort, strukturerad kandidatprofil som förbättrar jobbsökning, scoring och personliga brev. ' +
@@ -55,12 +59,13 @@ export async function compileProfile(user: CompilableUser): Promise<CompiledProf
     return object;
   } catch (error) {
     console.error('Structured profile compilation failed; using heuristic fallback:', error);
-    return compileProfileHeuristic(user, nodes.map(nodeText));
+    return compileProfileHeuristic(user, applyProfile, nodes.map(nodeText));
   }
 }
 
 export function compileProfileHeuristic(
   user: Pick<User, 'cv_text' | 'preferences_json'>,
+  applyProfile: ApplyProfile,
   nodeLines: string[] = [],
 ): CompiledProfile {
   const prefs = parsePreferences(user.preferences_json);
@@ -70,7 +75,7 @@ export function compileProfileHeuristic(
     .filter((line) => line.length > 20 && line.length < 240);
   const summary = prefs.strategy || cvLines.slice(0, 3).join(' ') ||
     `${prefs.current_role || 'Kandidat'} som söker ${prefs.queries.join(', ') || 'nya roller'}.`;
-  const facts = [...Object.entries(prefs.apply_profile).map(([key, value]) => `${key}: ${value}`), ...nodeLines];
+  const facts = [...Object.entries(applyProfile).map(([key, value]) => `${key}: ${value}`), ...nodeLines];
 
   return {
     summary: summary.slice(0, 900),

@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
 import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
+import { getApplyProfile } from '@/lib/profile';
 import { recordEvent, JobEventType } from '@/lib/events';
 import { sendTelegram } from '@/lib/telegram';
 
@@ -33,11 +34,12 @@ export async function POST(req: Request) {
 
   try {
     await withJobOwner(body.jobKey, async (userId) => {
-      const user = await prisma.user.findUnique({ where: { id: userId }, select: { preferences_json: true } });
+      const user = await prisma.user.findUnique({ where: { id: userId } });
       if (!user) return;
       const job = await prisma.job.findUnique({ where: { id: body.jobKey }, select: { title: true, company: true } }).catch(() => null);
       const prefs = parsePreferences(user.preferences_json);
-      const have = new Set([...Object.keys(prefs.apply_profile), ...prefs.apply_requests.map((r) => r.key)]);
+      const applyProfile = await getApplyProfile(user);
+      const have = new Set([...Object.keys(applyProfile), ...prefs.apply_requests.map((r) => r.key)]);
       const jobLine = job?.title ? `${job.title}${job.company ? ` · ${job.company}` : ''}` : '';
       const additions = (body.fields ?? [])
         .map((f) => ({

@@ -1,19 +1,20 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { getCurrentUser } from '@/lib/auth';
 import { withUser } from '@/lib/with-tenant';
 import { isProviderId, providerFromModel } from '@/lib/ai';
 import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
 import { compileAndPersistProfile } from '@/lib/profile-compiler';
 import { mutatePreferences } from '@/lib/preferences-store';
+import { getProfile, setPersonal, setContact, setEducation, setWork, setSkills, setLanguages, setCoverLetters, setAnswers } from '@/lib/profile';
 
 export async function GET() {
   return withUser(async (user) => {
-    const [jobs, applications, waitpoints, applyRuns] = await Promise.all([
+    const [jobs, applications, waitpoints, applyRuns, sections] = await Promise.all([
       prisma.job.count(),
       prisma.application.count(),
       prisma.waitpoint.count({ where: { status: 'OPEN' } }),
       prisma.applyRun.count(),
+      getProfile(user),
     ]);
     return NextResponse.json({
       success: true,
@@ -28,13 +29,13 @@ export async function GET() {
         premium_model: user.premium_model,
         counts: { jobs, applications, openWaitpoints: waitpoints, applyRuns },
         preferences: parsePreferences(user.preferences_json),
+        sections,
       },
     });
   });
 }
 
 export async function PUT(req: Request) {
-  const user = await getCurrentUser();
   let body: Record<string, unknown>;
   try {
     body = await req.json();
@@ -42,8 +43,40 @@ export async function PUT(req: Request) {
     return NextResponse.json({ success: false, error: 'Invalid JSON body' }, { status: 400 });
   }
 
-  const current = parsePreferences(user.preferences_json);
-  const preferences = await mutatePreferences(user.id, (latest) => sanitizePreferences(body.preferences, latest));
+  return withUser(async (user) => {
+    const current = parsePreferences(user.preferences_json);
+    const preferences = await mutatePreferences(user.id, (latest) => sanitizePreferences(body.preferences, latest));
+
+    // Update profile sections if provided.
+    const sections = body.sections as Record<string, unknown> | undefined;
+    if (sections && typeof sections === 'object' && !Array.isArray(sections)) {
+      const tasks: Promise<unknown>[] = [];
+      if (sections.personal && typeof sections.personal === 'object') {
+        tasks.push(setPersonal(user.id, sections.personal as Record<string, unknown>));
+      }
+      if (sections.contact && typeof sections.contact === 'object') {
+        tasks.push(setContact(user.id, sections.contact as Record<string, unknown>));
+      }
+      if (Array.isArray(sections.education)) {
+        tasks.push(setEducation(user.id, sections.education as Record<string, unknown>[]));
+      }
+      if (Array.isArray(sections.work)) {
+        tasks.push(setWork(user.id, sections.work as Record<string, unknown>[]));
+      }
+      if (Array.isArray(sections.skills)) {
+        tasks.push(setSkills(user.id, sections.skills as Record<string, unknown>[]));
+      }
+      if (Array.isArray(sections.languages)) {
+        tasks.push(setLanguages(user.id, sections.languages as Record<string, unknown>[]));
+      }
+      if (Array.isArray(sections.coverLetters)) {
+        tasks.push(setCoverLetters(user.id, sections.coverLetters as Record<string, unknown>[]));
+      }
+      if (Array.isArray(sections.answers)) {
+        tasks.push(setAnswers(user.id, sections.answers as Record<string, unknown>[]));
+      }
+      await Promise.all(tasks);
+    }
 
   // Model fields are optional; only persist valid gateway ids / provider slugs.
   const defaultProvider =
@@ -90,15 +123,19 @@ export async function PUT(req: Request) {
     }
   }
 
-  return NextResponse.json({
-    success: true,
-    profile: {
-      name: updated.name,
-      cv_text: updated.cv_text,
-      default_provider: updated.default_provider,
-      default_model: updated.default_model,
-      premium_model: updated.premium_model,
-      preferences: resolvedPreferences,
-    },
+    const sectionsUpdated = await getProfile(updated);
+
+    return NextResponse.json({
+      success: true,
+      profile: {
+        name: updated.name,
+        cv_text: updated.cv_text,
+        default_provider: updated.default_provider,
+        default_model: updated.default_model,
+        premium_model: updated.premium_model,
+        preferences: resolvedPreferences,
+        sections: sectionsUpdated,
+      },
+    });
   });
 }
