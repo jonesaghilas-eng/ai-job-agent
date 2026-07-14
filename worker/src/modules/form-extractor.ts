@@ -129,9 +129,21 @@ export async function extractFieldCandidates(
           ? Array.from(e.options).map((o) => o.text || o.value).filter(Boolean)
           : undefined;
       const required = e.required || e.getAttribute('aria-required') === 'true' || label.includes('*');
-      return { type, label, options, required };
+      let value = '';
+      if (tag === 'select') {
+        value = e.value || '';
+      } else if (tag === 'textarea') {
+        value = e.value || '';
+      } else if (e.getAttribute('contenteditable') === 'true') {
+        value = e.textContent || '';
+      } else if (type === 'checkbox' || type === 'radio') {
+        value = e.checked ? (e.value || '') : '';
+      } else {
+        value = e.value || '';
+      }
+      return { type, label, options, required, value };
     });
-  })()`) as ({ type: string; label: string; options?: string[]; required?: boolean } | null)[];
+  })()`) as ({ type: string; label: string; options?: string[]; required?: boolean; value?: string } | null)[];
   return { handles, metas };
 }
 
@@ -165,7 +177,7 @@ export async function extractFields(
       if (!meta.required && /^(andra svar|other answer|other response)$/i.test(meta.label.trim())) {
         continue;
       }
-      fields.push({ name: `field_${kept.length}`, label: meta.label, type: meta.type, options: meta.options, required: meta.required });
+      fields.push({ name: `field_${kept.length}`, label: meta.label, type: meta.type, options: meta.options, required: meta.required, value: meta.value ?? '' });
       kept.push(h);
     }
 

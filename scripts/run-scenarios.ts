@@ -1,9 +1,11 @@
 import { spawn, execSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { prisma } from '../lib/db.ts';
-import { createApplyRun, ApplyTaskStatus, TERMINAL } from '../lib/apply/run.ts';
-import { runWithTenant, runAsOperator } from '../lib/tenant.ts';
+import { prisma } from '../lib/db';
+import { createApplyRun, ApplyTaskStatus, TERMINAL } from '../lib/apply/run';
+import { runWithTenant, runAsOperator } from '../lib/tenant';
+import { encryptSecret, maskSecret } from '../lib/crypto';
+import { APPLY_ACCOUNT_PASSWORD_PROVIDER } from '../lib/apply-account';
 
 const APP_URL = 'http://127.0.0.1:3210';
 const PORTAL_URL = 'http://localhost:3999';
@@ -30,7 +32,45 @@ function parseEnv(path: string) {
 
 const workerEnv = parseEnv(`${WORKER_DIR}/.env`);
 
-const scenarios = [
+function loadKeychainSecrets() {
+  const service = 'com.nexus.desktop.secret';
+  const names = ['APP_ENCRYPTION_KEY', 'WORKER_SECRET'];
+  for (const name of names) {
+    if (process.env[name]) continue;
+    try {
+      const value = execSync(`security find-generic-password -s ${service} -a ${name} -w 2>/dev/null`, { encoding: 'utf-8' }).trim();
+      if (value) process.env[name] = value;
+    } catch { /* not in keychain */ }
+  }
+}
+
+async function ensureTestApplyPassword(userId: string) {
+  const ciphertext = encryptSecret('password');
+  const masked = maskSecret('password');
+  const existing = await prisma.apiKey.findFirst({
+    where: { user_id: userId, provider: APPLY_ACCOUNT_PASSWORD_PROVIDER, is_active: true },
+    orderBy: { created_at: 'desc' },
+  });
+  if (existing) {
+    await prisma.apiKey.update({
+      where: { id: existing.id },
+      data: { ciphertext, masked, is_active: true },
+    });
+  } else {
+    await prisma.apiKey.create({
+      data: {
+        user_id: userId,
+        provider: APPLY_ACCOUNT_PASSWORD_PROVIDER,
+        label: 'Apply account password',
+        ciphertext,
+        masked,
+        is_active: true,
+      },
+    });
+  }
+}
+
+const allScenarios = [
   'missing-fields',
   'slow-loading',
   'dom-changes',
@@ -39,6 +79,10 @@ const scenarios = [
   'captcha',
   'mfa',
 ];
+
+const scenarios = process.env.SCENARIO
+  ? [process.env.SCENARIO]
+  : allScenarios;
 
 async function portalReset() {
   const res = await fetch(`${PORTAL_URL}/admin/inject/reset`, { method: 'POST' });
@@ -152,10 +196,14 @@ async function runScenario(scenario: string, userId: string) {
 }
 
 async function main() {
+  loadKeychainSecrets();
+
   const user = await prisma.user.findUnique({ where: { email: 'test@example.com' } });
   if (!user) throw new Error('Test user not found');
 
-  const results: any[] = [];
+  await ensureTestApplyPassword(user.id);
+
+  const results: Record<string, string | undefined>[] = [];
   for (const scenario of scenarios) {
     console.log(`\n=== Scenario ${scenario.toUpperCase()} ===`);
     try {

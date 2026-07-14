@@ -90,6 +90,7 @@ export interface RawField {
   type?: string;
   options?: string[];
   required?: boolean;
+  value?: string;
 }
 
 export interface FieldAnswer {

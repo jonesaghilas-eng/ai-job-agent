@@ -895,6 +895,16 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
           } else {
             await report(item.jobKey, 'Submit ej auktoriserad', claim.reason || 'unknown');
           }
+        } else if (hasSubmit && formComplete && !mayAutoSubmit) {
+          // Review page (no fields) but user has not confirmed submit yet. Park
+          // safely so the human can approve before the final click.
+          await reportTask(item, 'BLOCKED_HUMAN', 'CONFIRM_SUBMIT', {
+            provider,
+            stageReport,
+            lastError: 'Awaiting user confirmation before final submit',
+          });
+          await report(item.jobKey, 'Pausad för submit-bekräftelse', 'Review-sida klar — väntar på användarbekräftelse');
+          return;
         }
 
         const beforeUrl = page.url();
@@ -990,11 +1000,18 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
 
       let answers: FieldAnswer[];
       try {
-        const mapped = await api<{ answers: FieldAnswer[] }>(
-          '/api/worker/map-fields',
-          { method: 'POST', body: JSON.stringify({ jobKey: item.jobKey, fields, page: { url: page.url(), provider, step } }) },
-        );
-        answers = mapped.answers;
+        if (item.phase?.startsWith('WAITPOINT_CONFIRM_SUBMIT_RESOLVED') && item.readyToSubmit) {
+          // The user already confirmed submission and the form was filled in the
+          // previous run. Reuse the values captured from the page so we don't
+          // replay the expensive LLM mapping for steps that are already done.
+          answers = fields.map((f) => ({ name: f.name, value: f.value ?? '', confident: true, reason: 'resumed_from_previous_run' }));
+        } else {
+          const mapped = await api<{ answers: FieldAnswer[] }>(
+            '/api/worker/map-fields',
+            { method: 'POST', body: JSON.stringify({ jobKey: item.jobKey, fields, page: { url: page.url(), provider, step } }) },
+          );
+          answers = mapped.answers;
+        }
       } catch (error) {
         const reason = error instanceof Error ? error.message : 'field_mapping_failed';
         await report(item.jobKey, 'Formulärmappning misslyckades', reason);
@@ -1636,6 +1653,18 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
       }
 
       if (hasSubmit) {
+        if (formComplete && !mayAutoSubmit) {
+          // The form is fully filled but the user has not (yet) confirmed submit.
+          // Park as BLOCKED_HUMAN so the waitpoint resolution re-queues the task
+          // and the next run can resume from the already-completed fill.
+          await reportTask(item, 'BLOCKED_HUMAN', 'CONFIRM_SUBMIT', {
+            provider,
+            stageReport,
+            lastError: 'Awaiting user confirmation before final submit',
+          });
+          await report(item.jobKey, 'Pausad för submit-bekräftelse', `${allFilled.length} fält ifyllda — väntar på användarbekräftelse`);
+          return;
+        }
         const reason = 'submit mandate missing';
         await softEscalate({
           item,

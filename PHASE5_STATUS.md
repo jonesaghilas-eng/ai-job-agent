@@ -60,7 +60,10 @@ All seven scenarios recovered and completed:
 
 Note: MFA recovery was not actually exercised because the test portal does not require login before `/apply`. This is a known real-world gap (see blockers).
 
-### 3.3 Regression tests
+### 3.3 `CONFIRM_SUBMIT` pause/resume validation
+- `scripts/test-confirm-submit.ts` added to validate the manual-submit gate end-to-end: the worker pauses at `BLOCKED_HUMAN` / `CONFIRM_SUBMIT` when `auto_submit=false`, the user resolves the `CONFIRM_SUBMIT` waitpoint, and the worker resumes to `SUBMITTED_VERIFIED` without replaying LLM form mapping.
+
+### 3.4 Regression tests
 - `worker/src/modules/cv-handler.test.ts` — verifies `cleanupCvTempFiles` removes temp CV files.
 - `worker/src/modules/form-extractor.test.ts` — verifies `classifyPage` detects captcha placeholders and normal form pages.
 - Existing unit tests in `worker/src/index.shutdown.test.ts` and `worker/src/integration.test.ts` updated with `on: () => {}` to accommodate the new `page.on('response')` listener.
@@ -155,10 +158,10 @@ Breakdown:
 
 ### 5.3 Blockers before real pilot
 1. **No real portal validation.** Local portal is a simulation; real DOM, login, and anti-bot measures may differ.
-2. **MFA/login not exercised.** The test portal does not force login before applying; real portal login flow is untested.
-3. **LLM map-fields timeout risk.** With real provider keys, `/api/worker/map-fields` can exceed 60s; `runObject` needs an internal timeout or a faster fallback model.
+2. **Real portal login/MFA/SSO not exercised.** The test portal login flow was validated; a real portal may differ and is not yet tested.
+3. **LLM map-fields timeout risk.** With real provider keys, `/api/worker/map-fields` can exceed 60s; `runObject` now has an internal timeout and `map-fields` has a fallback path.
 4. **Manual waitpoint UX.** The pilot depends on the user resolving `CONFIRM_SUBMIT` and `ANSWER_QUESTION` waitpoints quickly; confirm the UI is monitored.
-5. **Budget caps not tested with real costs.** The kill-switches are in code but not verified against a real LLM/agent charge.
+5. **Budget caps not tested with real costs.** `scripts/test-budget-killswitch.ts` verified the kill-switch against a real paid model charge; real-world portal cost is still zero until LLM calls are used.
 
 ---
 

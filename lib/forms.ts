@@ -22,6 +22,7 @@ export interface FormField {
   type?: string; // text | textarea | select | radio | checkbox | email | tel | ...
   options?: string[]; // for select/radio
   required?: boolean;
+  value?: string; // current value captured by the worker for resume without re-LLM
 }
 
 const answerSchema = z.object({
@@ -258,6 +259,7 @@ export async function mapFormFields(
   fields: FormField[],
   pageContext?: { provider?: string; url?: string; step?: number },
   secrets?: { applyAccountPassword?: string | null },
+  runId?: string | null,
 ): Promise<FormAnswers> {
   const llm = await resolveLlmForUser(user);
   const deterministic = deterministicFormAnswers(user, fields, { applyAccountPassword: secrets?.applyAccountPassword });
@@ -278,9 +280,11 @@ export async function mapFormFields(
 
   // Form mapping is a high-volume structured task. Use the fast/default model
   // (e.g. DeepSeek V3) instead of the premium/reasoning lane; unknown answers are
-  // parked as waitpoints rather than guessed.
+  // parked as waitpoints rather than guessed. Keep it under the worker API timeout
+  // and fall back to deterministic answers if the model is slow or unavailable.
+  const mapFieldsSignal = AbortSignal.timeout(55_000);
   try {
-    const { object, usage } = await runObject(llm.score, {
+    const { object, usage, model: usedModel } = await runObject(llm.score, {
       schema: answerSchema,
       system:
         'You fill job application forms from the candidate\'s real data. For each field, return the best answer grounded in provided CV/profile/contact data or conservative standard application defaults. Never invent credentials, licenses, degrees, employers, dates, national IDs, references, or legal facts. For salary use “Enligt kollektivavtal eller enligt överenskommelse” when no exact expectation is known. For availability/start date use “Omgående eller enligt överenskommelse” when no exact date is known. For application source prefer Arbetsförmedlingen/Platsbanken when applicable. For custom screening you cannot truthfully infer, return an empty value, confident=false, and a short reason. Match select/radio answers to the given options exactly. For checkboxes, answer only when the label clearly describes consent/acknowledgement, marketing opt-out, or a fact present in the data.',
@@ -292,8 +296,9 @@ export async function mapFormFields(
         `Candidate profile:\n${profile || user.cv_text}\n\nCV:\n${user.cv_text}\n\n` +
         `Form fields (JSON):\n${JSON.stringify(fields)}`,
       tags: ['form_map'],
+      signal: mapFieldsSignal,
     });
-    await recordCost({ runId: 'adhoc-worker', node: 'FORM_MAP', model: llm.score.model, usage });
+    await recordCost({ runId: runId ?? 'adhoc-worker', node: 'FORM_MAP', model: usedModel, usage });
     return mergeDeterministicAnswers(object, deterministic);
   } catch (error) {
     console.warn('form_map structured output failed; using deterministic fallback:', error instanceof Error ? error.message : error);

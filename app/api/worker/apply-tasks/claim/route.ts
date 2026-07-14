@@ -260,16 +260,28 @@ export async function GET(req: Request) {
       })
       .catch(() => {});
   }
-  const resolvedAnswers = await prisma.waitpoint.findMany({
-    where: {
-      job_key: { in: jobs.map((j) => j.id) },
-      status: 'RESOLVED',
-      kind: 'ANSWER_QUESTION',
-    },
-    orderBy: { resolved_at: 'desc' },
-    select: { job_key: true, resolution: true },
-    take: 100,
-  });
+  const [resolvedAnswers, confirmedSubmit] = await Promise.all([
+    prisma.waitpoint.findMany({
+      where: {
+        job_key: { in: jobs.map((j) => j.id) },
+        status: 'RESOLVED',
+        kind: 'ANSWER_QUESTION',
+      },
+      orderBy: { resolved_at: 'desc' },
+      select: { job_key: true, resolution: true },
+      take: 100,
+    }),
+    prisma.waitpoint.findMany({
+      where: {
+        job_key: { in: jobs.map((j) => j.id) },
+        status: 'RESOLVED',
+        kind: 'CONFIRM_SUBMIT',
+      },
+      select: { job_key: true },
+      take: 100,
+    }),
+  ]);
+  const confirmed = new Set(confirmedSubmit.map((w) => w.job_key));
   const transientAnswersByJob = new Map<string, Record<string, string>>();
   for (const wp of resolvedAnswers) {
     if (transientAnswersByJob.has(wp.job_key)) continue;
@@ -360,19 +372,24 @@ export async function GET(req: Request) {
       const job = jobById.get(task.job_id);
       if (!job) return null;
       const prefs = prefsByUser.get(job.user_id);
+      const autoSubmit = prefs?.autoSubmit ?? false;
+      const readyToSubmit = confirmed.has(job.id) || autoSubmit;
+      // If the user confirmed submit after a pause, keep the resume marker so the
+      // worker can skip re-mapping already-filled fields.
+      const phase = readyToSubmit && !autoSubmit ? 'WAITPOINT_CONFIRM_SUBMIT_RESOLVED' : task.phase;
       return {
         applyTaskId: task.id,
         applyRunId: task.apply_run_id,
         attemptCount: task.attempt_count,
-        phase: task.phase,
+        phase,
         userId: job.user_id,
         jobKey: job.id,
         applyUrl: job.apply_target ?? job.url,
         title: job.title,
         company: job.company,
         contextId: prefs?.contextId ?? null,
-        autoSubmit: prefs?.autoSubmit ?? false,
-        readyToSubmit: prefs?.autoSubmit === true,
+        autoSubmit,
+        readyToSubmit,
         browserHealth: prefs?.browserHealth ?? [],
         applyProfile: prefs?.applyProfile ?? {},
         transientAnswers: transientAnswersByJob.get(job.id) ?? {},
