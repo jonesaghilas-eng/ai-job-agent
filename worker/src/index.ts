@@ -7,7 +7,7 @@
  */
 import os from 'node:os';
 import Browserbase from '@browserbasehq/sdk';
-import type { BrowserContext, Page } from 'playwright';
+import type { BrowserContext, Page, Response } from 'playwright';
 import { pathToFileURL } from 'node:url';
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -109,7 +109,7 @@ import {
 import { runSkyvernFallback, SKYVERN_ENABLED } from './modules/skyvern.js';
 
 // ── CV handler ─────────────────────────────────────────────────────────────
-import { uploadCv, stabilizeAfterCvUpload } from './modules/cv-handler.js';
+import { uploadCv, stabilizeAfterCvUpload, cleanupCvTempFiles } from './modules/cv-handler.js';
 
 // ── Submit & auth ──────────────────────────────────────────────────────────
 import {
@@ -376,6 +376,7 @@ async function maintenanceSweepIfDue(): Promise<void> {
 // ── Job processing ─────────────────────────────────────────────────────────
 
 async function processJobImpl(shared: BrowserContext | null, item: QueueItem): Promise<void> {
+  cleanupCvTempFiles();
   const wallLeft = hardWallRemainingMs(item.jobKey);
   if (wallLeft > 0) {
     await report(item.jobKey, 'Hoppar över — parkerad',
@@ -446,6 +447,12 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
   }
 
   let page = await context.newPage();
+  let serverError = false;
+  page.on('response', (response: Response) => {
+    if (response.request().resourceType() === 'document' && response.status() >= 500) {
+      serverError = true;
+    }
+  });
   let stagehand: StagehandClient | null = null;
   try {
     stagehand = await createStagehandClient(browserRuntime === 'browserbase' ? perJob : null, item);
@@ -486,7 +493,10 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
     let loaded = false;
     for (let attempt = 0; attempt <= MAX_RETRIES && !loaded; attempt++) {
       try {
-        await page.goto(targetApplyUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+        const response = await page.goto(targetApplyUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+        if (response && response.status() >= 500) {
+          throw new Error(`server returned ${response.status()}`);
+        }
         loaded = true;
       } catch (e) {
         if (attempt === MAX_RETRIES) {
@@ -575,6 +585,14 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
       await page.waitForTimeout(step === 1 ? 2500 : 1200);
       await acceptConsent(page);
       await page.waitForTimeout(500);
+
+      if (serverError) {
+        serverError = false;
+        await report(item.jobKey, 'Serverfel upptäckt — laddar om ansökningsidan');
+        try { await page.goto(targetApplyUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }); } catch { /* retry on next loop */ }
+        step--;
+        continue;
+      }
 
       const classification = await classifyPage(page);
       provider = classification.provider;
@@ -827,6 +845,56 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
           await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
           await page.waitForTimeout(1200);
           continue;
+        }
+
+        // Review/summary page: no form fields to fill but the page may have a
+        // final submit button. Try this before looking for an "Apply" action so
+        // we don't accidentally click a header navigation link.
+        const hasSubmit = await hasSubmitCandidate(page);
+        const formComplete = allMissing.length === 0 && !classification.blockers.length;
+        const mayAutoSubmit = Boolean(item.autoSubmit) || Boolean(item.readyToSubmit);
+        const submitNow = formComplete && mayAutoSubmit;
+        if (submitNow && hasSubmit) {
+          await report(item.jobKey, 'Review-sida klar — försöker submit', 'Inga fält att fylla i, hittade submit-knapp');
+          const claim = await api<{ ok: boolean; reason?: string }>('/api/worker/claim-submit', {
+            method: 'POST',
+            body: JSON.stringify({ jobKey: item.jobKey, auto: Boolean(item.autoSubmit) }),
+          });
+          if (claim.ok) {
+            const beforeUrl = page.url();
+            const submit = await clickSubmit(page);
+            if (submit.clicked) {
+              await report(item.jobKey, 'Submit klickad', submit.strategy);
+              await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
+              const verified = await verifySubmitted(page, beforeUrl);
+              let softVerified = false;
+              if (!verified) softVerified = await softSubmitSuccess(page);
+              let listVerified = false;
+              if (!verified && !softVerified && (await visibleValidationErrors(page)).length === 0) {
+                listVerified = await verifyViaApplicationsList(page, item.title);
+                if (listVerified) await report(item.jobKey, 'Verifierad via portalens ansökningslista', 'Jobbet syns under Mina ansökningar.');
+              }
+              if (verified || softVerified || listVerified) {
+                await api('/api/worker/submitted', {
+                  method: 'POST',
+                  body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
+                });
+                await reportTask(item, 'SUBMITTED_VERIFIED', listVerified ? 'SUBMITTED_VERIFIED_APPLICATIONS_LIST' : softVerified ? 'SUBMITTED_FORM_CONSUMED' : 'SUBMITTED_VERIFIED', {
+                  provider,
+                  stageReport,
+                });
+                await report(item.jobKey, listVerified ? 'Skickade ansökan (bekräftad i ansökningslistan)' : softVerified ? 'Skickade ansökan (formuläret försvann — klart)' : 'Skickade ansökan (bekräftad)', page.url());
+                return;
+              }
+              const validationErrors = await visibleValidationErrors(page);
+              await report(item.jobKey, 'Submit verifierades inte', validationErrors.join(' · ').slice(0, 260));
+              // fall through to stagehand fallback / NO_FORM_FOUND
+            } else {
+              await report(item.jobKey, 'Submit-knapp saknas efter auktorisering', 'claim ok men clickSubmit misslyckades');
+            }
+          } else {
+            await report(item.jobKey, 'Submit ej auktoriserad', claim.reason || 'unknown');
+          }
         }
 
         const beforeUrl = page.url();
@@ -1625,6 +1693,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
     if (stagehand) await stagehand.close({ force: true }).catch(() => {});
     await page.close().catch(() => {});
     if (perJob) await perJob.close().catch(() => {});
+    cleanupCvTempFiles();
     await flushReports().catch(() => {});
   }
 }

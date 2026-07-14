@@ -1,0 +1,190 @@
+import { spawn, execSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { prisma } from '../lib/db.ts';
+import { createApplyRun, ApplyTaskStatus, TERMINAL } from '../lib/apply/run.ts';
+import { runWithTenant, runAsOperator } from '../lib/tenant.ts';
+
+const APP_URL = 'http://127.0.0.1:3210';
+const PORTAL_URL = 'http://localhost:3999';
+const REPO_ROOT = '/Users/zina/ai-job-agent';
+const WORKER_DIR = `${REPO_ROOT}/worker`;
+const DB_URL = `file:${REPO_ROOT}/.nexus-local/nexus-v3.db`;
+
+process.env.DATABASE_URL = DB_URL;
+
+function parseEnv(path: string) {
+  const out: Record<string, string> = {};
+  for (const line of readFileSync(path, 'utf-8').split('\n')) {
+    const m = line.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (!m) continue;
+    const key = m[1];
+    let value = m[2].trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+const workerEnv = parseEnv(`${WORKER_DIR}/.env`);
+
+const scenarios = [
+  'missing-fields',
+  'slow-loading',
+  'dom-changes',
+  'upload-fail',
+  'network',
+  'captcha',
+  'mfa',
+];
+
+async function portalReset() {
+  const res = await fetch(`${PORTAL_URL}/admin/inject/reset`, { method: 'POST' });
+  await res.text();
+}
+
+async function portalInject(scenario: string) {
+  const res = await fetch(`${PORTAL_URL}/admin/inject/${scenario}`, { method: 'POST' });
+  await res.text();
+}
+
+async function portalStatus() {
+  const res = await fetch(`${PORTAL_URL}/admin/status`);
+  return res.json();
+}
+
+async function createJobAndRun(userId: string, scenario: string) {
+  return runWithTenant(userId, async () => {
+    const unique = randomUUID();
+    const job = await prisma.job.create({
+      data: {
+        title: 'Test Portal Engineer',
+        company: 'Nexus Test',
+        description: 'Test failure scenario flow.',
+        url: `${PORTAL_URL}/apply?scenario=${scenario}&unique=${unique}`,
+        apply_method: 'FORM',
+        apply_target: `${PORTAL_URL}/apply`,
+        status: 'NEW',
+      },
+    });
+    const user = await prisma.user.findUnique({ where: { id: userId } });
+    if (!user) throw new Error('User not found');
+    const run = await createApplyRun({ user, jobIds: [job.id], mode: 'FULL_AUTOPILOT' });
+    const task = run.run.tasks[0];
+    if (!task) throw new Error('No task created');
+    return { jobId: job.id, runId: run.run.id, taskId: task.id };
+  });
+}
+
+async function waitForTerminal(taskId: string, timeoutMs = 5 * 60 * 1000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const task = await runAsOperator(async () => await prisma.applyTask.findUnique({ where: { id: taskId } }));
+    if (!task) throw new Error('Task not found');
+    if (TERMINAL.has(task.status)) {
+      return task;
+    }
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+  const task = await runAsOperator(async () => await prisma.applyTask.findUnique({ where: { id: taskId } }));
+  return task;
+}
+
+function startWorker(scenario: string, logPath: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const shell = spawn(
+      'bash',
+      [
+        '-c',
+        `cd ${WORKER_DIR}; set -a; source .env; set +a; POLL_INTERVAL_MS=5000 nohup node node_modules/tsx/dist/cli.mjs src/index.ts > ${logPath} 2>&1 & echo $!`,
+      ],
+      { cwd: REPO_ROOT, env: { ...process.env, ...workerEnv } },
+    );
+    let pid = '';
+    shell.stdout.on('data', (data) => { pid += data.toString(); });
+    shell.on('close', () => {
+      const m = pid.match(/\d+/);
+      if (m) resolve(Number(m[0]));
+      else reject(new Error('could not get worker pid'));
+    });
+    shell.on('error', reject);
+  });
+}
+
+async function stopWorker(pid: number) {
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch { /* ignore */ }
+  await new Promise((r) => setTimeout(r, 1000));
+  try {
+    execSync('pkill -9 -f "tsx.*src/index.ts" || true');
+  } catch { /* ignore */ }
+  await new Promise((r) => setTimeout(r, 500));
+}
+
+async function runScenario(scenario: string, userId: string) {
+  const logPath = `/tmp/worker-${scenario}.log`;
+  await portalReset();
+  const { jobId, runId, taskId } = await createJobAndRun(userId, scenario);
+  await portalInject(scenario);
+  let pid: number | undefined;
+  try {
+    pid = await startWorker(scenario, logPath);
+    const task = await waitForTerminal(taskId);
+    const status = await portalStatus();
+    const run = await runAsOperator(async () => await prisma.applyRun.findUnique({ where: { id: runId } }));
+    return {
+      scenario,
+      jobId,
+      taskId,
+      taskStatus: task?.status ?? 'UNKNOWN',
+      taskPhase: task?.phase ?? '',
+      taskLastError: task?.last_error ?? '',
+      runStatus: run?.status ?? '',
+      portalStatus: status,
+      logPath,
+    };
+  } finally {
+    if (pid) await stopWorker(pid);
+  }
+}
+
+async function main() {
+  const user = await prisma.user.findUnique({ where: { email: 'test@example.com' } });
+  if (!user) throw new Error('Test user not found');
+
+  const results: any[] = [];
+  for (const scenario of scenarios) {
+    console.log(`\n=== Scenario ${scenario.toUpperCase()} ===`);
+    try {
+      const result = await runScenario(scenario, user.id);
+      results.push(result);
+      console.log(`Outcome: task=${result.taskStatus}, run=${result.runStatus}`);
+    } catch (e) {
+      console.error(`Scenario ${scenario} failed:`, e);
+      results.push({ scenario, error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
+  console.log('\n=== RESULT TABLE ===');
+  console.log('Scenario | Outcome | ApplyTask status | Notes');
+  for (const r of results) {
+    if (r.error) {
+      console.log(`${r.scenario} | ERROR | - | ${r.error}`);
+      continue;
+    }
+    const portalInjections = JSON.stringify(r.portalStatus?.injections ?? {});
+    const notes = `phase=${r.taskPhase}; run=${r.runStatus}; lastError=${r.taskLastError?.slice(0, 120)}; log=${r.logPath}; portalInjections=${portalInjections}`;
+    console.log(`${r.scenario} | ${r.taskStatus === 'SUBMITTED_VERIFIED' ? 'success' : r.taskStatus === 'BLOCKED_HUMAN' ? 'blocked' : r.taskStatus === 'FAILED' ? 'failed' : r.taskStatus === 'SUBMIT_UNVERIFIED' ? 'unverified' : 'other'} | ${r.taskStatus} | ${notes}`);
+  }
+
+  await prisma.$disconnect();
+  process.exit(0);
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

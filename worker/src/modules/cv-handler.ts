@@ -29,6 +29,18 @@ const cvCache = new Map<string, { cv: { filename: string; mime: string; buf: Buf
 
 // ── Fetch & prepare ────────────────────────────────────────────────────────
 
+// In-memory registry of temporary CV files created by uploadCv(). The worker
+// keeps these files alive until the whole application is submitted because
+// some multi-step forms only read the file from disk at the moment of submit.
+const cvTempFiles = new Set<string>();
+
+export function cleanupCvTempFiles(): void {
+  for (const tmp of cvTempFiles) {
+    try { fs.unlinkSync(tmp); } catch { /* already gone */ }
+  }
+  cvTempFiles.clear();
+}
+
 /**
  * Fetch the applicant's CV file from the app backend. Results are cached for
  * 60 s so repeated calls during a single apply flow don't re-download.
@@ -70,6 +82,7 @@ export async function prepareCvForBrowserAgent(
   const safeName = cv.filename.replace(/[^\w.-]+/g, '_') || 'CV.pdf';
   const tmp = path.join(os.tmpdir(), `nexus-stagehand-cv-${jobKey}-${Date.now()}-${safeName}`);
   fs.writeFileSync(tmp, cv.buf);
+  cvTempFiles.add(tmp);
   return { path: tmp, filename: safeName };
 }
 
@@ -180,7 +193,7 @@ export async function uploadCv(
       }
     }
   } finally {
-    fs.unlinkSync(tmp);
+    cvTempFiles.add(tmp);
   }
   return uploaded;
 }

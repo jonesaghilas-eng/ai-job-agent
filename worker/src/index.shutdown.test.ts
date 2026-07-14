@@ -48,6 +48,7 @@ describe('shutdown', () => {
         innerText: async () => '',
         first: () => ({ count: async () => 0, click: async () => {} }),
       }),
+      on: () => {},
     } as unknown as Page;
 
     const fakeContext = {

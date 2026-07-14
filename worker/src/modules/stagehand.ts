@@ -727,6 +727,7 @@ export async function runLocalStagehandOwnedFullApply(args: {
   }
 
   const profileDir = localStagehandProfileDir(args.item);
+  try { fs.mkdirSync(profileDir, { recursive: true }); } catch { /* ignore */ }
   let stagehand: StagehandClient | null = null;
   let agentCv: { path?: string } | null = null;
   let sawSubmitEvidence = false;

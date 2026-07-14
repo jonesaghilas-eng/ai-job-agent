@@ -86,6 +86,7 @@ const fakePage = {
   $$: async () => [],
   locator: pageLocator,
   screenshot: async () => Buffer.from(''),
+  on: () => {},
 } as unknown as Page;
 
 const fakeContext = {

@@ -242,10 +242,15 @@ export async function classifyPage(page: Page): Promise<PageClassification> {
                 /arbetsformedlingen|platsbanken|jobtech/.test(haystack) ? 'Platsbanken' :
                   'Generic';
 
-  const hasCaptcha = (await page
-    .locator('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], .g-recaptcha, [data-sitekey], text=/captcha|robot/i')
+  const captchaBySelector = await page
+    .locator('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], .g-recaptcha, [data-sitekey], .captcha, [data-inject-captcha]')
     .count()
-    .catch(() => 0)) > 0;
+    .catch(() => 0);
+  const captchaByText = await page
+    .locator('text=/captcha|robot/i')
+    .count()
+    .catch(() => 0);
+  const hasCaptcha = captchaBySelector > 0 || captchaByText > 0;
   const hasPassword = (await Promise.all(pageRoots(page).map((root) =>
     root.locator('input[type=password]:visible').count().catch(() => 0),
   ))).some((count) => count > 0);

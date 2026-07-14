@@ -1,0 +1,11 @@
+{
+  "name": "test-portal",
+  "version": "1.0.0",
+  "description": "Local test recruitment portal for controlled browser validation",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {}
+}
