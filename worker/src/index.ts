@@ -96,6 +96,7 @@ import {
 import { acquireBrowserLease, type BrowserLeaseHandle } from './modules/browser-lease.js';
 import { BrowserActionBroker, installNavigationGuard } from './modules/browser-action-broker.js';
 import { executeSubmissionCommit } from './modules/submit-executor.js';
+import { canSubmit, canUploadCv } from './modules/autonomy-policy.js';
 
 // ── Skyvern ────────────────────────────────────────────────────────────────
 import { runSkyvernFallback, SKYVERN_ENABLED, skyvernSensitiveValues } from './modules/skyvern.js';
@@ -781,7 +782,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
         // we don't accidentally click a header navigation link.
         const hasSubmit = await hasSubmitCandidate(page);
         const formComplete = allMissing.length === 0 && !classification.blockers.length;
-        const mayAutoSubmit = Boolean(item.autoSubmit) || Boolean(item.readyToSubmit);
+        const mayAutoSubmit = canSubmit(item.autonomyPolicy, item.autoSubmit ?? false) || item.readyToSubmit;
         const submitNow = formComplete && mayAutoSubmit;
         if (submitNow && hasSubmit) {
           await report(item.jobKey, 'Review-sida klar — försöker submit', 'Inga fält att fylla i, hittade submit-knapp');
@@ -1024,7 +1025,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
         }
       }
 
-      const cvUploaded = await uploadCv(item.jobKey, item.userId, fileHandles, page).catch(() => 0);
+      const cvUploaded = await uploadCv(item.jobKey, item.userId, fileHandles, page, item.autonomyPolicy).catch(() => 0);
       if (cvUploaded) {
         allFilled.push({ label: `Steg ${step}: CV`, value: 'uppladdat' });
         await report(item.jobKey, 'Laddade upp CV', `${cvUploaded}/${fileHandles.length} fält`);
@@ -1200,7 +1201,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
 
       const hasSubmit = await hasSubmitCandidate(page);
       const formComplete = allMissing.length === 0 && !classification.blockers.length;
-      const mayAutoSubmit = Boolean(item.autoSubmit) || Boolean(item.readyToSubmit);
+      const mayAutoSubmit = canSubmit(item.autonomyPolicy, item.autoSubmit ?? false) || item.readyToSubmit;
       const submitNow = formComplete && mayAutoSubmit;
       if (submitNow) {
         const requiredFileEmpty = await page.evaluate(() => {
@@ -1215,7 +1216,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
               && (visible(i) || visible(i.closest('label,div,fieldset') ?? i)));
         }).catch(() => false);
         if (requiredFileEmpty) {
-          const reattached = await uploadCv(item.jobKey, item.userId, [], page).catch(() => 0);
+          const reattached = await uploadCv(item.jobKey, item.userId, [], page, item.autonomyPolicy).catch(() => 0);
           if (reattached > 0) {
             await report(item.jobKey, 'CV återbifogat före submit', 'Obligatoriskt filfält var tomt — löst innan ansökan skickas.');
           } else {

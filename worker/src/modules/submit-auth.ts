@@ -25,6 +25,7 @@ import {
   splitName,
 } from './form-filler.js';
 import { findAction } from './form-extractor.js';
+import { canCreatePortalAccount } from './autonomy-policy.js';
 import { providerForUrl, normalizeApplyUrl, isJobClosedText } from './url-utils.js';
 import { isHardVerificationBlockerText, continueWithInboxVerification, fillInboxCode } from './verification.js';
 import { runLocalStagehandOwnedPreparation } from './stagehand.js';
@@ -231,8 +232,9 @@ export async function attemptAccountAutomation(page: Page, item: QueueItem): Pro
     return { status: 'needs_human', reason: 'email_or_2fa_verification_required' };
   }
 
+  const mayCreateAccount = account.autoCreate && canCreatePortalAccount(item.autonomyPolicy);
   const looksCreate = /create account|sign up|register|skapa konto|registrera|new account|candidate account/.test(text) || await looksLikeCreateAccountForm(page);
-  if (looksCreate && account.autoCreate) {
+  if (looksCreate && mayCreateAccount) {
     const created = await submitAuthForm(page, item, 'create');
     if (created.ok) return { status: 'continued', reason: created.detail };
     if (created.detail === 'account_already_exists') {
@@ -249,7 +251,7 @@ export async function attemptAccountAutomation(page: Page, item: QueueItem): Pro
   // already known logged_in from an earlier run.
   const authProvider = providerForUrl(item.applyUrl);
   const knownGoodLogin = (item.browserHealth ?? []).some((h) => h.provider === authProvider && h.status === 'logged_in');
-  if (account.autoCreate && !knownGoodLogin) {
+  if (mayCreateAccount && !knownGoodLogin) {
     const openedCreateFirst = await clickAction(page, CREATE_ACCOUNT_LINKS);
     if (openedCreateFirst) {
       await report(item.jobKey, 'Skapar konto först', `${authProvider} · ingen tidigare inloggning känd på portalen`);
@@ -271,7 +273,7 @@ export async function attemptAccountAutomation(page: Page, item: QueueItem): Pro
   if (loggedIn.ok) return { status: 'continued', reason: loggedIn.detail };
   if (loggedIn.detail === 'email_or_2fa_verification_required') return { status: 'needs_human', reason: loggedIn.detail };
 
-  if (account.autoCreate) {
+  if (account.autoCreate && !canCreatePortalAccount(item.autonomyPolicy)) {
     return { status: 'needs_human', reason: 'portal_account_create_grant_required' };
   }
 

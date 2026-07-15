@@ -9,6 +9,7 @@
 import type { ElementHandle, Frame, Page } from 'playwright';
 import { humanType, pageRoots, sleep } from './browser-session.js';
 import { findAction } from './form-extractor.js';
+import { canAcceptTerms } from './autonomy-policy.js';
 import type { QueueItem, RawField, FieldAnswer, FilledField, MissingField } from './types.js';
 
 // ── Core fill ──────────────────────────────────────────────────────────────
@@ -944,6 +945,9 @@ export function localBestEffortAnswers(item: QueueItem, fields: RawField[]): Fie
       return answer(fullName, true, 'candidate_full_name');
     }
     if ((type === 'checkbox' || type === 'radio') && /terms|privacy|gdpr|consent|villkor|integritet|personuppgift|samtycke|policy/.test(label)) {
+      if (canAcceptTerms(item.autonomyPolicy)) {
+        return answer('true', true, 'terms_accept_consented');
+      }
       return answer('', false, 'terms_grant_required');
     }
     if ((type === 'checkbox' || type === 'radio') && /newsletter|nyhetsbrev|marketing|erbjudanden|kampanj/.test(label)) {

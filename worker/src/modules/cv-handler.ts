@@ -12,6 +12,7 @@ import path from 'node:path';
 import type { Page, ElementHandle } from 'playwright';
 import { pageRoots } from './browser-session.js';
 import { findAction, acceptConsent, NEXT_ACTIONS } from './form-extractor.js';
+import { canUploadCv, type AutonomyPolicy } from './autonomy-policy.js';
 
 // ── Environment (same contract as index.ts) ────────────────────────────────
 
@@ -97,7 +98,12 @@ export async function uploadCv(
   userId: string | undefined,
   fileHandles: ElementHandle[],
   page?: Page,
+  autonomyPolicy?: AutonomyPolicy,
 ): Promise<number> {
+  if (!canUploadCv(autonomyPolicy)) {
+    console.log(`[job ${jobKey}] CV upload skipped: cv_upload not consented in autonomy policy.`);
+    return 0;
+  }
   if (fileHandles.length === 0 && !page) return 0;
   const cv = await fetchCvFile(jobKey, userId);
   if (!cv) return 0;

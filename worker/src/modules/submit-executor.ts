@@ -3,6 +3,7 @@ import type { QueueItem, StageReport } from './types.js';
 import { BrowserActionBroker, type LocalSideEffectGrant } from './browser-action-broker.js';
 import { api } from './api-client.js';
 import { clickSubmit } from './submit-auth.js';
+import { canSubmit } from './autonomy-policy.js';
 import { report, reportTask, answerSnapshots, deadLetter, capture } from './reporter.js';
 import {
   collectHostSubmissionEvidence,
@@ -174,6 +175,7 @@ export async function executeSubmissionCommit(args: {
   } catch {
     return { status: 'DENIED', reason: 'invalid_current_origin' };
   }
+  const auto = canSubmit(args.item.autonomyPolicy, args.item.autoSubmit ?? false);
   const claim = await api<ClaimResponse>('/api/worker/claim-submit', {
     method: 'POST',
     body: JSON.stringify({
@@ -187,7 +189,7 @@ export async function executeSubmissionCommit(args: {
       browserFence: args.item.browserLeaseId,
       browserLeaseGeneration: args.item.browserLeaseGeneration,
       origin,
-      auto: Boolean(args.item.autoSubmit),
+      auto,
     }),
   });
   if (!claim.ok) {
@@ -222,7 +224,7 @@ export async function executeSubmissionCommit(args: {
   if (answers.length) answerSnapshots.set(args.item.jobKey, answers);
   const beforeUrl = args.page.url();
   const network = observeSubmissionNetworkEvidence(args.page, args.item.jobKey);
-  await report(args.item.jobKey, args.item.autoSubmit ? 'Skickar ansökan (autopilot)' : 'Skickar ansökan');
+  await report(args.item.jobKey, auto ? 'Skickar ansökan (autopilot)' : 'Skickar ansökan');
   const submit = await clickSubmit(args.page);
   if (!submit.clicked) {
     const networkEvidence = await network.stop();

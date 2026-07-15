@@ -7,6 +7,7 @@ import { parsePreferences } from '@/lib/preferences';
 import { getApplyProfile } from '@/lib/profile';
 import { ensureApplyAccountCredentials, ensurePortalAccountCredentials } from '@/lib/apply-account';
 import { ApplyTaskStatus } from '@/lib/apply/run';
+import { getAutonomyPolicy } from '@/lib/autonomy/policy';
 import {
   APPLY_PHASE_TIMEOUT_MS,
   APPLY_TOTAL_MAX_ATTEMPTS,
@@ -355,6 +356,7 @@ export async function GET(req: Request) {
   const prefsEntries = await Promise.all(
     owners.map(async (u) => {
       const p = parsePreferences(u.preferences_json);
+      const autonomyPolicy = getAutonomyPolicy(p);
       const credentials = await ensureApplyAccountCredentials(u).catch(
         () => null,
       );
@@ -370,6 +372,7 @@ export async function GET(req: Request) {
           engineStats: p.apply_engine_stats,
           modelGatewayAuthorized: modelKeyOwners.has(u.id)
             && p.external_model_consent_version === 'openrouter-redacted-v1',
+          autonomyPolicy,
           applyAccount: {
             name: u.name || null,
             email:
@@ -428,6 +431,7 @@ export async function GET(req: Request) {
         modelGatewayAuthorized: prefs?.modelGatewayAuthorized ?? false,
         engineStats: prefs?.engineStats ?? {},
         skyvernLastRunAt: null,
+        autonomyPolicy: prefs?.autonomyPolicy,
         applyAccount: {
           ...(prefs?.applyAccount ?? { email: null, password: null, autoCreate: false }),
           email: portalCredentials?.email ?? prefs?.applyAccount.email ?? null,

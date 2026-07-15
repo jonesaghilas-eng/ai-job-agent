@@ -7,6 +7,7 @@
  */
 
 import type { BrowserContext, ElementHandle, Frame, Page } from 'playwright';
+import type { AutonomyPolicy } from './autonomy-policy.js';
 
 // ── Browser session ────────────────────────────────────────────────────────
 
@@ -90,6 +91,10 @@ export interface QueueItem {
   engineStats?: Record<string, Record<string, { ok: number; fail: number; lastAt: string }>>;
   // Persisted Skyvern recency (survives worker deploys) for the credit guard.
   skyvernLastRunAt?: string | null;
+  // Server-computed effective autonomy policy. The worker uses this to gate
+  // submit, CV upload, account creation, terms acceptance, and engine/source
+  // selection without an extra round-trip.
+  autonomyPolicy?: AutonomyPolicy;
 }
 
 // ── Form fields ────────────────────────────────────────────────────────────
