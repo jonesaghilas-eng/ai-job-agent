@@ -5,11 +5,12 @@ set -euo pipefail
 set +x
 
 REPO="${NEXUS_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-STATE_DIR="$REPO/.nexus-local"
+STATE_DIR="$HOME/.nexus-data"
 RUNTIME_ENV="$STATE_DIR/runtime.env"
 APP_PORT="${NEXUS_LOCAL_PORT:-3210}"
 APP_URL="http://127.0.0.1:${APP_PORT}"
 DATABASE_URL="file:$STATE_DIR/nexus-v3.db"
+export NEXUS_DESKTOP_RUNTIME=true
 
 # Load .env.local only for local development; desktop launchd sets these explicitly.
 if [ -f "$REPO/.env.local" ]; then
@@ -20,39 +21,62 @@ if [ -f "$REPO/.env.local" ]; then
   set +a
 fi
 
-if [ -z "${NEXUS_LOCAL_USER_EMAIL:-}" ] || [ -z "${NEXUS_LOCAL_USER_NAME:-}" ]; then
-  echo "Missing required local identity. Set NEXUS_LOCAL_USER_EMAIL and NEXUS_LOCAL_USER_NAME in .env.local or in the launch environment." >&2
-  exit 1
-fi
-
-LOCAL_EMAIL="$NEXUS_LOCAL_USER_EMAIL"
-LOCAL_NAME="$NEXUS_LOCAL_USER_NAME"
-
+# Export the typed desktop runtime as one environment. worker/.env is a
+# development-only file and must never override production flags.
+NEXUS_DESKTOP_RUNTIME=true "$REPO/mac-app/migrate-secrets-to-keychain.sh" >/dev/null
+set -a
 # shellcheck disable=SC1090
 source "$RUNTIME_ENV"
+set +a
 # shellcheck disable=SC1091
 source "$REPO/mac-app/load-keychain-secrets.sh"
+
+for required_secret in WORKER_SECRET APP_ENCRYPTION_KEY NEXUS_DESKTOP_BOOTSTRAP_TOKEN NEXUS_SESSION_SECRET; do
+  if [ -z "${!required_secret:-}" ]; then
+    echo "Missing required Keychain secret: $required_secret" >&2
+    exit 1
+  fi
+done
+unset required_secret
+
+# runtime.env is the desktop identity source of truth. Reading LOCAL_EMAIL
+# before it allowed a stale development .env.local (including test@example.com)
+# to select the wrong tenant for the lifetime of the service.
+if [ -z "${NEXUS_LOCAL_USER_EMAIL:-}" ] || [ -z "${NEXUS_LOCAL_USER_NAME:-}" ]; then
+  echo "Missing required local identity. Set NEXUS_LOCAL_USER_EMAIL and NEXUS_LOCAL_USER_NAME in .nexus-data/runtime.env." >&2
+  exit 1
+fi
+LOCAL_EMAIL="$NEXUS_LOCAL_USER_EMAIL"
+LOCAL_NAME="$NEXUS_LOCAL_USER_NAME"
 # Keep native Node modules ABI-compatible with the Node/npm used to install
 # dependencies. /usr/local/bin is the pinned Nexus runtime on this machine.
 export PATH="/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin:$PATH"
-export DATABASE_URL APP_URL WORKER_SECRET APP_ENCRYPTION_KEY
+export DATABASE_URL APP_URL WORKER_SECRET APP_ENCRYPTION_KEY NEXUS_DESKTOP_BOOTSTRAP_TOKEN NEXUS_SESSION_SECRET
 : "${GOOGLE_CLIENT_ID:=}"
 : "${GOOGLE_CLIENT_SECRET:=}"
 : "${AI_GATEWAY_API_KEY:=}"
 : "${OPENROUTER_API_KEY:=}"
-: "${BROWSERBASE_API_KEY:=}"
-: "${BROWSERBASE_PROJECT_ID:=}"
 : "${OPENAI_API_KEY:=}"
 : "${PG_POOL_MAX:=5}"
 export GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET AI_GATEWAY_API_KEY OPENROUTER_API_KEY
-export BROWSERBASE_API_KEY BROWSERBASE_PROJECT_ID OPENAI_API_KEY
+export OPENAI_API_KEY
 export PG_POOL_MAX
 export NEXUS_LOCAL_MODE=true
+export NEXUS_STATE_DIR="$STATE_DIR"
+export USER_DATA_DIR="$STATE_DIR/worker-profile"
 export NEXUS_LOCAL_USER_EMAIL="$LOCAL_EMAIL"
 export NEXUS_LOCAL_USER_NAME="$LOCAL_NAME"
 export NEXT_PUBLIC_NEXUS_LOCAL_MODE=true
 export NEXT_PUBLIC_NEXUS_LOCAL_USER_EMAIL="$NEXUS_LOCAL_USER_EMAIL"
 export NEXT_PUBLIC_NEXUS_LOCAL_USER_NAME="$NEXUS_LOCAL_USER_NAME"
+export WORKER_CONCURRENCY=1
+export NEXUS_DAILY_BUDGET_USD="${NEXUS_DAILY_BUDGET_USD:-0.50}"
+export NEXUS_RUN_BUDGET_USD="${NEXUS_RUN_BUDGET_USD:-0.15}"
+export NEXUS_VISION_BUDGET_USD="${NEXUS_VISION_BUDGET_USD:-0.03}"
+export NEXUS_NORMAL_MODEL="deepseek/deepseek-v4-flash"
+export NEXUS_VISION_MODEL="qwen/qwen3-vl-8b-instruct"
+export NEXUS_BUILD_SHA="${NEXUS_BUILD_SHA:-$(git -C "$REPO" rev-parse --short=12 HEAD 2>/dev/null || printf 'local')}"
+export NEXUS_CONFIG_HASH="${NEXUS_CONFIG_HASH:-$(printf '%s' "$NEXUS_DESKTOP_RUNTIME|$NEXUS_LOCAL_USER_EMAIL|${STAGEHAND_ENABLED:-true}|${STAGEHAND_LOCAL_OWNED:-true}|${SKYVERN_ENABLED:-false}|$NEXUS_NORMAL_MODEL|$NEXUS_DAILY_BUDGET_USD|$NEXUS_RUN_BUDGET_USD|$NEXUS_VISION_BUDGET_USD" | shasum -a 256 | awk '{print $1}')}"
 
 cd "$REPO"
 
@@ -179,15 +203,25 @@ start_worker() {
   local local_database_url="$DATABASE_URL"
   local local_worker_secret="$WORKER_SECRET"
   (
-    set -a
-    [ -f worker/.env ] && source worker/.env
-    set +a
     export APP_URL="$local_app_url"
     export DATABASE_URL="$local_database_url"
     export WORKER_SECRET="$local_worker_secret"
+    export NEXUS_REPO="$REPO"
+    export NEXUS_STATE_DIR="$STATE_DIR"
     export USER_DATA_DIR="$STATE_DIR/worker-profile"
     export SKYVERN_LOCAL_MANAGED=true
     export SKYVERN_LOCAL_IDLE_MS="${SKYVERN_LOCAL_IDLE_MS:-300000}"
+    export SKYVERN_HOME="$STATE_DIR/skyvern-home"
+    export SKYVERN_ENV_FILE="$STATE_DIR/skyvern.env"
+    export SKYVERN_BIN="$STATE_DIR/skyvern-venv/bin/skyvern"
+    export SKYVERN_BASE_URL="http://127.0.0.1:8000"
+    if [ "${SKYVERN_ENABLED:-false}" = "true" ] && [ -f "$SKYVERN_ENV_FILE" ]; then
+      set -a
+      # shellcheck disable=SC1090
+      source "$SKYVERN_ENV_FILE"
+      set +a
+      export SKYVERN_ENABLED=true
+    fi
     cd worker
     exec "$REPO/worker/node_modules/.bin/tsx" src/index.ts
   ) >> "$STATE_DIR/worker.log" 2>&1 &

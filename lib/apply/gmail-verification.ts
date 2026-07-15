@@ -27,14 +27,26 @@ function hostToken(url: string | null | undefined): string | null {
   }
 }
 
-function queries(args: { provider?: string | null; company?: string | null; applyUrl?: string | null; expectedEmail?: string | null }): string[] {
+type VerificationQuery = {
+  provider?: string | null;
+  company?: string | null;
+  jobTitle?: string | null;
+  applyUrl?: string | null;
+  expectedEmail?: string | null;
+  createdAfter?: Date | string | null;
+};
+
+function createdAfterDate(value: VerificationQuery['createdAfter']): Date {
+  const parsed = value ? new Date(value) : new Date(Date.now() - 30 * 60 * 1000);
+  if (!Number.isFinite(parsed.getTime())) return new Date(Date.now() - 30 * 60 * 1000);
+  return new Date(Math.max(parsed.getTime() - 10 * 60 * 1000, Date.now() - 24 * 60 * 60 * 1000));
+}
+
+function queries(args: VerificationQuery): string[] {
   const host = hostToken(args.applyUrl);
   const provider = args.provider && args.provider !== 'Generic' ? args.provider : null;
   const company = args.company?.replace(/\b(ab|sverige|sweden|group|stores)\b/gi, '').trim();
-  // Verification emails often arrive while the browser worker is already in a
-  // retry/backoff loop. A 2h window made old-but-still-valid waitpoints look
-  // impossible even when the code/magic link was sitting in the inbox.
-  const base = 'newer_than:3d';
+  const base = `after:${Math.floor(createdAfterDate(args.createdAfter).getTime() / 1000)}`;
   return [
     provider ? `${provider} kod ${base}` : '',
     provider ? `${provider} code ${base}` : '',
@@ -80,28 +92,32 @@ function extractMagicLink(text: string, applyUrl?: string | null): string | null
   return scored.find((x) => x.score > 0)?.url ?? null;
 }
 
-function relevant(args: { provider?: string | null; company?: string | null; applyUrl?: string | null }, text: string): boolean {
+function relevant(args: VerificationQuery, text: string): boolean {
   const hay = normalize(text);
   const provider = normalize(args.provider ?? '');
   const host = normalize(hostToken(args.applyUrl) ?? '');
   const companyTokens = normalize(args.company ?? '').split(' ').filter((t) => t.length >= 4);
+  const titleTokens = normalize(args.jobTitle ?? '').split(' ').filter((t) => t.length >= 5);
   if (provider && provider !== 'generic' && hay.includes(provider)) return true;
   if (host && host.split(' ').some((t) => t.length >= 4 && hay.includes(t))) return true;
   if (companyTokens.some((t) => hay.includes(t))) return true;
-  return /(kod|code|verify|verification|verifiera|bekräft|magic link|login|logga in)/i.test(text);
+  return titleTokens.some((t) => hay.includes(t));
 }
 
 export async function findInboxVerification(
   user: Pick<User, 'gmail_refresh_token'>,
-  args: { provider?: string | null; company?: string | null; applyUrl?: string | null; expectedEmail?: string | null },
+  args: VerificationQuery,
 ): Promise<InboxVerificationResult> {
   const seen = new Set<string>();
+  const createdAfter = createdAfterDate(args.createdAfter).getTime();
   for (const query of queries(args)) {
     const hits = await searchGmailMessages(user, query, 10);
     for (const hit of hits) {
       if (seen.has(hit.id)) continue;
       seen.add(hit.id);
       const message = await getGmailMessageText(user, hit.id);
+      const messageAt = Number(message.internalDate ?? 0);
+      if (!messageAt || messageAt < createdAfter) continue;
       const full = `${message.headers.subject ?? ''}\n${message.headers.from ?? ''}\n${message.snippet ?? ''}\n${message.text}`;
       if (!relevant(args, full)) continue;
       const code = extractCode(full);

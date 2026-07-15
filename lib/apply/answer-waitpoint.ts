@@ -1,7 +1,7 @@
 import { prisma } from '../db';
 import { resolveWaitpoint } from '../waitpoint';
 import { parsePreferences, sanitizePreferences } from '../preferences';
-import { ApplyTaskStatus, refreshApplyRunCounts } from './run';
+import { ApplyTaskStatus, REQUEUE_AFTER_INPUT_STATUSES, refreshApplyRunCounts, resumeParentAutopilotRuns } from './run';
 import { recordEvent, JobEventType } from '../events';
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9åäö]+/g, '_').replace(/^_|_$/g, '').slice(0, 40);
@@ -57,15 +57,17 @@ export async function answerWaitpoint(userId: string, waitpointId: string, rawAn
   }
 
   const tasks = await prisma.applyTask.findMany({
-    where: { job_id: wp.job_key, status: { in: [ApplyTaskStatus.BLOCKED_HUMAN, ApplyTaskStatus.FAILED, ApplyTaskStatus.RETRY_SCHEDULED] } },
+    where: { job_id: wp.job_key, status: { in: REQUEUE_AFTER_INPUT_STATUSES } },
     select: { id: true, apply_run_id: true },
   });
   if (tasks.length > 0) {
     await prisma.applyTask.updateMany({
       where: { id: { in: tasks.map((t) => t.id) } },
-      data: { status: ApplyTaskStatus.QUEUED, phase: 'ANSWERED_INLINE_RETRY', next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
+      data: { status: ApplyTaskStatus.QUEUED, phase: 'ANSWERED_INLINE_RETRY', attempt_count: 0, attempt_phase: null, phase_attempt_count: 0, phase_started_at: null, phase_deadline_at: null, next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
     });
-    await Promise.all([...new Set(tasks.map((t) => t.apply_run_id))].map((runId) => refreshApplyRunCounts(runId)));
+    const applyRunIds = [...new Set(tasks.map((task) => task.apply_run_id))];
+    await resumeParentAutopilotRuns(applyRunIds);
+    await Promise.all(applyRunIds.map((runId) => refreshApplyRunCounts(runId)));
   }
   await prisma.job.updateMany({
     where: { id: wp.job_key, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED'] } },

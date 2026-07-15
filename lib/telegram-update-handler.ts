@@ -1,5 +1,5 @@
 import { prisma } from './db';
-import { runAsOperator } from './tenant';
+import { runAsOperator, runWithTenant } from './tenant';
 import { parsePreferences, sanitizePreferences } from './preferences';
 import { sendTelegram, answerCallbackQuery, sendChatAction } from './telegram';
 import { resolveWaitpoint } from './waitpoint';
@@ -99,13 +99,25 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       const [action, waitpointId] = String(cb.data ?? '').split(':');
       if (user && waitpointId) {
         if (action === 'skip') {
-          await resolveWaitpoint({ id: waitpointId, resolution: { confirmed: false, mode: 'telegram_skip' } }).catch(() => {});
-          await prisma.job.updateMany({
-            where: { id: (await prisma.waitpoint.findUnique({ where: { id: waitpointId }, select: { job_key: true } }))?.job_key ?? '', status: { notIn: ['APPLIED', 'REJECTED'] } },
-            data: { status: 'DISCARDED' },
-          }).catch(() => {});
-          await answerCallbackQuery(cb.id, 'Hoppade över det jobbet.');
-          if (chatId) await sendTelegram(chatId, 'Hoppade över jobbet. Fortsätter med nästa.');
+          const skipped = await runWithTenant(user.id, async () => {
+            const waitpoint = await prisma.waitpoint.findFirst({
+              where: { id: waitpointId, user_id: user.id, status: 'OPEN' },
+              select: { id: true, job_key: true },
+            });
+            if (!waitpoint) return false;
+            await resolveWaitpoint({ id: waitpoint.id, resolution: { confirmed: false, mode: 'telegram_skip' } });
+            await prisma.job.updateMany({
+              where: { id: waitpoint.job_key, user_id: user.id, status: { notIn: ['APPLIED', 'REJECTED'] } },
+              data: { status: 'DISCARDED' },
+            });
+            await prisma.applyTask.updateMany({
+              where: { user_id: user.id, job_id: waitpoint.job_key, status: { notIn: ['SUBMITTED_VERIFIED', 'SKIPPED'] } },
+              data: { status: 'SKIPPED', phase: 'SKIPPED_BY_USER', lease_until: null, worker_id: null },
+            });
+            return true;
+          });
+          await answerCallbackQuery(cb.id, skipped ? 'Jobbet hoppades över.' : 'Uppgiften var redan löst.');
+          if (chatId) await sendTelegram(chatId, skipped ? 'Jobbet hoppades över. Autopilot fortsätter med nästa.' : 'Den uppgiften är redan löst eller tillhör inte detta konto.');
         } else {
           await answerCallbackQuery(cb.id);
         }

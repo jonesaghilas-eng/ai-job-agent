@@ -3,8 +3,8 @@ import type { User, Job } from '@prisma/client';
 import { runObject } from './ai';
 import { resolveLlmForUser } from './ai-tasks';
 import { selectRelevant, ProfileKind, getApplyProfile, nodeText, type ApplyProfile } from './profile';
-import { recordCost } from './budget';
 import { parsePreferences } from './preferences';
+import { resolveCandidateValue } from './profile-memory';
 
 /**
  * AI form-field mapping for the browser worker.
@@ -102,7 +102,7 @@ function deterministicFormAnswers(
   user: User,
   fields: FormField[],
   applyProfile: ApplyProfile,
-  opts: { applyAccountPassword?: string | null; failureReason?: string } = {},
+  opts: { applyAccountPassword?: string | null; failureReason?: string; memoryAnswers?: Record<string, string> } = {},
 ): FormAnswers {
   const prefs = parsePreferences(user.preferences_json);
   const contactEmail = applyProfile.email || prefs.apply_account_email || user.gmail_email || user.email || '';
@@ -120,6 +120,20 @@ function deterministicFormAnswers(
       const baseReason = opts.failureReason ?? 'needs_human';
       const isMarketing = includesAny(label, [/newsletter/i, /nyhetsbrev/i, /marketing/i, /erbjudanden/i, /kampanj/i]);
       const isConsent = includesAny(label, [/terms/i, /privacy/i, /gdpr/i, /consent/i, /villkor/i, /integritet/i, /personuppgift/i, /samtycke/i, /policy/i]);
+
+      const memoryAnswer = opts.memoryAnswers?.[field.name]?.trim();
+      if (memoryAnswer) {
+        if (field.options?.length) {
+          const option = field.options.find((candidate) => {
+            const normalizedCandidate = candidate.trim().toLowerCase();
+            const normalizedAnswer = memoryAnswer.toLowerCase();
+            return normalizedCandidate === normalizedAnswer || normalizedCandidate.includes(normalizedAnswer) || normalizedAnswer.includes(normalizedCandidate);
+          });
+          if (option) return { name: field.name, value: option, confident: true, reason: 'candidate_memory' };
+        } else {
+          return { name: field.name, value: memoryAnswer, confident: true, reason: 'candidate_memory' };
+        }
+      }
 
       if (contactEmail && (type === 'email' || includesAny(label, [/e-?post/i, /e-?mail/i, /email/i, /mailadress/i]))) {
         return { name: field.name, value: contactEmail, confident: true, reason: 'contact_email' };
@@ -176,16 +190,6 @@ function deterministicFormAnswers(
         return { name: field.name, value: 'true', confident: true, reason: 'required_consent' };
       }
 
-      if (field.options?.length && includesAny(label, [/country/i, /land/i, /location/i, /plats/i, /nationality/i, /nationalitet/i])) {
-        const value = chooseOption(field.options, [/Sweden/i, /Sverige/i, /Swedish/i, /Svensk/i]);
-        if (value) return { name: field.name, value, confident: true, reason: 'profile_country' };
-      }
-
-      if (field.options?.length && includesAny(label, [/language/i, /språk/i])) {
-        const value = chooseOption(field.options, [/Swedish/i, /Svenska/i]) || chooseOption(field.options, [/English/i, /Engelska/i]);
-        if (value) return { name: field.name, value, confident: true, reason: 'profile_language' };
-      }
-
       if (field.options?.length && includesAny(label, [/source/i, /heard/i, /hittade/i, /kanal/i, /referrer/i, /where did you/i])) {
         const value = chooseOption(field.options, [/Arbetsförmedlingen/i, /Arbetsformedlingen/i, /Platsbanken/i, /job board/i, /jobbportal/i, /other/i, /annat/i]);
         if (value) return { name: field.name, value, confident: true, reason: 'application_source' };
@@ -195,31 +199,20 @@ function deterministicFormAnswers(
         return { name: field.name, value: 'Enligt kollektivavtal eller enligt överenskommelse', confident: true, reason: 'standard_salary_expectation' };
       }
 
-      if (includesAny(label, [/start/i, /available/i, /availability/i, /tillgänglig/i, /tillganglig/i, /börja/i, /borja/i, /notice/i, /uppsägning/i, /uppsagning/i])) {
-        return { name: field.name, value: 'Omgående eller enligt överenskommelse', confident: true, reason: 'standard_availability' };
-      }
-
       if (includesAny(label, [/source/i, /heard/i, /hittade/i, /kanal/i, /referrer/i, /where did you/i, /var såg/i, /var sag/i])) {
         return { name: field.name, value: 'Arbetsförmedlingen / Platsbanken', confident: true, reason: 'application_source' };
       }
 
       if (includesAny(label, [/work authorization/i, /right to work/i, /arbetstillstånd/i, /arbetstillstand/i, /rätt att arbeta/i, /ratt att arbeta/i])) {
-        const value = chooseOption(field.options, [/^yes$/i, /^ja$/i, /Sweden/i, /Sverige/i]);
-        return { name: field.name, value: value || 'Ja', confident: true, reason: 'work_authorization_default' };
+        return { name: field.name, value: '', confident: false, reason: 'unknown_work_authorization' };
       }
 
       if (includesAny(label, [/language/i, /språk/i, /sprak/i])) {
-        const value = chooseOption(field.options, [/Swedish/i, /Svenska/i]) || chooseOption(field.options, [/English/i, /Engelska/i]);
-        return { name: field.name, value: value || 'Svenska och engelska', confident: true, reason: 'language_default' };
+        return { name: field.name, value: '', confident: false, reason: 'unknown_language' };
       }
 
       if (type === 'textarea' && includesAny(label, [/motivation/i, /cover letter/i, /personligt brev/i, /why/i, /varför/i, /varfor/i, /beskriv/i, /describe/i, /summary/i])) {
-        return {
-          name: field.name,
-          value: 'Jag är intresserad av rollen och kan bidra med servicekänsla, ansvarstagande och snabb inlärning. Se även bifogat CV och personligt brev.',
-          confident: true,
-          reason: 'standard_motivation',
-        };
+        return { name: field.name, value: '', confident: false, reason: 'grounded_motivation_required' };
       }
 
       if (field.options?.length && isConsent && !isMarketing) {
@@ -264,12 +257,20 @@ export async function mapFormFields(
 ): Promise<FormAnswers> {
   const llm = await resolveLlmForUser(user);
   const applyProfile = await getApplyProfile(user);
-  const deterministic = deterministicFormAnswers(user, fields, applyProfile, { applyAccountPassword: secrets?.applyAccountPassword });
+  const memoryEntries = await Promise.all(fields.map(async (field) => [
+    field.name,
+    await resolveCandidateValue(user.id, `${field.label ?? ''} ${field.name}`),
+  ] as const));
+  const memoryAnswers = Object.fromEntries(
+    memoryEntries.filter((entry): entry is readonly [string, string] => typeof entry[1] === 'string' && Boolean(entry[1])),
+  );
+  const deterministic = deterministicFormAnswers(user, fields, applyProfile, { applyAccountPassword: secrets?.applyAccountPassword, memoryAnswers });
   const prefs = parsePreferences(user.preferences_json);
   const contactEmail = applyProfile.email || prefs.apply_account_email || user.gmail_email || user.email || '(unknown)';
   if (!llm) return deterministicFormAnswers(user, fields, applyProfile, {
     applyAccountPassword: secrets?.applyAccountPassword,
     failureReason: 'no_active_api_key',
+    memoryAnswers,
   });
 
   const relevant = await selectRelevant({
@@ -286,10 +287,10 @@ export async function mapFormFields(
   // and fall back to deterministic answers if the model is slow or unavailable.
   const mapFieldsSignal = AbortSignal.timeout(55_000);
   try {
-    const { object, usage, model: usedModel } = await runObject(llm.score, {
+    const { object } = await runObject(llm.score, {
       schema: answerSchema,
       system:
-        'You fill job application forms from the candidate\'s real data. For each field, return the best answer grounded in provided CV/profile/contact data or conservative standard application defaults. Never invent credentials, licenses, degrees, employers, dates, national IDs, references, or legal facts. For salary use “Enligt kollektivavtal eller enligt överenskommelse” when no exact expectation is known. For availability/start date use “Omgående eller enligt överenskommelse” when no exact date is known. For application source prefer Arbetsförmedlingen/Platsbanken when applicable. For custom screening you cannot truthfully infer, return an empty value, confident=false, and a short reason. Match select/radio answers to the given options exactly. For checkboxes, answer only when the label clearly describes consent/acknowledgement, marketing opt-out, or a fact present in the data.',
+        'You fill job application forms from the candidate\'s real data. For each field, return the best answer grounded in provided CV/profile/contact data or conservative non-factual application defaults. Never invent credentials, licenses, degrees, employers, dates, availability, work authorization, identity, national IDs, references, or legal facts. For salary use “Enligt kollektivavtal eller enligt överenskommelse” when no exact expectation is known. For application source prefer Arbetsförmedlingen/Platsbanken when applicable. For custom screening you cannot truthfully infer, return an empty value, confident=false, and a short reason. Match select/radio answers to the given options exactly. For checkboxes, answer only when the label clearly describes consent/acknowledgement, marketing opt-out, or a fact present in the data.',
       prompt:
         `Job: ${job.title} @ ${job.company}\n${job.description}\n\n` +
         `Application page context: ${JSON.stringify(pageContext ?? {})}\n\n` +
@@ -299,14 +300,15 @@ export async function mapFormFields(
         `Form fields (JSON):\n${JSON.stringify(fields)}`,
       tags: ['form_map'],
       signal: mapFieldsSignal,
+      budget: { runId: runId ?? 'adhoc-worker', node: 'FORM_MAP' },
     });
-    await recordCost({ runId: runId ?? 'adhoc-worker', node: 'FORM_MAP', model: usedModel, usage });
     return mergeDeterministicAnswers(object, deterministic);
   } catch (error) {
     console.warn('form_map structured output failed; using deterministic fallback:', error instanceof Error ? error.message : error);
     return deterministicFormAnswers(user, fields, applyProfile, {
       applyAccountPassword: secrets?.applyAccountPassword,
       failureReason: 'ai_mapping_failed',
+      memoryAnswers,
     });
   }
 }

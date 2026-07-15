@@ -3,7 +3,7 @@ import { runAsOperator, runWithTenant } from '@/lib/tenant';
 import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { mapFormFields, type FormField } from '@/lib/forms';
-import { getApplyAccountPassword } from '@/lib/apply-account';
+import { ensurePortalAccountCredentials } from '@/lib/apply-account';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -32,9 +32,17 @@ export async function POST(req: Request) {
   if (!user) return NextResponse.json({ success: false, error: 'Job owner not found' }, { status: 404 });
 
   try {
+    const latestTask = await runAsOperator(async () =>
+      await prisma.applyTask.findFirst({
+        where: { job_id: job.id },
+        orderBy: { created_at: 'desc' },
+        select: { apply_run_id: true },
+      }),
+    );
     const result = await runWithTenant(job.user_id, async () => {
-      const applyAccountPassword = await getApplyAccountPassword(user.id).catch(() => null);
-      return mapFormFields(user, job, body.fields!, body.page, { applyAccountPassword });
+      const portalCredentials = await ensurePortalAccountCredentials(user, job.apply_target ?? job.url).catch(() => null);
+      const applyAccountPassword = portalCredentials?.password ?? null;
+      return mapFormFields(user, job, body.fields!, body.page, { applyAccountPassword }, latestTask?.apply_run_id ?? 'adhoc-worker');
     });
     return NextResponse.json({ success: true, ...result });
   } catch (error) {

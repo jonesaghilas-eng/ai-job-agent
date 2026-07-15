@@ -1,98 +1,95 @@
-import { createServerClient } from '@supabase/ssr';
-import { NextResponse, type NextRequest } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
+import { findActiveDeviceSession } from './lib/device-auth';
+import { DEVICE_COOKIE, verifyDeviceSession } from './lib/device-session';
+import {
+  checkBrowserMutationSecurity,
+  hasValidDesktopBootstrap,
+  workerBearerStatus,
+} from './lib/request-security';
 
-/**
- * Auth gate (Next 16 renamed Middleware → Proxy; this file must be `proxy.ts`
- * with a `proxy` export to run). Refreshes the Supabase session on every request
- * and redirects unauthenticated page visits to /signin (APIs get a 401).
- *
- * Carve-outs: Supabase auth callback, the sign-in page, /api/health and
- * /api/worker/* (own WORKER_SECRET). Vercel Cron is allowed via Bearer CRON_SECRET.
- */
+const PUBLIC_PATHS = [
+  '/pair',
+  '/api/health',
+  '/api/gmail/callback',
+  '/api/v1/devices/pairing/redeem',
+  '/manifest.webmanifest',
+  '/sw.js',
+  '/nexus-192.png',
+  '/nexus-512.png',
+];
 
-// /api/telegram/webhook (secret header) and /api/apply/connector-import (per-user
-// connector token) authenticate themselves and must be reachable without a session.
-// /api/cv-public is HMAC-signed + short-lived (see its route) — browser agents
-// (self-hosted Skyvern) must fetch the CV without a session.
-const PUBLIC_PREFIXES = ['/auth/callback', '/signin', '/api/health', '/api/worker', '/api/telegram/webhook', '/api/apply/connector-import', '/api/cv-public'];
+// These routes own a separate capability/secret and must never be upgraded to
+// desktop-owner identity merely because they arrived on loopback.
+const MACHINE_CAPABILITY_PATHS = [
+  '/api/apply/connector-import',
+  '/api/cv-public',
+  '/api/outcomes/inbound',
+  '/api/telegram/webhook',
+];
 
-function constantEq(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let r = 0;
-  for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return r === 0;
+function pathMatches(pathname: string, roots: string[]): boolean {
+  return roots.some((path) => pathname === path || pathname.startsWith(`${path}/`));
 }
 
-// Optional canonical host (keeps auth cookies on one domain). OFF unless
-// CANONICAL_HOST is explicitly set — and the auth handshake (/auth, /signin) is
-// never redirected, so OAuth can't get stuck mid-flow. Only enable once the host
-// is in Supabase's allowed redirect URLs.
-const CANONICAL_HOST = process.env.CANONICAL_HOST;
+function apiError(status: number, error: string) {
+  return NextResponse.json({ success: false, error }, { status });
+}
 
-export async function proxy(req: NextRequest) {
-  const { pathname } = req.nextUrl;
+function unauthenticated(request: NextRequest) {
+  if (request.nextUrl.pathname.startsWith('/api/')) return apiError(401, 'UNAUTHENTICATED');
+  const pairing = request.nextUrl.clone();
+  pairing.pathname = '/pair';
+  pairing.search = '';
+  return NextResponse.redirect(pairing);
+}
 
-  // Nexus Desktop runs a single-user local workspace. Authentication is resolved
-  // server-side by lib/auth.ts and never calls Supabase in this mode.
-  if (process.env.NEXUS_LOCAL_MODE === 'true') return NextResponse.next();
+async function hasActiveDeviceCookie(request: NextRequest): Promise<boolean> {
+  const session = verifyDeviceSession(request.cookies.get(DEVICE_COOKIE)?.value);
+  if (!session) return false;
+  return Boolean(await findActiveDeviceSession(session));
+}
 
-  const host = req.headers.get('host');
-  if (
-    CANONICAL_HOST &&
-    process.env.VERCEL_ENV === 'production' &&
-    host &&
-    host !== CANONICAL_HOST &&
-    !host.includes('localhost') &&
-    !pathname.startsWith('/api/') &&
-    !pathname.startsWith('/auth') &&
-    !pathname.startsWith('/signin')
-  ) {
-    const url = new URL(req.url);
-    url.host = CANONICAL_HOST;
-    url.protocol = 'https:';
-    return NextResponse.redirect(url, 308);
+/**
+ * Security boundary for the local desktop server. Proxy performs optimistic
+ * channel checks; route handlers still resolve and authorize the tenant.
+ */
+export async function proxy(request: NextRequest) {
+  const pathname = request.nextUrl.pathname;
+
+  if (pathname.startsWith('/api/worker/')) {
+    const worker = workerBearerStatus(request.headers);
+    if (worker === 'DISABLED') return apiError(503, 'WORKER_CHANNEL_DISABLED');
+    if (worker !== 'VALID') return apiError(401, 'UNAUTHORIZED_WORKER');
+    return NextResponse.next();
   }
 
-  if (PUBLIC_PREFIXES.some((p) => pathname.startsWith(p))) return NextResponse.next();
+  if (pathMatches(pathname, MACHINE_CAPABILITY_PATHS)) return NextResponse.next();
 
-  // Vercel Cron bypass (sends Bearer CRON_SECRET to the scheduled route).
-  const cronSecret = process.env.CRON_SECRET;
-  const authHeader = req.headers.get('authorization') ?? '';
-  if (cronSecret && constantEq(authHeader, `Bearer ${cronSecret}`)) return NextResponse.next();
-
-  // Refresh the Supabase session and read the user. Cookie writes are mirrored
-  // onto the response so the refreshed session persists.
-  let res = NextResponse.next({ request: req });
-  const supabase = createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    {
-      cookies: {
-        getAll() {
-          return req.cookies.getAll();
-        },
-        setAll(cookiesToSet) {
-          cookiesToSet.forEach(({ name, value }) => req.cookies.set(name, value));
-          res = NextResponse.next({ request: req });
-          cookiesToSet.forEach(({ name, value, options }) => res.cookies.set(name, value, options));
-        },
-      },
-    },
-  );
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  if (user) return res;
-
-  if (pathname.startsWith('/api/')) {
-    return NextResponse.json({ success: false, error: 'UNAUTHENTICATED' }, { status: 401 });
+  if (pathMatches(pathname, PUBLIC_PATHS)) {
+    if (pathname === '/api/v1/devices/pairing/redeem') {
+      const csrf = checkBrowserMutationSecurity(request);
+      if (!csrf.ok) return apiError(403, csrf.reason);
+    }
+    return NextResponse.next();
   }
-  const signin = new URL('/signin', req.url);
-  signin.searchParams.set('next', pathname);
-  return NextResponse.redirect(signin);
+
+  const nativeAuthenticated = hasValidDesktopBootstrap(request.headers);
+  let deviceAuthenticated = false;
+  if (!nativeAuthenticated) {
+    try {
+      deviceAuthenticated = await hasActiveDeviceCookie(request);
+    } catch {
+      return apiError(503, 'DEVICE_SESSION_STORE_UNAVAILABLE');
+    }
+  }
+  if (!nativeAuthenticated && !deviceAuthenticated) return unauthenticated(request);
+
+  const csrf = checkBrowserMutationSecurity(request, { nativeAuthenticated });
+  if (!csrf.ok) return apiError(403, csrf.reason);
+  return NextResponse.next();
 }
 
 export const config = {
   matcher: ['/((?!_next/static|_next/image|favicon.ico).*)'],
 };
+

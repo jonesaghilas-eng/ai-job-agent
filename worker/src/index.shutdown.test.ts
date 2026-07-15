@@ -14,9 +14,22 @@ const { processJob, tick, shutdown } = await import('./index.js');
 
 let fetchCalls: string[] = [];
 
-async function mockFetch(input: RequestInfo | URL): Promise<Response> {
+async function mockFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const url = new URL(typeof input === 'string' ? input : input.toString(), process.env.APP_URL);
   fetchCalls.push(url.pathname);
+  if (url.pathname === '/api/worker/browser-lease') {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { action?: string; ownerTaskId?: string };
+    if (body.action === 'RELEASE') return Response.json({ success: true, released: true });
+    return Response.json({
+      success: true,
+      lease: {
+        id: `lease-${body.ownerTaskId ?? 'shutdown'}`,
+        fenceToken: 'f'.repeat(43),
+        generation: 1,
+        leaseUntil: new Date(Date.now() + 120_000).toISOString(),
+      },
+    });
+  }
   if (url.pathname === '/api/worker/apply-session') return Response.json({ cookies: [] });
   if (url.pathname === '/api/worker/queue') return Response.json({ queue: [] });
   if (url.pathname === '/api/worker/apply-tasks/claim') return Response.json({ queue: [] });
@@ -55,11 +68,15 @@ describe('shutdown', () => {
       newPage: async () => fakePage,
       addCookies: async () => {},
       on: () => {},
+      route: async () => {},
+      routeWebSocket: async () => {},
     } as unknown as BrowserContext;
 
     const fakeSession = { context: fakeContext, close: async () => {} } as unknown as Session;
 
     const fakeItem: QueueItem = {
+      userId: 'user-shutdown',
+      applyTaskId: 'task-shutdown',
       jobKey: 'test-job',
       applyUrl: 'https://example.com/job',
       title: 'Test',

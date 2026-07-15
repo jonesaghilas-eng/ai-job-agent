@@ -60,7 +60,7 @@
 - `ApplyTask` has `ApplyTask_one_active_per_user_job` partial unique index and no `ApplyTask_apply_run_id_job_id_key`.
 
 ### Existing populated database
-- Created a copy of `.nexus-local/nexus-v3.db` and ran migrations.
+- Created a copy of `.nexus-data/nexus-v3.db` and ran migrations.
 - Pre-existing data was preserved.
 - Old unique index was dropped and partial unique index confirmed.
 - No duplicate active `ApplyTask` rows were found in the real database prior to migration.
@@ -78,7 +78,7 @@
 - Expected runtime: < 1 second on a 23 MB database.
 - No runtime query performance degradation; the new partial index supports the same lookup paths.
 
-## Migration plan for `.nexus-local/nexus-v3.db`
+## Migration plan for `.nexus-data/nexus-v3.db`
 
 **Note:** This is the only remaining step to fully apply Phase 3 to the existing local database.
 
@@ -150,9 +150,9 @@ Phase 3: Database integrity & migrations
 
 ## Migration applied to real database
 
-Migration `005` was applied to the real `.nexus-local/nexus-v3.db` on 2026-07-13.
+Migration `005` was applied to the real `.nexus-data/nexus-v3.db` on 2026-07-13.
 
-- Backup created at `.nexus-local/backups/sqlite/20260713-apply-phase3/nexus-v3.db`.
+- Backup created at `.nexus-data/backups/sqlite/20260713-apply-phase3/nexus-v3.db`.
 - `apply-local-migrations.sh` exited with code 0.
 - `005_apply_task_user_job_unique.sql` recorded in `_nexus_local_migrations`.
 - `ApplyTask_apply_run_id_job_id_key` removed.

@@ -101,7 +101,6 @@ describe('worker health endpoints', () => {
     const state = new Map<string, unknown>([
       ['skyvern:cooldown', 1000],
       ['stagehand:cooldown', 2000],
-      ['browserbase:cooldown', 3000],
     ]);
     const prisma = makeFakePrisma(
       {
@@ -129,7 +128,6 @@ describe('worker health endpoints', () => {
     assert.strictEqual(body.failed, 2);
     assert.strictEqual(body.skyvernCooldownUntil, 1000);
     assert.strictEqual(body.stagehandCooldownUntil, 2000);
-    assert.strictEqual(body.browserbaseCooldownUntil, 3000);
   });
 
   it('postWorkerMetrics stores worker:inFlight and worker:workerId', async () => {

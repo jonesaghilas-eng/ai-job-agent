@@ -58,6 +58,19 @@ export interface Preferences {
   browser_health: BrowserProviderHealth[];
   apply_account_email: string; // email the worker may use for ATS accounts/forms
   apply_account_auto_create: boolean; // true -> create candidate accounts when a site requires one
+  portal_account_consent_version: string; // exact policy version for autonomous account creation
+  external_model_consent_version: string; // exact redacted OpenRouter data-sharing policy
+  // ── v4: version-bound autonomy policy ──────────────────────────────────
+  autonomy_policy_version: string; // 'nexus-autonomy-v1' or ''
+  submit_consent_version: string; // 'nexus-autonomy-v1' if the user has opted into autonomous submit
+  email_send_consent_version: string; // 'nexus-autonomy-v1' if the user has opted into autonomous email
+  cv_upload_consent_version: string; // 'nexus-autonomy-v1' if the user has opted into autonomous CV upload
+  terms_consent_version: string; // 'nexus-autonomy-v1' if the user has opted into autonomous terms acceptance
+  autonomy_enabled: boolean; // master kill-switch for autonomous side effects
+  autonomy_paused: boolean; // user-requested pause; takes precedence over individual consents
+  engine_order: ('playwright' | 'stagehand' | 'skyvern')[]; // allowed engine order
+  source_allow_list: string[]; // empty = all allowed except block list
+  source_block_list: string[]; // never source from these IDs
   apply_phone: string; // candidate phone number for required "Telefon/Phone" form fields
   // Self-growing "application info" the user fills in the Profile tab: a flexible
   // key->answer map (phone, address, city, work permit, salary, …) the worker uses
@@ -103,7 +116,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   must_have: [],
   exclude_keywords: [],
   languages: [],
-  min_score: 0.75,
+  min_score: 0.85,
   tone: '',
   notes: '',
   current_role: '',
@@ -114,12 +127,24 @@ export const DEFAULT_PREFERENCES: Preferences = {
   auto_apply: false,
   auto_submit: false,
   quiet_hours: '',
-  daily_apply_cap: 40,
+  daily_apply_cap: 3,
   intake_answers: {},
   browserbase_context_id: '',
   browser_health: [],
   apply_account_email: '',
   apply_account_auto_create: false,
+  portal_account_consent_version: '',
+  external_model_consent_version: '',
+  autonomy_policy_version: '',
+  submit_consent_version: '',
+  email_send_consent_version: '',
+  cv_upload_consent_version: '',
+  terms_consent_version: '',
+  autonomy_enabled: true,
+  autonomy_paused: false,
+  engine_order: ['playwright', 'stagehand', 'skyvern'],
+  source_allow_list: [],
+  source_block_list: [],
   apply_phone: '',
   apply_profile: {},
   apply_requests: [],
@@ -166,6 +191,14 @@ const strMap = (v: unknown): Record<string, string> => {
 
 const strArray = (v: unknown): string[] =>
   Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((s) => s.trim()) : [];
+
+const VALID_ENGINES = new Set(['playwright', 'stagehand', 'skyvern']);
+const engineOrder = (v: unknown): ('playwright' | 'stagehand' | 'skyvern')[] => {
+  const arr = Array.isArray(v)
+    ? v.filter((x): x is ('playwright' | 'stagehand' | 'skyvern') => typeof x === 'string' && VALID_ENGINES.has(x))
+    : [];
+  return arr.length > 0 ? arr : [...DEFAULT_PREFERENCES.engine_order];
+};
 
 /** Parse the agent's "please fill this" requests: [{ key, label, context?, asked_at? }]. Deduped by key. */
 const applyRequests = (v: unknown): Preferences['apply_requests'] => {
@@ -297,7 +330,7 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     auto_apply: p.auto_apply === true,
     auto_submit: p.auto_submit === true,
     quiet_hours: typeof p.quiet_hours === 'string' && /^\d{1,2}\s*-\s*\d{1,2}$/.test(p.quiet_hours.trim()) ? p.quiet_hours.trim() : '',
-    daily_apply_cap: typeof p.daily_apply_cap === 'number' ? Math.min(200, Math.max(1, Math.round(p.daily_apply_cap))) : DEFAULT_PREFERENCES.daily_apply_cap,
+    daily_apply_cap: typeof p.daily_apply_cap === 'number' ? Math.min(3, Math.max(0, Math.round(p.daily_apply_cap))) : DEFAULT_PREFERENCES.daily_apply_cap,
     intake_answers: strMap(p.intake_answers),
     apply_profile: strMap(p.apply_profile),
     apply_requests: applyRequests(p.apply_requests),
@@ -306,6 +339,18 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     apply_phone: typeof p.apply_phone === 'string' ? p.apply_phone.trim() : '',
     apply_account_email: typeof p.apply_account_email === 'string' ? p.apply_account_email.trim() : '',
     apply_account_auto_create: p.apply_account_auto_create === true,
+    portal_account_consent_version: typeof p.portal_account_consent_version === 'string' ? p.portal_account_consent_version.trim() : '',
+    external_model_consent_version: typeof p.external_model_consent_version === 'string' ? p.external_model_consent_version.trim() : '',
+    autonomy_policy_version: typeof p.autonomy_policy_version === 'string' ? p.autonomy_policy_version.trim() : '',
+    submit_consent_version: typeof p.submit_consent_version === 'string' ? p.submit_consent_version.trim() : '',
+    email_send_consent_version: typeof p.email_send_consent_version === 'string' ? p.email_send_consent_version.trim() : '',
+    cv_upload_consent_version: typeof p.cv_upload_consent_version === 'string' ? p.cv_upload_consent_version.trim() : '',
+    terms_consent_version: typeof p.terms_consent_version === 'string' ? p.terms_consent_version.trim() : '',
+    autonomy_enabled: p.autonomy_enabled !== false,
+    autonomy_paused: p.autonomy_paused === true,
+    engine_order: engineOrder(p.engine_order),
+    source_allow_list: strArray(p.source_allow_list),
+    source_block_list: strArray(p.source_block_list),
     apply_engine_stats: engineStats(p.apply_engine_stats),
     telegram_context: telegramContext(p.telegram_context),
     telegram_chat_id: typeof p.telegram_chat_id === 'string' ? p.telegram_chat_id.trim() : '',
@@ -351,7 +396,7 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
     auto_apply: typeof p.auto_apply === 'boolean' ? p.auto_apply : current.auto_apply,
     auto_submit: typeof p.auto_submit === 'boolean' ? p.auto_submit : current.auto_submit,
     quiet_hours: typeof p.quiet_hours === 'string' ? (/^\d{1,2}\s*-\s*\d{1,2}$/.test(p.quiet_hours.trim()) ? p.quiet_hours.trim() : '') : current.quiet_hours,
-    daily_apply_cap: typeof p.daily_apply_cap === 'number' ? Math.min(200, Math.max(1, Math.round(p.daily_apply_cap))) : current.daily_apply_cap,
+    daily_apply_cap: typeof p.daily_apply_cap === 'number' ? Math.min(3, Math.max(0, Math.round(p.daily_apply_cap))) : current.daily_apply_cap,
     intake_answers:
       p.intake_answers && typeof p.intake_answers === 'object' && !Array.isArray(p.intake_answers)
         ? strMap(p.intake_answers)
@@ -366,6 +411,18 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
     apply_phone: pick(p.apply_phone, current.apply_phone, (x) => typeof x === 'string'),
     apply_account_email: pick(p.apply_account_email, current.apply_account_email, (x) => typeof x === 'string'),
     apply_account_auto_create: typeof p.apply_account_auto_create === 'boolean' ? p.apply_account_auto_create : current.apply_account_auto_create,
+    portal_account_consent_version: pick(p.portal_account_consent_version, current.portal_account_consent_version, (x) => typeof x === 'string'),
+    external_model_consent_version: pick(p.external_model_consent_version, current.external_model_consent_version, (x) => typeof x === 'string'),
+    autonomy_policy_version: pick(p.autonomy_policy_version, current.autonomy_policy_version, (x) => typeof x === 'string'),
+    submit_consent_version: pick(p.submit_consent_version, current.submit_consent_version, (x) => typeof x === 'string'),
+    email_send_consent_version: pick(p.email_send_consent_version, current.email_send_consent_version, (x) => typeof x === 'string'),
+    cv_upload_consent_version: pick(p.cv_upload_consent_version, current.cv_upload_consent_version, (x) => typeof x === 'string'),
+    terms_consent_version: pick(p.terms_consent_version, current.terms_consent_version, (x) => typeof x === 'string'),
+    autonomy_enabled: typeof p.autonomy_enabled === 'boolean' ? p.autonomy_enabled : current.autonomy_enabled,
+    autonomy_paused: typeof p.autonomy_paused === 'boolean' ? p.autonomy_paused : current.autonomy_paused,
+    engine_order: Array.isArray(p.engine_order) ? engineOrder(p.engine_order) : current.engine_order,
+    source_allow_list: Array.isArray(p.source_allow_list) ? strArray(p.source_allow_list) : current.source_allow_list,
+    source_block_list: Array.isArray(p.source_block_list) ? strArray(p.source_block_list) : current.source_block_list,
     apply_engine_stats:
       p.apply_engine_stats && typeof p.apply_engine_stats === 'object' && !Array.isArray(p.apply_engine_stats)
         ? engineStats(p.apply_engine_stats)
@@ -425,12 +482,8 @@ export function preferenceSummary(p: Preferences): string {
 }
 
 /**
- * Unambiguous low-quality / high-churn job signals we drop AT THE SOURCE before
- * scoring — the "cheap bad jobs" the user never wants (cold-call telemarketing,
- * door-to-door canvassing, pure-commission churn, MLM). Kept deliberately narrow
- * so we never drop a real role: title signals are strong on their own; body
- * signals must be the explicit commission-only / MLM phrasings, not a passing
- * mention of "provision" in an otherwise salaried ad.
+ * Legacy heuristic retained for diagnostics. It must not be used as a universal
+ * source-level ban: quality is judged by the AI from the complete vacancy.
  */
 const JUNK_TITLE = /(telefonf(ö|o)rs(ä|a)lj|telemarketing|telesales|d(ö|o)rrknack|d(ö|o)rrf(ö|o)rs(ä|a)lj|door[-\s]?to[-\s]?door|hemf(ö|o)rs(ä|a)ljning|f(ä|a)ltf(ö|o)rs(ä|a)ljning|upps(ö|o)kande f(ö|o)rs(ä|a)ljning|knacka d(ö|o)rr)/i;
 const JUNK_BODY = /(endast provision|100\s*%\s*provision|ren provision|provisionsbaserad l(ö|o)n|provision only|commission[-\s]only|multi[-\s]?level|network marketing|\bmlm\b)/i;
@@ -457,9 +510,8 @@ export function isLowQualityJob(title: string, description = ''): boolean {
  * right occupation so we surface real employers, not staffing-mill filler.
  */
 export const QUALITY_BASELINE =
-  'JOB-QUALITY BASELINE (apply after occupation fit): prefer roles at established, named employers ' +
-  '(real companies and known brands) and permanent/contract positions with a stated salary. ' +
-  'Strongly push DOWN (score ≤0.25) cold-call telemarketing, door-to-door/field canvassing, ' +
-  'pure-commission or "provision only" roles, MLM/network-marketing, and anonymous staffing-mill ' +
-  'ads with no real employer — these are low quality regardless of keyword overlap. Do not let a ' +
-  'generic "we offer development and a fun team" pitch raise a low-quality role.';
+  'JOB-QUALITY BASELINE (apply after occupation fit): judge the vacancy from evidence, not category stereotypes. ' +
+  'Prefer a named, credible employer; concrete duties; plausible requirements; clear employment terms; and signs of a real active hire. ' +
+  'Penalize vague promotional copy, perpetual high-volume recruitment funnels, fake/candidate-pool listings, missing employer or duties, ' +
+  'misleading income claims, and commission-only arrangements when the ad provides no credible base terms. ' +
+  'A sales, field, support, warehouse, or staffing role can still be high quality when the vacancy itself is concrete and credible.';

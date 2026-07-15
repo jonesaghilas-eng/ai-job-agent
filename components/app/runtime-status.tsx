@@ -6,27 +6,40 @@ import { CircleCheck, CircleAlert, LoaderCircle } from 'lucide-react';
 
 type SystemStatus = {
   services?: {
-    database?: string;
-    worker?: string;
-    stagehand?: string;
-    gmail?: string;
+    database?: ServiceState;
+    worker?: ServiceState;
+    stagehand?: ServiceState;
+    gmail?: ServiceState & { connected?: boolean };
   };
+};
+
+type ServiceState = {
+  status?: 'STARTING' | 'HEALTHY' | 'DEGRADED' | 'STOPPED' | 'SLEEPING' | 'DISABLED';
+  fresh?: boolean;
+  lastSuccessAt?: string | null;
+  lastError?: string | null;
 };
 
 export function RuntimeStatus() {
   const [status, setStatus] = useState<SystemStatus | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [consecutiveFailures, setConsecutiveFailures] = useState(0);
 
   useEffect(() => {
     let active = true;
     const load = async () => {
       try {
         const response = await fetch('/api/local/system', { cache: 'no-store' });
-        if (!response.ok) return;
+        if (!response.ok) {
+          if (active) setConsecutiveFailures((n) => n + 1);
+          return;
+        }
         const data = await response.json() as SystemStatus;
-        if (active) setStatus(data);
+        if (active) {
+          setStatus(data);
+          setConsecutiveFailures(0);
+        }
       } catch {
-        if (active) setFailed(true);
+        if (active) setConsecutiveFailures((n) => n + 1);
       }
     };
     void load();
@@ -34,17 +47,21 @@ export function RuntimeStatus() {
     return () => { active = false; window.clearInterval(timer); };
   }, []);
 
-  if (failed) {
-    return <span className="hidden items-center gap-1.5 text-xs text-destructive lg:inline-flex"><CircleAlert className="size-3.5" /> Systemfel</span>;
-  }
   if (!status?.services) {
-    return <span className="hidden items-center gap-1.5 text-xs text-muted-foreground lg:inline-flex"><LoaderCircle className="size-3.5 animate-spin" /> Kontrollerar</span>;
+    if (consecutiveFailures >= 3) {
+      return <span className="hidden min-w-48 items-center justify-end gap-1.5 text-xs text-destructive lg:inline-flex"><CircleAlert className="size-3.5" /> Systemfel</span>;
+    }
+    return <span className="hidden min-w-48 items-center justify-end gap-1.5 text-xs text-muted-foreground lg:inline-flex"><LoaderCircle className="size-3.5 animate-spin" /> Kontrollerar</span>;
   }
 
-  const ready = status.services.database === 'connected' && status.services.worker === 'running';
-  const gmailReady = status.services.gmail === 'connected';
+  const databaseReady = status.services.database?.status === 'HEALTHY';
+  const workerReady = status.services.worker?.status === 'HEALTHY' && status.services.worker.fresh === true;
+  const ready = databaseReady && workerReady;
+  const gmailReady = status.services.gmail?.connected === true
+    && status.services.gmail.status === 'HEALTHY'
+    && status.services.gmail.fresh === true;
   return (
-    <div className="hidden items-center gap-3 lg:flex">
+    <div className="hidden min-w-48 items-center justify-end gap-3 lg:flex">
       <span className={ready ? 'inline-flex items-center gap-1.5 text-xs text-emerald-700' : 'inline-flex items-center gap-1.5 text-xs text-amber-700'}>
         {ready ? <CircleCheck className="size-3.5" /> : <CircleAlert className="size-3.5" />}
         {ready ? 'System redo' : 'Kontroll krävs'}

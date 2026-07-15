@@ -1,6 +1,6 @@
 import { PrismaClient } from '@prisma/client'
-import { PrismaPg } from '@prisma/adapter-pg'
-import { Pool } from 'pg'
+import { PrismaBetterSqlite3 } from '@prisma/adapter-better-sqlite3'
+import os from 'node:os'
 import { tenantStore } from './tenant'
 
 // Models that carry a `user_id` and must be isolated per tenant.
@@ -14,10 +14,27 @@ const TENANT_MODELS = new Set([
   'SubmissionIntent',
   'ApplyRun',
   'ApplyTask',
+  'ExternalAgentRun',
   'ProfileNode',
   'RunCost',
   'DeadLetter',
   'SourceRun',
+  'SourceCursorState',
+  'SourceCircuitState',
+  'DeliveryOutbox',
+  'SubmissionEvidence',
+  'SideEffectGrant',
+  'SubmitQuotaReservation',
+  'AutopilotRun',
+  'EvaluationTask',
+  'CandidateFact',
+  'CandidateAnswer',
+  'ServiceHeartbeat',
+  'BudgetReservation',
+  'BrowserLease',
+  'PortalCredential',
+  'TelegramUpdate',
+  'DevicePairing',
 ])
 
 // Operations whose `where` we scope by user_id. (findUnique is safe on its own
@@ -31,19 +48,11 @@ const DATA_SCOPED = new Set(['create', 'createMany', 'upsert'])
 const globalForPrisma = globalThis as unknown as { prisma: PrismaClient | undefined }
 
 function createPrismaClient() {
-  const connectionString = process.env.DATABASE_URL
-  if (!connectionString) throw new Error('DATABASE_URL is not set')
-
-  // Cap connections per serverless instance and release idle ones fast, so we
-  // don't exhaust Supabase's pooler (EMAXCONNSESSION, max 15 in session mode)
-  // across many short-lived Fluid Compute instances.
-  const pool = new Pool({
-    connectionString,
-    max: Number(process.env.PG_POOL_MAX ?? '1'),
-    idleTimeoutMillis: 2_000,
-    connectionTimeoutMillis: 10_000,
-  })
-  const adapter = new PrismaPg(pool)
+  const connectionString = process.env.DATABASE_URL ?? `file:${os.homedir()}/.nexus-data/nexus-v3.db`
+  const adapter = new PrismaBetterSqlite3(
+    { url: connectionString },
+    { timestampFormat: 'iso8601' },
+  )
 
   const base = new PrismaClient({
     adapter,

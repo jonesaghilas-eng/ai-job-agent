@@ -1,9 +1,13 @@
 import { NextResponse } from 'next/server';
 import { withUser } from '@/lib/with-tenant';
 import { prisma } from '@/lib/db';
-import { parsePreferences, sanitizePreferences, searchQueries } from '@/lib/preferences';
+import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
 import { listEnabledSources } from '@/lib/sources';
 import { PROVIDERS, isProviderId } from '@/lib/providers';
+import { buildDeterministicSearchPlan } from '@/lib/search-strategy';
+import { resolveLlmForUser } from '@/lib/ai-tasks';
+import { OPENROUTER_CONSENT_VERSION } from '@/lib/openrouter';
+import { AUTONOMY_POLICY_VERSION } from '@/lib/autonomy/policy';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -15,24 +19,20 @@ export const dynamic = 'force-dynamic';
 export async function GET() {
   return withUser(async (user) => {
     const prefs = parsePreferences(user.preferences_json);
-    const queries = prefs.queries.length ? searchQueries(prefs) : [];
+    const searchPlan = buildDeterministicSearchPlan(prefs);
+    const queries = searchPlan.roleFamilies.map((family) => family.role);
 
     // Only real LLM keys — the ApiKey table also holds non-LLM secrets (Telegram
     // token, session cookies) which must not be mistaken for the provider key.
-    const preferredProvider = user.default_provider && isProviderId(user.default_provider)
-      ? user.default_provider
-      : null;
-    const key =
-      (preferredProvider
-        ? await prisma.apiKey.findFirst({
-            where: { user_id: user.id, is_active: true, provider: preferredProvider },
-            orderBy: { updated_at: 'desc' },
-          })
-        : null) ??
-      (await prisma.apiKey.findFirst({
-        where: { user_id: user.id, is_active: true, provider: { in: Object.keys(PROVIDERS) } },
-        orderBy: { updated_at: 'desc' },
-      }));
+    const key = await prisma.apiKey.findFirst({
+      where: {
+        user_id: user.id,
+        is_active: true,
+        provider: 'openrouter',
+        ciphertext: 'KEYCHAIN_REF:OPENROUTER_API_KEY',
+      },
+      orderBy: { updated_at: 'desc' },
+    });
 
     // Models the user can pick from for THIS run (cover-letter model). Derived from
     // their active key's provider, de-duped by id. Scoring stays on a JSON-safe
@@ -49,12 +49,31 @@ export async function GET() {
       user.premium_model && models.some((m) => m.id === user.premium_model)
         ? user.premium_model
         : models[0]?.id ?? null;
+    const llm = key ? await resolveLlmForUser(user) : null;
 
     return NextResponse.json({
       queries,
+      searchPlan: {
+        roleFamilies: searchPlan.roleFamilies.map((family) => ({
+          role: family.role,
+          queryCount: family.queries.length,
+          rationale: family.rationale,
+        })),
+        expandedQueries: searchPlan.queries,
+        excludedTerms: searchPlan.excludedTerms,
+        positiveSignals: searchPlan.positiveSignals,
+        qualityCriteria: searchPlan.qualityCriteria,
+      },
+      taskModels: llm ? {
+        search: llm.search.model,
+        score: llm.score.model,
+        rerank: llm.rerank.model,
+        cover: llm.cover.model,
+        browser: llm.browser.model,
+      } : null,
       sources: listEnabledSources(),
       hasCv: Boolean(user.cv_text && user.cv_text.trim()),
-      hasKey: Boolean(key),
+      hasKey: Boolean(key && prefs.external_model_consent_version === OPENROUTER_CONSENT_VERSION),
       models,
       defaultModel,
       minScore: prefs.min_score,
@@ -82,8 +101,17 @@ export async function POST(req: Request) {
   return withUser(async (user) => {
     const current = parsePreferences(user.preferences_json);
     const patch: Record<string, boolean | string | number> = {};
-    if (typeof body.autoApply === 'boolean') patch.auto_apply = body.autoApply;
-    if (typeof body.autoSubmit === 'boolean') patch.auto_submit = body.autoSubmit;
+    if (typeof body.autoApply === 'boolean') {
+      patch.auto_apply = body.autoApply;
+      patch.email_send_consent_version = body.autoApply ? AUTONOMY_POLICY_VERSION : '';
+    }
+    if (typeof body.autoSubmit === 'boolean') {
+      patch.auto_submit = body.autoSubmit;
+      patch.submit_consent_version = body.autoSubmit ? AUTONOMY_POLICY_VERSION : '';
+    }
+    if (typeof body.autoApply === 'boolean' || typeof body.autoSubmit === 'boolean') {
+      patch.autonomy_policy_version = AUTONOMY_POLICY_VERSION;
+    }
     if (typeof body.quietHours === 'string') patch.quiet_hours = body.quietHours;
     if (typeof body.dailyApplyCap === 'number') patch.daily_apply_cap = body.dailyApplyCap;
     const updated = sanitizePreferences(patch, current);

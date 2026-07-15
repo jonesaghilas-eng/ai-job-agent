@@ -57,7 +57,7 @@ const KEY_STEP = 1 + QUESTION_STEPS.length;
 const TOTAL_STEPS = KEY_STEP + 1; // CV + question groups + AI key
 
 // Ordered so the recommended (cheapest, JSON-safe) provider is first.
-const PROVIDER_ORDER: ProviderId[] = ['deepseek', 'openai', 'google', 'anthropic', 'xai'];
+const PROVIDER_ORDER: ProviderId[] = ['openrouter'];
 
 export default function OnboardingPage() {
   const router = useRouter();
@@ -73,9 +73,10 @@ export default function OnboardingPage() {
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
   const [strategy, setStrategy] = useState<Strategy | null>(null);
+  const [profileLoading, setProfileLoading] = useState(true);
 
   // AI key step
-  const [provider, setProvider] = useState<ProviderId>('deepseek');
+  const [provider, setProvider] = useState<ProviderId>('openrouter');
   const [apiKey, setApiKey] = useState('');
   const [savingKey, setSavingKey] = useState(false);
   const [keySaved, setKeySaved] = useState(false);
@@ -127,7 +128,8 @@ export default function OnboardingPage() {
           }
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => setProfileLoading(false));
   }, []);
 
   // Autosave everything typed (debounced) so nothing is lost — adjusting answers
@@ -198,14 +200,14 @@ export default function OnboardingPage() {
       const res = await fetch('/api/keys', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ provider, apiKey: key }),
+        body: JSON.stringify({ provider, apiKey: key, consentVersion: 'openrouter-redacted-v1' }),
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'Kunde inte spara nyckeln');
       setKeySaved(true);
       setKeyMask(data.key?.masked || null);
       setApiKey('');
-      toast.success('Nyckeln är sparad och krypterad.');
+      toast.success('Nyckeln är sparad i macOS Keychain.');
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Kunde inte spara nyckeln');
     } finally {
@@ -268,6 +270,19 @@ export default function OnboardingPage() {
     } finally {
       setSubmitting(false);
     }
+  }
+
+  // Keep navigation visually stable while the existing strategy is loaded. Without
+  // this guard, returning users briefly saw the first-time wizard before the API
+  // response switched the page to the completed strategy.
+  if (profileLoading) {
+    return (
+      <div className="mx-auto max-w-xl space-y-5 py-8" aria-busy="true" aria-label="Laddar strategi">
+        <div className="h-8 w-48 animate-pulse rounded bg-accent" />
+        <div className="h-4 w-full animate-pulse rounded bg-accent/70" />
+        <div className="h-56 animate-pulse rounded-lg border border-border bg-card" />
+      </div>
+    );
   }
 
   // ---------- Strategy result (final) ----------
@@ -460,8 +475,8 @@ export default function OnboardingPage() {
               <div className="flex items-start gap-2 rounded-md bg-accent/60 px-3 py-2.5 text-xs text-muted-foreground">
                 <Lock className="mt-0.5 size-3.5 shrink-0" />
                 <span>
-                  Nyckeln krypteras (AES-256) innan den sparas och används bara för dina egna körningar. Vi visar den
-                  aldrig igen i klartext. Du kan byta eller ta bort den när som helst under Inställningar.
+                  Nyckeln lagras endast i macOS Keychain. När du sparar godkänner du policy openrouter-redacted-v1:
+                  endast datareducerade uppgifter får skickas via OpenRouter, aldrig rå CV-text, credentials, OTP eller personnummer.
                 </span>
               </div>
             </>

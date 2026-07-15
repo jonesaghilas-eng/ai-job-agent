@@ -7,12 +7,15 @@ import { findInboxVerification } from '@/lib/apply/gmail-verification';
 import { GmailSendError } from '@/lib/apply/gmail';
 import { resolveWaitpoint, WaitpointNotOpenError } from '@/lib/waitpoint';
 import { recordEvent, JobEventType } from '@/lib/events';
+import {
+  APPLY_TOTAL_MAX_ATTEMPTS,
+  nextApplyPhaseAttempt,
+} from '@/lib/apply/retry-policy';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const LEASE_MS = 15 * 60 * 1000;
-const MAX_ATTEMPTS = 5;
 const VERIFICATION_LABEL = 'Verifieringskod eller magic link från e-post/SMS';
 
 function promptObject(prompt: unknown): { provider?: string | null; applyUrl?: string | null } {
@@ -64,10 +67,17 @@ export async function POST(req: Request) {
         status: { in: [ApplyTaskStatus.BROWSER_RUNNING, ApplyTaskStatus.PREPARING] },
         OR: [
           { lease_until: { lt: now } },
+          { phase_deadline_at: { lt: now } },
           { lease_until: null, updated_at: { lt: staleBefore } },
         ],
       },
-      select: { id: true, apply_run_id: true, attempt_count: true },
+      select: {
+        id: true,
+        apply_run_id: true,
+        attempt_count: true,
+        attempt_phase: true,
+        phase_attempt_count: true,
+      },
       take: limit,
     });
 
@@ -87,41 +97,38 @@ export async function POST(req: Request) {
         kind: 'ANSWER_QUESTION',
       },
       orderBy: { created_at: 'asc' },
-      select: { id: true, job_key: true, prompt: true },
+      select: { id: true, job_key: true, prompt: true, created_at: true },
       take: Math.min(limit, 50),
     });
     const inboxCandidates = inboxWaitpoints.filter((wp) => isInboxVerificationWaitpoint(wp.prompt));
 
     if (!dryRun) {
-      await Promise.all(
-        staleTasks.map((task) =>
-          prisma.applyTask.update({
-            where: { id: task.id },
-            data: task.attempt_count >= MAX_ATTEMPTS
-              ? {
-                  status: ApplyTaskStatus.FAILED,
-                  phase: 'MAINTENANCE_LEASE_EXPIRED',
-                  lease_until: null,
-                  worker_id: null,
-                  next_attempt_at: null,
-                  last_error: 'Worker lease expired after max attempts',
-                }
-              : {
-                  status: ApplyTaskStatus.RETRY_SCHEDULED,
-                  phase: 'MAINTENANCE_LEASE_EXPIRED_RETRY',
-                  lease_until: null,
-                  worker_id: null,
-                  next_attempt_at: now,
-                },
-          }),
-        ),
-      );
+      for (const task of staleTasks) {
+        const phaseAttempt = nextApplyPhaseAttempt(task.attempt_phase, task.phase_attempt_count, 'WORKER_STAGNATED');
+        const exhausted = phaseAttempt.exhausted || task.attempt_count >= APPLY_TOTAL_MAX_ATTEMPTS;
+        await prisma.applyTask.update({
+          where: { id: task.id },
+          data: {
+            status: exhausted ? ApplyTaskStatus.FAILED : ApplyTaskStatus.RETRY_SCHEDULED,
+            phase: exhausted ? 'WORKER_STAGNATION_EXHAUSTED' : 'WORKER_STAGNATION_RETRY',
+            attempt_phase: phaseAttempt.phase,
+            phase_attempt_count: phaseAttempt.count,
+            phase_deadline_at: null,
+            lease_until: null,
+            worker_id: null,
+            next_attempt_at: exhausted ? null : now,
+            last_error: exhausted
+              ? 'Worker made no progress in this phase after three attempts'
+              : 'Worker progress deadline expired; task recovered for retry',
+          },
+        });
+      }
 
       await prisma.submissionIntent.updateMany({
         where: { id: { in: staleIntentJobs.map((intent) => intent.id) } },
         data: {
-          status: 'FAILED',
-          last_error: 'Maintenance reset stale in-flight submit; worker will verify before any future retry',
+          status: 'RECOVERING',
+          last_error: 'Osäker in-flight submit väntar på portal- eller Gmail-verifiering; får inte blindskickas igen.',
         },
       });
     }
@@ -138,7 +145,7 @@ export async function POST(req: Request) {
     if (!dryRun && inboxCandidates.length > 0) {
       const jobs = await prisma.job.findMany({
         where: { id: { in: [...new Set(inboxCandidates.map((wp) => wp.job_key))] } },
-        select: { id: true, user_id: true, company: true, apply_target: true, url: true },
+        select: { id: true, user_id: true, title: true, company: true, apply_target: true, url: true },
       });
       const jobsById = new Map(jobs.map((job) => [job.id, job]));
       const users = await prisma.user.findMany({
@@ -165,8 +172,10 @@ export async function POST(req: Request) {
           const verification = await findInboxVerification(user, {
             provider: prompt.provider,
             company: job.company,
+            jobTitle: job.title,
             applyUrl,
             expectedEmail: user.gmail_email ?? user.email,
+            createdAfter: wp.created_at,
           });
           if (!verification.found) continue;
           const value = verification.kind === 'magic_link' ? verification.magicLink : verification.code;
@@ -202,7 +211,6 @@ export async function POST(req: Request) {
                     ApplyTaskStatus.BLOCKED_HUMAN,
                     ApplyTaskStatus.FAILED,
                     ApplyTaskStatus.RETRY_SCHEDULED,
-                    ApplyTaskStatus.SUBMIT_UNVERIFIED,
                   ],
                 },
               },

@@ -3,12 +3,17 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
 import { encryptSecret } from '@/lib/crypto';
+import {
+  oauthStateCookieMatches,
+  safeLocalPath,
+  verifyGmailOAuthState,
+} from '@/lib/oauth-state';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 function callbackUrl(req: Request): string {
-  return new URL('/api/gmail/callback', req.url).href;
+  return process.env.GOOGLE_REDIRECT_URI ?? new URL('/api/gmail/callback', req.url).href;
 }
 
 async function tokenInfo(accessToken: string): Promise<{ email?: string; scope?: string }> {
@@ -30,7 +35,8 @@ export async function GET(req: Request) {
   const error = url.searchParams.get('error');
   const cookieStore = await cookies();
   const expectedState = cookieStore.get('gmail_oauth_state')?.value;
-  const next = cookieStore.get('gmail_oauth_next')?.value || '/profile';
+  const verifiedState = verifyGmailOAuthState(state);
+  const next = safeLocalPath(verifiedState?.next);
 
   const redirect = (reason: string) => {
     const target = new URL(next, url.origin);
@@ -41,14 +47,19 @@ export async function GET(req: Request) {
     return res;
   };
 
+  if (!state || !expectedState || !verifiedState || !oauthStateCookieMatches(state, expectedState)) {
+    return redirect('state_mismatch');
+  }
+
+  const user = await getCurrentUser();
+  if (user.id !== verifiedState.sub) return redirect('state_subject_mismatch');
   if (error) return redirect(`oauth_${error}`);
-  if (!code || !state || !expectedState || state !== expectedState) return redirect('state_mismatch');
+  if (!code) return redirect('missing_code');
 
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
   if (!clientId || !clientSecret) return redirect('missing_google_client');
 
-  const user = await getCurrentUser();
   const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -62,8 +73,9 @@ export async function GET(req: Request) {
   });
 
   if (!tokenRes.ok) {
-    const detail = await tokenRes.text();
-    console.error('gmail/callback token exchange failed:', detail);
+    // Provider bodies can echo request details. Keep OAuth codes/tokens out of
+    // desktop logs and retain only the status needed for diagnostics.
+    console.error('gmail/callback token exchange failed with status:', tokenRes.status);
     return redirect('token_exchange_failed');
   }
 

@@ -26,6 +26,11 @@ export async function POST(_req: Request, { params }: { params: Promise<{ id: st
           lease_until: null,
           worker_id: null,
           last_error: null,
+          attempt_count: 0,
+          attempt_phase: null,
+          phase_attempt_count: 0,
+          phase_started_at: null,
+          phase_deadline_at: null,
         },
       });
       await tx.job.updateMany({

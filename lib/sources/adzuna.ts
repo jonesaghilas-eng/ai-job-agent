@@ -1,4 +1,11 @@
-import type { JobSource, RawJob } from './types';
+import {
+  numericSourceCursor,
+  sourceFetchFailure,
+  sourceFetchSuccess,
+  SourceRequestError,
+  type JobSource,
+  type RawJob,
+} from './types';
 
 interface AdzunaResult {
   title?: string;
@@ -6,6 +13,11 @@ interface AdzunaResult {
   redirect_url?: string;
   company?: { display_name?: string };
   location?: { display_name?: string };
+}
+
+interface AdzunaResponse {
+  count?: number;
+  results?: AdzunaResult[];
 }
 
 /**
@@ -17,30 +29,31 @@ interface AdzunaResult {
 export const adzunaSource: JobSource = {
   id: 'adzuna',
   isEnabled: () => Boolean(process.env.ADZUNA_APP_ID && process.env.ADZUNA_APP_KEY),
-  async fetch(query, limit, offset = 0) {
+  async fetch(request) {
     const appId = process.env.ADZUNA_APP_ID;
     const appKey = process.env.ADZUNA_APP_KEY;
-    if (!appId || !appKey) return [];
+    if (!appId || !appKey) {
+      return sourceFetchFailure(request.cursor, new Error('ADZUNA_CONFIG_MISSING'));
+    }
 
     const country = process.env.ADZUNA_COUNTRY || 'gb';
-    const page = Math.floor(offset / Math.max(1, limit)) + 1; // Adzuna paginates by page number
+    const offset = numericSourceCursor(request.cursor);
+    const page = Math.floor(offset / Math.max(1, request.limit)) + 1; // Adzuna paginates by page number
     const params = new URLSearchParams({
       app_id: appId,
       app_key: appKey,
-      what: query,
-      results_per_page: String(limit),
+      what: request.query,
+      results_per_page: String(request.limit),
       'content-type': 'application/json',
     });
     const url = `https://api.adzuna.com/v1/api/jobs/${country}/search/${page}?${params.toString()}`;
 
     try {
-      const res = await fetch(url, { headers: { Accept: 'application/json' } });
-      if (!res.ok) {
-        console.error('Adzuna fetch failed', res.status, res.statusText);
-        return [];
-      }
-      const data: { results?: AdzunaResult[] } = await res.json();
-      return (data.results ?? [])
+      const res = await fetch(url, { signal: AbortSignal.timeout(20_000), headers: { Accept: 'application/json' } });
+      if (!res.ok) throw SourceRequestError.fromResponse(res);
+      const data = await res.json() as AdzunaResponse;
+      const results = data.results ?? [];
+      const items = results
         .filter((r): r is AdzunaResult & { redirect_url: string } => Boolean(r.redirect_url))
         .map((r): RawJob => ({
           title: r.title || 'Unknown Title',
@@ -52,9 +65,12 @@ export const adzunaSource: JobSource = {
           applyTarget: r.redirect_url,
           source: 'adzuna',
         }));
+      const nextOffset = offset + request.limit;
+      const exhausted = results.length < request.limit
+        || (typeof data.count === 'number' && nextOffset >= data.count);
+      return sourceFetchSuccess(items, String(nextOffset), exhausted);
     } catch (error) {
-      console.error('Adzuna error:', error);
-      return [];
+      return sourceFetchFailure(request.cursor, error);
     }
   },
 };

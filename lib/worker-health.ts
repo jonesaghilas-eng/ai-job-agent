@@ -79,7 +79,6 @@ export async function getWorkerMetrics(
       failed,
       skyvernCooldownUntil,
       stagehandCooldownUntil,
-      browserbaseCooldownUntil,
     ] = await Promise.all([
       prisma.applyTask.count({ where: { status: 'QUEUED' } }),
       prisma.applyTask.count({
@@ -94,7 +93,6 @@ export async function getWorkerMetrics(
       prisma.applyTask.count({ where: { status: 'FAILED' } }),
       prisma.workerState.findUnique({ where: { key: 'skyvern:cooldown' } }),
       prisma.workerState.findUnique({ where: { key: 'stagehand:cooldown' } }),
-      prisma.workerState.findUnique({ where: { key: 'browserbase:cooldown' } }),
     ]);
 
     return Response.json({
@@ -107,9 +105,6 @@ export async function getWorkerMetrics(
       skyvernCooldownUntil: parseNumberState(skyvernCooldownUntil?.value ?? null),
       stagehandCooldownUntil: parseNumberState(
         stagehandCooldownUntil?.value ?? null,
-      ),
-      browserbaseCooldownUntil: parseNumberState(
-        browserbaseCooldownUntil?.value ?? null,
       ),
     });
   } catch (e) {

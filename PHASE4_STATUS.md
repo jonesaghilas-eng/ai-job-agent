@@ -123,7 +123,7 @@ After Phase 4 the app is stable enough to shift from checklist-driven hardening 
 1. **Run a real apply run end-to-end** and capture the first failures from actual portals.
 2. **Fix the top 3 portal-specific blockers** that appear during real usage.
 3. **Add per-run and per-day budget kill-switches** based on actual cost data.
-4. **Refresh model prices/capabilities** from OpenRouter daily and cache in `.nexus-local/openrouter-prices.json`.
+4. **Refresh model prices/capabilities** from OpenRouter daily and cache in `.nexus-data/openrouter-prices.json`.
 5. **Build one user-facing feature** that makes the worker/agent output more useful (e.g., better dashboard, failure summary, or apply run analytics).
 
 I do not recommend continuing the phase-style infrastructure work until Phase 5 has delivered concrete value from real usage.

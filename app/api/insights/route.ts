@@ -6,7 +6,7 @@ import { withUser } from '@/lib/with-tenant';
 export async function GET() {
   try {
     return await withUser(async (user) => {
-    const [byAction, byModel, totals, bucketRows] = await Promise.all([
+    const [byAction, byModel, totals, scoredJobs] = await Promise.all([
       prisma.aiLog.groupBy({
         by: ['action'],
         _count: { _all: true },
@@ -14,17 +14,15 @@ export async function GET() {
       }),
       prisma.aiLog.groupBy({ by: ['model_version'], _count: { _all: true } }),
       prisma.aiLog.aggregate({ _count: { _all: true }, _avg: { latency_ms: true } }),
-      // Bucket scores into deciles in the DB. Raw SQL bypasses the tenant
-      // extension, so scope by user_id explicitly.
-      prisma.$queryRaw<{ bucket: number; count: number }[]>`
-        SELECT LEAST(width_bucket(score, 0, 1, 10), 10) AS bucket, COUNT(*)::int AS count
-        FROM "Job" WHERE score IS NOT NULL AND user_id = ${user.id} GROUP BY 1`,
+      prisma.job.findMany({ where: { user_id: user.id, score: { not: null } }, select: { score: true } }),
     ]);
 
-    const scoreDistribution = Array.from({ length: 10 }, (_, i) => ({
-      label: `${i * 10}–${i * 10 + 10}`,
-      count: Number(bucketRows.find((r) => Number(r.bucket) === i + 1)?.count ?? 0),
-    }));
+    const buckets = Array.from({ length: 10 }, () => 0);
+    for (const job of scoredJobs) {
+      const normalized = Math.max(0, Math.min(1, Number(job.score ?? 0)));
+      buckets[Math.min(9, Math.floor(normalized * 10))] += 1;
+    }
+    const scoreDistribution = buckets.map((count, i) => ({ label: `${i * 10}–${i * 10 + 10}`, count }));
 
     return NextResponse.json({
       success: true,

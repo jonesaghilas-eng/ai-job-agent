@@ -5,7 +5,7 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { toast } from 'sonner';
-import { Save, ArrowLeft, Globe, Loader2, AlertTriangle, RefreshCw, ShieldCheck, Clock, UserPlus, KeyRound, ExternalLink, Cpu, Database, Brain, HardDrive, Contact, Bot, PlugZap, Wrench, Star, Check, User } from 'lucide-react';
+import { Save, ArrowLeft, Globe, Loader2, AlertTriangle, RefreshCw, ShieldCheck, UserPlus, KeyRound, ExternalLink, Cpu, Database, Brain, HardDrive, Contact, Bot, PlugZap, Wrench, Star, Check, User } from 'lucide-react';
 import Link from 'next/link';
 import { PageHeader } from '@/components/ui/page-header';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
@@ -54,7 +54,7 @@ export default function ProfilePage() {
     defaultValues: {
       name: '', locations: '', remote: 'any', employment_types: '',
       seniority: '', min_salary: '', currency: 'SEK', industries: '', must_have: '',
-      exclude_keywords: '', exclude_companies: '', languages: '', min_score: 0.75, tone: '', notes: '',
+      exclude_keywords: '', exclude_companies: '', languages: '', min_score: 0.85, tone: '', notes: '',
     },
   });
 
@@ -81,7 +81,7 @@ export default function ProfilePage() {
             exclude_keywords: csv(pref.exclude_keywords),
             exclude_companies: csv(pref.exclude_companies),
             languages: csv(pref.languages),
-            min_score: pref.min_score ?? 0.75,
+            min_score: pref.min_score ?? 0.85,
             tone: pref.tone ?? '',
             notes: pref.notes ?? '',
           });
@@ -236,13 +236,13 @@ export default function ProfilePage() {
           {!loading && <CvViewer initialText={cvText} initialCompiled={compiledProfile} />}
           <ApplicationInfoCard />
           <ApplyAccountCard />
-          <LoginSessionsCard />
+          <CookieImportCard />
         </TabsContent>
 
         <TabsContent value="integrations" className="space-y-6">
+          <ApplyBrowserCard />
           <GmailVerificationCard />
           <TelegramCard />
-          <ApplyBrowserCard />
         </TabsContent>
 
         <TabsContent value="system">
@@ -256,11 +256,14 @@ export default function ProfilePage() {
 type LocalSystemStatus = {
   machine: { totalMemory: number; freeMemory: number; loadAverage: number; cpuCount: number };
   services: {
-    database: string; worker: string; stagehand: string; stagehandProvider: string | null;
-    stagehandModel: string | null; skyvern: string; skyvernMemory: string | null;
-    gmailOAuth: string; gmail: string;
+    database: { status: string; fresh: boolean };
+    worker: { status: string; fresh: boolean; lastSuccessAt?: string | null; lastError?: string | null };
+    stagehand: { status: string; model: string; owned: boolean };
+    skyvern: { status: string; memoryBytes?: number | null; memory?: string | null };
+    gmailOAuth: string;
+    gmail: { status: string; fresh: boolean; connected: boolean; email?: string | null; lastSweepAt?: string | null };
   };
-  storage: { jobs: number; applications: number; events: number; profileNodes: number; browserProfileBytes: number };
+  storage: { jobs: number; applications: number; events: number; candidateFacts: number; browserProfileBytes: number };
 };
 
 function formatBytes(value: number) {
@@ -289,8 +292,8 @@ function LocalSystemCard() {
     return () => { active = false; };
   }, []);
   if (!loading && !status) return null;
-  const ready = status?.services.stagehand === 'ready';
-  const gmail = status?.services.gmail === 'connected';
+  const ready = status?.services.stagehand.status === 'HEALTHY' && status?.services.worker.fresh === true;
+  const gmail = status?.services.gmail.connected === true && status?.services.gmail.fresh === true;
   return (
     <Card>
       <CardHeader>
@@ -308,15 +311,15 @@ function LocalSystemCard() {
         {loading && !status ? <Skeleton className="h-32 w-full" /> : status && (
           <div className="space-y-4">
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <div className="rounded-md border p-3"><Database className="mb-2 size-4 text-emerald-600" /><p className="text-sm font-medium">Postgres ansluten</p><p className="text-xs text-muted-foreground">{status.storage.jobs} jobb · {status.storage.applications} ansökningar</p></div>
-              <div className="rounded-md border p-3"><Brain className={`mb-2 size-4 ${ready ? 'text-emerald-600' : 'text-amber-600'}`} /><p className="text-sm font-medium">Stagehand {ready ? 'redo' : 'saknar modell'}</p><p className="truncate text-xs text-muted-foreground">{status.services.stagehandProvider ?? 'ingen'} · {status.services.stagehandModel ?? 'ingen modell'}</p></div>
-              <div className="rounded-md border p-3"><Cpu className="mb-2 size-4 text-blue-600" /><p className="text-sm font-medium">Skyvern {status.services.skyvern === 'running' ? 'aktiv' : 'sover'}</p><p className="text-xs text-muted-foreground">Startas vid behov{status.services.skyvernMemory ? ` · ${status.services.skyvernMemory}` : ''}</p></div>
+              <div className="rounded-md border p-3"><Database className="mb-2 size-4 text-emerald-600" /><p className="text-sm font-medium">SQLite ansluten</p><p className="text-xs text-muted-foreground">{status.storage.jobs} jobb · {status.storage.applications} ansökningar</p></div>
+              <div className="rounded-md border p-3"><Brain className={`mb-2 size-4 ${ready ? 'text-emerald-600' : 'text-amber-600'}`} /><p className="text-sm font-medium">Stagehand {ready ? 'redo' : 'väntar på worker'}</p><p className="truncate text-xs text-muted-foreground">{status.services.stagehand.model} · lokal browserägare</p></div>
+              <div className="rounded-md border p-3"><Cpu className="mb-2 size-4 text-blue-600" /><p className="text-sm font-medium">Skyvern {status.services.skyvern.status === 'HEALTHY' ? 'aktiv' : status.services.skyvern.status === 'SLEEPING' ? 'sover' : 'avstängd'}</p><p className="text-xs text-muted-foreground">Startas vid behov{status.services.skyvern.memoryBytes ? ` · ${formatBytes(status.services.skyvern.memoryBytes)}` : status.services.skyvern.memory ? ` · ${status.services.skyvern.memory}` : ''}</p></div>
               <div className="rounded-md border p-3"><HardDrive className="mb-2 size-4 text-violet-600" /><p className="text-sm font-medium">Browserprofil {formatBytes(status.storage.browserProfileBytes)}</p><p className="text-xs text-muted-foreground">Cookies och portalinloggningar lokalt</p></div>
             </div>
             <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-muted-foreground">
               <span>RAM: {formatBytes(status.machine.totalMemory - status.machine.freeMemory)} / {formatBytes(status.machine.totalMemory)}</span>
               <span>CPU-belastning: {status.machine.loadAverage.toFixed(1)}</span>
-              <span>{status.storage.events} händelser · {status.storage.profileNodes} minnesnoder</span>
+              <span>{status.storage.events} händelser · {status.storage.candidateFacts} verifierade profilfakta</span>
               <span className={gmail ? 'text-emerald-700' : 'text-amber-700'}>Gmail: {gmail ? 'ansluten' : 'behöver engångsgodkännande'}</span>
             </div>
           </div>
@@ -360,11 +363,9 @@ const APPLICATION_FIELDS: { key: string; label: string; placeholder?: string }[]
   { key: 'portfolio', label: 'Portfolio/hemsida' },
   { key: 'github', label: 'GitHub-URL' },
   { key: 'driving_license', label: 'Körkort', placeholder: 'B' },
-  { key: 'education_level', label: 'Högsta utbildningsnivå' },
   { key: 'degree', label: 'Examen/program' },
   { key: 'school', label: 'Skola/universitet' },
   { key: 'graduation_year', label: 'Examensår' },
-  { key: 'experience_years', label: 'År relevant erfarenhet' },
   { key: 'reference', label: 'Referens', placeholder: 'Fyll bara om du vill att agenten använder referens' },
 ];
 
@@ -377,11 +378,10 @@ const LOGIN_PORTALS = [
 ];
 
 /**
- * One-time login per portal: opens a REAL browser window where the user logs in
- * herself; her cookies are then saved and reused so the agent applies as her.
- * Browserbase powers only the login window — applies run free and local.
+ * Advanced fallback for importing a session from another browser. Normal login
+ * happens in the Stagehand-owned persistent browser below.
  */
-function LoginSessionsCard() {
+function CookieImportCard() {
   const [sessions, setSessions] = useState<{ provider: string; count: number }[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [importFor, setImportFor] = useState<string | null>(null);
@@ -417,14 +417,15 @@ function LoginSessionsCard() {
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="flex items-center gap-2"><KeyRound className="size-4" /> Inloggningar (valfritt)</CardTitle>
+        <CardTitle className="flex items-center gap-2"><KeyRound className="size-4" /> Avancerad cookieimport</CardTitle>
         <CardDescription>
-          De flesta svenska portaler behöver ingen inloggning. För de som gör det (t.ex. Workday): logga in i din egen webbläsare,
-          exportera dina cookies med tillägget <b>Cookie-Editor</b> (klicka <i>Export → JSON</i>) och klistra in dem här. Då ansöker
-          agenten som dig — helt lokalt och gratis, ingen Browserbase, inga lösenord automatiseras.
+          Reservväg när en redan inloggad session behöver importeras från en annan Chrome-profil. Den normala vägen är den lokala loginbrowsern under Kopplingar.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-2">
+        <details>
+          <summary className="cursor-pointer text-sm font-medium">Visa cookieimport och anslutningstillägg</summary>
+          <div className="mt-3 space-y-2">
         <div className="mb-1 rounded-lg border border-brand/30 bg-brand/5 p-3">
           <p className="flex items-center gap-1.5 text-sm font-medium"><Star className="size-4 text-amber-500" aria-hidden="true" /> Enklast: ett-klicks-tillägg (rekommenderas)</p>
           <p className="mt-1 text-xs text-muted-foreground">
@@ -516,6 +517,8 @@ function LoginSessionsCard() {
             </div>
           )}
         </div>
+          </div>
+        </details>
       </CardContent>
     </Card>
   );
@@ -622,6 +625,7 @@ function GmailVerificationCard() {
     canSend?: boolean;
     needsReconnect?: boolean;
     error?: string;
+    checkedAt?: string;
   };
   const [status, setStatus] = useState<GmailStatus | null>(null);
   const [busy, setBusy] = useState(false);
@@ -694,6 +698,11 @@ function GmailVerificationCard() {
                 <span className={status.canRead ? 'text-emerald-700' : 'text-destructive'}>{status.canRead ? 'Läsning godkänd' : 'Läsning saknas'}</span>
                 <span className={status.canSend ? 'text-emerald-700' : 'text-destructive'}>{status.canSend ? 'Skicka godkänd' : 'Skicka saknas'}</span>
               </div>
+            )}
+            {status?.checkedAt && (
+              <p className="mt-1 text-xs text-muted-foreground">
+                Senast verifierad {new Date(status.checkedAt).toLocaleString('sv-SE')}
+              </p>
             )}
           </div>
           <div className="flex flex-wrap gap-2">
@@ -886,6 +895,7 @@ function ApplyAccountCard() {
         body: JSON.stringify({
           email: account.email,
           autoCreate: account.autoCreate,
+          portalAccountConsentVersion: account.autoCreate ? 'portal-account-v1' : '',
           password: clearPassword ? '' : password,
           clearPassword,
         }),
@@ -965,7 +975,7 @@ function ApplyAccountCard() {
               />
               <span>
                 <span className="block font-medium">Tillåt agenten att skapa kandidatkonton när portalen kräver det</span>
-                <span className="text-muted-foreground">Den använder mejlen och lösenordet ovan, accepterar nödvändiga kontovillkor, och fortsätter ansökan när kontot skapats.</span>
+                <span className="text-muted-foreground">Gäller version portal-account-v1 och endast verifierade ATS-domäner. Portalvillkor kräver ett separat samtycke och accepteras inte av denna inställning.</span>
               </span>
             </label>
 
@@ -987,7 +997,7 @@ function ApplyAccountCard() {
                 Spara apply-konto
               </Button>
               <p className="text-xs text-muted-foreground">
-                Lösenordet krypteras server-side och visas aldrig i webbläsaren efter sparning.
+                Lösenordet lagras endast i macOS Keychain och visas aldrig igen efter sparning.
               </p>
             </div>
           </>
@@ -997,195 +1007,159 @@ function ApplyAccountCard() {
   );
 }
 
-/**
- * One-click setup for the autonomous apply-browser. The operator wires one central
- * key; here the user just connects and logs in once — no CLI, no keys.
- */
-type ProviderHealth = {
-  provider: string;
-  status: 'unknown' | 'logged_in' | 'logged_out' | 'blocked';
-  lastCheckedAt: string | null;
-  loginUrl: string;
-  detail?: string | null;
-};
-
-type BrowserCockpitStatus = {
-  configured: boolean;
-  connected: boolean;
-  lastCheckedAt: string | null;
-  health: ProviderHealth[];
-  missingEnv?: string[];
-};
-
-const STATUS_COPY: Record<ProviderHealth['status'], { label: string; className: string }> = {
-  logged_in: { label: 'Inloggad', className: 'text-emerald-700' },
-  logged_out: { label: 'Login krävs', className: 'text-amber-700' },
-  blocked: { label: 'Blockerad', className: 'text-destructive' },
-  unknown: { label: 'Okänd', className: 'text-muted-foreground' },
-};
-
+/** Operational cockpit for the Stagehand-owned persistent local browser. */
 function ApplyBrowserCard() {
-  const [status, setStatus] = useState<BrowserCockpitStatus | null>(null);
-  const [busy, setBusy] = useState<'connect' | 'check' | null>(null);
+  const [status, setStatus] = useState<{
+    worker?: { status?: string; fresh?: boolean; lastSuccessAt?: string | null; lastError?: string | null };
+    stagehand?: { status?: string; owned?: boolean; model?: string };
+    storage?: { browserProfileBytes?: number };
+  } | null>(null);
+  const [sessions, setSessions] = useState<Array<{ provider: string; count: number }>>([]);
+  const [loginBrowser, setLoginBrowser] = useState<{
+    active: boolean;
+    sessionId?: string;
+    provider?: string;
+    startedAt?: string;
+  }>({ active: false });
+  const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    fetch('/api/browser')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => d && setStatus({
-        configured: Boolean(d.configured),
-        connected: Boolean(d.connected),
-        lastCheckedAt: d.lastCheckedAt ?? null,
-        health: Array.isArray(d.health) ? d.health : [],
-        missingEnv: Array.isArray(d.missingEnv) ? d.missingEnv : [],
-      }))
-      .catch(() => {});
+  const load = useCallback(async () => {
+    setBusy(true);
+    try {
+      const [systemResponse, sessionsResponse] = await Promise.all([
+        fetch('/api/local/system', { cache: 'no-store' }),
+        fetch('/api/apply/login', { cache: 'no-store' }),
+      ]);
+      const system = await systemResponse.json().catch(() => null);
+      const stored = await sessionsResponse.json().catch(() => null);
+      if (systemResponse.ok && system?.success) {
+        setStatus({ worker: system.services?.worker, stagehand: system.services?.stagehand, storage: system.storage });
+      }
+      if (sessionsResponse.ok && stored?.success) {
+        setSessions(Array.isArray(stored.sessions) ? stored.sessions : []);
+        setLoginBrowser(stored.loginBrowser?.active ? stored.loginBrowser : { active: false });
+      }
+    } finally {
+      setBusy(false);
+    }
   }, []);
 
-  async function connect(provider?: string) {
-    setBusy('connect');
+  useEffect(() => {
+    const initial = window.setTimeout(() => void load(), 0);
+    return () => window.clearTimeout(initial);
+  }, [load]);
+
+  const healthy = status?.worker?.status === 'HEALTHY'
+    && status.worker.fresh === true
+    && status.stagehand?.status === 'HEALTHY'
+    && status.stagehand.owned === true;
+  const profileMb = ((status?.storage?.browserProfileBytes ?? 0) / 1024 / 1024).toFixed(1);
+
+  async function openLoginBrowser(provider: string) {
+    setBusy(true);
     try {
-      const res = await fetch('/api/browser', {
+      const response = await fetch('/api/apply/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider }),
+        body: JSON.stringify({ action: 'start', provider }),
       });
-      const d = await res.json().catch(() => ({ success: false }));
-      if (!res.ok || !d.success) {
-        if (d.quotaExhausted) {
-          toast.warning('Browserbase-kvoten är slut. Autopilot kör lokal Stagehand/Chromium; live login-browser är pausad tills kvoten är löst.');
-          return;
-        }
-        toast.error(d.error ?? 'Kunde inte starta webbläsaren.');
-        return;
-      }
-      window.open(d.liveViewUrl, '_blank', 'noopener,noreferrer');
-      toast.success(provider ? `Logga in på ${provider} i fliken som öppnades.` : 'Logga in i fliken som öppnades, stäng den sen.');
-      setStatus((s) => (s ? { ...s, connected: true } : s));
-    } catch {
-      toast.error('Kunde inte starta webbläsaren.');
+      const data = await response.json().catch(() => null) as { success?: boolean; error?: string } | null;
+      if (!response.ok || !data?.success) throw new Error(data?.error ?? 'Loginbrowsern kunde inte öppnas');
+      toast.success(`Loginbrowser öppnad för ${provider}. Logga in och välj sedan Klar.`);
+      await load();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Loginbrowsern kunde inte öppnas');
     } finally {
-      setBusy(null);
+      setBusy(false);
     }
   }
 
-  async function checkSessions() {
-    setBusy('check');
+  async function finishLoginBrowser() {
+    setBusy(true);
     try {
-      const res = await fetch('/api/browser', { method: 'PUT' });
-      const d = await res.json().catch(() => ({ success: false }));
-      if (!res.ok || !d.success) {
-        if (d.quotaExhausted) {
-          toast.warning('Browserbase-kvoten är slut. Session-check är pausad, men lokala workern fortsätter.');
-          return;
-        }
-        toast.error(d.error ?? 'Kunde inte kontrollera sessioner.');
-        return;
-      }
-      setStatus({
-        configured: Boolean(d.configured),
-        connected: Boolean(d.connected),
-        lastCheckedAt: d.lastCheckedAt ?? null,
-        health: Array.isArray(d.health) ? d.health : [],
-        missingEnv: Array.isArray(d.missingEnv) ? d.missingEnv : [],
+      const response = await fetch('/api/apply/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'finish',
+          provider: loginBrowser.provider ?? 'Generic',
+          sessionId: loginBrowser.sessionId,
+        }),
       });
-      toast.success('Sessioner kontrollerade.');
-    } catch {
-      toast.error('Kunde inte kontrollera sessioner.');
+      const data = await response.json().catch(() => null) as { success?: boolean; error?: string; requeued?: number } | null;
+      if (!response.ok || !data?.success) throw new Error(data?.error ?? 'Loginbrowsern kunde inte avslutas');
+      toast.success(`Session sparad i browserprofilen${data.requeued ? ` · ${data.requeued} jobb återköade` : ''}.`);
+      await load();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Loginbrowsern kunde inte avslutas');
     } finally {
-      setBusy(null);
+      setBusy(false);
     }
   }
-
-  const healthy = status?.health.some((h) => h.status === 'logged_in') ?? false;
-  const needsAttention = status?.health.some((h) => h.status === 'logged_out' || h.status === 'blocked') ?? false;
 
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="flex items-center gap-2"><Globe className="size-5" /> Apply Browser Cockpit</CardTitle>
+        <CardTitle className="flex items-center gap-2"><Globe className="size-5" /> Lokal ansökningsbrowser</CardTitle>
         <CardDescription>
-          Agenten använder en persistent Browserbase-session med dina egna inloggningar och cookies. Det är starkt
-          rekommenderat för externa ansökningssajter och full autopilot. BankID, 2FA och verifieringskoder kräver fortfarande dig.
+          Stagehand äger en persistent Chromium-profil på din Mac. Playwright och eventuell Skyvern-eskalering använder samma leasade session, aldrig parallellt.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         {status === null ? (
-          <div className="space-y-2">
-            <Skeleton className="h-10 w-full" />
-            <Skeleton className="h-24 w-full" />
-          </div>
-        ) : !status.configured ? (
-          <p className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-sm text-amber-900">
-            Browserbase är inte aktiverat ännu. Saknas: {(status.missingEnv?.length ? status.missingEnv : ['BROWSERBASE_API_KEY']).join(', ')}.
-            Sätt nyckeln i .env.local för att använda persistent inloggad apply-browser med cookies.
-          </p>
+          <Skeleton className="h-24 w-full" />
         ) : (
-          <div className="space-y-4">
-            <p className="rounded-lg border border-border bg-muted/30 p-3 text-sm text-muted-foreground">
-              Om Browserbase svarar 402 kör autopilot vidare lokalt med Stagehand/Chromium. Login-browser och session-check behöver Browserbase-kvot, men själva ansökningskön ska inte stanna på det.
-            </p>
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/30 p-3">
-              <span className={`inline-flex items-center gap-1.5 text-sm ${status.connected ? healthy ? 'text-emerald-700' : 'text-amber-700' : 'text-muted-foreground'}`}>
-                {status.connected ? healthy ? <ShieldCheck className="size-4" /> : <Clock className="size-4" /> : <AlertTriangle className="size-4" />}
-                {status.connected
-                  ? healthy
-                    ? 'Ansluten och minst en session ser inloggad ut.'
-                    : 'Ansluten, men kör session-check eller uppdatera login.'
-                  : 'Ingen apply-browser kopplad ännu.'}
+          <>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-y border-border py-3">
+              <span className={`inline-flex items-center gap-2 text-sm font-medium ${healthy ? 'text-emerald-700' : 'text-amber-700'}`}>
+                {healthy ? <ShieldCheck className="size-4" /> : <AlertTriangle className="size-4" />}
+                {healthy ? 'Stagehand och worker är redo' : 'Browsermotorn behöver kontroll'}
               </span>
-              <div className="flex flex-wrap gap-2">
-                <Button variant="outline" size="sm" disabled={Boolean(busy)} onClick={() => connect()}>
-                  {busy === 'connect' ? <Loader2 className="size-4 animate-spin" /> : <Globe className="size-4" />}
-                  {status.connected ? 'Refresh login' : 'Open login browser'}
-                </Button>
-                <Button variant="outline" size="sm" disabled={Boolean(busy) || !status.connected} onClick={checkSessions}>
-                  {busy === 'check' ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
-                  Check sessions
+              <Button variant="outline" size="sm" onClick={() => void load()} disabled={busy}>
+                {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />} Kontrollera igen
+              </Button>
+            </div>
+            <dl className="divide-y divide-border text-sm">
+              <div className="grid gap-1 py-3 sm:grid-cols-[12rem_1fr]"><dt className="text-muted-foreground">Browserägare</dt><dd className="font-medium">{status.stagehand?.owned ? 'Stagehand lokal' : 'Inte aktiv'}</dd></div>
+              <div className="grid gap-1 py-3 sm:grid-cols-[12rem_1fr]"><dt className="text-muted-foreground">DOM-modell</dt><dd className="font-mono font-medium">{status.stagehand?.model ?? 'Okänd'}</dd></div>
+              <div className="grid gap-1 py-3 sm:grid-cols-[12rem_1fr]"><dt className="text-muted-foreground">Persistent profil</dt><dd className="font-medium">{profileMb} MB lokalt</dd></div>
+              <div className="grid gap-1 py-3 sm:grid-cols-[12rem_1fr]"><dt className="text-muted-foreground">Senaste worker-tick</dt><dd className="font-medium">{status.worker?.lastSuccessAt ? new Date(status.worker.lastSuccessAt).toLocaleString('sv-SE', { dateStyle: 'short', timeStyle: 'short' }) : 'Ingen lyckad tick'}</dd></div>
+            </dl>
+            {loginBrowser.active ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 border border-brand/30 bg-brand/5 p-3">
+                <div>
+                  <p className="text-sm font-medium">Loginbrowser öppen · {loginBrowser.provider}</p>
+                  <p className="mt-0.5 text-xs text-muted-foreground">Logga in i Chromium-fönstret. Cookies sparas direkt i samma profil som workern använder.</p>
+                </div>
+                <Button size="sm" onClick={() => void finishLoginBrowser()} disabled={busy}>
+                  {busy ? <Loader2 className="animate-spin" /> : <Check />} Klar, fortsätt kön
                 </Button>
               </div>
-            </div>
-
-            {status.lastCheckedAt && (
-              <p className="text-xs text-muted-foreground">
-                Senast kontrollerad: {new Date(status.lastCheckedAt).toLocaleString('sv-SE', { dateStyle: 'medium', timeStyle: 'short' })}
-              </p>
-            )}
-
-            {needsAttention && (
-              <p className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-sm text-amber-900">
-                Några providers behöver login eller mänsklig kontroll. Öppna login-browsern, logga in, och kör Check sessions igen.
-              </p>
-            )}
-
-            <div className="grid gap-2 md:grid-cols-2">
-              {status.health.map((h) => {
-                const c = STATUS_COPY[h.status] ?? STATUS_COPY.unknown;
-                return (
-                  <div key={h.provider} className="rounded-lg border border-border bg-card p-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <p className="text-sm font-medium">{h.provider}</p>
-                      <div className="flex items-center gap-2">
-                        <span className={`text-xs font-medium ${c.className}`}>{c.label}</span>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          disabled={Boolean(busy)}
-                          onClick={() => connect(h.provider)}
-                          title={`Öppna ${h.provider} i apply-browsern`}
-                          className="h-7 px-2"
-                        >
-                          {busy === 'connect' ? <Loader2 className="size-3.5 animate-spin" /> : <ExternalLink className="size-3.5" />}
-                          <span className="sr-only">Öppna {h.provider}</span>
-                        </Button>
-                      </div>
+            ) : (
+              <div>
+                <p className="text-sm font-medium">Öppna loginbrowser</p>
+                <p className="mt-1 text-xs text-muted-foreground">Valfritt engångssteg. Browserprofilen är separerad per Nexus-profil och workern pausas av en exklusiv lease medan fönstret är öppet.</p>
+                <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                  {LOGIN_PORTALS.map((portal) => (
+                    <div key={portal.provider} className="flex items-center justify-between gap-3 border-y border-border py-2">
+                      <div className="min-w-0"><p className="text-sm font-medium">{portal.provider}</p><p className="truncate text-xs text-muted-foreground">{portal.hint}</p></div>
+                      <Button size="sm" variant="outline" onClick={() => void openLoginBrowser(portal.provider)} disabled={busy}>
+                        <ExternalLink /> Öppna
+                      </Button>
                     </div>
-                    <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{h.detail ?? 'Inte kontrollerad ännu.'}</p>
-                  </div>
-                );
-              })}
+                  ))}
+                </div>
+              </div>
+            )}
+            <div>
+              <p className="text-sm font-medium">Sparade portalsessioner</p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                {sessions.map((session) => <span key={session.provider} className="rounded-md border border-border px-2 py-1 text-xs">{session.provider} · {session.count} cookies</span>)}
+                {!sessions.length && <span className="text-sm text-muted-foreground">Inga separata cookieimporter. Den persistenta browserprofilen används automatiskt.</span>}
+              </div>
             </div>
-          </div>
+            {status.worker?.lastError && <p className="rounded-md border border-destructive/25 bg-destructive/5 p-3 text-sm text-destructive">{status.worker.lastError}</p>}
+          </>
         )}
       </CardContent>
     </Card>

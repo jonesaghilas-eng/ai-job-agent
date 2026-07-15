@@ -5,9 +5,9 @@
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
-  --font-heading: var(--font-sans);
-  --font-sans: var(--font-sans);
-  --font-serif: var(--font-fraunces), Georgia, "Times New Roman", serif;
+  --font-heading: "Geist", "Geist Fallback", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Geist", "Geist Fallback", ui-sans-serif, system-ui, sans-serif;
+  --font-serif: "Geist", "Geist Fallback", ui-sans-serif, system-ui, sans-serif;
 
   --color-brand: var(--brand);
   --color-brand-foreground: var(--brand-foreground);
@@ -146,10 +146,9 @@
   }
 }
 
-/* Editorial serif display for confident headings. */
 .font-display {
-  font-family: var(--font-serif);
-  font-weight: 400;
+  font-family: var(--font-sans);
+  font-weight: 650;
   letter-spacing: 0;
 }
 
@@ -172,6 +171,206 @@
   to { opacity: 1; transform: translateY(0); }
 }
 .fade-up { animation: fade-up 0.5s cubic-bezier(0.16, 1, 0.3, 1) both; }
+
+.nexus-desktop {
+  --radius: 0.5rem;
+  --background: oklch(0.976 0.004 245);
+  --foreground: oklch(0.22 0.014 255);
+  --card: oklch(0.995 0.002 245);
+  --card-foreground: oklch(0.22 0.014 255);
+  --muted: oklch(0.95 0.006 245);
+  --muted-foreground: oklch(0.49 0.018 252);
+  --accent: oklch(0.93 0.014 190);
+  --accent-foreground: oklch(0.25 0.035 190);
+  --border: oklch(0.88 0.009 245);
+  --input: oklch(0.86 0.01 245);
+  --ring: oklch(0.54 0.105 183);
+  --sidebar: oklch(0.965 0.005 245);
+  --sidebar-foreground: oklch(0.22 0.014 255);
+  --sidebar-border: oklch(0.88 0.009 245);
+  min-height: 100vh;
+  background: var(--background);
+  color: var(--foreground);
+}
+
+.nexus-desktop [data-slot="app-sidebar"] {
+  width: 248px;
+  padding: 18px 14px 16px;
+  border-color: var(--sidebar-border);
+  background: var(--sidebar);
+  box-shadow: inset -1px 0 0 color-mix(in oklch, var(--border) 50%, transparent);
+}
+
+.nexus-desktop [data-slot="sidebar-brand"] {
+  margin-bottom: 26px;
+  padding: 4px 7px;
+}
+
+.nexus-desktop [data-slot="sidebar-nav"] {
+  gap: 3px;
+}
+
+.nexus-desktop [data-slot="nav-label"] {
+  margin-bottom: 5px;
+  color: color-mix(in oklch, var(--muted-foreground) 72%, transparent);
+  font-size: 9px;
+  letter-spacing: 0.17em;
+}
+
+.nexus-desktop [data-slot="sidebar-link"] {
+  position: relative;
+  min-height: 38px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding-inline: 12px;
+  color: color-mix(in oklch, var(--foreground) 72%, transparent);
+  font-weight: 500;
+  transition: color 180ms ease, background-color 180ms ease, border-color 180ms ease;
+}
+
+.nexus-desktop [data-slot="sidebar-link"] svg {
+  color: color-mix(in oklch, var(--muted-foreground) 82%, transparent);
+  transition: color 180ms ease;
+}
+
+.nexus-desktop [data-slot="sidebar-link"]:hover {
+  background: color-mix(in oklch, var(--accent) 55%, transparent);
+  color: var(--foreground);
+}
+
+.nexus-desktop [data-slot="sidebar-link"][data-active="true"] {
+  background: color-mix(in oklch, var(--brand) 10%, var(--card));
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.nexus-desktop [data-slot="sidebar-link"][data-active="true"]::before {
+  position: absolute;
+  inset-block: 9px;
+  left: -7px;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--brand);
+  content: "";
+}
+
+.nexus-desktop [data-slot="sidebar-link"][data-active="true"] svg {
+  color: var(--brand);
+}
+
+.nexus-desktop [data-slot="user-menu"] {
+  margin-top: 14px;
+  border: 1px solid color-mix(in oklch, var(--border) 60%, transparent);
+  border-radius: 8px;
+  padding: 10px;
+  background: var(--card);
+}
+
+.nexus-desktop [data-slot="app-header"] {
+  height: 58px;
+  gap: 14px;
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+
+.nexus-desktop [data-slot="command-trigger"] {
+  height: 36px;
+  max-width: 420px;
+  border-radius: 8px;
+  border-color: color-mix(in oklch, var(--border) 88%, transparent);
+  background: color-mix(in oklch, var(--card) 92%, transparent);
+  box-shadow: 0 1px 2px oklch(0.2 0.02 245 / 6%), inset 0 1px 0 oklch(1 0 0 / 74%);
+}
+
+.nexus-desktop [data-slot="command-trigger"]:hover {
+  border-color: color-mix(in oklch, var(--brand) 28%, var(--border));
+  background: var(--card);
+}
+
+.nexus-desktop [data-slot="app-main"] {
+  background: var(--background);
+}
+
+.nexus-desktop .font-display {
+  font-family: var(--font-sans);
+  font-weight: 650;
+  letter-spacing: 0;
+}
+
+.nexus-desktop [data-slot="card"] {
+  border: 1px solid color-mix(in oklch, var(--border) 88%, transparent);
+  box-shadow: 0 1px 2px oklch(0.2 0.02 245 / 4%), 0 10px 30px oklch(0.2 0.02 245 / 3%);
+}
+
+.nexus-desktop [data-slot="input"] {
+  background: color-mix(in oklch, var(--card) 94%, transparent);
+  box-shadow: inset 0 1px 0 oklch(1 0 0 / 70%), 0 1px 2px oklch(0.2 0.02 245 / 4%);
+}
+
+.nexus-desktop [data-slot="button"] {
+  transition-duration: 180ms;
+}
+
+.nexus-desktop [data-slot="table-row"] {
+  transition-duration: 160ms;
+}
+
+.nexus-desktop * {
+  scrollbar-color: color-mix(in oklch, var(--muted-foreground) 38%, transparent) transparent;
+  scrollbar-width: thin;
+}
+
+.nexus-desktop ::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.nexus-desktop ::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background: color-mix(in oklch, var(--muted-foreground) 42%, transparent);
+  background-clip: padding-box;
+}
+
+.nexus-desktop ::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in oklch, var(--muted-foreground) 58%, transparent);
+  background-clip: padding-box;
+}
+
+.dark .nexus-desktop {
+  --background: oklch(0.19 0.007 255);
+  --foreground: oklch(0.95 0.004 245);
+  --card: oklch(0.235 0.008 255);
+  --card-foreground: oklch(0.95 0.004 245);
+  --muted: oklch(0.275 0.009 255);
+  --muted-foreground: oklch(0.7 0.012 245);
+  --accent: oklch(0.29 0.025 190);
+  --accent-foreground: oklch(0.91 0.035 180);
+  --border: oklch(1 0 0 / 11%);
+  --input: oklch(1 0 0 / 15%);
+  --sidebar: oklch(0.22 0.008 255);
+  --sidebar-foreground: oklch(0.95 0.004 245);
+  --sidebar-border: oklch(1 0 0 / 10%);
+}
+
+.dark .nexus-desktop [data-slot="app-sidebar"] {
+  background: var(--sidebar);
+  box-shadow: inset -1px 0 0 oklch(1 0 0 / 8%);
+}
+
+.dark .nexus-desktop [data-slot="sidebar-link"]:hover {
+  background: color-mix(in oklch, var(--accent) 50%, transparent);
+}
+
+.dark .nexus-desktop [data-slot="sidebar-link"][data-active="true"] {
+  background: color-mix(in oklch, var(--brand) 18%, var(--sidebar));
+}
+
+.dark .nexus-desktop [data-slot="user-menu"] {
+  background: color-mix(in oklch, var(--card) 50%, transparent);
+}
 
 @media (prefers-reduced-motion: reduce) {
   *,

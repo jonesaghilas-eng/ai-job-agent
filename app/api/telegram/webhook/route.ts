@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { setOperator } from '@/lib/tenant';
 import { webhookSecret } from '@/lib/telegram';
-import { handleTelegramUpdate } from '@/lib/telegram-update-handler';
+import { handleTelegramUpdateDurably } from '@/lib/telegram-update-dedup';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -22,7 +22,7 @@ export async function POST(req: Request) {
   setOperator();
 
   try {
-    await handleTelegramUpdate(update);
+    await handleTelegramUpdateDurably(update);
   } catch (e) {
     console.error('telegram webhook failed:', e instanceof Error ? e.message : e);
   }

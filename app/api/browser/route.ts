@@ -1,59 +1,40 @@
 import { NextResponse } from 'next/server';
 import { withUser } from '@/lib/with-tenant';
-import { browserStatus, checkBrowserHealth, connectBrowser, isBrowserbaseQuotaError } from '@/lib/browser';
+import { localLoginBrowserStatus, startLocalLoginBrowser } from '@/lib/local-browser-login';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 120;
 
-/** Is the apply-browser available (operator key) and has this user connected it? */
+/** Compatibility endpoint for the local Stagehand-owned browser. */
 export async function GET() {
-  return withUser(async (user) => NextResponse.json({ success: true, ...browserStatus(user) }));
+  return withUser(async (user) => NextResponse.json({
+    success: true,
+    configured: true,
+    runtime: 'local',
+    loginBrowser: localLoginBrowserStatus(user.id),
+  }));
 }
 
-/** Start a one-time sign-in: returns a live-view URL to log in (LinkedIn, etc.). */
+/** Start a one-time sign-in in the tenant's persistent local profile. */
 export async function POST(req: Request) {
   try {
-    const body = await req.json().catch(() => ({})) as { provider?: string };
+    const body = await req.json().catch(() => ({})) as { provider?: string; loginUrl?: string };
     return await withUser(async (user) => {
-      const { liveViewUrl } = await connectBrowser(user, body.provider);
-      return NextResponse.json({ success: true, liveViewUrl });
+      const session = await startLocalLoginBrowser({
+        userId: user.id,
+        provider: body.provider?.trim() || 'Generic',
+        loginUrl: body.loginUrl,
+      });
+      return NextResponse.json({ success: true, runtime: 'local', ...session });
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Could not start the browser session';
-    if (isBrowserbaseQuotaError(error)) {
-      return NextResponse.json({
-        success: false,
-        quotaExhausted: true,
-        fallback: 'local',
-        error: message,
-      });
-    }
-    const status = /not enabled/.test(message) ? 400 : 502;
-    if (status === 502) console.error('browser connect failed:', error);
-    return NextResponse.json({ success: false, error: message }, { status });
+    return NextResponse.json({ success: false, error: message }, { status: message === 'BROWSER_PROFILE_BUSY' ? 409 : 500 });
   }
 }
 
-/** Check whether the persistent apply-browser is still logged in on key providers. */
+/** Login state is assessed by the worker on the actual job URL. */
 export async function PUT() {
-  try {
-    return await withUser(async (user) => {
-      const status = await checkBrowserHealth(user);
-      return NextResponse.json({ success: true, ...status });
-    });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : 'Could not check browser sessions';
-    if (isBrowserbaseQuotaError(error)) {
-      return NextResponse.json({
-        success: false,
-        quotaExhausted: true,
-        fallback: 'local',
-        error: message,
-      });
-    }
-    const status = /not enabled|Connect the apply-browser/.test(message) ? 400 : 502;
-    if (status === 502) console.error('browser health check failed:', error);
-    return NextResponse.json({ success: false, error: message }, { status });
-  }
+  return GET();
 }

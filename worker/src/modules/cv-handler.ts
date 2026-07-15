@@ -1,26 +1,22 @@
 /**
  * CV handling for the Nexus apply worker.
  *
- * Fetch, cache, and upload the applicant's CV/resume into the browser form.
- * Also provides a signed public URL so self-hosted Skyvern can download the
- * file without cloud storage.
+ * Fetch, cache, and upload the applicant's CV/resume directly from the trusted
+ * host into the leased browser. External engines never receive the bytes or a
+ * reusable URL for them.
  */
 
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Page, ElementHandle } from 'playwright';
 import { pageRoots } from './browser-session.js';
 import { findAction, acceptConsent, NEXT_ACTIONS } from './form-extractor.js';
-import { checkAutonomousRadios } from './form-filler.js';
-import { skyvernFetch } from './skyvern.js';
 
 // ── Environment (same contract as index.ts) ────────────────────────────────
 
 const APP_URL = (process.env.APP_URL ?? '').replace(/\/$/, '');
 const WORKER_SECRET = process.env.WORKER_SECRET ?? '';
-const SKYVERN_ENABLED = process.env.SKYVERN_ENABLED === 'true' && Boolean(process.env.SKYVERN_API_KEY ?? '');
 
 // ── CV cache ───────────────────────────────────────────────────────────────
 
@@ -207,13 +203,10 @@ export async function uploadCv(
 export async function stabilizeAfterCvUpload(
   page: Page,
 ): Promise<{ radioChecked: number; nextReady: boolean }> {
-  let radioChecked = 0;
+  const radioChecked = 0;
   const deadline = Date.now() + 45_000;
   while (Date.now() < deadline) {
     await acceptConsent(page).catch(() => {});
-    for (const root of pageRoots(page)) {
-      radioChecked += await checkAutonomousRadios(root).catch(() => 0);
-    }
     const next = await findAction(page, NEXT_ACTIONS);
     if (next) return { radioChecked, nextReady: true };
     const stillUploading = await page
@@ -231,51 +224,4 @@ export async function stabilizeAfterCvUpload(
     await page.waitForTimeout(1500);
   }
   return { radioChecked, nextReady: Boolean(await findAction(page, NEXT_ACTIONS)) };
-}
-
-// ── Signed CV URL (for Skyvern self-hosted) ────────────────────────────────
-
-/**
- * Create a time-limited signed URL so Skyvern (or another external agent) can
- * download the CV without needing cloud storage. The signature is an HMAC of
- * `jobKey.exp` using WORKER_SECRET, valid for 2 hours.
- */
-export function signedCvUrl(jobKey: string): string {
-  const exp = Math.floor(Date.now() / 1000) + 2 * 60 * 60;
-  const sig = crypto
-    .createHmac('sha256', WORKER_SECRET)
-    .update(`${jobKey}.${exp}`)
-    .digest('hex');
-  return `${APP_URL}/api/cv-public?jobKey=${encodeURIComponent(jobKey)}&exp=${exp}&sig=${sig}`;
-}
-
-/**
- * Upload the CV to Skyvern (cloud or self-hosted). On success returns the
- * S3 URI / presigned URL; on failure falls back to a signed public link so
- * Skyvern's upload action can still download the file at fill time.
- */
-export async function uploadCvToSkyvern(
-  jobKey: string,
-  userId?: string,
-): Promise<{ s3Uri?: string; presignedUrl?: string; filename?: string } | null> {
-  if (!SKYVERN_ENABLED) return null;
-  const cv = await fetchCvFile(jobKey, userId);
-  if (!cv) return null;
-  try {
-    const form = new FormData();
-    form.append('file', new Blob([new Uint8Array(cv.buf)], { type: cv.mime }), cv.filename);
-    const uploaded = await skyvernFetch<{ s3_uri?: string; presigned_url?: string }>(
-      '/v1/upload_file',
-      { method: 'POST', body: form },
-    );
-    return {
-      s3Uri: uploaded.s3_uri,
-      presignedUrl: uploaded.presigned_url,
-      filename: cv.filename,
-    };
-  } catch {
-    // Self-host: no cloud storage (NotImplementedError). Give Skyvern a signed
-    // public link instead — its upload action downloads from the URL at fill time.
-    return { presignedUrl: signedCvUrl(jobKey), filename: cv.filename };
-  }
 }

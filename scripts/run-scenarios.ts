@@ -1,18 +1,21 @@
 import { spawn, execSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import os from 'node:os';
 import { prisma } from '../lib/db';
 import { createApplyRun, ApplyTaskStatus, TERMINAL } from '../lib/apply/run';
 import { runWithTenant, runAsOperator } from '../lib/tenant';
 import { encryptSecret, maskSecret } from '../lib/crypto';
 import { APPLY_ACCOUNT_PASSWORD_PROVIDER } from '../lib/apply-account';
+import { requireLiveDatabaseTestOptIn } from './live-db-test-guard';
 
 const APP_URL = 'http://127.0.0.1:3210';
 const PORTAL_URL = 'http://localhost:3999';
 const REPO_ROOT = '/Users/zina/ai-job-agent';
 const WORKER_DIR = `${REPO_ROOT}/worker`;
-const DB_URL = `file:${REPO_ROOT}/.nexus-local/nexus-v3.db`;
+const DB_URL = `file:${os.homedir()}/.nexus-data/nexus-v3.db`;
 
+requireLiveDatabaseTestOptIn('run-scenarios', DB_URL);
 process.env.DATABASE_URL = DB_URL;
 
 function parseEnv(path: string) {

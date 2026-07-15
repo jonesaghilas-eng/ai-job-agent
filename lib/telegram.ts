@@ -43,23 +43,52 @@ export async function telegramConfigured(): Promise<boolean> {
   return Boolean(await getBotToken());
 }
 
-export type InlineButton = { text: string; callback_data: string };
+export type InlineButton =
+  | { text: string; callback_data: string }
+  | { text: string; url: string };
 
 /** Send a Markdown message, optionally with inline buttons. Silent no-op on failure. */
 export async function sendTelegram(chatId: string, text: string, buttons?: InlineButton[][]): Promise<boolean> {
-  if (!chatId || !(await getBotToken())) return false;
+  if (!chatId || !(await getBotToken())) {
+    console.warn('[telegram] sendTelegram skipped: missing chatId or token');
+    return false;
+  }
+  const basePayload = {
+    chat_id: chatId,
+    text,
+    disable_web_page_preview: true,
+    ...(buttons && buttons.length ? { reply_markup: { inline_keyboard: buttons } } : {}),
+  };
+  const url = await API('sendMessage');
   try {
-    const res = await fetch(await API('sendMessage'), {
+    const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: AbortSignal.timeout(15_000),
-      body: JSON.stringify({
-        chat_id: chatId, text, parse_mode: 'Markdown', disable_web_page_preview: true,
-        ...(buttons && buttons.length ? { reply_markup: { inline_keyboard: buttons } } : {}),
-      }),
+      body: JSON.stringify({ ...basePayload, parse_mode: 'Markdown' }),
     });
-    return res.ok;
-  } catch {
+    if (res.ok) return true;
+    const body = await res.json().catch(() => null);
+    const description = String(body?.description ?? '').toLowerCase();
+    // If Telegram couldn't parse the Markdown, fall back to plain text so the
+    // message is delivered instead of silently dropped.
+    if (res.status === 400 && /parse|entities|markdown|can't parse/i.test(description)) {
+      const res2 = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(15_000),
+        body: JSON.stringify(basePayload),
+      });
+      if (!res2.ok) {
+        const body2 = await res2.json().catch(() => null);
+        console.error('[telegram] sendMessage plain fallback failed:', res2.status, body2?.description ?? body2);
+      }
+      return res2.ok;
+    }
+    console.error('[telegram] sendMessage failed:', res.status, body?.description ?? body);
+    return false;
+  } catch (e) {
+    console.error('[telegram] sendMessage exception:', e instanceof Error ? e.message : e);
     return false;
   }
 }
@@ -76,18 +105,26 @@ export async function sendChatAction(chatId: string, action: ChatAction): Promis
       body: JSON.stringify({ chat_id: chatId, action }),
       signal: AbortSignal.timeout(10_000),
     });
-  } catch {
-    // Best-effort UX hint; never block the actual reply.
+  } catch (e) {
+    console.error('[telegram] sendChatAction exception:', e instanceof Error ? e.message : e);
   }
 }
 
 /** Acknowledge a button tap (removes the loading spinner in Telegram). */
 export async function answerCallbackQuery(callbackId: string, text?: string): Promise<void> {
   if (!(await getBotToken())) return;
-  await fetch(await API('answerCallbackQuery'), {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ callback_query_id: callbackId, ...(text ? { text } : {}) }),
-  }).catch(() => {});
+  try {
+    const res = await fetch(await API('answerCallbackQuery'), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ callback_query_id: callbackId, ...(text ? { text } : {}) }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => null);
+      console.error('[telegram] answerCallbackQuery failed:', res.status, body?.description ?? body);
+    }
+  } catch (e) {
+    console.error('[telegram] answerCallbackQuery exception:', e instanceof Error ? e.message : e);
+  }
 }
 
 /** Webhook secret derived from the bot token — no extra env/DB to keep in sync. */
@@ -98,27 +135,41 @@ export async function webhookSecret(): Promise<string> {
 
 /** Point the bot's updates at our webhook (enables two-way replies/buttons). */
 export async function setWebhook(url: string, secret: string): Promise<boolean> {
-  if (!(await getBotToken())) return false;
+  if (!(await getBotToken())) {
+    console.warn('[telegram] setWebhook skipped: missing token');
+    return false;
+  }
   try {
     const res = await fetch(await API('setWebhook'), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url, secret_token: secret, allowed_updates: ['message', 'callback_query'] }),
     });
     const j = await res.json().catch(() => null);
+    if (!j?.ok) {
+      console.error('[telegram] setWebhook failed:', res.status, j?.description ?? j);
+    }
     return Boolean(j?.ok);
-  } catch {
+  } catch (e) {
+    console.error('[telegram] setWebhook exception:', e instanceof Error ? e.message : e);
     return false;
   }
 }
 
 /** The bot's @username, for building the t.me deep link. */
 export async function getBotUsername(): Promise<string | null> {
-  if (!(await getBotToken())) return null;
+  if (!(await getBotToken())) {
+    console.warn('[telegram] getBotUsername skipped: missing token');
+    return null;
+  }
   try {
     const res = await fetch(await API('getMe'), { signal: AbortSignal.timeout(10_000) });
     const j = await res.json().catch(() => null);
+    if (!j?.ok) {
+      console.error('[telegram] getMe failed:', res.status, j?.description ?? j);
+    }
     return j?.ok && j.result?.username ? String(j.result.username) : null;
-  } catch {
+  } catch (e) {
+    console.error('[telegram] getMe exception:', e instanceof Error ? e.message : e);
     return null;
   }
 }
@@ -129,11 +180,17 @@ export async function getBotUsername(): Promise<string | null> {
  * link (sends `/start <code>`), we read it back here. Codes are short-lived.
  */
 export async function findChatIdForLinkCode(code: string): Promise<string | null> {
-  if (!code || !(await getBotToken())) return null;
+  if (!code || !(await getBotToken())) {
+    console.warn('[telegram] findChatIdForLinkCode skipped: missing code or token');
+    return null;
+  }
   try {
     const res = await fetch(await API('getUpdates') + '?limit=100&timeout=0', { signal: AbortSignal.timeout(15_000) });
     const j = await res.json().catch(() => null);
-    if (!j?.ok || !Array.isArray(j.result)) return null;
+    if (!j?.ok || !Array.isArray(j.result)) {
+      console.error('[telegram] getUpdates failed:', res.status, j?.description ?? j);
+      return null;
+    }
     // Newest first — take the latest chat that sent our code.
     for (const upd of [...j.result].reverse()) {
       const msg = upd.message ?? upd.edited_message;
@@ -141,7 +198,8 @@ export async function findChatIdForLinkCode(code: string): Promise<string | null
       if (text.includes(code) && msg?.chat?.id != null) return String(msg.chat.id);
     }
     return null;
-  } catch {
+  } catch (e) {
+    console.error('[telegram] getUpdates exception:', e instanceof Error ? e.message : e);
     return null;
   }
 }

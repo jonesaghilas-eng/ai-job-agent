@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 
 export type Application = { id: string; cover_letter: string; critique_json?: string | null; status: string };
 
@@ -112,17 +112,47 @@ export type Insights = {
 };
 
 async function getJSON<T>(url: string): Promise<T> {
-  const res = await fetch(url);
+  let res: Response;
+  try {
+    res = await fetch(url);
+  } catch (networkErr) {
+    const msg = networkErr instanceof Error ? networkErr.message : String(networkErr);
+    throw new Error(`Network error: ${msg}`);
+  }
   if (!res.ok) {
     throw new Error(`Request failed (${res.status})`);
   }
-  const data = await res.json();
-  if (!data?.success) throw new Error(data?.error ?? 'Request failed');
+  let data: unknown;
+  try {
+    data = await res.json();
+  } catch (parseErr) {
+    const msg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+    throw new Error(`Parse error: ${msg}`);
+  }
+  const envelope = data && typeof data === 'object' ? data as { success?: boolean; error?: unknown } : null;
+  if (!envelope?.success) {
+    const detail = typeof envelope?.error === 'string' ? envelope.error : 'unknown';
+    throw new Error(detail === 'unknown' ? 'Request failed' : detail);
+  }
   return data as T;
 }
 
+type JobsPage = { jobs: Job[]; take: number; skip: number; total: number };
+
 export const useJobs = () =>
-  useQuery({ queryKey: ['jobs'], queryFn: () => getJSON<{ jobs: Job[] }>('/api/jobs') });
+  useQuery({
+    queryKey: ['jobs', 'list', { take: 500, skip: 0 }],
+    queryFn: () => getJSON<JobsPage>('/api/jobs?take=500&skip=0'),
+  });
+
+export const useJobsInfinite = () =>
+  useInfiniteQuery<JobsPage>({
+    queryKey: ['jobs'],
+    queryFn: ({ pageParam = 0 }) => getJSON<JobsPage>(`/api/jobs?take=200&skip=${pageParam}`),
+    initialPageParam: 0,
+    getNextPageParam: (lastPage) =>
+      lastPage.jobs.length === lastPage.take ? lastPage.skip + lastPage.take : undefined,
+  });
 
 export const useRuns = () =>
   useQuery({ queryKey: ['runs'], queryFn: () => getJSON<{ runs: Run[] }>('/api/runs') });

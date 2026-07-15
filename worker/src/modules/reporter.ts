@@ -33,7 +33,16 @@ const recentReports = new Map<string, number>();
 
 /** Batched event queue flushed every REPORT_FLUSH_MS or when the batch size
  *  reaches REPORT_BATCH_MAX. */
-const pendingReports: Array<{ jobKey: string; step: string; detail?: string }> = [];
+type PendingReport = {
+  jobKey: string;
+  step: string;
+  detail?: string;
+  runId?: string | null;
+  taskId?: string | null;
+};
+
+const pendingReports: PendingReport[] = [];
+const reportContexts = new Map<string, { runId: string | null; taskId: string | null }>();
 let reportFlushTimer: ReturnType<typeof setTimeout> | null = null;
 const REPORT_FLUSH_MS = 2_000;
 const REPORT_BATCH_MAX = 20;
@@ -47,6 +56,45 @@ const applySessionCache = new Map<string, { cookies: BrowserCookie[]; at: number
 const lastTaskUpdate = new Map<string, { status: string; phase: string }>();
 
 // ── Helpers ────────────────────────────────────────────────────────────────
+
+/**
+ * Diagnostics are persisted and may reach dead-letter/operator surfaces. Keep
+ * them useful for control-flow debugging without retaining credentials, OTPs,
+ * contact details or URL capabilities.
+ */
+export function redactDiagnosticString(value: string): string {
+  return value
+    .replace(/(https?:\/\/[^\s?#"'<>]+)(?:[?#][^\s"'<>]*)?/gi, '$1')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\b(?:password|passwd|pwd|secret|token|api[_ -]?key|otp|code|pin)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]')
+    .replace(/\b(?:or-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{12,})\b/g, '[REDACTED_KEY]')
+    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[REDACTED_EMAIL]')
+    .replace(/\b(?:19|20)?\d{6}[-+]?\d{4}\b/g, '[REDACTED_ID]')
+    .replace(/\b(?:\d[\s().+-]?){7,}\d\b/g, '[REDACTED_NUMBER]')
+    .replace(/\b\d{4,8}\b/g, '[REDACTED_CODE]')
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, '[REDACTED_TOKEN]')
+    .slice(0, 2_000);
+}
+
+export function sanitizeDiagnosticValue(value: unknown, depth = 0): unknown {
+  if (depth > 5) return '[TRUNCATED]';
+  if (typeof value === 'string') return redactDiagnosticString(value);
+  if (typeof value === 'number' || typeof value === 'boolean' || value === null || value === undefined) return value;
+  if (Array.isArray(value)) return value.slice(0, 100).map((entry) => sanitizeDiagnosticValue(entry, depth + 1));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .slice(0, 100)
+        .map(([key, entry]) => {
+          if (/password|secret|token|otp|code|credential|api.?key|personnummer|national.?id/i.test(key)) {
+            return [key.slice(0, 80), '[REDACTED]'];
+          }
+          return [key.slice(0, 80), sanitizeDiagnosticValue(entry, depth + 1)];
+        }),
+    );
+  }
+  return String(value).slice(0, 200);
+}
 
 /** Return (or create) the run journal for a job. */
 export function journalFor(
@@ -94,7 +142,7 @@ export function diagnoseOutcome(
       re: /PAGE_LOAD/i,
       varfor:
         'Ansökningssidan gick inte att ladda (nere, långsam eller blockerar datacenter-IP).',
-      atgard: 'Återförsöks automatiskt; kvarstår det behövs Browserbase (residential IP).',
+      atgard: 'Återförsöks automatiskt i den persistenta lokala browserprofilen; kvarstår felet sparas diagnostik.',
     },
     {
       re: /CAPTCHA/i,
@@ -347,11 +395,13 @@ export async function report(
   step: string,
   detail?: string,
 ): Promise<void> {
-  log.info({ message: `${step}${detail ? ` — ${detail}` : ''}`, jobKey });
+  const safeStep = redactDiagnosticString(step);
+  const safeDetail = detail ? redactDiagnosticString(detail) : undefined;
+  log.info({ message: `${safeStep}${safeDetail ? ` — ${safeDetail}` : ''}`, jobKey });
   const j = journalFor(jobKey);
-  j.push({ t: Date.now(), step, detail });
+  j.push({ t: Date.now(), step: safeStep, detail: safeDetail });
   if (j.length > 250) j.splice(0, j.length - 250);
-  const key = `${jobKey}|${step}|${detail ?? ''}`;
+  const key = `${jobKey}|${safeStep}|${safeDetail ?? ''}`;
   const now = Date.now();
   const last = recentReports.get(key);
   if (last && now - last < 45_000) return;
@@ -361,7 +411,8 @@ export async function report(
       if (now - t > 120_000) recentReports.delete(k);
     }
   }
-  pendingReports.push({ jobKey, step, detail });
+  const context = reportContexts.get(jobKey);
+  pendingReports.push({ jobKey, step: safeStep, detail: safeDetail, runId: context?.runId, taskId: context?.taskId });
   if (pendingReports.length >= REPORT_BATCH_MAX) {
     void flushReports();
   } else {
@@ -381,9 +432,12 @@ export async function reportTask(
     | 'QUEUED'
     | 'PREPARING'
     | 'BROWSER_RUNNING'
+    | 'READY_FOR_COMMIT'
     | 'RETRY_SCHEDULED'
     | 'BLOCKED_HUMAN'
     | 'SUBMIT_UNVERIFIED'
+    | 'POSSIBLY_COMMITTED'
+    | 'UNKNOWN_EXTERNAL_STATE'
     | 'SUBMITTED_VERIFIED'
     | 'FAILED'
     | 'SKIPPED',
@@ -397,11 +451,17 @@ export async function reportTask(
     reason?: string;
   },
 ): Promise<void> {
+  reportContexts.set(item.jobKey, {
+    runId: item.autopilotRunId ?? null,
+    taskId: item.applyTaskId ?? null,
+  });
   if (!item.applyTaskId) return;
   const taskKey = item.applyTaskId;
   const last = lastTaskUpdate.get(taskKey);
   if (last && last.status === status && last.phase === phase) return;
   try {
+    const safeProvider = detail?.provider ? redactDiagnosticString(detail.provider) : undefined;
+    const safeLastError = detail?.lastError ?? detail?.reason;
     await api('/api/worker/apply-tasks/update', {
       method: 'POST',
       body: JSON.stringify({
@@ -409,11 +469,14 @@ export async function reportTask(
         jobKey: item.jobKey,
         status,
         phase,
-        provider: detail?.provider,
-        liveViewUrl: detail?.liveViewUrl,
-        browserSessionId: detail?.browserSessionId,
-        stageReport: detail?.stageReport,
-        lastError: detail?.lastError ?? detail?.reason ?? null,
+        provider: safeProvider,
+        // Live-view/CDP capabilities and browser session identifiers are not
+        // durable diagnostics. A human handoff must mint its own short-lived
+        // capability instead of reading one back from the database.
+        liveViewUrl: null,
+        browserSessionId: null,
+        stageReport: sanitizeDiagnosticValue(detail?.stageReport ?? null),
+        lastError: safeLastError ? redactDiagnosticString(safeLastError) : null,
       }),
     });
     lastTaskUpdate.set(taskKey, { status, phase });
@@ -441,6 +504,8 @@ export async function reportTask(
         method: 'POST',
         body: JSON.stringify({
           jobKey: item.jobKey,
+          runId: item.autopilotRunId ?? null,
+          taskId: item.applyTaskId,
           step: 'Slutrapport',
           detail: summary,
           data: {
@@ -466,6 +531,7 @@ export async function reportTask(
     } catch {
       /* telemetry must never break the worker */
     }
+    reportContexts.delete(item.jobKey);
     // Always notify the user on Telegram when a job reaches a terminal state.
     // The worker itself has no Telegram token, so it asks the app to send.
     const notifyKind: Record<
@@ -510,7 +576,7 @@ export async function reportFailed(jobKey: string, reason: string): Promise<void
   try {
     await api('/api/worker/failed', {
       method: 'POST',
-      body: JSON.stringify({ jobKey, reason }),
+      body: JSON.stringify({ jobKey, reason: redactDiagnosticString(reason) }),
     });
   } catch (e) {
     log.error({ message: 'reportFailed error', jobKey, error: e });
@@ -526,7 +592,11 @@ export async function reportSkipped(
   try {
     await api('/api/worker/skipped', {
       method: 'POST',
-      body: JSON.stringify({ jobKey, reason, detail }),
+      body: JSON.stringify({
+        jobKey,
+        reason: redactDiagnosticString(reason),
+        detail: detail ? redactDiagnosticString(detail) : undefined,
+      }),
     });
   } catch (e) {
     log.error({ message: 'reportSkipped error', jobKey, error: e });
@@ -542,7 +612,7 @@ export async function notifyUser(
   try {
     await api('/api/worker/notify', {
       method: 'POST',
-      body: JSON.stringify({ jobKey, kind, detail: detail?.slice(0, 1200) }),
+      body: JSON.stringify({ jobKey, kind, detail: detail ? redactDiagnosticString(detail).slice(0, 1200) : undefined }),
     });
   } catch (e) {
     log.error({ message: 'notify user failed', jobKey, error: e });
@@ -561,7 +631,12 @@ export async function deadLetter(
   try {
     await api('/api/worker/deadletter', {
       method: 'POST',
-      body: JSON.stringify({ jobKey, step, error, diagnostics }),
+      body: JSON.stringify({
+        jobKey,
+        step: redactDiagnosticString(step),
+        error: redactDiagnosticString(error),
+        diagnostics: sanitizeDiagnosticValue(diagnostics ?? null),
+      }),
     });
   } catch (e) {
     log.error({ message: 'deadLetter post failed', jobKey, error: e });
@@ -570,40 +645,25 @@ export async function deadLetter(
 
 // ── Diagnostic capture ─────────────────────────────────────────────────────
 
-/**
- * Rich failure diagnostics for the patch queue: the landing URL, page title,
- * a DOM text snapshot, and a compressed screenshot (base64) so a failure is
- * debuggable after the fact — not just an error string.
- *
- * Imported from Playwright so the caller doesn't need a separate import.
- */
+/** Privacy-minimized failure diagnostics for the operator patch queue. */
 export async function capture(
   page: Page,
   extra?: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
-  const diag: Record<string, unknown> = { ...(extra ?? {}) };
+  const sanitized = sanitizeDiagnosticValue(extra ?? {});
+  const diag: Record<string, unknown> = sanitized && typeof sanitized === 'object' && !Array.isArray(sanitized)
+    ? { ...(sanitized as Record<string, unknown>) }
+    : {};
   try {
-    diag.url = page.url();
+    const current = new URL(page.url());
+    diag.url = `${current.origin}${current.pathname}`.slice(0, 500);
   } catch {
     /* page gone */
   }
-  try {
-    diag.title = await page.title();
-  } catch {
-    /* ignore */
-  }
-  try {
-    const text = await page.locator('body').innerText({ timeout: 3000 });
-    diag.domText = text.replace(/\s+/g, ' ').slice(0, 3000);
-  } catch {
-    /* ignore */
-  }
-  try {
-    const buf = await page.screenshot({ type: 'jpeg', quality: 40 });
-    if (buf.length < 400_000)
-      diag.screenshot = `data:image/jpeg;base64,${buf.toString('base64')}`;
-  } catch {
-    /* ignore */
-  }
+  // Raw DOM and screenshots can contain passwords, OTPs, national identifiers,
+  // contact details and CV text. They stay disabled until field-level masking is
+  // independently verified for every supported portal.
+  diag.domTextOmitted = true;
+  diag.screenshotOmitted = true;
   return diag;
 }

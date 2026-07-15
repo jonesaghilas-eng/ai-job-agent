@@ -4,7 +4,7 @@ import { checkWorkerAuth } from '@/lib/worker-auth';
 import { parsePreferences } from '@/lib/preferences';
 import { getCurrentUser } from '@/lib/auth';
 import { runWithTenant } from '@/lib/tenant';
-import { POST as runAgent } from '@/app/api/run-agent/route';
+import { POST as dispatchCommand } from '@/app/api/v1/commands/route';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -33,6 +33,9 @@ export async function POST(req: Request) {
 
   if (process.env.NEXUS_LOCAL_MODE !== 'true') {
     return NextResponse.json({ ok: false, reason: 'local_mode_only' });
+  }
+  if (process.env.AUTO_SOURCE_ENABLED !== 'true') {
+    return NextResponse.json({ ok: true, triggered: false, reason: 'automatic_sourcing_disabled' });
   }
 
   const user = await getCurrentUser();
@@ -63,12 +66,12 @@ export async function POST(req: Request) {
     }
 
     // Delegate to the real pipeline. Same request shape the UI sends.
-    const inner = new Request(new URL('/api/run-agent', req.url), {
+    const inner = new Request(new URL('/api/v1/commands', req.url), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ source: 'worker_auto_trigger' }),
+      body: JSON.stringify({ command: 'SEARCH', payload: { source: 'worker_auto_trigger' } }),
     });
-    const res = await runAgent(inner);
+    const res = await dispatchCommand(inner);
     const body = await res.json().catch(() => ({}));
     return NextResponse.json({ ok: res.ok, triggered: true, runAgent: body });
   });

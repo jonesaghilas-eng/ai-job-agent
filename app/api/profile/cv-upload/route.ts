@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { getCurrentUser } from '@/lib/auth';
+import { withUser } from '@/lib/with-tenant';
 import { extractCvText } from '@/lib/cv';
 import { compileAndPersistProfile } from '@/lib/profile-compiler';
 
@@ -49,18 +49,18 @@ export async function POST(req: Request) {
     );
   }
 
-  const user = await getCurrentUser();
-  // The uploaded CV is source evidence. Keep its extracted text and original
-  // file unchanged; presentation/scoring uses a separate compiled profile.
-  const updated = await prisma.user.update({
-    where: { id: user.id },
-    data: {
-      cv_text: text,
-      cv_file: cvBase64,
-      cv_filename: file.name,
-      cv_mime: file.type || 'application/octet-stream',
-    },
-  });
+  return withUser(async (user) => {
+    // The uploaded CV is source evidence. Keep its extracted text and original
+    // file unchanged; presentation/scoring uses a separate compiled profile.
+    const updated = await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        cv_text: text,
+        cv_file: cvBase64,
+        cv_filename: file.name,
+        cv_mime: file.type || 'application/octet-stream',
+      },
+    });
 
   let compiledProfile = '';
   try {
@@ -69,10 +69,11 @@ export async function POST(req: Request) {
     console.error('CV profile compilation failed:', error);
   }
 
-  return NextResponse.json({
-    success: true,
-    filename: file.name,
-    length: text.length,
-    compiled_profile: compiledProfile,
+    return NextResponse.json({
+      success: true,
+      filename: file.name,
+      length: text.length,
+      compiled_profile: compiledProfile,
+    });
   });
 }

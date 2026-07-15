@@ -8,7 +8,10 @@ test('getCurrentUser throws when local identity env vars are missing', async () 
   delete process.env.NEXUS_LOCAL_USER_EMAIL;
   delete process.env.NEXUS_LOCAL_USER_NAME;
 
-  await assert.rejects(getCurrentUser(), /Missing required environment variable/);
+  // There is intentionally no Next request context in this unit test. The
+  // resolver must fail closed instead of treating the process/loopback as the
+  // configured owner.
+  await assert.rejects(getCurrentUser(), /UNAUTHENTICATED/);
 
   process.env.NEXUS_LOCAL_USER_EMAIL = oldEmail;
   process.env.NEXUS_LOCAL_USER_NAME = oldName;

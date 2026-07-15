@@ -11,7 +11,6 @@ export const WORKER_STATE_KEYS = [
   'skyvern:cooldown',
   'skyvern:runs',
   'stagehand:cooldown',
-  'browserbase:cooldown',
 ] as const;
 
 export type WorkerStateKey = (typeof WORKER_STATE_KEYS)[number];

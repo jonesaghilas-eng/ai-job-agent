@@ -72,9 +72,11 @@ export async function handleJobError(jobId: string, currentState: string, errorM
       },
     }).catch((e) => console.error('DeadLetter write failed:', e));
   } else {
-    // Exponential backoff: base 5 mins
-    const delayMinutes = Math.min(Math.pow(2, newRetryCount) * 5, 60); 
-    const nextRetry = new Date(Date.now() + delayMinutes * 60000);
+    // Exponential backoff: scoring is cheap and transient, so retry quickly;
+    // drafting is expensive and may need a human fix, so back off more.
+    const baseSeconds = currentState === 'SCORING' ? 5 : 60;
+    const delaySeconds = Math.min(Math.pow(2, newRetryCount) * baseSeconds, 3600);
+    const nextRetry = new Date(Date.now() + delaySeconds * 1000);
 
     await prisma.job.updateMany({
       where: { id: jobId, status: currentState },

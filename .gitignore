@@ -57,5 +57,7 @@ worker/*.png
 worker/test-apply.mjs
 .nexus-local/
 .nexus-recovery/
+worker/.nexus-data/
 mac-app/.build/
 mac-app/dist/
+mac-app/__pycache__/

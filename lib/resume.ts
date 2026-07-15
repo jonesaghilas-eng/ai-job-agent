@@ -3,7 +3,6 @@ import type { User, Job } from '@prisma/client';
 import { runObject, runText } from './ai';
 import { resolveLlmForUser } from './ai-tasks';
 import { selectRelevant, ProfileKind } from './profile';
-import { recordCost } from './budget';
 
 /**
  * Document tools — résumé builder, ATS scanner, translator.
@@ -45,7 +44,7 @@ export async function buildResume(user: User, job: Job | null): Promise<ResumeDo
     : [];
   const focus = relevant.map((r) => `- ${(r.node.value as { text?: string })?.text ?? ''}`).join('\n');
 
-  const { object, usage } = await runObject(llm.cover, {
+  const { object } = await runObject(llm.cover, {
     schema: resumeSchema,
     system:
       'You are an expert résumé writer. Produce a clean, ATS-friendly résumé from the candidate\'s real experience — never invent roles, employers, dates, or achievements. Use strong, quantified, achievement-oriented bullets.' +
@@ -54,8 +53,8 @@ export async function buildResume(user: User, job: Job | null): Promise<ResumeDo
       (job ? `Target role:\n${job.title} @ ${job.company}\n${job.description}\n\nMost relevant experience:\n${focus}\n\n` : '') +
       `Candidate CV / profile:\n${user.cv_text}`,
     tags: ['resume_build'],
+    budget: { runId: 'adhoc-resume', node: 'RESUME_BUILD' },
   });
-  await recordCost({ runId: 'adhoc-resume', node: 'RESUME_BUILD', model: llm.cover.model, usage });
   return object;
 }
 
@@ -71,14 +70,14 @@ export async function scanResume(user: User, job: Job): Promise<ResumeScan> {
   const llm = await resolveLlmForUser(user);
   if (!llm) throw new Error('No active API key — add one in Settings to scan your résumé.');
 
-  const { object, usage } = await runObject(llm.score, {
+  const { object } = await runObject(llm.score, {
     schema: scanSchema,
     system:
       'You are an ATS screening simulator. Compare the CV to the job, score the match 0–100, list present vs missing important keywords, and give concrete honest improvement suggestions. Never suggest fabricating experience.',
     prompt: `Job: ${job.title} @ ${job.company}\n${job.description}\n\nCV:\n${user.cv_text}`,
     tags: ['resume_scan'],
+    budget: { runId: 'adhoc-resume', node: 'RESUME_SCAN' },
   });
-  await recordCost({ runId: 'adhoc-resume', node: 'RESUME_SCAN', model: llm.score.model, usage });
   return object;
 }
 
@@ -86,12 +85,12 @@ export async function translateResume(user: User, text: string, language: string
   const llm = await resolveLlmForUser(user);
   if (!llm) throw new Error('No active API key — add one in Settings to translate.');
 
-  const { text: out, usage } = await runText(llm.cover, {
+  const { text: out } = await runText(llm.cover, {
     system:
       `Translate the résumé/cover-letter text into ${language}. Preserve structure, formatting, and professional tone. Do not add, remove, or invent content. Return only the translation.`,
     prompt: text,
     tags: ['resume_translate'],
+    budget: { runId: 'adhoc-resume', node: 'RESUME_TRANSLATE' },
   });
-  await recordCost({ runId: 'adhoc-resume', node: 'RESUME_TRANSLATE', model: llm.cover.model, usage });
   return out;
 }

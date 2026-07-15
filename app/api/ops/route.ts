@@ -9,7 +9,8 @@ export const dynamic = 'force-dynamic';
 export async function GET() {
   try {
     return await withUser(async () => {
-    const [deadLetters, recent] = await Promise.all([
+    const [deadLetterCount, deadLetters, recent] = await Promise.all([
+      prisma.deadLetter.count({ where: { resolved_at: null } }),
       prisma.deadLetter.findMany({
         where: { resolved_at: null },
         orderBy: { created_at: 'desc' },
@@ -26,8 +27,17 @@ export async function GET() {
 
     return NextResponse.json({
       success: true,
-      dead_letter_count: deadLetters.length,
-      dead_letters: deadLetters,
+      dead_letter_count: deadLetterCount,
+      dead_letters: deadLetters.map((letter) => {
+        const payload = letter.payload && typeof letter.payload === 'object' && !Array.isArray(letter.payload)
+          ? { ...(letter.payload as Record<string, unknown>) }
+          : letter.payload;
+        if (payload && typeof payload === 'object' && 'screenshot' in payload) {
+          delete payload.screenshot;
+          payload.screenshotAvailable = true;
+        }
+        return { ...letter, payload };
+      }),
       sources,
     });
     });

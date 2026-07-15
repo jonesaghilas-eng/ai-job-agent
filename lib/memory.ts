@@ -7,6 +7,7 @@
 import { prisma } from './db';
 import { parsePreferences, sanitizePreferences } from './preferences';
 import { mutatePreferences } from './preferences-store';
+import { upsertCandidateFact } from './profile-memory';
 
 export interface Fact {
   label: string;
@@ -30,6 +31,7 @@ export async function rememberFact(userId: string, label: string, value: string)
     facts.push(fact);
     return sanitizePreferences({ facts }, prefs);
   });
+  await upsertCandidateFact({ userId, key: label, value, source: 'telegram_memory', verified: true, confidence: 1 });
   return fact;
 }
 

@@ -497,14 +497,8 @@ export async function selectAutonomousOptions(root: Page | Frame): Promise<numbe
       const options = Array.from(select.options).filter((option) => option.value && !option.disabled);
       const pick = (patterns: RegExp[]) => options.find((option) => patterns.some((pattern) => pattern.test(norm(`${option.text} ${option.value}`))));
       let option: HTMLOptionElement | undefined;
-      if (/country|land|location|plats|ort|nationality|nationalitet/.test(label)) {
-        option = pick([/sweden|sverige|svensk/]);
-      } else if (/language|språk/.test(label)) {
-        option = pick([/swedish|svenska/]) || pick([/english|engelska/]);
-      } else if (/source|heard|hittade|kanal|referrer|where did you/.test(label)) {
+      if (/source|heard|hittade|kanal|referrer|where did you/.test(label)) {
         option = pick([/arbetsförmedlingen|arbetsformedlingen|platsbanken|job board|jobbportal|other|annat/]);
-      } else if (/pronoun|gender|kön/.test(label)) {
-        option = pick([/prefer not|vill inte|not disclose|annan|other/]);
       }
       if (!option) continue;
       select.value = option.value;
@@ -900,11 +894,7 @@ export async function autonomousDomSweep(page: Page, item: QueueItem): Promise<n
     // "EFTERNAMN" with a non-English input name) — grounded in the real candidate.
     changed += await fillLabeledText(root, { firstName, lastName, fullName, email, phone, profile: item.applyProfile ?? {} });
     changed += await selectProfileOptions(root, item.applyProfile ?? {});
-    changed += await checkRequiredAccountBoxes(root);
     changed += await selectAutonomousOptions(root);
-    changed += await checkAutonomousRadios(root);
-    changed += await clickEligibilityChoices(root, item.applyProfile ?? {});
-    changed += await fillCommonApplicationAnswers(root);
   }
   // Cascading dropdowns (Hemort: land -> stad -> kommun) populate their dependent
   // options only AFTER the parent changes. Give them a beat, then run the select
@@ -954,29 +944,26 @@ export function localBestEffortAnswers(item: QueueItem, fields: RawField[]): Fie
       return answer(fullName, true, 'candidate_full_name');
     }
     if ((type === 'checkbox' || type === 'radio') && /terms|privacy|gdpr|consent|villkor|integritet|personuppgift|samtycke|policy/.test(label)) {
-      return answer('true', true, 'required_consent');
+      return answer('', false, 'terms_grant_required');
     }
     if ((type === 'checkbox' || type === 'radio') && /newsletter|nyhetsbrev|marketing|erbjudanden|kampanj/.test(label)) {
       return answer('false', true, 'decline_marketing');
     }
     if (/salary|lön|lon|ersättning|compensation|pay expectation/.test(label)) {
-      return answer('Enligt kollektivavtal eller enligt överenskommelse', true, 'standard_salary_expectation');
+      return answer('', false, 'verified_salary_fact_required');
     }
     if (/start|available|availability|tillgänglig|tillganglig|börja|borja|notice|uppsägning|uppsagning/.test(label)) {
-      return answer('Omgående eller enligt överenskommelse', true, 'standard_availability');
+      return answer('', false, 'verified_availability_fact_required');
     }
     if (/source|heard|hittade|kanal|referrer|var såg|var sag/.test(label)) {
       const option = safeOption(field.options, [/arbetsförmedlingen/i, /arbetsformedlingen/i, /platsbanken/i, /job board/i, /jobbportal/i, /other/i, /annat/i]);
       return answer(option || 'Arbetsförmedlingen / Platsbanken', true, 'application_source');
     }
     if (/work authorization|right to work|arbetstillstånd|arbetstillstand|rätt att arbeta|ratt att arbeta/.test(label)) {
-      const option = safeOption(field.options, [/^ja$/i, /^yes$/i, /sverige/i, /sweden/i]);
-      return answer(option || 'Ja', true, 'work_authorization_default');
+      return answer('', false, 'verified_work_authorization_fact_required');
     }
     if (/language|språk|sprak/.test(label)) {
-      const option = safeOption(field.options, [/svenska/i, /swedish/i]) || safeOption(field.options, [/engelska/i, /english/i]);
-      if (option) return answer(option, true, 'language_default');
-      if (type === 'text' || type === 'textarea') return answer('Svenska och engelska', true, 'language_default');
+      return answer('', false, 'verified_language_fact_required');
     }
     if (field.options?.length) {
       const option =

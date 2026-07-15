@@ -15,10 +15,12 @@ export interface Session {
   sessionId?: string;
   liveViewUrl?: string;
   connectUrl?: string;
+  engine?: 'playwright' | 'stagehand';
+  stagehand?: StagehandClient;
   close: () => Promise<void>;
 }
 
-export type BrowserRuntime = 'local' | 'browserbase';
+export type BrowserRuntime = 'local';
 
 // ── Browser health & cookies ───────────────────────────────────────────────
 
@@ -54,9 +56,17 @@ export interface ApplyAccount {
 export interface QueueItem {
   applyTaskId?: string;
   applyRunId?: string;
+  autopilotRunId?: string | null;
   attemptCount?: number;
   phase?: string | null;
+  verificationStartedAt?: string | null;
   userId?: string;
+  // Populated only after the local browser profile has been acquired. These
+  // fields never come from the queue API and must be bound to FINAL_SUBMIT.
+  browserLeaseId?: string;
+  browserFenceToken?: string;
+  browserLeaseGeneration?: number;
+  browserLeaseUntil?: string;
   jobKey: string;
   applyUrl: string;
   title: string;
@@ -72,9 +82,9 @@ export interface QueueItem {
   // One-job answers supplied from a waitpoint (verification code, magic link text).
   // These are never reusable profile facts.
   transientAnswers?: Record<string, string>;
-  // The job owner's browser-agent model key (decrypted server-side) so the local DOM-assist can
-  // run on the user's own model without any secret set on the worker.
-  stagehandLlm?: { apiKey: string; baseUrl?: string; model?: string; provider?: string } | null;
+  // Server-computed from active Keychain metadata plus exact consent version.
+  // Contains no credential and is re-evaluated for every claimed task.
+  modelGatewayAuthorized?: boolean;
   // Self-improvement memory: per-provider outcome counts per engine, plumbed from
   // the owner's preferences. Written back via /api/worker/engine-outcome.
   engineStats?: Record<string, Record<string, { ok: number; fail: number; lastAt: string }>>;
@@ -170,6 +180,7 @@ export type InboxVerification =
       magicLink?: string;
       subject?: string;
       from?: string;
+      messageId?: string;
     };
 
 // ── Stagehand ──────────────────────────────────────────────────────────────
@@ -184,6 +195,8 @@ export type StagehandObserveResult = {
 export type StagehandClient = {
   init: () => Promise<void>;
   close: (opts?: { force?: boolean }) => Promise<void>;
+  connectURL?: () => string;
+  nexusRuntime?: 'local';
   agent: (opts?: Record<string, unknown>) => {
     execute: (opts: Record<string, unknown>) => Promise<{
       success?: boolean;
@@ -249,6 +262,7 @@ export type SkyvernFallbackResult = {
   attempted: boolean;
   submitted: boolean;
   clickedSubmit?: boolean;
+  externalStateUnknown?: boolean;
   reason?: string;
   runId?: string;
   appUrl?: string | null;

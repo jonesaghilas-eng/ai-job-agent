@@ -73,7 +73,7 @@ export const SUBMIT_ACTIONS = [
 
 export async function extractFieldCandidates(
   root: Page | Frame,
-): Promise<{ handles: ElementHandle[]; metas: ({ type: string; label: string; options?: string[]; required?: boolean } | null)[] }> {
+): Promise<{ handles: ElementHandle[]; metas: ({ type: string; label: string; options?: string[]; required?: boolean; value?: string } | null)[] }> {
   const handles = await root.$$('input, textarea, select, [contenteditable="true"]');
   // String.raw is essential here: a normal template literal turns regex escapes
   // such as \s and \b into different characters before Playwright evaluates the
@@ -289,7 +289,9 @@ export async function classifyPage(page: Page): Promise<PageClassification> {
 
 export async function acceptConsent(page: Page): Promise<void> {
   for (const root of pageRoots(page)) {
-    for (const t of ['Godkänn alla', 'Acceptera alla', 'Godkänn', 'Acceptera', 'Accept all', 'Allow all', 'Tillåt alla']) {
+    // Cookie banners are not portal terms. Prefer the privacy-preserving choice
+    // and never opt the candidate into marketing/tracking just to reach a form.
+    for (const t of ['Endast nödvändiga', 'Bara nödvändiga', 'Avvisa alla', 'Neka alla', 'Only necessary', 'Necessary only', 'Reject all', 'Decline all']) {
       const b = root.locator(`button:has-text("${t}")`).first();
       if (await b.count().catch(() => 0)) {
         await b.click({ timeout: 4000 }).catch(() => {});

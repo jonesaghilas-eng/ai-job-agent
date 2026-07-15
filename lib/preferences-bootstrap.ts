@@ -78,7 +78,7 @@ export async function bootstrapPreferencesIfNeeded(
       strategy: compiled.summary.slice(0, 500),
       tone: compiled.tone || prefs.tone,
       auto_apply: true,
-      auto_submit: true,
+      auto_submit: false,
       apply_account_auto_create: true,
       auto_bootstrapped: true,
     },

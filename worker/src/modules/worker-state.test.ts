@@ -89,7 +89,6 @@ describe('worker-state', () => {
   it('loads all known keys', async () => {
     apiState.set('skyvern:cooldown', 100);
     apiState.set('stagehand:cooldown', 200);
-    apiState.set('browserbase:cooldown', 300);
     apiState.set('skyvern:runs', { jobA: 123 });
 
     await initWorkerState();
@@ -97,29 +96,25 @@ describe('worker-state', () => {
 
     assert.strictEqual(all['skyvern:cooldown'], 100);
     assert.strictEqual(all['stagehand:cooldown'], 200);
-    assert.strictEqual(all['browserbase:cooldown'], 300);
     assert.deepStrictEqual(all['skyvern:runs'], { jobA: 123 });
   });
 
   it('cooldowns survive across loads', async () => {
     await saveWorkerState('skyvern:cooldown', 1000);
     await saveWorkerState('stagehand:cooldown', 2000);
-    await saveWorkerState('browserbase:cooldown', 3000);
     await flushWorkerState();
 
     // Clear the in-memory cache and reload from the mocked API.
-    await Promise.all(['skyvern:cooldown', 'stagehand:cooldown', 'browserbase:cooldown'].map((key) => deleteWorkerState(key)));
+    await Promise.all(['skyvern:cooldown', 'stagehand:cooldown'].map((key) => deleteWorkerState(key)));
     assert.strictEqual(apiState.size, 0);
 
     apiState.set('skyvern:cooldown', 1000);
     apiState.set('stagehand:cooldown', 2000);
-    apiState.set('browserbase:cooldown', 3000);
 
     await initWorkerState();
 
     assert.strictEqual(await loadWorkerState<number>('skyvern:cooldown'), 1000);
     assert.strictEqual(await loadWorkerState<number>('stagehand:cooldown'), 2000);
-    assert.strictEqual(await loadWorkerState<number>('browserbase:cooldown'), 3000);
   });
 
   it('initWorkerState triggers hydration callbacks for persisted state', async () => {

@@ -1,4 +1,4 @@
-const APP_BASE = 'https://ai-job-agent-rouge.vercel.app';
+const APP_BASE = 'http://127.0.0.1:3210';
 
 const $ = (id) => document.getElementById(id);
 function show(msg, ok) {

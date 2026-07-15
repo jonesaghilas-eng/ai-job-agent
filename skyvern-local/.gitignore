@@ -1,3 +1,0 @@
-# Never commit secrets or the runtime data dir
-.env
-data/

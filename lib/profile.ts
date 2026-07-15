@@ -139,6 +139,16 @@ export interface Profile {
 
 export type ApplyProfile = Record<string, string>;
 
+function applyProfileKey(value: string): string {
+  return value
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 120);
+}
+
 // ── Text extraction ──────────────────────────────────────────────────────
 
 function textFromValue(value: unknown, kind?: string): string {
@@ -572,12 +582,7 @@ export async function getApplyProfile(user: User): Promise<ApplyProfile> {
   // Answers
   for (const a of profile.answers) {
     if (a.question && a.answer) {
-      const key = a.question
-        .toLowerCase()
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .replace(/[^a-z0-9]+/g, '_')
-        .replace(/^_+|_+$/g, '');
+      const key = applyProfileKey(a.question);
       if (key && !map[key]) map[key] = a.answer;
     }
   }
@@ -589,6 +594,47 @@ export async function getApplyProfile(user: User): Promise<ApplyProfile> {
 
   // Legacy apply_phone
   if (!map.phone && prefs.apply_phone.trim()) map.phone = prefs.apply_phone.trim();
+
+  // Canonical memory is the convergence layer for onboarding, CV/profile data
+  // and previously answered portal questions. It fills gaps but never silently
+  // overwrites an explicit profile-section value.
+  const [facts, answers] = await Promise.all([
+    prisma.candidateFact.findMany({
+      where: { user_id: user.id, verified: true },
+      orderBy: { confidence: 'desc' },
+    }).catch(() => []),
+    prisma.candidateAnswer.findMany({
+      where: { user_id: user.id, verified: true },
+      orderBy: [{ use_count: 'desc' }, { confidence: 'desc' }],
+    }).catch(() => []),
+  ]);
+  for (const fact of facts) {
+    const value = fact.value as unknown;
+    const text = typeof value === 'string'
+      ? value
+      : value && typeof value === 'object' && !Array.isArray(value) && typeof (value as { text?: unknown }).text === 'string'
+        ? (value as { text: string }).text
+        : '';
+    if (!map[fact.key] && text.trim()) map[fact.key] = text.trim();
+  }
+  for (const answer of answers) {
+    const value = answer.answer as unknown;
+    const text = typeof value === 'string'
+      ? value
+      : value && typeof value === 'object' && !Array.isArray(value) && typeof (value as { text?: unknown }).text === 'string'
+        ? (value as { text: string }).text
+        : '';
+    if (!text.trim()) continue;
+    const aliases = Array.isArray(answer.aliases)
+      ? answer.aliases.filter((value): value is string => typeof value === 'string')
+      : [];
+    const keys = [answer.canonical_question, ...aliases]
+      .map(applyProfileKey)
+      .filter(Boolean);
+    for (const key of keys) {
+      if (!map[key]) map[key] = text.trim();
+    }
+  }
 
   return map;
 }

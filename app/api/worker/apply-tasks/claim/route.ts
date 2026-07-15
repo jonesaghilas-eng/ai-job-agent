@@ -5,15 +5,18 @@ import { checkWorkerAuth } from '@/lib/worker-auth';
 import { runAsOperator, setOperator } from '@/lib/tenant';
 import { parsePreferences } from '@/lib/preferences';
 import { getApplyProfile } from '@/lib/profile';
-import { ensureApplyAccountCredentials } from '@/lib/apply-account';
+import { ensureApplyAccountCredentials, ensurePortalAccountCredentials } from '@/lib/apply-account';
 import { ApplyTaskStatus } from '@/lib/apply/run';
-import { stagehandLlmConfigForUser } from '@/lib/ai-tasks';
+import {
+  APPLY_PHASE_TIMEOUT_MS,
+  APPLY_TOTAL_MAX_ATTEMPTS,
+  nextApplyPhaseAttempt,
+} from '@/lib/apply/retry-policy';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const LEASE_MS = 15 * 60 * 1000;
-const MAX_ATTEMPTS = 5;
 
 export async function GET(req: Request) {
   const unauthorized = checkWorkerAuth(req);
@@ -36,58 +39,51 @@ export async function GET(req: Request) {
         status: ApplyTaskStatus.BROWSER_RUNNING,
         OR: [
           { lease_until: { lt: now } },
+          { phase_deadline_at: { lt: now } },
           {
             lease_until: null,
             updated_at: { lt: new Date(now.getTime() - LEASE_MS) },
           },
         ],
       },
-      select: { id: true, attempt_count: true },
+      select: { id: true, attempt_count: true, attempt_phase: true, phase_attempt_count: true },
       take: 50,
     });
-    const failedIds = stale.filter((t) => t.attempt_count >= MAX_ATTEMPTS).map((t) => t.id);
-    const retryIds = stale.filter((t) => t.attempt_count < MAX_ATTEMPTS).map((t) => t.id);
-    await Promise.all([
-      failedIds.length > 0
-        ? prisma.applyTask.updateMany({
-            where: { id: { in: failedIds }, status: ApplyTaskStatus.BROWSER_RUNNING },
-            data: {
-              status: ApplyTaskStatus.FAILED,
-              phase: 'LEASE_EXPIRED',
-              lease_until: null,
-              worker_id: null,
-              last_error: 'Worker lease expired after max attempts',
-            },
-          })
-        : Promise.resolve(),
-      retryIds.length > 0
-        ? prisma.applyTask.updateMany({
-            where: { id: { in: retryIds }, status: ApplyTaskStatus.BROWSER_RUNNING },
-            data: {
-              status: ApplyTaskStatus.RETRY_SCHEDULED,
-              phase: 'LEASE_EXPIRED_RETRY',
-              lease_until: null,
-              worker_id: null,
-              next_attempt_at: now,
-            },
-          })
-        : Promise.resolve(),
-    ]);
+    for (const task of stale) {
+      const phaseAttempt = nextApplyPhaseAttempt(task.attempt_phase, task.phase_attempt_count, 'WORKER_STAGNATED');
+      const exhausted = phaseAttempt.exhausted || task.attempt_count >= APPLY_TOTAL_MAX_ATTEMPTS;
+      await prisma.applyTask.updateMany({
+        where: { id: task.id, status: ApplyTaskStatus.BROWSER_RUNNING },
+        data: {
+          status: exhausted ? ApplyTaskStatus.FAILED : ApplyTaskStatus.RETRY_SCHEDULED,
+          phase: exhausted ? 'WORKER_STAGNATION_EXHAUSTED' : 'WORKER_STAGNATION_RETRY',
+          attempt_phase: phaseAttempt.phase,
+          phase_attempt_count: phaseAttempt.count,
+          phase_deadline_at: null,
+          lease_until: null,
+          worker_id: null,
+          next_attempt_at: exhausted ? null : now,
+          last_error: exhausted
+            ? 'Worker made no progress in this phase after three attempts'
+            : 'Worker progress deadline expired; task recovered for retry',
+        },
+      });
+    }
 
     // Keep queue state truthful. Tasks at the retry ceiling used to remain
     // QUEUED forever even though the claim query could never select them.
     await prisma.applyTask.updateMany({
       where: {
         status: { in: [ApplyTaskStatus.QUEUED, ApplyTaskStatus.RETRY_SCHEDULED] },
-        attempt_count: { gte: MAX_ATTEMPTS },
+        attempt_count: { gte: APPLY_TOTAL_MAX_ATTEMPTS },
       },
       data: {
         status: ApplyTaskStatus.FAILED,
-        phase: 'MAX_ATTEMPTS_EXHAUSTED',
+        phase: 'TOTAL_ATTEMPT_SAFETY_LIMIT',
         lease_until: null,
         worker_id: null,
         next_attempt_at: null,
-        last_error: 'Retry budget exhausted; requires an explicit retry or new information',
+        last_error: 'Global safety limit reached after repeated failures across several phases',
       },
     });
   });
@@ -96,7 +92,13 @@ export async function GET(req: Request) {
     where: {
       status: { in: [ApplyTaskStatus.QUEUED, ApplyTaskStatus.RETRY_SCHEDULED] },
       OR: [{ next_attempt_at: null }, { next_attempt_at: { lte: now } }],
-      attempt_count: { lt: MAX_ATTEMPTS },
+      attempt_count: { lt: APPLY_TOTAL_MAX_ATTEMPTS },
+      AND: [{
+        OR: [
+          { applyRun: { autopilot_run_id: null } },
+          { applyRun: { autopilotRun: { status: 'RUNNING' } } },
+        ],
+      }],
     },
     orderBy: [{ updated_at: 'asc' }],
     take: 30,
@@ -206,13 +208,16 @@ export async function GET(req: Request) {
         status: {
           in: [ApplyTaskStatus.QUEUED, ApplyTaskStatus.RETRY_SCHEDULED],
         },
-        attempt_count: { lt: MAX_ATTEMPTS },
+        attempt_count: { lt: APPLY_TOTAL_MAX_ATTEMPTS },
       },
       data: {
         status: ApplyTaskStatus.BROWSER_RUNNING,
         phase: 'CLAIMED',
         worker_id: workerId,
         lease_until: new Date(Date.now() + LEASE_MS),
+        phase_started_at: now,
+        phase_deadline_at: new Date(Date.now() + APPLY_PHASE_TIMEOUT_MS),
+        last_progress_at: now,
         attempt_count: { increment: 1 },
       },
     });
@@ -282,6 +287,11 @@ export async function GET(req: Request) {
       take: 100,
     }),
   ]);
+  const applyRuns = await prisma.applyRun.findMany({
+    where: { id: { in: [...new Set(claimed.map((task) => task.apply_run_id))] } },
+    select: { id: true, autopilot_run_id: true },
+  });
+  const autopilotRunByApplyRun = new Map(applyRuns.map((run) => [run.id, run.autopilot_run_id]));
   const confirmed = new Set(confirmedSubmit.map((w) => w.job_key));
   const transientAnswersByJob = new Map<string, Record<string, string>>();
   for (const wp of resolvedAnswers) {
@@ -333,6 +343,15 @@ export async function GET(req: Request) {
       premium_model: true,
     },
   });
+  const modelKeyOwners = new Set((await prisma.apiKey.findMany({
+    where: {
+      user_id: { in: owners.map((owner) => owner.id) },
+      provider: 'openrouter',
+      is_active: true,
+      ciphertext: 'KEYCHAIN_REF:OPENROUTER_API_KEY',
+    },
+    select: { user_id: true },
+  })).map((row) => row.user_id));
   const prefsEntries = await Promise.all(
     owners.map(async (u) => {
       const p = parsePreferences(u.preferences_json);
@@ -341,12 +360,6 @@ export async function GET(req: Request) {
       );
       // Source-of-truth profile: ProfileNode + User fields. apply_profile is fallback.
       const applyProfile = await getApplyProfile(u as User);
-      // Hand the worker the user's own LLM key so the local DOM-assist runs on
-      // their cheapest capable model (no secret on the worker). Supports DeepSeek,
-      // Alibaba/Qwen and OpenRouter.
-      const stagehandLlm = await stagehandLlmConfigForUser(
-        u as Parameters<typeof stagehandLlmConfigForUser>[0],
-      ).catch(() => null);
       return [
         u.id,
         {
@@ -355,7 +368,8 @@ export async function GET(req: Request) {
           browserHealth: p.browser_health,
           applyProfile,
           engineStats: p.apply_engine_stats,
-          stagehandLlm,
+          modelGatewayAuthorized: modelKeyOwners.has(u.id)
+            && p.external_model_consent_version === 'openrouter-redacted-v1',
           applyAccount: {
             name: u.name || null,
             email:
@@ -374,12 +388,20 @@ export async function GET(req: Request) {
     }),
   );
   const prefsByUser = new Map(prefsEntries);
+  const ownerById = new Map(owners.map((owner) => [owner.id, owner]));
+  const portalCredentialsByJob = new Map(await Promise.all(jobs.map(async (job) => {
+    const owner = ownerById.get(job.user_id);
+    if (!owner) return [job.id, null] as const;
+    const credentials = await ensurePortalAccountCredentials(owner, job.apply_target ?? job.url).catch(() => null);
+    return [job.id, credentials] as const;
+  })));
 
   const queue = claimed
     .map((task) => {
       const job = jobById.get(task.job_id);
       if (!job) return null;
       const prefs = prefsByUser.get(job.user_id);
+      const portalCredentials = portalCredentialsByJob.get(job.id);
       const autoSubmit = prefs?.autoSubmit ?? false;
       const readyToSubmit = confirmed.has(job.id) || autoSubmit;
       // If the user confirmed submit after a pause, keep the resume marker so the
@@ -388,8 +410,10 @@ export async function GET(req: Request) {
       return {
         applyTaskId: task.id,
         applyRunId: task.apply_run_id,
+        autopilotRunId: autopilotRunByApplyRun.get(task.apply_run_id) ?? null,
         attemptCount: task.attempt_count,
         phase,
+        verificationStartedAt: task.updated_at.toISOString(),
         userId: job.user_id,
         jobKey: job.id,
         applyUrl: job.apply_target ?? job.url,
@@ -401,13 +425,14 @@ export async function GET(req: Request) {
         browserHealth: prefs?.browserHealth ?? [],
         applyProfile: prefs?.applyProfile ?? {},
         transientAnswers: transientAnswersByJob.get(job.id) ?? {},
+        modelGatewayAuthorized: prefs?.modelGatewayAuthorized ?? false,
         engineStats: prefs?.engineStats ?? {},
         skyvernLastRunAt: null,
-        stagehandLlm: prefs?.stagehandLlm ?? null,
-        applyAccount: prefs?.applyAccount ?? {
-          email: null,
-          password: null,
-          autoCreate: false,
+        applyAccount: {
+          ...(prefs?.applyAccount ?? { email: null, password: null, autoCreate: false }),
+          email: portalCredentials?.email ?? prefs?.applyAccount.email ?? null,
+          password: portalCredentials?.password ?? prefs?.applyAccount.password ?? null,
+          autoCreate: portalCredentials?.autoCreate ?? prefs?.applyAccount.autoCreate ?? false,
         },
       };
     })

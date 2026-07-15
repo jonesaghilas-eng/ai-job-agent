@@ -55,6 +55,7 @@ export async function compileProfile(user: CompilableUser): Promise<CompiledProf
         `TON: ${prefs.tone || 'professionell och mänsklig'}`,
       ].join('\n\n'),
       tags: ['profile_compile_restored'],
+      budget: { runId: 'adhoc-profile', node: 'PROFILE_COMPILE' },
     });
     return object;
   } catch (error) {

@@ -21,7 +21,7 @@ export async function GET(req: Request) {
   const result = await runAsOperator(async () => {
     const users = await prisma.user.findMany({ select: { preferences_json: true }, orderBy: { created_at: 'asc' } });
     let quietHours = '';
-    let dailyApplyCap = 40;
+    let dailyApplyCap = 3;
     let capSet = false;
     for (const u of users) {
       const p = parsePreferences(u.preferences_json);

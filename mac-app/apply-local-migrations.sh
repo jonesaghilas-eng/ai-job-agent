@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO="${NEXUS_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-DATABASE_URL="${DATABASE_URL:-file:$REPO/.nexus-local/nexus-v3.db}"
+DATABASE_URL="${DATABASE_URL:-file:$HOME/.nexus-data/nexus-v3.db}"
 
 # Apply the local SQLite migration ledger. Files are matched in lexicographic
 # order and recorded in `_nexus_local_migrations` so each migration runs once.

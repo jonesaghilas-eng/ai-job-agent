@@ -1,21 +1,24 @@
 import { spawn, execSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import { prisma } from '../lib/db';
 import { createApplyRun } from '../lib/apply/run';
 import { runWithTenant, runAsOperator } from '../lib/tenant';
 import { resolveWaitpoint } from '../lib/waitpoint';
 import { APPLY_ACCOUNT_PASSWORD_PROVIDER } from '../lib/apply-account';
 import { encryptSecret, maskSecret } from '../lib/crypto';
+import { requireLiveDatabaseTestOptIn } from './live-db-test-guard';
 
 const REPO_ROOT = '/Users/zina/ai-job-agent';
 const PORTAL_URL = 'http://localhost:3999';
 const WORKER_DIR = `${REPO_ROOT}/worker`;
-const DB_URL = `file:${REPO_ROOT}/.nexus-local/nexus-v3.db`;
+const DB_URL = `file:${os.homedir()}/.nexus-data/nexus-v3.db`;
 
+requireLiveDatabaseTestOptIn('test-confirm-submit', DB_URL);
 process.env.DATABASE_URL = DB_URL;
 
 function loadRuntimeEnv() {
-  const runtimeEnv = `${REPO_ROOT}/.nexus-local/runtime.env`;
+  const runtimeEnv = `${REPO_ROOT}/.nexus-data/runtime.env`;
   try {
     const env = parseEnv(runtimeEnv);
     for (const [k, v] of Object.entries(env)) {

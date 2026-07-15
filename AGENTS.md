@@ -4,19 +4,43 @@
 This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` before writing any code. Heed deprecation notices.
 <!-- END:nextjs-agent-rules -->
 
+<!-- BEGIN:macos-desktop-only -->
+# This is a macOS desktop app — NOT a Vercel deployment
+
+Nexus runs **entirely on the user's Mac**. The Next.js app is embedded in a
+SwiftUI shell (`mac-app/`) and served from `127.0.0.1:3210` via `launchd`.
+
+- **Never** add Vercel config (`vercel.json`, `.vercelignore`, `VERCEL_ENV`
+  checks, Vercel Cron). Scheduling is handled by `launchd`
+  (`mac-app/com.nexus.agent-cron.plist`).
+- **Never** suggest deploying to Vercel, Railway, Fly.io, or any cloud. The
+  app, worker, and database all run locally.
+- Non-secret runtime settings live in `.nexus-data/runtime.env`. Secrets are
+  loaded from macOS Keychain service `com.nexus.desktop.secret` by
+  `mac-app/load-keychain-secrets.sh`.
+- The build script is `mac-app/run-local-stack.sh` — it builds into
+  `.next-local/` with `NEXUS_LOCAL_MODE=true` and starts the local server.
+- `NEXUS_LOCAL_MODE=true` is the only deployment mode. Cloud auth is
+  short-circuited; the local user is resolved by `lib/auth.ts` via
+  `LOCAL_USER_EMAIL`.
+- If you see stale references to Vercel/Supabase/Railway in comments or docs,
+  treat them as legacy and prefer the local equivalents.
+- The system of record is `.nexus-data/nexus-v3.db` (SQLite WAL). PostgreSQL
+  files exist only for recovery/import and must not be reintroduced at runtime.
+- SEARCH and APPLY are created through `/api/v1/commands`; do not add a second
+  scheduler or workflow engine.
+<!-- END:macos-desktop-only -->
+
 <!-- BEGIN:openrouter-local-agent-rules -->
 # Local agent cost/quality routing
 
-The local Skyvern browser agent (`mac-app/sync-local-integrations.ts`) now picks its OpenRouter model dynamically via `mac-app/openrouter-model-router.ts`.
-
-- It fetches the live OpenRouter model list, filters for **Chinese-provider, vision-capable, tool-capable** models, and chooses the one with the best intelligence-per-dollar score.
-- The choice is cached for 24h in `.nexus-local/openrouter-skyvern-model.json` so restarts don't hammer the API.
-- Default philosophy: do the job well first, then pick the most price-worthy model. Defaults are `mode=balanced` and `minIntelligence=25`.
-- Tune the selection with env vars used by `sync-local-integrations.ts`:
-  - `NEXUS_OPENROUTER_MODE` — `economy` | `balanced` | `quality` (default `balanced`; economy = cheapest capable, balanced = best intelligence/$, quality = smartest under the cap).
-  - `NEXUS_OPENROUTER_MIN_INTEL` — minimum intelligence floor (default 25; real OpenRouter index when available, otherwise estimated from price + model family).
-  - `NEXUS_OPENROUTER_MAX_PRICE` — hard price ceiling in USD per 1M averaged tokens (default 0 = no limit).
-- OpenRouter is also registered as an app-wide LLM provider in `lib/providers.ts` and `lib/ai.ts`, with curated cheap/balanced/premium Chinese models — including ultra-cheap Qwen 3.5 9B/Flash.
-- `lib/ai-tasks.ts::resolveLlmForUser` now prefers the user's `default_provider` and selects the best-value model per task (cheap for scoring, best-value vision with a quality floor for cover letters when on OpenRouter).
-- `lib/ai-tasks.ts::stagehandLlmConfigForUser` feeds the local Stagehand DOM-assist layer the user's cheapest capable key, including OpenRouter via the `deepseek/<upstream-model>` route.
+- OpenRouter DeepSeek V4 Flash is the only normal model for search, scoring,
+  strategy, cover letters, and Stagehand DOM work.
+- Vision is an explicit escalation after a documented browser failure. The
+  pinned default is `qwen/qwen3-vl-8b-instruct`; it must reserve budget before
+  the call and may never be silently replaced by a more expensive model.
+- Skyvern is a pinned local, on-demand fallback using SQLite. It must attach to
+  the same paused Stagehand CDP session, run exclusively, and stop after idle.
+- Do not add automatic provider/model fallback lists. A missing key, exhausted
+  budget, or unavailable model is a visible degraded state.
 <!-- END:openrouter-local-agent-rules -->

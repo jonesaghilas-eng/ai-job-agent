@@ -1,31 +1,35 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
-import { encryptSecret, maskSecret } from '@/lib/crypto';
+import { maskSecret } from '@/lib/crypto';
 import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
-import { APPLY_ACCOUNT_PASSWORD_PROVIDER } from '@/lib/apply-account';
+import {
+  APPLY_ACCOUNT_KEYCHAIN_SERVICE,
+  PORTAL_ACCOUNT_CONSENT_VERSION,
+  applyAccountKeychainAccount,
+} from '@/lib/apply-account';
+import { deleteKeychainSecret, readKeychainSecret, writeKeychainSecret } from '@/lib/keychain';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-async function passwordMeta(userId: string) {
-  const key = await prisma.apiKey.findFirst({
-    where: { user_id: userId, provider: APPLY_ACCOUNT_PASSWORD_PROVIDER, is_active: true },
-    orderBy: { created_at: 'desc' },
-    select: { id: true, masked: true },
-  });
-  return { configured: Boolean(key), masked: key?.masked ?? null };
+async function passwordMeta(userId: string, email: string) {
+  if (!email) return { configured: false, masked: null };
+  const value = await readKeychainSecret(APPLY_ACCOUNT_KEYCHAIN_SERVICE, applyAccountKeychainAccount(userId, email));
+  return { configured: Boolean(value), masked: value ? maskSecret(value) : null };
 }
 
 export async function GET() {
   const user = await getCurrentUser();
   const prefs = parsePreferences(user.preferences_json);
-  const password = await passwordMeta(user.id);
+  const email = prefs.apply_account_email || user.gmail_email || user.email || '';
+  const password = await passwordMeta(user.id, email);
   return NextResponse.json({
     success: true,
     account: {
-      email: prefs.apply_account_email || user.gmail_email || user.email || '',
-      autoCreate: prefs.apply_account_auto_create,
+      email,
+      autoCreate: prefs.apply_account_auto_create
+        && prefs.portal_account_consent_version === PORTAL_ACCOUNT_CONSENT_VERSION,
       passwordConfigured: password.configured,
       passwordMasked: password.masked,
     },
@@ -34,7 +38,13 @@ export async function GET() {
 
 export async function PUT(req: Request) {
   const user = await getCurrentUser();
-  let body: { email?: string; password?: string; autoCreate?: boolean; clearPassword?: boolean };
+  let body: {
+    email?: string;
+    password?: string;
+    autoCreate?: boolean;
+    clearPassword?: boolean;
+    portalAccountConsentVersion?: string;
+  };
   try {
     body = await req.json();
   } catch {
@@ -45,12 +55,16 @@ export async function PUT(req: Request) {
   if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return NextResponse.json({ success: false, error: 'E-postadressen ser inte giltig ut.' }, { status: 400 });
   }
+  if (body.autoCreate === true && body.portalAccountConsentVersion !== PORTAL_ACCOUNT_CONSENT_VERSION) {
+    return NextResponse.json({ success: false, error: 'Separat versionsbundet samtycke krävs för portalkonton.' }, { status: 409 });
+  }
 
   const current = parsePreferences(user.preferences_json);
   const preferences = sanitizePreferences({
     ...current,
     apply_account_email: email,
     apply_account_auto_create: body.autoCreate === true,
+    portal_account_consent_version: body.autoCreate === true ? PORTAL_ACCOUNT_CONSENT_VERSION : '',
   }, current);
 
   await prisma.user.update({
@@ -59,38 +73,19 @@ export async function PUT(req: Request) {
   });
 
   if (body.clearPassword) {
-    await prisma.apiKey.deleteMany({ where: { user_id: user.id, provider: APPLY_ACCOUNT_PASSWORD_PROVIDER } });
+    if (email) {
+      await deleteKeychainSecret(APPLY_ACCOUNT_KEYCHAIN_SERVICE, applyAccountKeychainAccount(user.id, email));
+    }
   } else if (typeof body.password === 'string' && body.password.trim()) {
     const password = body.password.trim();
     if (password.length < 10) {
       return NextResponse.json({ success: false, error: 'Välj ett lösenord på minst 10 tecken.' }, { status: 400 });
     }
-    const ciphertext = encryptSecret(password);
-    const existing = await prisma.apiKey.findFirst({
-      where: { user_id: user.id, provider: APPLY_ACCOUNT_PASSWORD_PROVIDER },
-      orderBy: { created_at: 'desc' },
-      select: { id: true },
-    });
-    if (existing) {
-      await prisma.apiKey.update({
-        where: { id: existing.id },
-        data: { ciphertext, masked: maskSecret(password), is_active: true, label: 'Apply account password' },
-      });
-    } else {
-      await prisma.apiKey.create({
-        data: {
-          user_id: user.id,
-          provider: APPLY_ACCOUNT_PASSWORD_PROVIDER,
-          label: 'Apply account password',
-          ciphertext,
-          masked: maskSecret(password),
-          is_active: true,
-        },
-      });
-    }
+    if (!email) return NextResponse.json({ success: false, error: 'E-post krävs innan lösenord kan sparas.' }, { status: 400 });
+    await writeKeychainSecret(APPLY_ACCOUNT_KEYCHAIN_SERVICE, applyAccountKeychainAccount(user.id, email), password);
   }
 
-  const password = await passwordMeta(user.id);
+  const password = await passwordMeta(user.id, email);
   return NextResponse.json({
     success: true,
     account: {

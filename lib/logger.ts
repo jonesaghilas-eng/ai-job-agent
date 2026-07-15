@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 
 /**
  * Minimal structured logger.
  *
- * Writes JSON lines to `.nexus-local/logs/app/app.log` (or `NEXUS_LOG_DIR` if set)
+ * Writes JSON lines to `.nexus-data/logs/app/app.log` (or `NEXUS_LOG_DIR` if set)
  * with a simple single-file rotation. If the log directory cannot be created or
  * written to, it falls back to `console` so logging never breaks the app.
  */
@@ -16,7 +17,7 @@ const MAX_LOG_BYTES = 5 * 1024 * 1024;
 function getLogDir(): string | null {
   const env = process.env.NEXUS_LOG_DIR;
   if (env !== undefined && env === '') return null;
-  return env ? env : path.join(process.cwd(), '.nexus-local', 'logs', 'app');
+  return env ? env : path.join(os.homedir(), '.nexus-data', 'logs', 'app');
 }
 
 function serializeValue(value: unknown): unknown {

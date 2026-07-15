@@ -5,6 +5,9 @@ struct ContentView: View {
 
   var body: some View {
     ZStack {
+      Color(nsColor: .windowBackgroundColor)
+        .ignoresSafeArea()
+
       switch runtime.state {
       case .starting(let message):
         RuntimePlaceholderView(
@@ -14,6 +17,7 @@ struct ContentView: View {
           retry: nil,
           diagnostics: runtime.openDiagnostics
         )
+        .transition(.opacity)
 
       case .ready:
         NexusWebView(
@@ -21,6 +25,18 @@ struct ContentView: View {
           reloadToken: runtime.reloadToken,
           onStateChange: runtime.updateBrowserState
         )
+        .transition(.opacity)
+
+        if runtime.browserState == .loading {
+          VStack(spacing: 0) {
+            ProgressView()
+              .progressViewStyle(.linear)
+              .tint(Color(red: 0.12, green: 0.55, blue: 0.48))
+            Spacer()
+          }
+          .transition(.opacity)
+          .allowsHitTesting(false)
+        }
 
         if case .failed(let message) = runtime.browserState {
           RuntimePlaceholderView(
@@ -30,6 +46,7 @@ struct ContentView: View {
             retry: runtime.reload,
             diagnostics: runtime.openDiagnostics
           )
+          .transition(.opacity)
         }
 
       case .unavailable(let message):
@@ -40,48 +57,75 @@ struct ContentView: View {
           retry: { runtime.start(forceRestart: true) },
           diagnostics: runtime.openDiagnostics
         )
+        .transition(.opacity)
       }
     }
-    .frame(minWidth: 980, minHeight: 680)
-    .toolbar {
-      ToolbarItemGroup(placement: .primaryAction) {
-        Button {
-          runtime.openApplications()
-        } label: {
-          Label("Ansökningar", systemImage: "checklist")
-        }
-        .help("Öppna ansökningar")
-        .disabled(!runtime.state.isReady)
+    .animation(.easeInOut(duration: 0.25), value: runtime.state)
+    .animation(.easeInOut(duration: 0.2), value: runtime.browserState)
+    .frame(minWidth: 1040, minHeight: 700)
+    .toolbar { toolbarContent }
+    .task { runtime.start() }
+  }
 
-        Button {
-          runtime.openProfile()
-        } label: {
-          Label("Profil", systemImage: "person.crop.circle")
-        }
-        .help("Öppna profil och integrationer")
-        .disabled(!runtime.state.isReady)
+  // MARK: - Toolbar
 
+  @ToolbarContentBuilder
+  private var toolbarContent: some ToolbarContent {
+    ToolbarItem(placement: .principal) {
+      HStack(spacing: 6) {
+        Circle()
+          .fill(toolbarStatus.color)
+          .frame(width: 7, height: 7)
+        Text(toolbarStatus.title)
+          .font(.caption.weight(.medium))
+          .foregroundStyle(.secondary)
+      }
+      .fixedSize()
+      .padding(.horizontal, 10)
+      .padding(.vertical, 5)
+      .background(.thinMaterial, in: Capsule())
+      .accessibilityElement(children: .ignore)
+      .accessibilityLabel("Nexus status: \(toolbarStatus.title)")
+    }
+
+    ToolbarItemGroup(placement: .primaryAction) {
+      if runtime.state.isReady {
         Button {
           runtime.reload()
         } label: {
-          Image(systemName: "arrow.clockwise")
+          Label("Ladda om arbetsytan", systemImage: "arrow.clockwise")
         }
+        .labelStyle(.iconOnly)
         .help("Ladda om arbetsytan")
-        .disabled(!runtime.state.isReady)
-
-        Menu {
-          Button("Starta om lokal tjänst", systemImage: "power") {
-            runtime.start(forceRestart: true)
-          }
-          Button("Öppna diagnostik", systemImage: "stethoscope") {
-            runtime.openDiagnostics()
-          }
-        } label: {
-          Image(systemName: "ellipsis.circle")
-        }
-        .help("Fler åtgärder")
       }
+
+      Menu {
+        Button("Starta om lokal tjänst", systemImage: "power") {
+          runtime.start(forceRestart: true)
+        }
+        Button("Öppna diagnostik", systemImage: "stethoscope") {
+          runtime.openDiagnostics()
+        }
+      } label: {
+        Label("Fler åtgärder", systemImage: "ellipsis")
+      }
+      .labelStyle(.iconOnly)
+      .help("Fler åtgärder")
     }
-    .task { runtime.start() }
+  }
+
+  private var toolbarStatus: (title: String, color: Color) {
+    if case .failed = runtime.browserState {
+      return ("Anslutningen bröts", .orange)
+    }
+
+    switch runtime.state {
+    case .starting:
+      return ("Startar lokalt", .secondary)
+    case .ready:
+      return ("Lokal tjänst redo", Color(red: 0.12, green: 0.55, blue: 0.48))
+    case .unavailable:
+      return ("Lokal tjänst saknas", .orange)
+    }
   }
 }

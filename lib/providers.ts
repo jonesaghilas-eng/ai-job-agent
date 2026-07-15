@@ -86,19 +86,8 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
     keyHint: 'sk-or-v1-…',
     consoleUrl: 'https://openrouter.ai/settings/keys',
     models: [
-      // Vision-capable Qwen models — great for browser-agent work.
-      { id: 'openrouter/qwen/qwen3.7-plus', label: 'Qwen 3.7 Plus (vision, balanced)', tier: 'balanced' },
-      { id: 'openrouter/qwen/qwen3.7-max', label: 'Qwen 3.7 Max (vision, strong)', tier: 'premium' },
-      { id: 'openrouter/qwen/qwen3.6-plus', label: 'Qwen 3.6 Plus (vision)', tier: 'balanced' },
-      { id: 'openrouter/qwen/qwen3.6-35b-a3b', label: 'Qwen 3.6 35B A3B (vision, best value)', tier: 'balanced' },
-      { id: 'openrouter/qwen/qwen3.5-9b', label: 'Qwen 3.5 9B (vision, ultra-cheap)', tier: 'cheap' },
-      { id: 'openrouter/qwen/qwen3.5-flash-02-23', label: 'Qwen 3.5 Flash (vision, ultra-cheap)', tier: 'cheap' },
-      // DeepSeek: extremely cheap text models; ideal for scoring/reranking.
       { id: 'openrouter/deepseek/deepseek-v4-flash', label: 'DeepSeek V4 Flash', tier: 'cheap' },
-      { id: 'openrouter/deepseek/deepseek-v4-pro', label: 'DeepSeek V4 Pro', tier: 'premium' },
-      { id: 'openrouter/deepseek/deepseek-r1', label: 'DeepSeek R1 (reasoner)', tier: 'premium' },
-      // Zhipu GLM — another strong Chinese option.
-      { id: 'openrouter/z-ai/glm-5.2', label: 'GLM 5.2', tier: 'balanced' },
+      { id: 'openrouter/qwen/qwen3-vl-8b-instruct', label: 'Qwen3 VL 8B (endast visionseskalering)', tier: 'cheap' },
     ],
   },
 };

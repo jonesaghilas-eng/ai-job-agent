@@ -1,6 +1,6 @@
-import crypto from 'crypto';
 import { NextResponse } from 'next/server';
 import { getCurrentUser } from '@/lib/auth';
+import { safeLocalPath, signGmailOAuthState } from '@/lib/oauth-state';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -40,15 +40,15 @@ export async function GET(req: Request) {
     return NextResponse.redirect(canonical);
   }
 
-  await getCurrentUser();
+  const user = await getCurrentUser();
 
   const clientId = process.env.GOOGLE_CLIENT_ID;
   if (!clientId) {
     return NextResponse.redirect(new URL('/profile?gmail=missing_google_client', req.url));
   }
 
-  const next = url.searchParams.get('next') || '/profile';
-  const state = crypto.randomBytes(24).toString('base64url');
+  const next = safeLocalPath(url.searchParams.get('next'));
+  const state = signGmailOAuthState(user.id, next);
   const secureCookie = url.protocol === 'https:';
 
   const google = new URL('https://accounts.google.com/o/oauth2/v2/auth');
@@ -69,12 +69,6 @@ export async function GET(req: Request) {
     path: '/',
     maxAge: 10 * 60,
   });
-  res.cookies.set('gmail_oauth_next', next.startsWith('/') ? next : '/profile', {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: secureCookie,
-    path: '/',
-    maxAge: 10 * 60,
-  });
+  res.cookies.delete('gmail_oauth_next');
   return res;
 }

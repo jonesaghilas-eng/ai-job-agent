@@ -21,17 +21,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const reduceMotion = useReducedMotion();
   const currentPage = NAV_ITEMS.find((item) => isActive(pathname, item.href));
+  const desktopMode = process.env.NEXT_PUBLIC_NEXUS_LOCAL_MODE === 'true';
 
   // Sign-in is fully chrome-less (no nav at all).
-  if (pathname.startsWith('/signin')) {
-    return <div className="min-h-screen bg-gradient-to-b from-accent/30 via-background to-background">{children}</div>;
+  if (pathname.startsWith('/signin') || pathname.startsWith('/pair')) {
+    return <div className={cn('min-h-screen bg-gradient-to-b from-accent/30 via-background to-background', desktopMode && 'nexus-desktop')}>{children}</div>;
   }
 
   // Onboarding is a focused, full-screen flow — no sidebar/app chrome, so it
   // reads as the dedicated first experience.
   if (pathname.startsWith('/onboarding')) {
     return (
-      <div className="min-h-screen bg-gradient-to-b from-accent/30 via-background to-background">
+      <div className={cn('min-h-screen bg-gradient-to-b from-accent/30 via-background to-background', desktopMode && 'nexus-desktop')}>
         <header className="flex h-14 items-center px-6">
           <Link href="/"><NexusMark /></Link>
         </header>
@@ -41,16 +42,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }
 
   return (
-    <div className="flex min-h-screen">
+    <div className={cn('flex h-screen overflow-hidden', desktopMode && 'nexus-desktop')}>
+      <a href="#nexus-main" className="sr-only fixed left-4 top-4 z-50 rounded-lg bg-primary px-3 py-2 text-sm font-medium text-primary-foreground focus:not-sr-only">
+        Hoppa till innehåll
+      </a>
       <Sidebar />
 
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-30 flex h-14 items-center gap-3 border-b border-border bg-background/92 px-4 backdrop-blur md:px-5">
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <header data-slot="app-header" className="flex h-14 shrink-0 items-center gap-3 border-b border-border bg-background/92 px-4 backdrop-blur md:px-5">
           {/* Mobile menu */}
           <Sheet>
             <SheetTrigger
               render={
-                <Button variant="ghost" size="icon" className="md:hidden" aria-label="Open menu" />
+                <Button variant="ghost" size="icon" className="md:hidden" aria-label="Öppna meny" />
               }
             >
               <Menu aria-hidden="true" />
@@ -59,7 +63,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <SheetHeader className="border-b border-border px-5 py-4">
                 <SheetTitle><NexusMark /></SheetTitle>
               </SheetHeader>
-              <nav className="flex flex-col gap-1 p-3" aria-label="Primary">
+              <nav className="flex flex-col gap-1 p-3" aria-label="Huvudnavigering">
                 {NAV_ITEMS.map(({ href, label, icon: Icon }) => (
                   <Link
                     key={href}
@@ -80,16 +84,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </SheetContent>
           </Sheet>
 
-          <span className="hidden min-w-28 text-sm font-semibold text-foreground md:block">{currentPage?.label ?? 'Nexus'}</span>
+          <span data-slot="current-page" className={cn('hidden min-w-28 text-sm font-semibold text-foreground md:block', desktopMode && 'md:hidden')}>{currentPage?.label ?? 'Nexus'}</span>
 
           {/* Command palette trigger */}
           <button
             type="button"
             onClick={openCommand}
+            data-slot="command-trigger"
+            aria-label="Sök… ⌘K"
             className="flex h-9 w-full max-w-sm cursor-pointer items-center gap-2 rounded-md border border-border bg-card px-3 text-sm text-muted-foreground shadow-sm transition-colors hover:border-foreground/20 hover:bg-accent/50"
           >
             <Search className="size-4" aria-hidden="true" />
-            Search…
+            Sök…
             <kbd className="ml-auto hidden rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] sm:inline-block">
               ⌘K
             </kbd>
@@ -97,8 +103,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <div className="ml-auto"><RuntimeStatus /></div>
         </header>
 
-        <main className="min-w-0 flex-1">
-          {reduceMotion ? (
+        <main id="nexus-main" data-slot="app-main" className="min-w-0 flex-1 overflow-y-auto">
+          {reduceMotion || desktopMode ? (
             children
           ) : (
             <AnimatePresence mode="wait">

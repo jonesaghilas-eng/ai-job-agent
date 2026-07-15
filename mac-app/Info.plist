@@ -21,11 +21,7 @@
     <!-- The desktop shell only embeds the local Nexus service. WebKit runs in a
          separate process on macOS, so it needs an explicit HTTP exception even
          when URLSession can reach the same loopback server. -->
-    <key>NSAllowsArbitraryLoads</key>
-    <true/>
     <key>NSAllowsLocalNetworking</key>
-    <true/>
-    <key>NSAllowsArbitraryLoadsInWebContent</key>
     <true/>
   </dict>
   <key>NSPrincipalClass</key>

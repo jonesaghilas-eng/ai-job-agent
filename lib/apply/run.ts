@@ -16,9 +16,12 @@ export const ApplyTaskStatus = {
   QUEUED: 'QUEUED',
   PREPARING: 'PREPARING',
   BROWSER_RUNNING: 'BROWSER_RUNNING',
+  READY_FOR_COMMIT: 'READY_FOR_COMMIT',
   RETRY_SCHEDULED: 'RETRY_SCHEDULED',
   BLOCKED_HUMAN: 'BLOCKED_HUMAN',
   SUBMIT_UNVERIFIED: 'SUBMIT_UNVERIFIED',
+  POSSIBLY_COMMITTED: 'POSSIBLY_COMMITTED',
+  UNKNOWN_EXTERNAL_STATE: 'UNKNOWN_EXTERNAL_STATE',
   SUBMITTED_VERIFIED: 'SUBMITTED_VERIFIED',
   FAILED: 'FAILED',
   SKIPPED: 'SKIPPED',
@@ -26,9 +29,22 @@ export const ApplyTaskStatus = {
 
 export type ApplyTaskStatus = (typeof ApplyTaskStatus)[keyof typeof ApplyTaskStatus];
 
+/** States that are safe to put back in the browser queue after new input. */
+export const REQUEUE_AFTER_INPUT_STATUSES: ApplyTaskStatus[] = [
+  ApplyTaskStatus.BLOCKED_HUMAN,
+  ApplyTaskStatus.FAILED,
+  ApplyTaskStatus.RETRY_SCHEDULED,
+];
+
+export function canRequeueAfterInput(status: string): boolean {
+  return REQUEUE_AFTER_INPUT_STATUSES.includes(status as ApplyTaskStatus);
+}
+
 export const TERMINAL = new Set<string>([
   ApplyTaskStatus.SUBMITTED_VERIFIED,
   ApplyTaskStatus.SUBMIT_UNVERIFIED,
+  ApplyTaskStatus.POSSIBLY_COMMITTED,
+  ApplyTaskStatus.UNKNOWN_EXTERNAL_STATE,
   ApplyTaskStatus.BLOCKED_HUMAN,
   ApplyTaskStatus.FAILED,
   ApplyTaskStatus.SKIPPED,
@@ -38,6 +54,7 @@ const ACTIVE_OR_UNCERTAIN_TASK_STATUSES = [
   ApplyTaskStatus.QUEUED,
   ApplyTaskStatus.PREPARING,
   ApplyTaskStatus.BROWSER_RUNNING,
+  ApplyTaskStatus.READY_FOR_COMMIT,
   ApplyTaskStatus.RETRY_SCHEDULED,
   ApplyTaskStatus.BLOCKED_HUMAN,
   ApplyTaskStatus.SUBMIT_UNVERIFIED,
@@ -62,15 +79,19 @@ export async function refreshApplyRunCounts(applyRunId: string) {
   });
   const total = tasks.length;
   const submitted = tasks.filter((t) => t.status === ApplyTaskStatus.SUBMITTED_VERIFIED).length;
-  const unverified = tasks.filter((t) => t.status === ApplyTaskStatus.SUBMIT_UNVERIFIED).length;
+  const unverified = tasks.filter((t) =>
+    t.status === ApplyTaskStatus.SUBMIT_UNVERIFIED || t.status === ApplyTaskStatus.POSSIBLY_COMMITTED,
+  ).length;
   const blocked = tasks.filter((t) => t.status === ApplyTaskStatus.BLOCKED_HUMAN).length;
-  const failed = tasks.filter((t) => t.status === ApplyTaskStatus.FAILED).length;
+  const failed = tasks.filter((t) =>
+    t.status === ApplyTaskStatus.FAILED || t.status === ApplyTaskStatus.UNKNOWN_EXTERNAL_STATE,
+  ).length;
   const running = tasks.some((t) => !TERMINAL.has(t.status));
   const status =
     total === 0 ? ApplyRunStatus.COMPLETED :
     running ? ApplyRunStatus.RUNNING :
-    submitted > 0 || unverified > 0 ? ApplyRunStatus.COMPLETED :
-    blocked > 0 ? ApplyRunStatus.PAUSED :
+    blocked > 0 || unverified > 0 ? ApplyRunStatus.PAUSED :
+    submitted > 0 ? ApplyRunStatus.COMPLETED :
     ApplyRunStatus.FAILED;
 
   return prisma.applyRun.update({
@@ -86,6 +107,28 @@ export async function refreshApplyRunCounts(applyRunId: string) {
     },
     include: { tasks: { orderBy: { created_at: 'asc' } } },
   });
+}
+
+/** Resume the durable parent assignment after new truthful state arrives. */
+export async function resumeParentAutopilotRuns(applyRunIds: string[]): Promise<string[]> {
+  const ids = [...new Set(applyRunIds.filter(Boolean))];
+  if (!ids.length) return [];
+  const runs = await prisma.applyRun.findMany({
+    where: { id: { in: ids } },
+    select: { id: true, autopilot_run_id: true },
+  });
+  await prisma.applyRun.updateMany({
+    where: { id: { in: runs.map((run) => run.id) } },
+    data: { status: ApplyRunStatus.RUNNING, ended_at: null },
+  });
+  const autopilotIds = [...new Set(runs.map((run) => run.autopilot_run_id).filter((id): id is string => Boolean(id)))];
+  if (autopilotIds.length) {
+    await prisma.autopilotRun.updateMany({
+      where: { id: { in: autopilotIds }, status: { in: ['PAUSED', 'COMPLETED', 'FAILED_SYSTEM'] } },
+      data: { status: 'RUNNING', paused_reason: null, ended_at: null },
+    });
+  }
+  return autopilotIds;
 }
 
 async function preauthorizeBrowserJobs(
@@ -148,8 +191,8 @@ export async function createApplyRun(args: {
 }) {
   const maxJobs = Math.min(Math.max(args.maxJobs ?? 100, 1), 100);
   const where = args.jobIds?.length
-    ? { id: { in: args.jobIds }, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED'] } }
-    : { status: { in: ['DRAFTED', 'SCORED', 'RANKED', 'FAILED', 'SUBMIT_UNVERIFIED'] } };
+    ? { id: { in: args.jobIds }, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED', 'SUBMIT_UNVERIFIED'] } }
+    : { status: { in: ['DRAFTED', 'SCORED', 'RANKED', 'FAILED'] } };
 
   const jobs = await prisma.job.findMany({
     where,

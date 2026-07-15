@@ -6,10 +6,10 @@
  * Extracted from ../index.ts — imports shared utilities from there.
  */
 import type { Page } from 'playwright';
-import type { QueueItem, StageReport, FilledField, MissingField } from './types.js';
+import type { QueueItem, StageReport, FilledField, MissingField, Session, SkyvernFallbackResult } from './types.js';
 import { api } from './api-client.js';
 import { report, reportTask, reportSkipped, deadLetter, capture } from './reporter.js';
-import { sleep, pageRoots, shouldEscalateWithBrowserbase } from './browser-session.js';
+import { sleep, pageRoots } from './browser-session.js';
 import {
   bodyText,
   clickAction,
@@ -27,8 +27,7 @@ import {
 import { findAction } from './form-extractor.js';
 import { providerForUrl, normalizeApplyUrl, isJobClosedText } from './url-utils.js';
 import { isHardVerificationBlockerText, continueWithInboxVerification, fillInboxCode } from './verification.js';
-import { runLocalStagehandOwnedFullApply } from './stagehand.js';
-import { runSkyvernFallback } from './skyvern.js';
+import { runLocalStagehandOwnedPreparation } from './stagehand.js';
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 export const MAX_RETRIES = Number(process.env.MAX_RETRIES ?? '3'); // fail-safe retries for transient errors
@@ -56,36 +55,17 @@ const SUBMIT_ACTIONS = [
   'Ansök', 'Apply', 'Apply now',
 ];
 
-// ── Daily submit counter ───────────────────────────────────────────────────────
-let submitsToday = 0;
-let submitsDay = '';
-let dailyApplyCap = Number(process.env.DAILY_APPLY_CAP ?? '40');
-export function getDailyApplyCap(): number { return dailyApplyCap; }
-export function setDailyApplyCap(n: number): void { dailyApplyCap = n; }
-const stockholmDay = (d = new Date()): string =>
-  new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Stockholm' }).format(d);
-export function rollDay(): void { const d = stockholmDay(); if (d !== submitsDay) { submitsDay = d; submitsToday = 0; } }
-export function noteSubmit(): void { rollDay(); submitsToday++; }
-export function dailyCapReached(): boolean { rollDay(); return submitsToday >= dailyApplyCap; }
-
 // ── Mark submitted ─────────────────────────────────────────────────────────────
 
 export async function markSubmittedByWorker(item: QueueItem, provider: string, stageReport: StageReport[], phase: string, externalRef: string, step: string): Promise<void> {
-  noteSubmit(); // count real submits toward the daily discreet cap
-  await api('/api/worker/submitted', {
-    method: 'POST',
-    body: JSON.stringify({ jobKey: item.jobKey, externalRef }),
-  });
-  await reportTask(item, 'SUBMITTED_VERIFIED', phase, {
-    provider,
-    stageReport,
-  });
-  await report(item.jobKey, step, externalRef);
+  void item; void provider; void stageReport; void phase; void externalRef; void step;
+  throw new Error('CENTRAL_SUBMIT_EXECUTOR_REQUIRED');
 }
 
 // ── Submit auth form (login / create account) ──────────────────────────────────
 
 export async function submitAuthForm(page: Page, item: QueueItem, mode: 'login' | 'create'): Promise<{ ok: boolean; detail: string }> {
+  if (String(mode) === 'create') return { ok: false, detail: 'portal_account_create_grant_required' };
   const account = item.applyAccount;
   const email = account?.email?.trim() ?? '';
   const password = account?.password?.trim() ?? '';
@@ -113,7 +93,7 @@ export async function submitAuthForm(page: Page, item: QueueItem, mode: 'login' 
     ], email);
     let passwordFilled = await fillVisibleEverywhere(page, ['input[type=password]'], password, { all: mode === 'create' });
     const semanticFilled = await fillAuthBySemanticLabel(page, { email, password, phone, fullName, firstName, lastName });
-    const remainingFilled = await fillRemainingAuthFields(page, { email, fullName, phone });
+    const remainingFilled = 0;
     if (semanticFilled) {
       emailFilled = Math.max(emailFilled, 1);
       passwordFilled = Math.max(passwordFilled, snapshot.password > 0 ? 1 : passwordFilled);
@@ -292,19 +272,7 @@ export async function attemptAccountAutomation(page: Page, item: QueueItem): Pro
   if (loggedIn.detail === 'email_or_2fa_verification_required') return { status: 'needs_human', reason: loggedIn.detail };
 
   if (account.autoCreate) {
-    const openedCreate = await clickAction(page, CREATE_ACCOUNT_LINKS);
-    if (openedCreate) {
-      await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
-      await page.waitForTimeout(1200);
-      const created = await submitAuthForm(page, item, 'create');
-      if (created.ok) return { status: 'continued', reason: created.detail };
-      if (created.detail === 'account_already_exists') {
-        const relogged = await submitAuthForm(page, item, 'login');
-        if (relogged.ok) return { status: 'continued', reason: 'existing_account_login_submitted' };
-        return { status: 'needs_human', reason: relogged.detail };
-      }
-      return { status: 'needs_human', reason: created.detail };
-    }
+    return { status: 'needs_human', reason: 'portal_account_create_grant_required' };
   }
 
   return { status: 'needs_human', reason: loggedIn.detail };
@@ -319,34 +287,28 @@ export async function clickSubmit(page: Page): Promise<{ clicked: boolean; strat
     const submit = root.locator('form button[type=submit], form input[type=submit], button[type=submit], input[type=submit]').first();
     if ((await submit.count().catch(() => 0)) > 0) {
       await submit.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
-      const clicked = await submit.click({ timeout: 8000 }).then(() => true).catch(async () => {
-        return submit.evaluate((el) => {
-          (el as HTMLElement).click();
-          return true;
-        }).catch(() => false);
-      });
+      // Dispatch exactly once. Retrying another click after a navigation timeout
+      // can duplicate an application even though the first event reached the ATS.
+      const clicked = await submit.evaluate((el) => {
+        (el as HTMLElement).click();
+        return true;
+      }).catch(() => false);
       if (clicked) return { clicked: true, strategy: 'type_submit' };
     }
   }
 
-  if (await clickAction(page, SUBMIT_ACTIONS)) return { clicked: true, strategy: 'label' };
-
-  for (const root of pageRoots(page)) {
-    const requested = await root.evaluate(() => {
-    const forms = Array.from(document.querySelectorAll('form')).filter((form) => {
-      const rect = form.getBoundingClientRect();
-      const fields = form.querySelectorAll('input:not([type=hidden]), textarea, select, [contenteditable="true"]').length;
-      return rect.width > 0 && rect.height > 0 && fields > 0;
-    });
-    const form = forms.at(-1) as HTMLFormElement | undefined;
-    if (!form) return false;
-    if (typeof form.requestSubmit === 'function') form.requestSubmit();
-    else form.submit();
-    return true;
+  const labelled = await findAction(page, SUBMIT_ACTIONS);
+  if (labelled) {
+    const clicked = await labelled.evaluate((el) => {
+      (el as HTMLElement).click();
+      return true;
     }).catch(() => false);
-    if (requested) return { clicked: true, strategy: 'request_submit' };
+    return { clicked, strategy: clicked ? 'label' : 'label_dispatch_failed' };
   }
 
+  // Never fall back to form.submit()/requestSubmit(). The commit contract is
+  // one host-observed click on a concrete final control, not a synthetic form
+  // dispatch that can bypass validation or target the wrong form.
   return { clicked: false, strategy: 'none' };
 }
 
@@ -512,7 +474,26 @@ export async function softEscalate(args: {
   provider: string;
   stageReport: StageReport[];
   diagnostics?: Record<string, unknown>;
+  session?: Session | null;
+  runSkyvern?: (args: { provider: string; stageReport: StageReport[]; reason: string }) => Promise<SkyvernFallbackResult>;
 }) {
+  if (/captcha|robot|verify you are human/i.test(`${args.phase} ${args.reason}`)) {
+    await parkWaitpoint({
+      item: args.item,
+      kind: 'SOLVE_CAPTCHA',
+      summary: 'CAPTCHA eller robotkontroll upptäcktes. Det här jobbet pausas isolerat; Nexus försöker aldrig lösa eller kringgå kontrollen automatiskt.',
+      filled: [],
+      missing: [{ label: 'CAPTCHA/robotkontroll', reason: 'BLOCKED_HUMAN', required: true }],
+      provider: args.provider,
+      stageReport: args.stageReport,
+    }).catch(() => null);
+    await reportTask(args.item, 'BLOCKED_HUMAN', 'CAPTCHA_BLOCKED_HUMAN', {
+      provider: args.provider,
+      stageReport: args.stageReport,
+      lastError: 'CAPTCHA requires human completion',
+    });
+    return;
+  }
   if (isHardVerificationBlockerText(`${args.phase} ${args.reason}`)) {
     await stopForHardVerificationBlocker({
       item: args.item,
@@ -527,12 +508,22 @@ export async function softEscalate(args: {
   // CAPTCHA phases stay IN the retry chain. Only identity walls (BankID,
   // missing truthful facts, email verification) bypass the engines.
   if (!/BANKID|MISSING_TRUTHFUL|EMAIL_|SUBMIT_CONFIRMATION_REQUIRED/i.test(args.phase)) {
-    const stagehandOwned = await runLocalStagehandOwnedFullApply({
+    const stagehandOwned = await runLocalStagehandOwnedPreparation({
       item: args.item,
       provider: args.provider,
       stageReport: args.stageReport,
       reason: `${args.phase}: ${args.reason}`,
+      session: args.session,
     });
+    if (/UNKNOWN_EXTERNAL_STATE/i.test(stagehandOwned.reason ?? '')) {
+      await reportTask(args.item, 'SUBMIT_UNVERIFIED', 'UNKNOWN_EXTERNAL_STATE', {
+        provider: args.provider,
+        stageReport: args.stageReport,
+        lastError: stagehandOwned.reason,
+      });
+      await report(args.item.jobKey, 'Stagehand kunde inte bekräftas stoppad', 'Browserprofilen är karantänsatt och Skyvern startas inte.');
+      return;
+    }
     if (stagehandOwned.submitted) return;
     // Duplicate-apply guard: if Stagehand already CLICKED a submit without a
     // verified failure, the application may have landed — never launch another
@@ -583,29 +574,25 @@ export async function softEscalate(args: {
       });
       return;
     }
-    const skyvern = await runSkyvernFallback({
-      item: args.item,
+    const skyvern = await args.runSkyvern?.({
       provider: args.provider,
       stageReport: args.stageReport,
       reason: `${args.phase}: ${stagehandOwned.reason || args.reason}`,
     });
-    if (skyvern.submitted) return;
-    if (skyvern.clickedSubmit) return;
+    if (skyvern?.submitted) return;
+    if (skyvern?.clickedSubmit) return;
+    if (skyvern?.externalStateUnknown) return;
   }
   await deadLetter(args.item.jobKey, args.phase.toLowerCase(), args.reason, await capture(args.page, {
     applyUrl: args.item.applyUrl,
     stageReport: args.stageReport,
     ...(args.diagnostics ?? {}),
   }));
-  const nextPhase = shouldEscalateWithBrowserbase(args.item, args.phase)
-    ? `ESCALATE_BROWSERBASE_${args.phase}`
-    : args.phase;
+  const nextPhase = args.phase;
   await report(
     args.item.jobKey,
-    nextPhase.startsWith('ESCALATE_BROWSERBASE') ? 'Autopilot eskalerar' : 'Autopilot går vidare',
-    nextPhase.startsWith('ESCALATE_BROWSERBASE')
-      ? `${args.phase}: nästa försök kör Browserbase/agent-läge automatiskt`
-      : `${args.phase}: lokal retry/Stagehand-diagnostik sparad (${args.reason})`,
+    'Autopilot går vidare',
+    `${args.phase}: lokal retry/Stagehand-diagnostik sparad (${args.reason})`,
   );
   await reportTask(args.item, 'RETRY_SCHEDULED', nextPhase, {
     provider: args.provider,
@@ -617,28 +604,22 @@ export async function softEscalate(args: {
 // ── Email discovery & fallback ─────────────────────────────────────────────────
 
 export async function applyDiscoveredEmail(item: QueueItem, emailOrMailto: string, provider: string, stageReport: StageReport[]) {
-  const result = await api<{ status: 'sent' | 'not_sent' | 'skipped'; reason?: string }>('/api/worker/email-apply', {
-    method: 'POST',
-    body: JSON.stringify({ jobKey: item.jobKey, email: emailOrMailto, sourceUrl: item.applyUrl }),
-  });
-  if (result.status === 'sent') {
-    await report(item.jobKey, 'Skickade e-postansökan automatiskt', emailOrMailto);
-    await reportTask(item, 'SUBMITTED_VERIFIED', 'EMAIL_APPLIED_FROM_BROWSER_DISCOVERY', {
-      provider,
-      stageReport,
-    });
-    return true;
-  }
-  if (result.status === 'skipped') {
-    await report(item.jobKey, 'E-postansökan hoppades över', result.reason ?? 'job_already_final');
-    return true;
-  }
-  await report(item.jobKey, 'E-postväg hittad men kunde inte skickas automatiskt', result.reason ?? 'not_sent');
-  await reportTask(item, 'RETRY_SCHEDULED', 'EMAIL_DISCOVERED_NOT_SENT', {
+  void emailOrMailto;
+  await parkWaitpoint({
+    item,
+    kind: 'ANSWER_QUESTION',
+    summary: 'En e-postadress hittades i sidinnehåll men är inte en verifierad strukturerad ansökningsmottagare. Bekräfta mottagaren innan ett EMAIL_SEND-grant kan utfärdas.',
+    filled: [],
+    missing: [{ label: 'Verifierad ansökningsmottagare', reason: 'unverified_address_from_free_page_text', required: true }],
     provider,
     stageReport,
-    lastError: result.reason ?? 'email_discovered_not_sent',
+  }).catch(() => null);
+  await reportTask(item, 'BLOCKED_HUMAN', 'VERIFIED_EMAIL_RECIPIENT_REQUIRED', {
+    provider,
+    stageReport,
+    lastError: 'email recipient came from untrusted free page text',
   });
+  await report(item.jobKey, 'E-postmottagare måste verifieras', 'Ingen e-post skickades.');
   return true;
 }
 
@@ -663,18 +644,18 @@ export async function scrapePageEmail(page: Page): Promise<string | null> {
  */
 export async function tryEmailFallback(item: QueueItem, page: Page, provider: string, stageReport: StageReport[]): Promise<boolean> {
   const pageEmail = await scrapePageEmail(page);
-  await report(item.jobKey, 'Formulär gick inte — provar e-postansökan', pageEmail ?? 'söker kontaktadress i annonsen');
-  const result = await api<{ status: string; reason?: string }>('/api/worker/email-apply', {
-    method: 'POST',
-    body: JSON.stringify({ jobKey: item.jobKey, email: pageEmail ?? '', sourceUrl: item.applyUrl }),
-  }).catch(() => ({ status: 'error' as const, reason: 'request_failed' }));
-  if (result.status === 'sent') {
-    await report(item.jobKey, 'Skickade e-postansökan (fallback)', pageEmail ?? 'kontakt ur annonsen');
-    await reportTask(item, 'SUBMITTED_VERIFIED', 'EMAIL_APPLIED_FALLBACK', { provider, stageReport });
-    return true;
-  }
-  if (result.status === 'skipped') return true;
-  return false; // no address found → caller proceeds to its normal failure path
+  if (pageEmail) return applyDiscoveredEmail(item, pageEmail, provider, stageReport);
+  await parkWaitpoint({
+    item,
+    kind: 'ANSWER_QUESTION',
+    summary: 'Formulärvägen kunde inte slutföras och ingen verifierad e-postmottagare finns. Nexus gissar eller skrapar aldrig fram en mottagare för autonom sändning.',
+    filled: [],
+    missing: [{ label: 'Verifierad ansökningsmottagare', reason: 'structured_or_domain_verified_recipient_required', required: true }],
+    provider,
+    stageReport,
+  }).catch(() => null);
+  await reportTask(item, 'BLOCKED_HUMAN', 'VERIFIED_EMAIL_RECIPIENT_REQUIRED', { provider, stageReport });
+  return true;
 }
 
 // ── Hard-wall guardrail ────────────────────────────────────────────────────────

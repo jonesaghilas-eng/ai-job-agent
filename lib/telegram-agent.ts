@@ -11,6 +11,8 @@ import { recordEvent, JobEventType } from './events';
 import type { User } from '@prisma/client';
 import { clearTelegramContext, formatTelegramContext } from './telegram-context';
 import { mutatePreferences } from './preferences-store';
+import { reserveBudget, reconcileBudget, releaseBudget } from './budget';
+import { REQUEUE_AFTER_INPUT_STATUSES, resumeParentAutopilotRuns } from './apply/run';
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9åäö]+/g, '_').replace(/^_|_$/g, '').slice(0, 40);
 
@@ -37,13 +39,7 @@ export async function runTelegramAgent(user: User, message: string): Promise<str
     logAction(user.id, 'Agent missing LLM key');
     return 'Jag saknar en aktiv AI-nyckel för att kunna resonera fritt. Lägg till din nyckel (DeepSeek eller Qwen) i appens Inställningar, så kan jag svara på allt här.';
   }
-  // Provider-agnostic: use whichever provider the user's active key belongs to
-  // (DeepSeek, Qwen/Alibaba, …) — the chat must work regardless of which she picks.
-  // Allow a dedicated cheap/chat-optimized model via env (e.g. DeepSeek B4 Flash).
-  const telegramModelName = process.env.TELEGRAM_CHAT_MODEL?.trim();
-  const chatModel = telegramModelName
-    ? resolveModel({ ...llm.score, model: telegramModelName })
-    : resolveModel(llm.score);
+  const chatModel = resolveModel(llm.score);
 
   const dayStart = new Date(); dayStart.setHours(0, 0, 0, 0);
 
@@ -139,9 +135,14 @@ export async function runTelegramAgent(user: User, message: string): Promise<str
         });
         // Requeue jobs that stopped for a missing required field — the new info may unblock them.
         const requeued = await prisma.applyTask.updateMany({
-          where: { user_id: user.id, status: { in: ['BLOCKED_HUMAN', 'FAILED', 'SUBMIT_UNVERIFIED'] }, phase: { contains: 'MISSING' } },
-          data: { status: 'QUEUED', phase: 'PROFILE_UPDATED_RETRY', attempt_count: 0, next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
+          where: { user_id: user.id, status: { in: REQUEUE_AFTER_INPUT_STATUSES }, phase: { contains: 'MISSING' } },
+          data: { status: 'QUEUED', phase: 'PROFILE_UPDATED_RETRY', attempt_count: 0, attempt_phase: null, phase_attempt_count: 0, phase_started_at: null, phase_deadline_at: null, next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
         }).catch(() => ({ count: 0 }));
+        const affectedRuns = await prisma.applyTask.findMany({
+          where: { user_id: user.id, status: 'QUEUED', phase: 'PROFILE_UPDATED_RETRY' },
+          select: { apply_run_id: true },
+        });
+        await resumeParentAutopilotRuns(affectedRuns.map((task) => task.apply_run_id));
         logAction(user.id, 'Saved profile fact', { label, value: value.slice(0, 200), requeuedJobs: requeued.count });
         return { saved: label, clearedRequest, requeuedJobs: requeued.count };
       },
@@ -196,9 +197,14 @@ export async function runTelegramAgent(user: User, message: string): Promise<str
         });
         await Promise.all(pairs.map(({ label, value }) => rememberFact(user.id, label, value).catch(() => null)));
         const requeued = await prisma.applyTask.updateMany({
-          where: { user_id: user.id, status: { in: ['BLOCKED_HUMAN', 'FAILED', 'SUBMIT_UNVERIFIED'] }, phase: { contains: 'MISSING' } },
-          data: { status: 'QUEUED', phase: 'PROFILE_UPDATED_RETRY', attempt_count: 0, next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
+          where: { user_id: user.id, status: { in: REQUEUE_AFTER_INPUT_STATUSES }, phase: { contains: 'MISSING' } },
+          data: { status: 'QUEUED', phase: 'PROFILE_UPDATED_RETRY', attempt_count: 0, attempt_phase: null, phase_attempt_count: 0, phase_started_at: null, phase_deadline_at: null, next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
         }).catch(() => ({ count: 0 }));
+        const affectedRuns = await prisma.applyTask.findMany({
+          where: { user_id: user.id, status: 'QUEUED', phase: 'PROFILE_UPDATED_RETRY' },
+          select: { apply_run_id: true },
+        });
+        await resumeParentAutopilotRuns(affectedRuns.map((task) => task.apply_run_id));
         logAction(user.id, 'Saved multiple profile facts', { saved, skippedRequests, requeuedJobs: requeued.count });
         return { saved, skippedRequests, requeuedJobs: requeued.count };
       },
@@ -233,8 +239,8 @@ export async function runTelegramAgent(user: User, message: string): Promise<str
           where: {
             user_id: user.id,
             OR: [
-              { title: { contains: companyOrTitle, mode: 'insensitive' } },
-              { company: { contains: companyOrTitle, mode: 'insensitive' } },
+              { title: { contains: companyOrTitle } },
+              { company: { contains: companyOrTitle } },
             ],
           },
           orderBy: { updated_at: 'desc' },
@@ -360,14 +366,31 @@ export async function runTelegramAgent(user: User, message: string): Promise<str
 
   try {
     const start = Date.now();
-    const { text, toolCalls } = await generateText({
-      model: chatModel,
-      system,
-      prompt: message,
-      tools,
-      stopWhen: stepCountIs(8),
-      temperature: 0.4,
+    const reservation = await reserveBudget({
+      userId: user.id,
+      runId: `telegram:${new Date().toISOString().slice(0, 10)}`,
+      node: 'TELEGRAM_AGENT',
+      model: llm.score.model,
+      maxUsd: 0.01,
     });
+    const result = await (async () => {
+      try {
+        const generated = await generateText({
+          model: chatModel,
+          system,
+          prompt: message,
+          tools,
+          stopWhen: stepCountIs(8),
+          temperature: 0.4,
+        });
+        await reconcileBudget(reservation.id, llm.score.model, generated.usage);
+        return generated;
+      } catch (error) {
+        await releaseBudget(reservation.id).catch(() => {});
+        throw error;
+      }
+    })();
+    const { text, toolCalls } = result;
     const toolsUsed = (toolCalls ?? []).map((t) => (typeof t === 'object' && 'toolName' in t ? String((t as { toolName: string }).toolName) : String(t)));
     logAction(user.id, 'Agent replied', {
       reply: (text || 'Klart.').slice(0, 1000),

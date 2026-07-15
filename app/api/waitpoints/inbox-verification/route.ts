@@ -4,7 +4,7 @@ import { withUser } from '@/lib/with-tenant';
 import { findInboxVerification } from '@/lib/apply/gmail-verification';
 import { GmailSendError } from '@/lib/apply/gmail';
 import { resolveWaitpoint, WaitpointNotOpenError } from '@/lib/waitpoint';
-import { ApplyTaskStatus, refreshApplyRunCounts } from '@/lib/apply/run';
+import { ApplyTaskStatus, REQUEUE_AFTER_INPUT_STATUSES, refreshApplyRunCounts, resumeParentAutopilotRuns } from '@/lib/apply/run';
 import { recordEvent, JobEventType } from '@/lib/events';
 
 export const runtime = 'nodejs';
@@ -22,17 +22,7 @@ async function requeueJob(jobKey: string, waitpointId: string) {
   const tasks = await prisma.applyTask.findMany({
     where: {
       job_id: jobKey,
-      status: {
-        in: [
-          ApplyTaskStatus.QUEUED,
-          ApplyTaskStatus.PREPARING,
-          ApplyTaskStatus.BROWSER_RUNNING,
-          ApplyTaskStatus.BLOCKED_HUMAN,
-          ApplyTaskStatus.FAILED,
-          ApplyTaskStatus.RETRY_SCHEDULED,
-          ApplyTaskStatus.SUBMIT_UNVERIFIED,
-        ],
-      },
+      status: { in: REQUEUE_AFTER_INPUT_STATUSES },
     },
     select: { id: true, apply_run_id: true },
   });
@@ -47,9 +37,16 @@ async function requeueJob(jobKey: string, waitpointId: string) {
         lease_until: null,
         worker_id: null,
         last_error: null,
+        attempt_count: 0,
+        attempt_phase: null,
+        phase_attempt_count: 0,
+        phase_started_at: null,
+        phase_deadline_at: null,
       },
     });
-    await Promise.all([...new Set(tasks.map((task) => task.apply_run_id))].map((runId) => refreshApplyRunCounts(runId)));
+    const applyRunIds = [...new Set(tasks.map((task) => task.apply_run_id))];
+    await resumeParentAutopilotRuns(applyRunIds);
+    await Promise.all(applyRunIds.map((runId) => refreshApplyRunCounts(runId)));
   }
 
   await prisma.job.updateMany({
@@ -78,7 +75,7 @@ export async function POST(req: Request) {
     return await withUser(async (user) => {
       const wp = await prisma.waitpoint.findUnique({
         where: { id: body.id },
-        select: { id: true, job_key: true, status: true, kind: true, prompt: true },
+        select: { id: true, job_key: true, status: true, kind: true, prompt: true, created_at: true },
       });
       if (!wp) return NextResponse.json({ success: false, error: 'Waitpoint not found' }, { status: 404 });
       if (wp.status !== 'OPEN') return NextResponse.json({ success: true, alreadyResolved: wp.status === 'RESOLVED', status: wp.status });
@@ -101,8 +98,10 @@ export async function POST(req: Request) {
       const verification = await findInboxVerification(user, {
         provider: prompt.provider,
         company: job?.company,
+        jobTitle: job?.title,
         applyUrl,
         expectedEmail: user.gmail_email ?? user.email,
+        createdAfter: wp.created_at,
       });
 
       if (!verification.found) {

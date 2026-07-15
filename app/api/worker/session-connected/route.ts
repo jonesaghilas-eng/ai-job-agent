@@ -19,8 +19,16 @@ export async function POST(req: Request) {
   if (unauthorized) return unauthorized;
   setOperator();
 
+  const body = await req.json().catch(() => null) as { userId?: string } | null;
+  if (!body?.userId) {
+    return NextResponse.json({ success: false, error: 'TENANT_USER_ID_REQUIRED' }, { status: 400 });
+  }
+
   const result = await runAsOperator(async () => {
-    const users = await prisma.user.findMany({ select: { id: true, preferences_json: true } });
+    const users = await prisma.user.findMany({
+      where: { id: body.userId },
+      select: { id: true, preferences_json: true },
+    });
     let cleared = 0;
     for (const u of users) {
       const prefs = parsePreferences(u.preferences_json);
@@ -34,7 +42,7 @@ export async function POST(req: Request) {
 
     const AUTH = /login|auth|verif|konto|account|kod|code|2fa|robot|captcha|session/i;
     const stuck = await prisma.applyTask.findMany({
-      where: { status: { in: [ApplyTaskStatus.BLOCKED_HUMAN, ApplyTaskStatus.FAILED] } },
+      where: { user_id: body.userId, status: { in: [ApplyTaskStatus.BLOCKED_HUMAN, ApplyTaskStatus.FAILED] } },
       select: { id: true, phase: true, job_id: true },
     });
     const targets = stuck.filter((t) => AUTH.test(String(t.phase ?? '')));
@@ -42,7 +50,7 @@ export async function POST(req: Request) {
     if (targets.length > 0) {
       const upd = await prisma.applyTask.updateMany({
         where: { id: { in: targets.map((t) => t.id) } },
-        data: { status: ApplyTaskStatus.QUEUED, phase: 'LOCAL_SESSION_CONNECTED_RETRY', attempt_count: 0, next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
+        data: { status: ApplyTaskStatus.QUEUED, phase: 'LOCAL_SESSION_CONNECTED_RETRY', attempt_count: 0, attempt_phase: null, phase_attempt_count: 0, phase_started_at: null, phase_deadline_at: null, next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
       }).catch(() => ({ count: 0 }));
       requeued = upd.count;
       await prisma.job.updateMany({

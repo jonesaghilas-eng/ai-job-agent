@@ -4,11 +4,10 @@ import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
 import { recordEvent, JobEventType } from '@/lib/events';
 import { ApplyTaskStatus, refreshApplyRunCounts } from '@/lib/apply/run';
+import { notifyWorkerEvent } from '@/lib/notify';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
-
-const MAX_SUBMIT_UNVERIFIED_ATTEMPTS = Math.max(1, Number(process.env.MAX_SUBMIT_UNVERIFIED_ATTEMPTS ?? '1'));
 
 export async function POST(req: Request) {
   const unauthorized = checkWorkerAuth(req);
@@ -22,7 +21,8 @@ export async function POST(req: Request) {
   }
   if (!body.jobKey) return NextResponse.json({ success: false, error: 'Missing jobKey' }, { status: 400 });
 
-  const out = await withJobOwner(body.jobKey, async () => {
+  const out = await withJobOwner(body.jobKey, async (userId) => {
+    const job = await prisma.job.findUnique({ where: { id: body.jobKey! }, select: { title: true, company: true } });
     await prisma.$transaction(async (tx) => {
       await tx.job.updateMany({
         where: { id: body.jobKey, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED'] } },
@@ -40,32 +40,18 @@ export async function POST(req: Request) {
           idempotency_key: `submit:${body.jobKey}`,
           status: { in: ['IN_FLIGHT', 'RECOVERING'] },
         },
-        data: { status: 'FAILED', last_error: body.reason ?? 'submit_clicked_no_confirmation' },
+        // A click may already have created the external side effect. Keep the
+        // intent recoverable and verify via portal/Gmail; never blind-submit.
+        data: { status: 'RECOVERING', last_error: body.reason ?? 'submit_clicked_no_confirmation' },
       });
       await tx.applyTask.updateMany({
         where: {
           job_id: body.jobKey,
-          attempt_count: { lt: MAX_SUBMIT_UNVERIFIED_ATTEMPTS },
-          status: { notIn: [ApplyTaskStatus.SUBMITTED_VERIFIED, ApplyTaskStatus.SKIPPED] },
-        },
-        data: {
-          status: ApplyTaskStatus.RETRY_SCHEDULED,
-          phase: 'SUBMIT_UNVERIFIED_RETRY_SCHEDULED',
-          lease_until: null,
-          worker_id: null,
-          next_attempt_at: new Date(Date.now() + 60_000),
-          last_error: body.reason ?? 'submit clicked but no success signal detected',
-        },
-      });
-      await tx.applyTask.updateMany({
-        where: {
-          job_id: body.jobKey,
-          attempt_count: { gte: MAX_SUBMIT_UNVERIFIED_ATTEMPTS },
           status: { notIn: [ApplyTaskStatus.SUBMITTED_VERIFIED, ApplyTaskStatus.SKIPPED] },
         },
         data: {
           status: ApplyTaskStatus.SUBMIT_UNVERIFIED,
-          phase: 'SUBMIT_CLICKED_UNVERIFIED_EXHAUSTED',
+          phase: 'VERIFYING_SUBMISSION',
           lease_until: null,
           worker_id: null,
           next_attempt_at: null,
@@ -85,6 +71,13 @@ export async function POST(req: Request) {
         externalRef: body.externalRef ?? null,
       },
       source: 'worker',
+    });
+    await notifyWorkerEvent({
+      userId,
+      kind: 'unverified',
+      title: job?.title,
+      company: job?.company,
+      detail: body.reason,
     });
   });
 

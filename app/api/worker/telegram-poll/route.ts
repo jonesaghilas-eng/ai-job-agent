@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { getBotToken } from '@/lib/telegram';
-import { handleTelegramUpdate } from '@/lib/telegram-update-handler';
+import { handleTelegramUpdateDurably } from '@/lib/telegram-update-dedup';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -24,18 +24,19 @@ export async function POST(req: Request) {
   const limit = Math.max(1, Math.min(100, Number(body.limit ?? 10) || 10));
 
   try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/getUpdates?offset=${offset}&limit=${limit}`, {
+    const res = await fetch(`https://api.telegram.org/bot${token}/getUpdates?offset=${offset}&limit=${limit}&timeout=10`, {
       signal: AbortSignal.timeout(15_000),
     });
-    const data = await res.json().catch(() => ({ ok: false, result: [] })) as { ok: boolean; result: { update_id: number }[] };
+    const data = await res.json().catch(() => ({ ok: false, result: [] })) as { ok: boolean; description?: string; result: { update_id: number }[] };
     if (!data.ok || !Array.isArray(data.result)) {
-      return NextResponse.json({ ok: true, processed: 0 });
+      console.error('[telegram-poll] Telegram rejected getUpdates:', res.status, data.description ?? 'invalid response');
+      return NextResponse.json({ ok: false, processed: 0, error: data.description ?? `Telegram HTTP ${res.status}` }, { status: 502 });
     }
 
     let lastUpdateId = offset;
     for (const update of data.result) {
       try {
-        await handleTelegramUpdate(update);
+        await handleTelegramUpdateDurably(update);
         lastUpdateId = Math.max(lastUpdateId, update.update_id);
       } catch (e) {
         console.error('[telegram-poll] update handler failed:', e instanceof Error ? e.message : e);
@@ -44,7 +45,9 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ ok: true, processed: data.result.length, lastUpdateId });
   } catch (e) {
-    console.error('[telegram-poll] fetch failed:', e instanceof Error ? e.message : e);
-    return NextResponse.json({ ok: false, processed: 0 });
+    const cause = e instanceof Error && e.cause instanceof Error ? e.cause.message : '';
+    const message = [e instanceof Error ? e.message : String(e), cause].filter(Boolean).join(': ');
+    console.error('[telegram-poll] Telegram fetch failed:', message);
+    return NextResponse.json({ ok: false, processed: 0, error: message }, { status: 502 });
   }
 }

@@ -1,4 +1,5 @@
 import { execSync } from 'node:child_process';
+import os from 'node:os';
 import { prisma } from '../lib/db';
 import { createApplyRun } from '../lib/apply/run';
 import { mapFormFields } from '../lib/forms';
@@ -6,10 +7,12 @@ import { budgetStatus } from '../lib/budget';
 import { encryptSecret, maskSecret } from '../lib/crypto';
 import { runWithTenant } from '../lib/tenant';
 import type { FormField } from '../lib/forms';
+import { requireLiveDatabaseTestOptIn } from './live-db-test-guard';
 
 const REPO_ROOT = '/Users/zina/ai-job-agent';
-const DB_URL = `file:${REPO_ROOT}/.nexus-local/nexus-v3.db`;
+const DB_URL = `file:${os.homedir()}/.nexus-data/nexus-v3.db`;
 
+requireLiveDatabaseTestOptIn('test-budget-killswitch', DB_URL);
 process.env.DATABASE_URL = DB_URL;
 process.env.NEXUS_RUN_USD_CAP = '0.00005';
 process.env.NEXUS_DAY_USD_CAP = '0.00005';

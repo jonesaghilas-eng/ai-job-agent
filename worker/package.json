@@ -9,12 +9,10 @@
     "typecheck": "tsc --noEmit",
     "lint": "cd .. && eslint worker/src",
     "test": "APP_URL=http://localhost:3210 WORKER_SECRET=secret node --import tsx --test 'src/**/*.test.ts'",
-    "test:auth": "tsx src/auth-smoke.ts",
-    "test:stagehand": "tsx src/stagehand-smoke.ts"
+    "test:auth": "tsx src/auth-smoke.ts"
   },
   "dependencies": {
     "@ai-sdk/deepseek": "^1.0.45",
-    "@browserbasehq/sdk": "^2.14.1",
     "@browserbasehq/stagehand": "^3.6.0",
     "playwright": "^1.49.0",
     "tsx": "^4.19.2"

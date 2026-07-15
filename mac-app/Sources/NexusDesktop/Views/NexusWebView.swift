@@ -13,7 +13,9 @@ struct NexusWebView: NSViewRepresentable {
 
   func makeNSView(context: Context) -> WKWebView {
     let configuration = WKWebViewConfiguration()
-    configuration.websiteDataStore = .default()
+    // Non-persistent store: never cache anything on disk. The local server is
+    // always fresh, and a stale WebKit cache was showing old UI after rebuilds.
+    configuration.websiteDataStore = .nonPersistent()
     configuration.preferences.isElementFullscreenEnabled = true
     let localSchemeHandler = LocalServerSchemeHandler()
     context.coordinator.schemeHandler = localSchemeHandler

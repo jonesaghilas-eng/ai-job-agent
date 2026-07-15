@@ -1,3 +1,5 @@
+import { SourceRequestError } from './sources/types';
+
 /** Subset of the JobTech/Platsbanken API hit shape we rely on. */
 interface PlatsbankenHit {
   headline?: string;
@@ -43,36 +45,31 @@ function classifyApply(
  * This is a public API provided by the Swedish Public Employment Service.
  */
 export async function scrapePlatsbankenJobs(query: string = "", limit: number = 10, offset: number = 0): Promise<ScrapedJob[]> {
-  try {
-    // offset pages through results so repeated runs find NEW postings (max offset 2000 per JobTech).
-    const off = Math.max(0, Math.min(2000, offset));
-    const response = await fetch(`https://jobsearch.api.jobtechdev.se/search?q=${encodeURIComponent(query)}&limit=${limit}&offset=${off}`, {
-      headers: {
-        'Accept': 'application/json',
-      }
-    });
-
-    if (!response.ok) {
-      console.error("Failed to fetch jobs from Platsbanken", response.statusText);
-      return [];
+  // offset pages through results so repeated runs find NEW postings (max offset 2000 per JobTech).
+  const off = Math.max(0, Math.min(2000, offset));
+  const response = await fetch(`https://jobsearch.api.jobtechdev.se/search?q=${encodeURIComponent(query)}&limit=${limit}&offset=${off}`, {
+    signal: AbortSignal.timeout(20_000),
+    headers: {
+      'Accept': 'application/json',
     }
+  });
 
-    const data: { hits?: PlatsbankenHit[] } = await response.json();
-    const hits = data.hits ?? [];
-
-    return hits.map((hit) => {
-      const url = hit.webpage_url || `https://arbetsformedlingen.se/platsbanken/annonser/${hit.id}`;
-      return {
-        title: hit.headline || hit.occupation?.label || "Unknown Title",
-        company: hit.employer?.name || "Unknown Company",
-        description: hit.description?.text || "No description provided.",
-        url,
-        location: hit.workplace_address?.municipality || hit.workplace_address?.city || null,
-        ...classifyApply(hit.application_details, url),
-      };
-    });
-  } catch (error) {
-    console.error("Error scraping Platsbanken:", error);
-    return [];
+  if (!response.ok) {
+    throw SourceRequestError.fromResponse(response);
   }
+
+  const data: { hits?: PlatsbankenHit[] } = await response.json();
+  const hits = data.hits ?? [];
+
+  return hits.map((hit) => {
+    const url = hit.webpage_url || `https://arbetsformedlingen.se/platsbanken/annonser/${hit.id}`;
+    return {
+      title: hit.headline || hit.occupation?.label || "Unknown Title",
+      company: hit.employer?.name || "Unknown Company",
+      description: hit.description?.text || "No description provided.",
+      url,
+      location: hit.workplace_address?.municipality || hit.workplace_address?.city || null,
+      ...classifyApply(hit.application_details, url),
+    };
+  });
 }

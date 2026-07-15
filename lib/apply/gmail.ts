@@ -57,6 +57,7 @@ export async function accessTokenFor(refreshTokenCipher: string): Promise<string
       refresh_token,
       grant_type: 'refresh_token',
     }),
+    signal: AbortSignal.timeout(20_000),
   });
   if (!res.ok) {
     throw new Error(`Gmail token refresh failed (${res.status}): ${await res.text()}`);
@@ -163,7 +164,7 @@ async function gmailGet<T>(
   if (params) {
     for (const [key, value] of params.entries()) url.searchParams.append(key, value);
   }
-  const res = await fetch(url, { headers: { Authorization: `Bearer ${accessToken}` } });
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${accessToken}` }, signal: AbortSignal.timeout(25_000) });
   if (!res.ok) {
     const detail = await res.text();
     throw gmailFailure(detail, 'read_failed', res.status);

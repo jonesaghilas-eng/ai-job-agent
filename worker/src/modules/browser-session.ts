@@ -1,19 +1,15 @@
 /**
  * Browser acquisition and management for the apply worker.
  *
- * Handles local Chromium and Browserbase cloud browser sessions, profile
- * management, human-typing simulation, and browser runtime selection logic.
+ * Handles the local persistent Chromium profile and shared browser utilities.
+ * Stagehand is the production browser owner; this module is its deterministic
+ * Playwright fallback and the explicit login-mode launcher.
  */
 
-import { chromium, type Browser, type BrowserContext, type ElementHandle, type Frame, type Page } from 'playwright';
-import Browserbase from '@browserbasehq/sdk';
+import { chromium, type BrowserContext, type ElementHandle, type Frame, type Page } from 'playwright';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { QueueItem, Session, BrowserRuntime } from './types.js';
-import { saveWorkerState, registerHydration } from './worker-state.js';
-import { logger } from './logger.js';
-
-const log = logger('browser-session');
 
 // ── Environment constants ──────────────────────────────────────────────────
 
@@ -23,30 +19,8 @@ export const USER_AGENT =
   process.env.USER_AGENT ??
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
 
-/** Local fallback profile (used only when Browserbase isn't configured). */
+/** Per-tenant persistent fallback profile. */
 export const USER_DATA_DIR = process.env.USER_DATA_DIR ?? './nexus-profile';
-
-// Managed cloud browser (Browserbase). The worker keeps this code path for an
-// explicit future opt-in, but local Stagehand is the default because Browserbase
-// quota must never stop the apply queue.
-export const BB_API_KEY = process.env.BROWSERBASE_API_KEY ?? '';
-export const BB_PROJECT_ID = process.env.BROWSERBASE_PROJECT_ID ?? '';
-export const BB_CONTEXT_ID = process.env.BROWSERBASE_CONTEXT_ID ?? '';
-export const BROWSERBASE_WORKER_ENABLED = process.env.BROWSERBASE_WORKER_ENABLED === 'true';
-export const useBrowserbase = BROWSERBASE_WORKER_ENABLED && Boolean(BB_API_KEY);
-export const REQUIRE_BROWSERBASE = process.env.REQUIRE_BROWSERBASE === 'true';
-export const APPLY_BROWSER_MODE = (process.env.APPLY_BROWSER_MODE ?? 'local').toLowerCase();
-export const BROWSERBASE_ESCALATION_ENABLED = process.env.BROWSERBASE_ESCALATION_ENABLED === 'true';
-export const BROWSERBASE_CAPTCHA_WAIT_MS = Number(process.env.BROWSERBASE_CAPTCHA_WAIT_MS ?? '45000');
-
-export const browserbaseProject = () => (BB_PROJECT_ID ? { projectId: BB_PROJECT_ID } : {});
-
-// Local Stagehand CDP flags (needed by acquire for ignoreDefaultArgs/args)
-const STAGEHAND_ENABLED = process.env.STAGEHAND_ENABLED !== 'false';
-const STAGEHAND_LOCAL = process.env.STAGEHAND_LOCAL !== 'false';
-const STAGEHAND_LOCAL_CDP = process.env.STAGEHAND_LOCAL_CDP === 'true';
-const stagehandLocalReady = STAGEHAND_ENABLED && STAGEHAND_LOCAL && STAGEHAND_LOCAL_CDP;
-const STAGEHAND_CDP_PORT = Number(process.env.STAGEHAND_CDP_PORT ?? '9222');
 
 // ── Profile helpers ────────────────────────────────────────────────────────
 
@@ -81,37 +55,15 @@ export async function ensurePageNameShim(page: { evaluate(fn: string): Promise<u
 // ── Browser acquisition ────────────────────────────────────────────────────
 
 /**
- * Acquire a browser context. Prefer the managed cloud browser (persistent login +
- * anti-bot) when configured; otherwise fall back to a local persistent profile.
+ * Acquire the isolated local Playwright fallback. Production apply tasks first
+ * call acquireStagehandOwnedSession and therefore normally never launch here.
  */
 export async function acquire(
   headless: boolean,
-  contextId?: string,
-  runtime: BrowserRuntime = 'local',
+  _contextId?: string,
+  _runtime: BrowserRuntime = 'local',
   profileKey = 'shared',
 ): Promise<Session> {
-  if (runtime === 'browserbase') {
-    const ctxId = contextId || BB_CONTEXT_ID;
-    const bb = new Browserbase({ apiKey: BB_API_KEY });
-    const session = await bb.sessions.create({
-      ...browserbaseProject(),
-      keepAlive: true,
-      ...(ctxId ? { browserSettings: { context: { id: ctxId, persist: true } } } : {}),
-    });
-    const browser: Browser = await chromium.connectOverCDP(session.connectUrl);
-    const context = browser.contexts()[0] ?? (await browser.newContext());
-    await context.addInitScript(NAME_SHIM_SCRIPT);
-    const debug = await bb.sessions.debug(session.id).catch(() => null);
-    const liveViewUrl = debug?.debuggerFullscreenUrl;
-    log.info(`Connected to cloud browser (session ${session.id}).`);
-    return {
-      context,
-      sessionId: session.id,
-      liveViewUrl,
-      connectUrl: session.connectUrl,
-      close: async () => { await browser.close().catch(() => {}); },
-    };
-  }
   const profileDir = path.join(USER_DATA_DIR, safeProfileKey(profileKey));
   const context = await chromium.launchPersistentContext(profileDir, {
     headless,
@@ -119,35 +71,20 @@ export async function acquire(
     viewport: { width: 1280, height: 900 },
     locale: 'sv-SE',
     timezoneId: 'Europe/Stockholm',
-    acceptDownloads: true,
-    ignoreHTTPSErrors: true,
-    // Legitimate browser-realism (the Browserbase "avoid triggering CAPTCHA" part):
-    // present as a normal Chrome instead of advertising Playwright automation, so
-    // real job applications aren't needlessly challenged. This is NOT solving or
-    // evading a specific CAPTCHA — just not looking like a bot up front.
-    // Drop --enable-automation (realism). When local Stagehand is on, ALSO drop
-    // Playwright's default --remote-debugging-pipe so Chromium serves the HTTP
-    // /json CDP endpoint on the port — otherwise Stagehand's attach 404s.
-    ignoreDefaultArgs: stagehandLocalReady
-      ? ['--enable-automation', '--remote-debugging-pipe']
-      : ['--enable-automation'],
+    acceptDownloads: false,
+    serviceWorkers: 'block',
     args: [
-      '--disable-blink-features=AutomationControlled',
-      '--no-sandbox',
       '--disable-dev-shm-usage',
+      // Use the OS resolver that BrowserActionBroker validates and pins. Chrome's
+      // independent async resolver could otherwise observe a different rebinding
+      // answer between broker authorization and socket connection.
+      '--disable-features=AsyncDns',
       // Watchable window: when visible (headful), open at a fixed, out-of-the-way
       // spot so the user can drag it to its own macOS Space and glance at it.
       ...(headless ? [] : ['--window-position=60,90', '--window-size=1320,1000']),
-      // Expose a CDP port so local Stagehand can attach to THIS same browser (shared
-      // session/cookies) and drive the same page. Only added when local Stagehand is on.
-      ...(stagehandLocalReady ? [`--remote-debugging-port=${STAGEHAND_CDP_PORT}`] : []),
     ],
   });
   await context.addInitScript(NAME_SHIM_SCRIPT);
-  // Drop the obvious navigator.webdriver automation tell that anti-bot scripts key on.
-  await context.addInitScript(() => {
-    try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch { /* noop */ }
-  });
   // Watch-mode overlay: when the window is visible, draw an "AI cursor" that follows
   // the agent's mouse and flash + narrate every element it clicks / fills, so a
   // non-technical user can literally see what it is doing. Pure cosmetic DOM with
@@ -203,75 +140,10 @@ export async function humanType(handle: ElementHandle, value: string): Promise<v
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-// ── Browserbase circuit breaker ────────────────────────────────────────────
-
-/**
- * Circuit breaker: once Browserbase reports quota exhaustion (or repeated session
- * failures) stop CHOOSING it for a while, instead of burning every retry attempt on
- * a dead escalation path (that's how tasks maxed out to FAILED). Local is the
- * fallback — never a dead end.
- */
-export let browserbaseUnavailableUntil = 0;
-
-registerHydration('browserbase:cooldown', (value) => {
-  if (typeof value === 'number') browserbaseUnavailableUntil = value;
-});
-
-export function browserbaseAvailable(): boolean {
-  return useBrowserbase && Date.now() >= browserbaseUnavailableUntil;
-}
-
-export async function browserbaseAcquirePhase(error: unknown): Promise<{ phase: string; title: string; message: string }> {
-  const message = error instanceof Error ? error.message : String(error);
-  if (/402|free plan|minutes limit|quota|payment|required|upgrade/i.test(message)) {
-    browserbaseUnavailableUntil = Date.now() + 6 * 60 * 60 * 1000; // quota: back off 6h
-    log.info('Browserbase quota exhausted — running local-only for 6h.');
-  } else {
-    browserbaseUnavailableUntil = Math.max(browserbaseUnavailableUntil, Date.now() + 10 * 60 * 1000); // transient: 10m
-  }
-  await saveWorkerState('browserbase:cooldown', browserbaseUnavailableUntil).catch(() => {});
-  return {
-    phase: /402|free plan|minutes limit|quota|payment|required|upgrade/i.test(message)
-      ? 'BROWSERBASE_QUOTA_EXHAUSTED'
-      : 'BROWSERBASE_SESSION_FAILED',
-    title: /402|free plan|minutes limit|quota|payment|required|upgrade/i.test(message)
-      ? 'Browserbase-kvot slut'
-      : 'Kunde inte öppna Browserbase',
-    message,
-  };
-}
-
-// ── Browser runtime selection ──────────────────────────────────────────────
-
-import { providerForUrl } from './url-utils.js';
-
-export function chooseBrowserRuntime(item: QueueItem): BrowserRuntime {
-  if (!useBrowserbase) return 'local';
-  if (APPLY_BROWSER_MODE === 'local') return 'local';
-  if (APPLY_BROWSER_MODE === 'browserbase' || APPLY_BROWSER_MODE === 'cloud') return 'browserbase';
-  // Tiered cloud escalation is opt-in. Browserbase quota failures must never
-  // silently turn normal retries into a dead cloud path.
-  if (!BROWSERBASE_ESCALATION_ENABLED) return 'local';
-  // Circuit breaker open (quota/session failures) → local, so retries aren't wasted.
-  if (!browserbaseAvailable()) return 'local';
-
-  const provider = providerForUrl(item.applyUrl);
-  const health = item.browserHealth?.find((h) => h.provider === provider);
-  if ((item.phase ?? '').startsWith('ESCALATE_BROWSERBASE')) return 'browserbase';
-  if (health?.status === 'blocked') return 'browserbase';
-  if ((item.attemptCount ?? 0) >= 2) return 'browserbase';
-  if (provider === 'LinkedIn' || provider === 'Workday') return 'browserbase';
+// Compatibility surfaces used by older tests/adapters. Runtime selection is no
+// longer dynamic: one Stagehand-owned local browser is the product architecture.
+export function chooseBrowserRuntime(_item: QueueItem): BrowserRuntime {
   return 'local';
-}
-
-export function shouldEscalateWithBrowserbase(item: QueueItem, phase: string): boolean {
-  if (!useBrowserbase) return false;
-  if (!BROWSERBASE_ESCALATION_ENABLED) return false;
-  if (!browserbaseAvailable() || !item.contextId) return false;
-  if ((item.phase ?? '').startsWith('ESCALATE_BROWSERBASE')) return false;
-  if (phase.startsWith('ESCALATE_BROWSERBASE')) return false;
-  if (/CAPTCHA|LOGIN_HANDOFF|MISSING_TRUTHFUL|JOB_CLOSED|BROWSERBASE|EMAIL_|SUBMIT_CONFIRMATION_REQUIRED/.test(phase)) return false;
-  return true;
 }
 
 export function ensureStagehandChromePath(): void {

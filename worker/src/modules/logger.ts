@@ -1,7 +1,7 @@
 /**
  * Structured logger for the Nexus apply worker.
  *
- * Writes JSON log lines to rotating files in `.nexus-local/logs/worker/`
+ * Writes JSON log lines to rotating files in `.nexus-data/logs/worker/`
  * and optionally mirrors to stdout. Uses only built-in `node:fs` and the
  * Node.js `process.stdout` stream (a `node:stream` Writable); no third-party
  * logging dependencies like `winston` or `pino`.
@@ -11,7 +11,7 @@ import path from 'node:path';
 
 // ── Configuration ──────────────────────────────────────────────────────────
 
-const DEFAULT_LOG_DIR = '.nexus-local/logs/worker';
+const DEFAULT_LOG_DIR = '.nexus-data/logs/worker';
 const DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024; // 5 MB
 const MAX_FILES = 10; // worker.log + worker-1.log ... worker-9.log
 

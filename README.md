@@ -1,101 +1,94 @@
-# Nexus — AI Job Agent
+# Nexus Job Autopilot
 
-An autonomous, provider-agnostic job-application agent. It sources roles, scores
-them against your CV, forms a per-ad strategy, drafts a tailored cover letter,
-self-critiques it, and queues everything for your one-click approval — runnable
-on a daily schedule.
+Nexus is a local-first macOS job-search and application agent. It searches and
+ranks roles from the user's profile and CV, prepares applications, drives real
+browser forms, and records evidence for every submission. The product runs on
+the user's Mac; Vercel, Railway, Supabase and Browserbase are not runtime
+requirements.
 
-Built with Next.js 16 (App Router) · React 19 · TypeScript · Tailwind v4 ·
-Prisma · Postgres (Supabase) · shadcn/ui (Base UI) · TanStack Query/Table ·
-Recharts · Framer Motion · the Vercel AI Gateway.
+## Production architecture
 
-## How it works
-
+```text
+SwiftUI Nexus.app
+  -> local Next.js UI/API (127.0.0.1:3210)
+     -> SQLite system of record (.nexus-data/nexus-v3.db)
+     -> command API (SEARCH or APPLY mission)
+     -> leased ApplyTask queue + immutable JobEvent audit log
+     -> durable notification outbox (Telegram/email/webhook)
+  -> local browser worker
+     -> deterministic Playwright
+     -> Stagehand + OpenRouter/DeepSeek when semantic action is needed
+     -> optional local Skyvern escalation for a genuinely blocked page
 ```
-Sourcing → Scoring → Strategy → Draft → Self-critique → Review queue → Apply
-```
 
-- **Universal AI engine** — bring a key from any provider (Anthropic, OpenAI,
-  xAI/Grok, DeepSeek). Keys are encrypted at rest (AES-256-GCM) and used via the
-  Vercel AI Gateway as request-scoped BYOK; the rest of the app is provider-
-  agnostic (`lib/ai.ts`, `lib/providers.ts`, `lib/ai-tasks.ts`).
-- **Sourcing** — pluggable `JobSource` adapters (Platsbanken/JobTech, optional
-  Adzuna) with parallel fetch + content-hash dedupe (`lib/sources/`).
-- **Intelligence** — score → strategy → draft → critique, each idempotent and
-  fully audited in `AiLog` (`lib/ai-tasks.ts`).
-- **Submission** — tiered: email apply (Resend, or a one-click `mailto:`) and a
-  link/handoff for on-site forms (`lib/apply/`). Human confirms before anything
-  is sent — no CAPTCHA/anti-bot evasion.
-- **Durable orchestration** — the run is also a TanStack Workflow: each phase is
-  a `ctx.step`, so a crash resumes where it left off (`lib/workflow/`). The legacy
-  `/api/run-agent` route stays as the manual trigger.
+- **One command surface:** `POST /api/v1/commands` starts SEARCH and APPLY
+  missions. UI, scheduler and worker all use the same path.
+- **Durable execution:** each application is an independently leased
+  `ApplyTask`. A failed or blocked job cannot stop the rest of a batch.
+- **Side-effect safety:** `SubmissionIntent` is the submit boundary. A crash
+  after a click enters verification/recovery; it never blindly clicks submit
+  again.
+- **Evidence-based results:** `APPLIED` requires a verified portal signal or a
+  strong employer confirmation match. An unverified click stays visibly
+  `SUBMIT_UNVERIFIED`.
+- **Local data:** SQLite uses WAL mode, foreign keys, integrity migrations and
+  rotating checked backups. Historical Postgres tooling is retained only for
+  one-time recovery/import.
+- **Local secrets:** provider and OAuth secrets are stored in macOS Keychain.
+  User-owned provider keys stored in the database remain AES-256-GCM encrypted.
+- **Persistent browser state:** local Chromium profiles preserve legitimate
+  sessions. CAPTCHA, BankID and unavailable 2FA are not bypassed.
 
-## UI
+See [NEXUS_V3_ARCHITECTURE.md](docs/NEXUS_V3_ARCHITECTURE.md) for invariants,
+failure handling and operational details. See
+[Local Operations](docs/LOCAL_OPERATIONS.md) for data locations, Gmail health,
+budget guards and safe verification commands.
 
-Light, editorial, typography-led (Fraunces display + Geist). Pages: **Overview**
-(KPIs, trend, review queue, recent runs), **Applications** (sortable/searchable
-table + detail drawer), **Runs** (history), **Insights** (AI audit: calls,
-latency, score distribution), **Profile**, **Settings**. Command palette (⌘K),
-toasts, accessible components throughout.
-
-## Local development
+## Start and verify
 
 ```bash
-npm install
-# DATABASE_URL must be a standard Postgres URL (the app uses Prisma + node-postgres).
-# e.g. a Supabase pooler URI, or `npx prisma dev` + its postgres:// URL.
-npx prisma db push          # apply the schema
-npm run dev
+./script/build_and_run.sh
+curl -fsS http://127.0.0.1:3210/api/health
 ```
 
-## Deploy (Vercel)
+The build installs the signed local bundle at `~/Applications/Nexus.app`,
+creates the `launchd` services, initializes or migrates SQLite, builds Next.js,
+and starts the UI, worker and Telegram poller independently.
 
-The app is on GitHub + Vercel and auto-deploys from `main`. To make a deployment
-functional, set these in **Vercel → Settings → Environment Variables**:
+Useful checks:
 
-| Variable | Required for | Notes |
-|---|---|---|
-| `DATABASE_URL` | everything | Supabase **Session pooler** URI (Connect → Session pooler, port 5432). The app uses the Prisma pg adapter, so avoid the 6543 transaction pooler. Never a `localhost` URL. |
-| `APP_ENCRYPTION_KEY` | saving provider keys | `openssl rand -base64 32` |
-| `AI_GATEWAY_API_KEY` | running the agent | Vercel → AI Gateway → API Keys |
-| `CRON_SECRET` | scheduled runs | protects the cron/sweep routes |
-| `ADZUNA_APP_ID` / `_KEY` / `_COUNTRY` | extra sourcing (optional) | developer.adzuna.com |
-| `RESEND_API_KEY` / `APPLY_FROM_EMAIL` | auto-send email apps (optional) | otherwise a `mailto:` draft is used |
-
-Apply the schema to the database once: run `supabase/init.sql`, or
-`prisma db push` against `DATABASE_URL`. The TanStack Workflow store tables ship
-in `node_modules/@tanstack/workflow-store-drizzle-postgres/migrations/`.
-
-**Verify:** after setting `DATABASE_URL`, hit `/api/health`. `{"ok":true,"db":"connected"}`
-means production is wired and ready to test; `503 {"ok":false,…}` means the URL is
-wrong/unreachable.
-
-### Scheduling
-
-`vercel.json` runs `/api/run-agent` daily. To use the **durable** workflow
-instead, point the cron at `/api/workflow/sweep` (protected by `CRON_SECRET`).
-
-## Demo data
-
-Sample jobs/applications/runs/AI-logs (ids prefixed `demo-`) can be seeded to
-preview the UI. Remove them anytime:
-
-```sql
-DELETE FROM "AiLog" WHERE id LIKE 'demo-%';
-DELETE FROM "Application" WHERE id LIKE 'demo-%';
-DELETE FROM "Job" WHERE id LIKE 'demo-%';
-DELETE FROM "AgentRun" WHERE id LIKE 'demo-%';
+```bash
+npm run lint
+npx tsc --noEmit
+npm run build
+(cd worker && npx tsc --noEmit && npm run test:stagehand)
+npx tsx --test lib/search-strategy.test.ts
+./script/build_and_run.sh --verify
 ```
 
-## Project layout
+Runtime logs and backups live in `.nexus-data/`. Open **Diagnostik** in the app
+for service status. The SQLite database is backed up before upgrades and by the
+local scheduled maintenance job.
 
+## Repository map
+
+```text
+app/                 Next.js pages and API routes
+app/api/v1/          canonical commands, missions, reports and event feed
+components/app/      operational desktop UI
+lib/apply/           apply-run, submit verification and Gmail confirmation
+lib/sources/         job-source adapters
+mac-app/             SwiftUI shell, Keychain, launchd, backup/migration scripts
+worker/              local Playwright + Stagehand browser executor
+prisma/              current SQLite schema and recovery schemas/migrations
+skyvern-local/       optional local escalation runtime
 ```
-app/                routes + pages (Overview, Applications, Runs, Insights, Profile, Settings)
-app/api/            jobs, keys, profile, apply, run-agent, runs, insights, workflow/sweep
-components/         app shell, command palette, charts, shadcn/ui primitives
-lib/ai*.ts          universal AI engine + provider-agnostic tasks
-lib/sources/        pluggable job sources
-lib/apply/          submission adapters
-lib/workflow/       durable TanStack Workflow orchestration
-prisma/             schema  ·  supabase/init.sql  schema SQL
-```
+
+## Security and autonomy boundary
+
+Nexus may search, draft, create ordinary candidate accounts, fill forms, upload
+the user's documents and submit when the user enabled autopilot. It does not
+invent material personal facts, bypass access controls, defeat CAPTCHA, BankID
+or 2FA, or label an application successful without evidence. Missing factual
+data becomes a precise reusable profile question while the rest of the mission
+continues.

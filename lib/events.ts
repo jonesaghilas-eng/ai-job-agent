@@ -53,6 +53,12 @@ export async function recordEvent(
     type: JobEventType;
     payload?: Prisma.InputJsonValue;
     source?: string;
+    runId?: string | null;
+    taskId?: string | null;
+    sequence?: number | null;
+    eventCode?: string | null;
+    displayText?: string | null;
+    diagnostics?: Prisma.InputJsonValue;
   },
   opts: { strict?: boolean } = {},
 ): Promise<void> {
@@ -63,11 +69,93 @@ export async function recordEvent(
         type: args.type,
         payload: args.payload ?? {},
         source: args.source ?? null,
+        run_id: args.runId ?? null,
+        task_id: args.taskId ?? null,
+        sequence: args.sequence ?? null,
+        event_code: args.eventCode ?? args.type,
+        display_text: args.displayText ?? null,
+        diagnostics: args.diagnostics ?? undefined,
       },
     });
   } catch (error) {
     if (opts.strict) throw error;
     console.error(`recordEvent(${args.type}) failed for ${args.jobKey}:`, error);
+  }
+}
+
+export async function recordEvents(
+  events: {
+    jobKey: string;
+    type: JobEventType;
+    payload?: Prisma.InputJsonValue;
+    source?: string;
+    runId?: string | null;
+    taskId?: string | null;
+    sequence?: number | null;
+    eventCode?: string | null;
+    displayText?: string | null;
+    diagnostics?: Prisma.InputJsonValue;
+  }[],
+  opts: { strict?: boolean } = {},
+): Promise<void> {
+  if (events.length === 0) return;
+  try {
+    await prisma.jobEvent.createMany({
+      data: events.map((e) => ({
+        job_key: e.jobKey,
+        type: e.type,
+        payload: e.payload ?? {},
+        source: e.source ?? null,
+        run_id: e.runId ?? null,
+        task_id: e.taskId ?? null,
+        sequence: e.sequence ?? null,
+        event_code: e.eventCode ?? e.type,
+        display_text: e.displayText ?? null,
+        diagnostics: e.diagnostics ?? undefined,
+      })),
+    });
+  } catch (error) {
+    if (opts.strict) throw error;
+    console.error(`recordEvents(${events.length}) failed:`, error);
+  }
+}
+
+/** Append one ordered event to an AutopilotRun timeline. SQLite serializes the
+ * short transaction, giving the UI a stable sequence even across restarts. */
+export async function recordRunEvent(args: {
+  runId: string;
+  jobKey?: string;
+  taskId?: string;
+  type: JobEventType;
+  eventCode: string;
+  displayText: string;
+  payload?: Prisma.InputJsonValue;
+  diagnostics?: Prisma.InputJsonValue;
+  source?: string;
+}): Promise<void> {
+  try {
+    await prisma.$transaction(async (tx) => {
+      const latest = await tx.jobEvent.aggregate({
+        where: { run_id: args.runId },
+        _max: { sequence: true },
+      });
+      await tx.jobEvent.create({
+        data: {
+          job_key: args.jobKey ?? `run:${args.runId}`,
+          type: args.type,
+          payload: args.payload ?? {},
+          source: args.source ?? 'autopilot',
+          run_id: args.runId,
+          task_id: args.taskId ?? null,
+          sequence: (latest._max.sequence ?? 0) + 1,
+          event_code: args.eventCode,
+          display_text: args.displayText,
+          diagnostics: args.diagnostics ?? undefined,
+        },
+      });
+    });
+  } catch (error) {
+    console.error(`recordRunEvent(${args.eventCode}) failed for ${args.runId}:`, error);
   }
 }
 

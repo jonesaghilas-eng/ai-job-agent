@@ -6,6 +6,7 @@ import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
 import { compileAndPersistProfile } from '@/lib/profile-compiler';
 import { mutatePreferences } from '@/lib/preferences-store';
 import { getProfile, setPersonal, setContact, setEducation, setWork, setSkills, setLanguages, setCoverLetters, setAnswers } from '@/lib/profile';
+import { syncCandidateMemory } from '@/lib/profile-memory';
 
 export async function GET() {
   return withUser(async (user) => {
@@ -124,6 +125,7 @@ export async function PUT(req: Request) {
   }
 
     const sectionsUpdated = await getProfile(updated);
+    await syncCandidateMemory(updated);
 
     return NextResponse.json({
       success: true,

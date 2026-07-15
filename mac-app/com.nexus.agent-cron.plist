@@ -14,8 +14,8 @@
   <key>RunAtLoad</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>__NEXUS_REPO__/.nexus-local/cron-stdout.log</string>
+  <string>~/.nexus-data/cron-stdout.log</string>
   <key>StandardErrorPath</key>
-  <string>__NEXUS_REPO__/.nexus-local/cron-stderr.log</string>
+  <string>~/.nexus-data/cron-stderr.log</string>
 </dict>
 </plist>

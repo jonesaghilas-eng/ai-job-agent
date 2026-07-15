@@ -119,7 +119,7 @@ Nexus.app
        -> Gmail verification/confirmation when local OAuth is connected
 ```
 
-Browser sessions are kept under `.nexus-local/worker-profile`. Provider cookies and account secrets remain per local user and are encrypted at rest where stored in PostgreSQL.
+Browser sessions are kept under `.nexus-data/worker-profile`. Provider cookies and account secrets remain per local user and are encrypted at rest where stored in PostgreSQL.
 
 ## Remaining external dependency
 

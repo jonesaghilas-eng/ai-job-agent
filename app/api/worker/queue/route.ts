@@ -5,8 +5,7 @@ import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { parsePreferences } from '@/lib/preferences';
 import { getApplyProfile } from '@/lib/profile';
-import { ensureApplyAccountCredentials } from '@/lib/apply-account';
-import { stagehandLlmConfigForUser } from '@/lib/ai-tasks';
+import { ensureApplyAccountCredentials, ensurePortalAccountCredentials } from '@/lib/apply-account';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -187,6 +186,15 @@ export async function GET(req: Request) {
       premium_model: true,
     },
   });
+  const modelKeyOwners = new Set((await prisma.apiKey.findMany({
+    where: {
+      user_id: { in: owners.map((owner) => owner.id) },
+      provider: 'openrouter',
+      is_active: true,
+      ciphertext: 'KEYCHAIN_REF:OPENROUTER_API_KEY',
+    },
+    select: { user_id: true },
+  })).map((row) => row.user_id));
   const prefsEntries = await Promise.all(
     owners.map(async (u) => {
       const p = parsePreferences(u.preferences_json);
@@ -195,11 +203,6 @@ export async function GET(req: Request) {
       );
       // Source-of-truth profile: ProfileNode + User fields. apply_profile is fallback.
       const applyProfile = await getApplyProfile(u as User);
-      // Same LLM/profile plumbing as apply-tasks/claim — jobs served through THIS
-      // legacy route must not silently lose the Stagehand layer or profile facts.
-      const stagehandLlm = await stagehandLlmConfigForUser(
-        u as Parameters<typeof stagehandLlmConfigForUser>[0],
-      ).catch(() => null);
       return [
         u.id,
         {
@@ -207,7 +210,8 @@ export async function GET(req: Request) {
           autoSubmit: p.auto_submit === true,
           browserHealth: p.browser_health,
           applyProfile,
-          stagehandLlm,
+          modelGatewayAuthorized: modelKeyOwners.has(u.id)
+            && p.external_model_consent_version === 'openrouter-redacted-v1',
           applyAccount: {
             name: u.name || null,
             email:
@@ -226,9 +230,18 @@ export async function GET(req: Request) {
     }),
   );
   const prefsByUser = new Map(prefsEntries);
+  const ownerById = new Map(owners.map((owner) => [owner.id, owner]));
+  const portalCredentialsByJob = new Map(await Promise.all(ready.map(async (job) => {
+    const owner = ownerById.get(job.user_id);
+    if (!owner) return [job.id, null] as const;
+    const credentials = await ensurePortalAccountCredentials(owner, job.apply_target ?? job.url).catch(() => null);
+    return [job.id, credentials] as const;
+  })));
 
   const queue = ready.map((c) => {
     const userAutoSubmit = prefsByUser.get(c.user_id)?.autoSubmit ?? false;
+    const baseAccount = prefsByUser.get(c.user_id)?.applyAccount;
+    const portalCredentials = portalCredentialsByJob.get(c.id);
     return {
       userId: c.user_id,
       jobKey: c.id,
@@ -239,11 +252,12 @@ export async function GET(req: Request) {
       autoSubmit: userAutoSubmit,
       browserHealth: prefsByUser.get(c.user_id)?.browserHealth ?? [],
       applyProfile: prefsByUser.get(c.user_id)?.applyProfile ?? {},
-      stagehandLlm: prefsByUser.get(c.user_id)?.stagehandLlm ?? null,
-      applyAccount: prefsByUser.get(c.user_id)?.applyAccount ?? {
-        email: null,
-        password: null,
-        autoCreate: false,
+      modelGatewayAuthorized: prefsByUser.get(c.user_id)?.modelGatewayAuthorized ?? false,
+      applyAccount: {
+        ...(baseAccount ?? { email: null, password: null, autoCreate: false }),
+        email: portalCredentials?.email ?? baseAccount?.email ?? null,
+        password: portalCredentials?.password ?? baseAccount?.password ?? null,
+        autoCreate: portalCredentials?.autoCreate ?? baseAccount?.autoCreate ?? false,
       },
       readyToSubmit: userAutoSubmit && confirmed.has(c.id),
     };

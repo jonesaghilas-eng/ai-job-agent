@@ -2,8 +2,7 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
-import { sendTelegram } from '@/lib/telegram';
-import { parsePreferences } from '@/lib/preferences';
+import { notifyWorkerEvent } from '@/lib/notify';
 import { recordEvent, JobEventType } from '@/lib/events';
 import { z } from 'zod';
 
@@ -41,39 +40,26 @@ export async function POST(req: Request) {
 
   try {
     await withJobOwner(jobKey, async (userId) => {
-      const user = await prisma.user.findUnique({ where: { id: userId }, select: { preferences_json: true } });
-      if (!user) return;
-      const prefs = parsePreferences(user.preferences_json);
-      const chatId = prefs.telegram_chat_id;
-      if (!chatId) return;
-
-      const jobLine = title ? `${title}${company ? ` · ${company}` : ''}` : 'Ett jobb';
-      const lines: string[] = [];
-      if (kind === 'completed') {
-        lines.push(`*Ansökan inskickad*`, `_${jobLine}_`);
-        if (detail) lines.push(detail);
-        lines.push('Ett steg närmare nästa jobb!');
-      } else if (kind === 'blocked') {
-        lines.push(`*Behöver din hjälp*`, `_${jobLine}_`);
-        if (detail) lines.push(detail);
-        lines.push('Svara här eller öppna appen så fortsätter vi.');
-      } else if (kind === 'failed') {
-        lines.push(`*Kunde inte slutföras*`, `_${jobLine}_`);
-        if (detail) lines.push(detail);
-        lines.push('Jag försöker igen automatiskt, men kolla gärna om något behöver justeras.');
-      } else if (kind === 'unverified') {
-        lines.push(`*Skickad men obekräftad*`, `_${jobLine}_`);
-        if (detail) lines.push(detail);
-      } else if (kind === 'skipped') {
-        lines.push(`*Hoppade över*`, `_${jobLine}_`);
-        if (detail) lines.push(detail);
-      } else {
-        lines.push(`*Nexus-info*`, `_${jobLine}_`);
-        if (detail) lines.push(detail);
-      }
-
-      const text = lines.filter(Boolean).join('\n');
-      await sendTelegram(chatId, text);
+      const job = await prisma.job.findFirst({
+        where: { id: jobKey, user_id: userId },
+        select: { title: true, company: true },
+      });
+      if (!job) return;
+      const task = await prisma.applyTask.findFirst({
+        where: { user_id: userId, job_id: jobKey },
+        orderBy: { updated_at: 'desc' },
+        select: { id: true, apply_run_id: true },
+      });
+      await notifyWorkerEvent({
+        userId,
+        kind,
+        jobId: jobKey,
+        runId: task?.apply_run_id ?? null,
+        taskId: task?.id ?? null,
+        title: title || job.title,
+        company: company || job.company,
+        detail,
+      });
 
       await recordEvent({
         jobKey,

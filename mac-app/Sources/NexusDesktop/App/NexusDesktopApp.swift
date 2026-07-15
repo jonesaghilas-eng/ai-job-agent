@@ -6,8 +6,10 @@ struct NexusDesktopApp: App {
     WindowGroup("Nexus") {
       ContentView()
     }
-    .defaultSize(width: 1280, height: 820)
+    .defaultSize(width: 1320, height: 840)
     .windowResizability(.contentMinSize)
+    .windowStyle(.titleBar)
+    .windowToolbarStyle(.unifiedCompact)
     .commands {
       CommandGroup(replacing: .newItem) {}
     }

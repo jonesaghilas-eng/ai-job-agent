@@ -103,7 +103,7 @@ Recommended order:
 - Per-run and per-day budget kill-switches are in place (`worker/src/modules/budget.ts`).
 - Set `DAILY_APPLY_CAP` low (e.g., 5) for the pilot.
 - Keep `SKYVERN_ENABLED=false` and `STAGEHAND_ENABLED=false` initially to avoid cloud API costs.
-- Monitor `.nexus-local/logs/worker/worker.log` and the new `/api/worker/metrics` endpoint.
+- Monitor `.nexus-data/logs/worker/worker.log` and the new `/api/worker/metrics` endpoint.
 
 ### 4.6 Rollback plan
 - Stop the worker: `pkill -f "tsx.*src/index.ts"` or `kill` from the UI.

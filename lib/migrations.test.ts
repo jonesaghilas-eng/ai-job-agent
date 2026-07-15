@@ -28,6 +28,9 @@ test('apply-local-migrations creates a deterministic schema on a fresh database'
     const tables = sqlite(dbPath, ".tables").split(/\s+/).filter(Boolean).sort();
     assert.ok(tables.includes('ApplyTask'));
     assert.ok(tables.includes('ApplyRun'));
+    assert.ok(tables.includes('SideEffectGrant'));
+    assert.ok(tables.includes('SubmitQuotaReservation'));
+    assert.ok(tables.includes('ExternalAgentRun'));
     assert.ok(tables.includes('User'));
     assert.ok(tables.includes('_nexus_local_migrations'));
 
@@ -35,10 +38,71 @@ test('apply-local-migrations creates a deterministic schema on a fresh database'
     assert.ok(migrations.includes('000_baseline_schema.sql'));
     assert.ok(migrations.includes('001_sqlite_integrity.sql'));
     assert.ok(migrations.includes('005_apply_task_user_job_unique.sql'));
+    assert.ok(migrations.includes('010_final_submit_grants.sql'));
+    assert.ok(migrations.includes('011_browser_lease_fencing.sql'));
 
     const indexes = sqlite(dbPath, 'SELECT name FROM sqlite_master WHERE type="index" AND tbl_name="ApplyTask";');
     assert.ok(indexes.includes('ApplyTask_one_active_per_user_job'));
     assert.ok(!indexes.includes('ApplyTask_apply_run_id_job_id_key'));
+
+    const evidenceColumns = sqlite(dbPath, 'SELECT name FROM pragma_table_info("SubmissionEvidence") ORDER BY cid;');
+    assert.ok(evidenceColumns.includes('grant_id'));
+    assert.ok(evidenceColumns.includes('strength'));
+    assert.ok(evidenceColumns.includes('evidence_hash'));
+
+    const browserLeaseColumns = sqlite(dbPath, 'SELECT name FROM pragma_table_info("BrowserLease") ORDER BY cid;');
+    assert.ok(browserLeaseColumns.includes('fence_token'));
+    assert.ok(browserLeaseColumns.includes('generation'));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('BrowserLease requires a unique rotating fence and rejects stale generations', () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'nexus-mig-browser-fence-'));
+  const dbPath = path.join(tmp, 'nexus-v3.db');
+  try {
+    runMigrations(dbPath);
+    const firstToken = 'a'.repeat(64);
+    const secondToken = 'b'.repeat(64);
+    sqlite(dbPath, `INSERT INTO "BrowserLease" (
+      id, user_id, profile_key, owner_task_id, fence_token, generation,
+      engine, status, lease_until, created_at, updated_at
+    ) VALUES (
+      'lease-1', 'user-1', 'profile-1', 'task-1', '${firstToken}', 1,
+      'PLAYWRIGHT', 'ACTIVE', '2099-01-01T00:00:00.000Z', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+    );`);
+
+    assert.throws(
+      () => sqlite(dbPath, `INSERT INTO "BrowserLease" (
+        id, user_id, profile_key, owner_task_id, fence_token, generation,
+        engine, status, lease_until, created_at, updated_at
+      ) VALUES (
+        'lease-2', 'user-2', 'profile-2', 'task-2', '${firstToken}', 1,
+        'PLAYWRIGHT', 'ACTIVE', '2099-01-01T00:00:00.000Z', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+      );`),
+      /UNIQUE constraint failed/,
+    );
+    assert.throws(
+      () => sqlite(dbPath, `INSERT INTO "BrowserLease" (
+        id, user_id, profile_key, owner_task_id, generation,
+        engine, status, lease_until, created_at, updated_at
+      ) VALUES (
+        'lease-3', 'user-3', 'profile-3', 'task-3', 1,
+        'PLAYWRIGHT', 'ACTIVE', '2099-01-01T00:00:00.000Z', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+      );`),
+      /fence_token is required/,
+    );
+
+    sqlite(dbPath, `UPDATE "BrowserLease"
+      SET fence_token='${secondToken}', generation=2, owner_task_id='task-2'
+      WHERE id='lease-1' AND fence_token='${firstToken}' AND generation=1;`);
+    const staleRenewed = sqlite(dbPath, `UPDATE "BrowserLease"
+      SET lease_until='2099-02-01T00:00:00.000Z'
+      WHERE id='lease-1' AND fence_token='${firstToken}' AND generation=1;
+      SELECT changes();`);
+    assert.equal(staleRenewed, '0');
+    assert.equal(sqlite(dbPath, 'SELECT generation FROM "BrowserLease" WHERE id="lease-1";'), '2');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -82,6 +146,37 @@ test('active ApplyTask is unique per user and job', () => {
 
     // A task for a different job is allowed.
     sqlite(dbPath, 'INSERT INTO "ApplyTask" (id, user_id, apply_run_id, job_id, status, created_at, updated_at) VALUES (\'t3\', \'u1\', \'r1\', \'j2\', \'QUEUED\', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('FINAL_SUBMIT grants enforce one quota slot and a maximum 45 second TTL', () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'nexus-mig-submit-grant-'));
+  const dbPath = path.join(tmp, 'nexus-v3.db');
+  try {
+    runMigrations(dbPath);
+    sqlite(dbPath, 'INSERT INTO "SubmissionIntent" (id, user_id, job_key, idempotency_key, mode, status, created_at) VALUES (\'i1\', \'u1\', \'j1\', \'submit:j1\', \'API_AUTO\', \'IN_FLIGHT\', CURRENT_TIMESTAMP);');
+    sqlite(dbPath, 'INSERT INTO "SubmissionIntent" (id, user_id, job_key, idempotency_key, mode, status, created_at) VALUES (\'i2\', \'u1\', \'j2\', \'submit:j2\', \'API_AUTO\', \'IN_FLIGHT\', CURRENT_TIMESTAMP);');
+    sqlite(dbPath, 'INSERT INTO "SubmitQuotaReservation" (id, user_id, intent_id, day_key, slot, daily_cap, status) VALUES (\'q1\', \'u1\', \'i1\', \'2026-07-15\', 1, 3, \'RESERVED\');');
+
+    assert.throws(
+      () => sqlite(dbPath, 'INSERT INTO "SubmitQuotaReservation" (id, user_id, intent_id, day_key, slot, daily_cap, status) VALUES (\'q-duplicate\', \'u1\', \'i2\', \'2026-07-15\', 1, 3, \'RESERVED\');'),
+      /UNIQUE constraint failed/,
+    );
+
+    sqlite(dbPath, 'INSERT INTO "SubmitQuotaReservation" (id, user_id, intent_id, day_key, slot, daily_cap, status) VALUES (\'q2\', \'u1\', \'i2\', \'2026-07-15\', 2, 3, \'RESERVED\');');
+    assert.throws(
+      () => sqlite(dbPath, `INSERT INTO "SideEffectGrant" (
+        id, user_id, intent_id, quota_reservation_id, token_hash, kind, status,
+        job_key, policy_hash, origin, snapshot_hash, ttl_ms, issued_at, expires_at, consumed_at
+      ) VALUES (
+        'g2', 'u1', 'i2', 'q2', '${'a'.repeat(64)}', 'FINAL_SUBMIT', 'CONSUMED',
+        'j2', '${'b'.repeat(64)}', 'https://example.com', '${'c'.repeat(64)}', 45000,
+        '2026-07-15T10:00:00.000Z', '2026-07-15T10:00:46.000Z', '2026-07-15T10:00:00.000Z'
+      );`),
+      /CHECK constraint failed/,
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

@@ -19,6 +19,7 @@ final class LocalRuntime: ObservableObject {
   private var healthTask: Task<Void, Never>?
   private var monitorTask: Task<Void, Never>?
   private var recoveryStartedAt: Date?
+  private var consecutiveHealthFailures = 0
 
   init() {
     currentURL = browserBaseURL.appendingPathComponent("applications")
@@ -82,17 +83,24 @@ final class LocalRuntime: ObservableObject {
   }
 
   private func waitUntilHealthy() async {
-    for attempt in 1...90 {
+    let startTime = recoveryStartedAt ?? Date()
+    var attempt = 0
+
+    while attempt < 90 {
       guard !Task.isCancelled else { return }
+      attempt += 1
 
       if await isHealthy() {
         becomeReady()
         return
       }
 
-      let elapsed = Int(Date().timeIntervalSince(recoveryStartedAt ?? Date()))
-      state = .starting(message: startupMessage(attempt: attempt, elapsed: elapsed))
-      try? await Task.sleep(for: .seconds(1))
+      for _ in 0..<10 {
+        guard !Task.isCancelled else { return }
+        let liveElapsed = Int(Date().timeIntervalSince(startTime))
+        state = .starting(message: startupMessage(attempt: attempt, elapsed: liveElapsed))
+        try? await Task.sleep(for: .milliseconds(100))
+      }
     }
 
     state = .unavailable(
@@ -101,7 +109,7 @@ final class LocalRuntime: ObservableObject {
   }
 
   private func startupMessage(attempt: Int, elapsed: Int) -> String {
-    if attempt < 10 { return "Startar API och worker" }
+    if attempt < 10 { return "Startar API och worker (\(elapsed) s)" }
     if attempt < 35 { return "Förbereder databas och lokal arbetsyta (\(elapsed) s)" }
     return "Bygger klart den lokala tjänsten (\(elapsed) s)"
   }
@@ -121,12 +129,21 @@ final class LocalRuntime: ObservableObject {
       guard let self else { return }
 
       while !Task.isCancelled {
-        try? await Task.sleep(for: .seconds(5))
+        try? await Task.sleep(for: .seconds(10))
         guard !Task.isCancelled else { return }
 
-        guard !(await isHealthy()) else { continue }
+        if await isHealthy() {
+          consecutiveHealthFailures = 0
+          continue
+        }
+        consecutiveHealthFailures += 1
+        guard consecutiveHealthFailures >= 3 else {
+          log.warning("Local runtime health probe failed (\(self.consecutiveHealthFailures)/3); waiting before recovery")
+          continue
+        }
 
         log.warning("Local runtime became unavailable; requesting launchd recovery")
+        consecutiveHealthFailures = 0
         state = .starting(message: "Återansluter till den lokala tjänsten")
         recoveryStartedAt = Date()
         await runRecoveryCommand(.kickstart)

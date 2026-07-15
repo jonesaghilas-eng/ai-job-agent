@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { setOperator, runAsOperator } from '@/lib/tenant';
 import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
 import { saveApplySession, normalizeImportedCookies } from '@/lib/apply-session';
-import { ApplyTaskStatus } from '@/lib/apply/run';
+import { ApplyTaskStatus, REQUEUE_AFTER_INPUT_STATUSES, resumeParentAutopilotRuns } from '@/lib/apply/run';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -86,17 +86,18 @@ export async function POST(req: Request) {
     }
     const AUTH = /login|auth|verif|konto|account|kod|code|2fa|email|robot|captcha|session/i;
     const stuck = await prisma.applyTask.findMany({
-      where: { user_id: user.id, status: { in: [ApplyTaskStatus.BLOCKED_HUMAN, ApplyTaskStatus.FAILED, ApplyTaskStatus.SUBMIT_UNVERIFIED] } },
-      select: { id: true, phase: true, job_id: true, provider: true },
+      where: { user_id: user.id, status: { in: REQUEUE_AFTER_INPUT_STATUSES } },
+      select: { id: true, phase: true, job_id: true, provider: true, apply_run_id: true },
     });
     const targets = stuck.filter((t) => AUTH.test(String(t.phase ?? '')) || t.provider === provider);
     let requeued = 0;
     if (targets.length > 0) {
       const upd = await prisma.applyTask.updateMany({
         where: { id: { in: targets.map((t) => t.id) } },
-        data: { status: ApplyTaskStatus.QUEUED, phase: 'CONNECTOR_SESSION_RETRY', attempt_count: 0, next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
+        data: { status: ApplyTaskStatus.QUEUED, phase: 'CONNECTOR_SESSION_RETRY', attempt_count: 0, attempt_phase: null, phase_attempt_count: 0, phase_started_at: null, phase_deadline_at: null, next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
       }).catch(() => ({ count: 0 }));
       requeued = upd.count;
+      await resumeParentAutopilotRuns([...new Set(targets.map((task) => task.apply_run_id))]);
       await prisma.job.updateMany({
         where: { id: { in: targets.map((t) => t.job_id) }, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED'] } },
         data: { status: 'APPROVED', last_error: null, next_retry_at: null },

@@ -9,6 +9,13 @@
     <string>/bin/bash</string>
     <string>__NEXUS_REPO__/mac-app/nexus-desktop-service.sh</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>NEXUS_LOCAL_MODE</key>
+    <string>true</string>
+    <key>NEXT_PUBLIC_NEXUS_LOCAL_MODE</key>
+    <string>true</string>
+  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -18,8 +25,8 @@
   <key>ProcessType</key>
   <string>Background</string>
   <key>StandardOutPath</key>
-  <string>__NEXUS_REPO__/.nexus-local/desktop-service.out.log</string>
+  <string>~/.nexus-data/desktop-service.out.log</string>
   <key>StandardErrorPath</key>
-  <string>__NEXUS_REPO__/.nexus-local/desktop-service.err.log</string>
+  <string>~/.nexus-data/desktop-service.err.log</string>
 </dict>
 </plist>

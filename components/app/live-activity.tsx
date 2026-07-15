@@ -6,6 +6,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import {
   Activity, Search, Gauge, ListOrdered, PenLine, Globe, Check, Clock, AlertTriangle, CheckCircle2, MousePointerClick,
   FileText, ShieldAlert, ExternalLink, Loader2, Radio, Route, ClipboardList, CircleDot, ArrowRight, RotateCcw,
+  ChevronDown, ChevronUp,
 } from 'lucide-react';
 
 interface FeedItem {
@@ -105,13 +106,16 @@ function relTime(iso: string): string {
  * counts) and every per-job step (scored, drafted, queued, confirmed, submitted).
  * Polls /api/activity briskly only while a worker is actively holding a task,
  * then backs off. This keeps the visualizer live without continuously exporting
- * the event stream from Supabase while a queue is merely waiting.
+ * the event stream while a queue is merely waiting.
  */
 export function LiveActivity({ className = '' }: { className?: string }) {
   const queryClient = useQueryClient();
   const [resolving, setResolving] = useState<string | null>(null);
   const [showDetails, setShowDetails] = useState(false);
-  // Adaptive polling to avoid hammering the DB (Supabase flagged extreme usage from
+  // This is the operational cockpit, not secondary diagnostics. Keep it open so
+  // the current mission, queue and blockers are visible before the job table.
+  const [collapsed, setCollapsed] = useState(false);
+  // Adaptive polling to avoid hammering the DB (extreme usage from
   // a constant 2s poll running on every open tab). Poll briskly ONLY while there's
   // live work; back off to 30s when idle; and never poll while the tab is hidden
   // (refetchIntervalInBackground: false). Idle load drops ~15x.
@@ -177,76 +181,78 @@ export function LiveActivity({ className = '' }: { className?: string }) {
   return (
     <div className={`space-y-3 ${className}`}>
       <div className="overflow-hidden rounded-lg border border-border bg-card shadow-sm">
-        <div className="border-b border-border px-4 py-3">
-          <div className="flex flex-wrap items-start justify-between gap-3">
+        <button
+          type="button"
+          onClick={() => setCollapsed((v) => !v)}
+          className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-muted/30"
+          aria-expanded={!collapsed}
+        >
+          <div className="flex min-w-0 items-center gap-3">
+            <Activity className="size-4 text-brand" aria-hidden="true" />
             <div>
               <p className="flex items-center gap-2 text-sm font-medium">
-                <Activity className="size-4 text-brand" aria-hidden="true" />
                 Agentflöde
-              </p>
-              <p className="mt-1 text-xs text-muted-foreground">
-                Manus, arbetskö och resultat — direkt från riktiga worker-events.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${workerWorking ? 'bg-emerald-100 text-emerald-800' : worker.waiting > 0 ? 'bg-amber-100 text-amber-900' : 'bg-muted text-muted-foreground'}`}>
-                {workerWorking ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : worker.waiting > 0 ? <Clock className="size-3.5" aria-hidden="true" /> : <Check className="size-3.5" aria-hidden="true" />}
-                {workerWorking ? 'Webb-agent arbetar' : worker.waiting > 0 ? 'Hård blocker' : 'Worker idle'}
-              </span>
-              {run && (
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-brand/10 px-2.5 py-1 text-xs font-medium text-brand">
-                  <Clock className="size-3.5" aria-hidden="true" />
-                  {run.phase ? (PHASE[run.phase] ?? run.phase) : 'Arbetar'}
+                <span className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-medium ${workerWorking ? 'bg-emerald-100 text-emerald-800' : worker.waiting > 0 ? 'bg-amber-100 text-amber-900' : 'bg-muted text-muted-foreground'}`}>
+                  {workerWorking ? <Loader2 className="size-3 animate-spin" aria-hidden="true" /> : worker.waiting > 0 ? <Clock className="size-3" aria-hidden="true" /> : <Check className="size-3" aria-hidden="true" />}
+                  {workerWorking ? 'Arbetar' : worker.waiting > 0 ? 'Kräver åtgärd' : 'Redo'}
                 </span>
-              )}
+              </p>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                {collapsed
+                  ? `${run ? `${run.fetched} hämtade · ${run.scored} poängsatta · ${run.ranked} utkast · ` : ''}${worker.queued} i kö · ${worker.waiting} kräver åtgärd`
+                  : 'Manus, arbetskö och resultat — direkt från riktiga worker-events.'}
+              </p>
             </div>
           </div>
-        </div>
+          {collapsed ? <ChevronDown className="size-4 text-muted-foreground" aria-hidden="true" /> : <ChevronUp className="size-4 text-muted-foreground" aria-hidden="true" />}
+        </button>
 
-        {run && (
-          <div className="border-b border-border bg-brand/5 px-4 py-3">
-            {run.note && <p className="text-xs text-muted-foreground">{run.note}</p>}
-            <div className="mt-2 grid grid-cols-3 gap-2 text-xs">
-              <Metric icon={Search} label="Hämtade" value={run.fetched} />
-              <Metric icon={Gauge} label="Poängsatta" value={run.scored} />
-              <Metric icon={FileText} label="Utkast" value={run.ranked} />
-            </div>
-          </div>
-        )}
-
-        <ScriptTracker
-          run={run}
-          worker={worker}
-          worklist={worklist}
-          feed={applyFeedAll.length > 0 ? applyFeedAll : feed}
-          isLoading={isLoading}
-        />
-
-        {waitpoints.length > 0 && (
-          <div className="border-b border-amber-200 bg-amber-50/80 px-4 py-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <p className="text-sm font-medium text-amber-950">Hård blocker ({waitpoints.length})</p>
-                <p className="text-xs text-amber-800">Endast CAPTCHA, BankID/2FA, verifieringskod eller saknad sann information ska hamna här.</p>
+        {!collapsed && (
+          <>
+            {run && (
+              <div className="border-b border-border bg-brand/5 px-4 py-3">
+                {run.note && <p className="text-xs text-muted-foreground">{run.note}</p>}
+                <div className="mt-2 grid grid-cols-3 gap-2 text-xs">
+                  <Metric icon={Search} label="Hämtade" value={run.fetched} />
+                  <Metric icon={Gauge} label="Poängsatta" value={run.scored} />
+                  <Metric icon={FileText} label="Utkast" value={run.ranked} />
+                </div>
               </div>
-              <a href="/waitpoints" className="text-xs font-medium text-amber-900 underline">Öppna hela kön</a>
-            </div>
-            <ul className="mt-2 space-y-1.5">
-              {waitpoints.slice(0, 3).map((wp) => (
-                <WaitpointAction
-                  key={wp.id}
-                  waitpoint={wp}
-                  resolving={resolving === wp.id}
-                  onResolve={() => void resolveWaitpoint(wp.id)}
-                />
-              ))}
-            </ul>
-          </div>
-        )}
+            )}
 
-        <Worklist data={worklist} />
+            <ScriptTracker
+              run={run}
+              worker={worker}
+              worklist={worklist}
+              feed={applyFeedAll.length > 0 ? applyFeedAll : feed}
+              isLoading={isLoading}
+            />
 
-        <details className="group border-t border-border">
+            {waitpoints.length > 0 && (
+              <div className="border-b border-amber-200 bg-amber-50/80 px-4 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-medium text-amber-950">Hård blocker ({waitpoints.length})</p>
+                    <p className="text-xs text-amber-800">Endast CAPTCHA, BankID/2FA, verifieringskod eller saknad sann information ska hamna här.</p>
+                  </div>
+                  <a href="/waitpoints" className="text-xs font-medium text-amber-900 underline">Öppna hela kön</a>
+                </div>
+                <ul className="mt-2 space-y-1.5">
+                  {waitpoints.slice(0, 3).map((wp) => (
+                    <WaitpointAction
+                      key={wp.id}
+                      waitpoint={wp}
+                      resolving={resolving === wp.id}
+                      onResolve={() => void resolveWaitpoint(wp.id)}
+                    />
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <Worklist data={worklist} />
+
+            <details className="group border-t border-border">
           <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium hover:bg-muted/40">
             <span>Teknisk aktivitetslogg</span>
             <span className="text-xs font-normal text-muted-foreground">{feed.length} events · öppna för diagnostik</span>
@@ -285,6 +291,8 @@ export function LiveActivity({ className = '' }: { className?: string }) {
             />
           </div>
         </details>
+      </>
+    )}
       </div>
     </div>
   );

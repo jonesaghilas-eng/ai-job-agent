@@ -20,21 +20,21 @@ If a migration fails and the app does not start, the failed migration is not rec
 2. Run `mac-app/apply-local-migrations.sh` again.
 3. Verify the migration appears in `_nexus_local_migrations`:
    ```bash
-   sqlite3 .nexus-local/nexus-v3.db 'SELECT name FROM "_nexus_local_migrations" ORDER BY name;'
+   sqlite3 .nexus-data/nexus-v3.db 'SELECT name FROM "_nexus_local_migrations" ORDER BY name;'
    ```
 
 ## Recover from a corrupted database
 
 If migrations leave the database in a broken state, stop the app and restore from the latest backup.
 
-Backups are created by `mac-app/backup-local-data.sh` before every migration run and stored in `.nexus-local/backups/sqlite/<timestamp>/`.
+Backups are created by `mac-app/backup-local-data.sh` before every migration run and stored in `.nexus-data/backups/sqlite/<timestamp>/`.
 
 ```bash
 # List available backups
-ls -lt .nexus-local/backups/sqlite | head -10
+ls -lt .nexus-data/backups/sqlite | head -10
 
 # Restore a backup (replace <timestamp> with the desired directory)
-cp .nexus-local/backups/sqlite/<timestamp>/nexus-v3.db .nexus-local/nexus-v3.db
+cp .nexus-data/backups/sqlite/<timestamp>/nexus-v3.db .nexus-data/nexus-v3.db
 
 # Re-apply migrations
 bash mac-app/apply-local-migrations.sh
@@ -54,9 +54,9 @@ If no backup exists, recovery is manual. Contact the maintainer and do not attem
 Run a quick health check:
 
 ```bash
-sqlite3 .nexus-local/nexus-v3.db 'PRAGMA integrity_check;'
-sqlite3 .nexus-local/nexus-v3.db 'SELECT name FROM "_nexus_local_migrations" ORDER BY name;'
-sqlite3 .nexus-local/nexus-v3.db 'SELECT name FROM sqlite_master WHERE type="index" AND tbl_name="ApplyTask";'
+sqlite3 .nexus-data/nexus-v3.db 'PRAGMA integrity_check;'
+sqlite3 .nexus-data/nexus-v3.db 'SELECT name FROM "_nexus_local_migrations" ORDER BY name;'
+sqlite3 .nexus-data/nexus-v3.db 'SELECT name FROM sqlite_master WHERE type="index" AND tbl_name="ApplyTask";'
 ```
 
 Expected `ApplyTask` indexes:

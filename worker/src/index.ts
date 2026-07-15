@@ -6,7 +6,6 @@
  * job processing dispatch, scheduler functions, and runtime settings.
  */
 import os from 'node:os';
-import Browserbase from '@browserbasehq/sdk';
 import type { BrowserContext, Page, Response } from 'playwright';
 import { pathToFileURL } from 'node:url';
 
@@ -30,6 +29,8 @@ import { api } from './modules/api-client.js';
 import { checkBudget } from './modules/budget.js';
 import { reportWorkerMetrics } from './modules/health.js';
 import { initWorkerState, flushWorkerState } from './modules/worker-state.js';
+import { heartbeat, startHeartbeat, stopHeartbeat } from './modules/heartbeat.js';
+import { setMissionAwake, stopMissionAwake } from './modules/power.js';
 import {
   report,
   reportTask,
@@ -46,20 +47,9 @@ import {
 import {
   acquire,
   sleep,
-  chooseBrowserRuntime,
-  browserbaseAcquirePhase,
   localProfileKey,
   HEADLESS,
-  useBrowserbase,
-  REQUIRE_BROWSERBASE,
   USER_DATA_DIR,
-  APPLY_BROWSER_MODE,
-  BROWSERBASE_ESCALATION_ENABLED,
-  BROWSERBASE_CAPTCHA_WAIT_MS,
-  BB_API_KEY,
-  BB_PROJECT_ID,
-  BB_CONTEXT_ID,
-  browserbaseProject,
 } from './modules/browser-session.js';
 
 // ── URL utilities ──────────────────────────────────────────────────────────
@@ -99,14 +89,16 @@ import {
 // ── Stagehand ──────────────────────────────────────────────────────────────
 import {
   createStagehandClient,
+  acquireStagehandOwnedSession,
   stagehandAssist,
   dismissCookieBanner,
-  runLocalStagehandOwnedFullApply,
-  STAGEHAND_OWNED_FIRST,
 } from './modules/stagehand.js';
+import { acquireBrowserLease, type BrowserLeaseHandle } from './modules/browser-lease.js';
+import { BrowserActionBroker, installNavigationGuard } from './modules/browser-action-broker.js';
+import { executeSubmissionCommit } from './modules/submit-executor.js';
 
 // ── Skyvern ────────────────────────────────────────────────────────────────
-import { runSkyvernFallback, SKYVERN_ENABLED } from './modules/skyvern.js';
+import { runSkyvernFallback, SKYVERN_ENABLED, skyvernSensitiveValues } from './modules/skyvern.js';
 
 // ── CV handler ─────────────────────────────────────────────────────────────
 import { uploadCv, stabilizeAfterCvUpload, cleanupCvTempFiles } from './modules/cv-handler.js';
@@ -121,27 +113,15 @@ import {
   tryEmailFallback,
   applyDiscoveredEmail,
   requestProfileFields,
-  clickSubmit,
   requiresHumanTruth,
   markHardWalled,
   hardWallRemainingMs,
-  noteSubmit,
-  dailyCapReached,
-  getDailyApplyCap,
-  setDailyApplyCap,
   MAX_RETRIES,
   MAX_FORM_STEPS,
 } from './modules/submit-auth.js';
 
 // ── Verification ───────────────────────────────────────────────────────────
-import {
-  verifySubmitted,
-  softSubmitSuccess,
-  snapshotFormAnswers,
-  verifyViaApplicationsList,
-  visibleValidationErrors,
-  isHardVerificationBlockerText,
-} from './modules/verification.js';
+import { isHardVerificationBlockerText } from './modules/verification.js';
 
 // ── Re-exports (every module surface) ──────────────────────────────────────
 export * from './modules/types.js';
@@ -163,7 +143,9 @@ const APP_URL = (process.env.APP_URL ?? '').replace(/\/$/, '');
 const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS ?? '60000');
 const GMAIL_CONFIRMATION_SWEEP_MS = Number(process.env.GMAIL_CONFIRMATION_SWEEP_MS ?? String(15 * 60 * 1000));
 const MAINTENANCE_SWEEP_MS = Number(process.env.MAINTENANCE_SWEEP_MS ?? String(60 * 1000));
-const WORKER_CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY ?? (useBrowserbase ? '3' : '1')));
+// The local Mac runtime has one persistent candidate profile. Parallel browser
+// tasks would race cookies and form state, so local execution is deliberately 1.
+const WORKER_CONCURRENCY = 1;
 const SHUTDOWN_TIMEOUT_MS = Number(process.env.NEXUS_SHUTDOWN_TIMEOUT_MS ?? '30000');
 const METRICS_INTERVAL_MS = Number(process.env.METRICS_INTERVAL_MS ?? '30000');
 const WORKER_ID = `${os.hostname()}-${process.pid}`;
@@ -194,12 +176,11 @@ async function refreshRuntimeSettingsIfDue(): Promise<void> {
   if (now - lastSettingsFetch < 5 * 60 * 1000) return;
   lastSettingsFetch = now;
   try {
-    const s = await api<{ quietHours?: string; dailyApplyCap?: number }>('/api/worker/settings');
-    const prevQ = QUIET_HOURS, prevC = getDailyApplyCap();
+    const s = await api<{ quietHours?: string }>('/api/worker/settings');
+    const prevQ = QUIET_HOURS;
     if (typeof s.quietHours === 'string') QUIET_HOURS = s.quietHours;
-    if (typeof s.dailyApplyCap === 'number' && s.dailyApplyCap > 0) setDailyApplyCap(s.dailyApplyCap);
-    if (QUIET_HOURS !== prevQ || getDailyApplyCap() !== prevC) {
-      log.info(`[settings] Uppdaterat från appen: tysta timmar="${QUIET_HOURS || '24/7'}", dagligt tak=${getDailyApplyCap()}`);
+    if (QUIET_HOURS !== prevQ) {
+      log.info(`[settings] Uppdaterat från appen: tysta timmar="${QUIET_HOURS || '24/7'}"`);
     }
   } catch { /* settings poll is best-effort; keep current values */ }
 }
@@ -375,8 +356,15 @@ async function maintenanceSweepIfDue(): Promise<void> {
 
 // ── Job processing ─────────────────────────────────────────────────────────
 
-async function processJobImpl(shared: BrowserContext | null, item: QueueItem): Promise<void> {
+async function acquireLocalApplicationSession(item: QueueItem): Promise<Session> {
+  const stagehandOwned = await acquireStagehandOwnedSession(item, HEADLESS);
+  if (stagehandOwned) return stagehandOwned;
+  return acquire(HEADLESS, undefined, 'local', localProfileKey(item));
+}
+
+async function processJobImpl(shared: BrowserContext | null, item: QueueItem, browserLease: BrowserLeaseHandle): Promise<void> {
   cleanupCvTempFiles();
+  browserLease.assertActive();
   const wallLeft = hardWallRemainingMs(item.jobKey);
   if (wallLeft > 0) {
     await report(item.jobKey, 'Hoppar över — parkerad',
@@ -387,66 +375,36 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
   log.info({ message: `${item.title} @ ${item.company} → ${item.applyUrl}`, jobKey: item.jobKey });
   await reportTask(item, 'BROWSER_RUNNING', 'STARTING', { provider: providerForUrl(item.applyUrl) });
 
-  const browserRuntime = chooseBrowserRuntime(item);
-  const browserbaseEscalated = (item.phase ?? '').startsWith('ESCALATE_BROWSERBASE');
   let perJob: Session | null = null;
   let context: BrowserContext;
-  if (browserRuntime === 'browserbase' && REQUIRE_BROWSERBASE && !useBrowserbase) {
-    const reason = 'browserbase_not_configured';
-    log.error({ message: 'Browserbase is required but BROWSERBASE_API_KEY is missing.', jobKey: item.jobKey });
-    await report(item.jobKey, 'Apply-browser ej konfigurerad', 'Production kräver Browserbase med persistent cookies/login för externa formulär.');
-    await reportFailed(item.jobKey, reason);
-    await reportTask(item, item.applyTaskId ? 'FAILED' : 'RETRY_SCHEDULED', 'BROWSERBASE_NOT_CONFIGURED', {
-      provider: providerForUrl(item.applyUrl),
-      lastError: reason,
-    });
-    return;
-  }
-  if (browserRuntime === 'browserbase') {
-    if (!useBrowserbase || !item.contextId) {
-      await report(
-        item.jobKey,
-        !useBrowserbase ? 'Browserbase saknas — använder lokal browser' : 'Browserbase-context saknas — använder lokal browser',
-        'Tiered fallback till isolerad Playwright-profil.',
-      );
-      perJob = await acquire(true, undefined, 'local', localProfileKey(item));
-      context = perJob.context;
-    } else {
-      try {
-        perJob = await acquire(true, item.contextId, 'browserbase', item.userId ?? item.jobKey);
-        context = perJob.context;
-      } catch (error) {
-        const acquireError = await browserbaseAcquirePhase(error);
-        await report(
-          item.jobKey,
-          browserbaseEscalated ? acquireError.title : `${acquireError.title} — faller tillbaka lokalt`,
-          browserbaseEscalated
-            ? 'Svårt fall kräver Browserbase/agent-läge. Väntar i stället för att bränna lokala försök.'
-            : acquireError.message,
-        );
-        await deadLetter(item.jobKey, acquireError.phase.toLowerCase(), acquireError.message, {
-          applyUrl: item.applyUrl,
-          provider: providerForUrl(item.applyUrl),
-          browserbaseContextId: item.contextId,
-          browserbaseEscalated,
-        });
-        await reportTask(item, 'RETRY_SCHEDULED', acquireError.phase, {
-          provider: providerForUrl(item.applyUrl),
-          lastError: acquireError.message,
-        });
-        if (browserbaseEscalated && acquireError.phase !== 'BROWSERBASE_QUOTA_EXHAUSTED') return;
-        perJob = await acquire(true, undefined, 'local', localProfileKey(item));
-        context = perJob.context;
-      }
-    }
-  } else if (shared) {
+  if (shared) {
     context = shared;
   } else {
-    perJob = await acquire(true, undefined, 'local', localProfileKey(item));
+    perJob = await acquireLocalApplicationSession(item);
     context = perJob.context;
   }
 
-  let page = await context.newPage();
+  const actionBroker = new BrowserActionBroker({
+    applyUrl: item.applyUrl,
+    userId: item.userId,
+    jobKey: item.jobKey,
+    taskId: item.applyTaskId,
+    attempt: item.attemptCount ?? 0,
+    workerId: WORKER_ID,
+  });
+  await installNavigationGuard(context, actionBroker);
+
+  try {
+    await browserLease.setEngine(perJob?.engine === 'stagehand' ? 'STAGEHAND' : 'PLAYWRIGHT', perJob?.connectUrl);
+  } catch (error) {
+    if (perJob) await perJob.close().catch(() => {});
+    throw error;
+  }
+  // Stagehand's initial target is the canonical tab. Reusing it is what keeps
+  // deterministic Playwright and semantic Stagehand on the exact same page.
+  let page = perJob?.stagehand
+    ? context.pages()[0] ?? await context.newPage()
+    : await context.newPage();
   let serverError = false;
   page.on('response', (response: Response) => {
     if (response.request().resourceType() === 'document' && response.status() >= 500) {
@@ -454,8 +412,80 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
     }
   });
   let stagehand: StagehandClient | null = null;
+  // A renewal failure is a hard authority loss, not a background warning. Tear
+  // down the active engine immediately so a stale worker cannot keep clicking
+  // while a newly fenced worker owns the same browser profile.
+  const stopEngineOnLeaseLoss = () => {
+    void (async () => {
+      if (stagehand) await stagehand.close({ force: true }).catch(() => {});
+      await page.close().catch(() => {});
+      if (perJob) await perJob.close().catch(() => {});
+    })();
+  };
+  browserLease.signal.addEventListener('abort', stopEngineOnLeaseLoss, { once: true });
+  if (browserLease.signal.aborted) stopEngineOnLeaseLoss();
+  const runSkyvernExclusive = async (args: { provider: string; stageReport: StageReport[]; reason: string }) => {
+    const browserAddress = perJob?.connectUrl ?? null;
+    if (!SKYVERN_ENABLED) return runSkyvernFallback({ item, ...args, browserAddress, broker: actionBroker });
+    if (!browserAddress) {
+      return { attempted: false, submitted: false, reason: 'skyvern_same_session_cdp_missing' };
+    }
+    const sensitiveValues = skyvernSensitiveValues(item);
+    const sensitiveStatePresent = await page.evaluate(({ deniedValues }) => {
+      const visible = (el: Element) => {
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+      };
+      const populatedField = Array.from(document.querySelectorAll('input, textarea, select, [contenteditable="true"]')).some((node) => {
+        const field = node as HTMLInputElement | HTMLTextAreaElement;
+        const type = ((field as HTMLInputElement).type || field.tagName).toLowerCase();
+        if (!visible(field) || ['hidden', 'button', 'submit', 'checkbox', 'radio', 'file'].includes(type)) return false;
+        return String(field.value ?? field.textContent ?? '').trim().length > 0;
+      });
+      if (populatedField) return true;
+      const visibleText = String(document.body?.innerText ?? '').toLocaleLowerCase('sv-SE');
+      if (/\b(?:19|20)?\d{6}[-+]?\d{4}\b/.test(visibleText)) return true;
+      return deniedValues.some((value) => {
+        const normalized = value.trim().toLocaleLowerCase('sv-SE');
+        return normalized.length >= 4 && visibleText.includes(normalized);
+      });
+    }, { deniedValues: sensitiveValues }).catch(() => true);
+    await report(item.jobKey, 'Byter browsermotor', 'Skyvern får exklusiv kontroll över samma pausade browser-session.');
+    await browserLease.setEngine('SKYVERN', browserAddress);
+    let result: Awaited<ReturnType<typeof runSkyvernFallback>> | null = null;
+    try {
+      result = await runSkyvernFallback({
+        item,
+        ...args,
+        browserAddress,
+        broker: actionBroker,
+        sensitiveStatePresent,
+      });
+      if (result.externalStateUnknown) {
+        await reportTask(item, 'UNKNOWN_EXTERNAL_STATE', 'UNKNOWN_EXTERNAL_STATE', {
+          provider: args.provider,
+          stageReport: args.stageReport,
+          lastError: result.reason ?? 'Skyvern external state unknown',
+        });
+      } else if (!result.submitted && !result.clickedSubmit && result.reason !== 'READY_FOR_COMMIT') {
+        await reportTask(item, 'RETRY_SCHEDULED', 'SKYVERN_FALLBACK_INCOMPLETE', {
+          provider: args.provider,
+          stageReport: args.stageReport,
+          lastError: result.reason ?? 'Skyvern prepare-only gav inget användbart resultat.',
+        });
+      }
+      return result;
+    } finally {
+      if (!result?.externalStateUnknown) {
+        await browserLease.setEngine(perJob?.engine === 'stagehand' ? 'STAGEHAND' : 'PLAYWRIGHT', browserAddress);
+      }
+    }
+  };
+  const escalate = (args: Omit<Parameters<typeof softEscalate>[0], 'session' | 'runSkyvern'>) =>
+    softEscalate({ ...args, session: perJob, runSkyvern: runSkyvernExclusive });
   try {
-    stagehand = await createStagehandClient(browserRuntime === 'browserbase' ? perJob : null, item);
+    stagehand = await createStagehandClient(perJob, item);
     await reportTask(item, 'BROWSER_RUNNING', 'CHECKING_BROWSER_HEALTH', {
       provider: providerForUrl(item.applyUrl),
       liveViewUrl: perJob?.liveViewUrl,
@@ -489,7 +519,10 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
         // cookie shape rejected — carry on.
       }
     }
-    await report(item.jobKey, `Öppnade webbläsaren (${browserRuntime === 'browserbase' && perJob?.sessionId ? 'Browserbase' : 'lokal Chromium'})`, targetApplyUrl);
+    const browserLabel = perJob?.engine === 'stagehand'
+      ? 'Stagehand + Playwright, samma session'
+      : 'lokal Chromium';
+    await report(item.jobKey, `Öppnade webbläsaren (${browserLabel})`, targetApplyUrl);
     let loaded = false;
     for (let attempt = 0; attempt <= MAX_RETRIES && !loaded; attempt++) {
       try {
@@ -521,56 +554,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
     if (stagehandDiscouraged) {
       await report(item.jobKey, 'Erfarenhet styr motorvalet', `Stagehand har ${firstProviderStats!.fail} misslyckanden utan träff på ${providerForUrl(item.applyUrl)} — börjar deterministiskt istället.`);
     }
-    if (STAGEHAND_OWNED_FIRST && !stagehandDiscouraged) {
-      const firstProvider = providerForUrl(item.applyUrl);
-      const ownedFirst = await runLocalStagehandOwnedFullApply({
-        item,
-        provider: firstProvider,
-        stageReport: [],
-        reason: 'STAGEHAND_OWNED_FIRST',
-      });
-      if (ownedFirst.submitted) return;
-      if (ownedFirst.clickedSubmit) {
-        await report(item.jobKey, 'Lokal Stagehand klickade submit men verifierade inte', ownedFirst.reason ?? 'Fortsätter inte blint för att undvika dubbelansökan.');
-        await api('/api/worker/unverified-submission', {
-          method: 'POST',
-          body: JSON.stringify({
-            jobKey: item.jobKey,
-            externalRef: targetApplyUrl,
-            reason: ownedFirst.reason ?? 'local Stagehand clicked submit but no portal confirmation was detected',
-          }),
-        }).catch(() => {});
-        await reportTask(item, 'SUBMIT_UNVERIFIED', 'LOCAL_STAGEHAND_FIRST_UNVERIFIED', {
-          provider: firstProvider,
-          lastError: ownedFirst.reason ?? 'local Stagehand clicked submit but no portal confirmation was detected',
-        });
-        return;
-      }
-      if (ownedFirst.attempted && isHardVerificationBlockerText(ownedFirst.reason)) {
-        await stopForHardVerificationBlocker({
-          item,
-          page,
-          provider: firstProvider,
-          stageReport: [],
-          reason: ownedFirst.reason ?? 'email_or_human_verification_required',
-          phase: 'EMAIL_OR_HUMAN_VERIFICATION_REQUIRED',
-        });
-        return;
-      }
-      const skyvernSecond = await runSkyvernFallback({
-        item,
-        provider: firstProvider,
-        stageReport: [],
-        reason: ownedFirst.reason
-          ? `Stagehand-first did not verify: ${ownedFirst.reason}`
-          : 'Stagehand-first did not produce a verified submit',
-      });
-      if (skyvernSecond.submitted || skyvernSecond.clickedSubmit) return;
-      if (ownedFirst.attempted) {
-        await report(item.jobKey, 'Agentkedjan gav ingen verifierad submit', 'Fortsätter med Playwright-verifiering och provider-specifika fallbacks.');
-      }
-    }
-
+    // Stagehand is always prepare-only; Playwright owns the deterministic first step.
     // ── Multi-step form loop ──────────────────────────────────────────────
     const allFilled: FilledField[] = [];
     const allMissing: MissingField[] = [];
@@ -599,61 +583,34 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
       await report(item.jobKey, `Analyserar sida ${step}`, `${classification.provider} · ${classification.pageKind}`);
 
       if (classification.pageKind === 'confirmation') {
-        await api('/api/worker/submitted', {
+        // A confirmation-looking page without this attempt's consumed grant can
+        // be stale history or page copy. Preserve it as uncertain; never create
+        // a verified intent retroactively.
+        await api('/api/worker/unverified-submission', {
           method: 'POST',
-          body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
-        });
-        await reportTask(item, 'SUBMITTED_VERIFIED', 'ALREADY_CONFIRMED', {
+          body: JSON.stringify({
+            jobKey: item.jobKey,
+            externalRef: page.url(),
+            reason: 'confirmation_page_seen_without_bound_submission_grant',
+          }),
+        }).catch(() => {});
+        await reportTask(item, 'POSSIBLY_COMMITTED', 'POSSIBLY_COMMITTED', {
           provider,
           stageReport,
+          lastError: 'confirmation_page_seen_without_bound_submission_grant',
         });
-        await report(item.jobKey, 'Ansökan verkar redan vara mottagen', page.url());
+        await report(item.jobKey, 'Möjlig tidigare ansökan upptäckt', 'Ingen ny submit görs och jobbet parkeras tills mottagandet kan korreleras.');
         return;
       }
 
       if (classification.blockers.includes('captcha') || classification.blockers.includes('login')) {
         const captcha = classification.blockers.includes('captcha');
-        let captchaCleared = false;
-        if (captcha && perJob?.sessionId && BROWSERBASE_CAPTCHA_WAIT_MS > 0) {
-          await report(item.jobKey, 'Browserbase försöker lösa CAPTCHA', `${Math.round(BROWSERBASE_CAPTCHA_WAIT_MS / 1000)}s max`);
-          const deadline = Date.now() + BROWSERBASE_CAPTCHA_WAIT_MS;
-          while (Date.now() < deadline) {
-            await page.waitForTimeout(3000);
-            const refreshed = await classifyPage(page);
-            if (!refreshed.blockers.includes('captcha')) {
-              await report(item.jobKey, 'CAPTCHA passerad av Browserbase-sessionen', 'Fortsätter i samma browser.');
-              await reportTask(item, 'BROWSER_RUNNING', 'CAPTCHA_AUTOSOLVED', {
-                provider: refreshed.provider,
-                liveViewUrl: perJob?.liveViewUrl,
-                browserSessionId: perJob?.sessionId,
-                stageReport,
-              });
-              captchaCleared = true;
-              break;
-            }
-          }
-        }
-        if (captchaCleared) continue;
-        if (captcha) {
-          if (SKYVERN_ENABLED) {
-            await report(item.jobKey, 'CAPTCHA upptäckt — molnagent försöker', `${provider} · andra automationslagret`);
-            const skyvern = await runSkyvernFallback({
-              item,
-              provider,
-              stageReport,
-              reason: 'CAPTCHA detected by page classifier',
-            });
-            if (skyvern.submitted || skyvern.clickedSubmit) return;
-          }
-          await report(item.jobKey, 'CAPTCHA/robot-kontroll upptäckt', 'Molnfallback är avstängd; jobbet återköas med lokal diagnostik.');
-          await reportTask(item, 'RETRY_SCHEDULED', 'CAPTCHA_LOCAL_RETRY', {
-            provider,
-            stageReport,
-            lastError: 'captcha_or_robot_check_detected',
-          });
-          return;
-        }
         let authReason = '';
+        if (captcha) {
+          // CAPTCHA is an isolated waitpoint. Neither Stagehand nor Skyvern is
+          // allowed to solve or work around it.
+          authReason = 'captcha_blocked_human';
+        }
         if (!captcha) {
           await report(item.jobKey, 'Försöker login/konto automatiskt', `${provider} · ${item.applyAccount?.autoCreate ? 'konto-skapande tillåtet' : 'login först'}`);
           const auth = await attemptAccountAutomation(page, item);
@@ -673,32 +630,12 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
           // Hidden auth widgets — not a real blocker; continue below.
         } else {
         const authNeedsCaptchaSolver = /captcha|robot|verify you are human|human_verification_required/i.test(authReason);
-        if (!captcha && authNeedsCaptchaSolver) {
-          if (SKYVERN_ENABLED) {
-            await report(item.jobKey, 'Login/konto träffade robot-kontroll — molnagent försöker', `${provider} · ${authReason || 'captcha_or_robot_check'}`);
-            const skyvern = await runSkyvernFallback({
-              item,
-              provider,
-              stageReport,
-              reason: `Auth flow CAPTCHA/robot check: ${authReason || 'captcha_or_robot_check'}`,
-            });
-            if (skyvern.submitted || skyvern.clickedSubmit) return;
-            await report(item.jobKey, 'Molnagent kunde inte lösa robot-kontrollen', `${skyvern.reason || 'okänt fel'} — jobbet återförsöks.`);
-          } else {
-            await report(item.jobKey, 'Robot-kontroll upptäckt i login', 'Molnfallback är avstängt; jobbet återförsöks.');
-          }
-          await reportTask(item, 'RETRY_SCHEDULED', 'CAPTCHA_LOGIN_RETRY', {
-            provider,
-            stageReport,
-            lastError: `${authReason || 'captcha_or_robot_check'} — skyvern_required`,
-          });
-          return;
-        }
+        if (!captcha && authNeedsCaptchaSolver) authReason = 'captcha_blocked_human';
         const hardAuth = /human_verification_required|verification|verifiering|2fa|mfa|bankid|magic link|code|kod|robot/i.test(authReason);
         if (!captcha && !hardAuth) {
           const reason = `login/account automation did not progress (${authReason || 'auth_needs_retry'})`;
           await report(item.jobKey, 'Login/konto kunde inte slutföras autonomt', reason);
-          await softEscalate({
+          await escalate({
             item,
             phase: 'LOGIN_ACCOUNT_AUTOMATION_RETRY',
             reason,
@@ -715,30 +652,22 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
         const authIsEmailVerification = /email_or_2fa|verification|verifiering|2fa|mfa|magic link|code|kod|e-?post|sms/i.test(authReason);
         const hasLiveView = Boolean(perJob?.liveViewUrl);
 
-        if (captcha) {
-          await report(item.jobKey, 'CAPTCHA/robot-kontroll pausade inte av Skyvern', 'Jobbet återförsöks så att Skyvern kan försöka igen.');
-          await reportTask(item, 'RETRY_SCHEDULED', 'CAPTCHA_SKYVERN_RETRY', {
-            provider,
-            stageReport,
-            lastError: reason,
-          });
-          return;
-        }
-
         await report(
           item.jobKey,
-          authIsEmailVerification ? 'Väntar på verifieringskod/magic-link' : 'Pausad för inloggning',
+          captcha ? 'Pausad för CAPTCHA' : authIsEmailVerification ? 'Väntar på verifieringskod/magic-link' : 'Pausad för inloggning',
           hasLiveView ? 'Öppna live browser och tryck Done när det är löst.' : reason,
         );
         const waitpointId = await parkWaitpoint({
           item,
-          kind: 'ANSWER_QUESTION',
-          summary: authIsEmailVerification
+          kind: captcha ? 'SOLVE_CAPTCHA' : 'ANSWER_QUESTION',
+          summary: captcha
+            ? `${reason}. Jobbet är isolerat här; Nexus försöker aldrig kringgå kontrollen.`
+            : authIsEmailVerification
             ? `${reason}. Klistra in verifieringskoden/magic-länken från din e-post här, så kör workern om med den. (Slipper du helt om du loggar in på "${provider}" i Profil → Inloggningar en gång.)`
             : `${reason}. BÄSTA LÖSNINGEN: logga in på "${provider}" en gång i Profil → Inloggningar — din session sparas och agenten ansöker som dig utan att fastna på login igen. Alternativt: öppna live browser, lös steget och tryck Done.`,
           filled: allFilled,
           missing: [{
-            label: authIsEmailVerification ? 'Verifieringskod eller magic link från e-post/SMS' : 'Login/konto',
+            label: captcha ? 'CAPTCHA/robot-kontroll' : authIsEmailVerification ? 'Verifieringskod eller magic link från e-post/SMS' : 'Login/konto',
             reason: authReason || 'auth_automation_needs_human',
             required: true,
           }],
@@ -801,7 +730,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
           const reason = `${classification.provider} showed ${consecutiveEmptyFormSteps} consecutive empty form steps`;
           await report(item.jobKey, classification.provider === 'Teamtailor' ? 'Teamtailor-formulär laddade inte fält' : 'Tomt formulär upprepat — eskalerar', reason);
           if (classification.provider === 'Teamtailor' && await tryEmailFallback(item, page, provider, stageReport)) return;
-          await softEscalate({
+          await escalate({
             item,
             phase: classification.provider === 'Teamtailor' ? 'TEAMTAILOR_EMPTY_FORM_LOOP' : 'GENERIC_EMPTY_FORM_LOOP',
             reason,
@@ -856,45 +785,24 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
         const submitNow = formComplete && mayAutoSubmit;
         if (submitNow && hasSubmit) {
           await report(item.jobKey, 'Review-sida klar — försöker submit', 'Inga fält att fylla i, hittade submit-knapp');
-          const claim = await api<{ ok: boolean; reason?: string }>('/api/worker/claim-submit', {
-            method: 'POST',
-            body: JSON.stringify({ jobKey: item.jobKey, auto: Boolean(item.autoSubmit) }),
+          await browserLease.renewNow();
+          const commit = await executeSubmissionCommit({
+            broker: actionBroker,
+            item,
+            page,
+            provider,
+            stageReport,
+            workerId: WORKER_ID,
           });
-          if (claim.ok) {
-            const beforeUrl = page.url();
-            const submit = await clickSubmit(page);
-            if (submit.clicked) {
-              await report(item.jobKey, 'Submit klickad', submit.strategy);
-              await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
-              const verified = await verifySubmitted(page, beforeUrl);
-              let softVerified = false;
-              if (!verified) softVerified = await softSubmitSuccess(page);
-              let listVerified = false;
-              if (!verified && !softVerified && (await visibleValidationErrors(page)).length === 0) {
-                listVerified = await verifyViaApplicationsList(page, item.title);
-                if (listVerified) await report(item.jobKey, 'Verifierad via portalens ansökningslista', 'Jobbet syns under Mina ansökningar.');
-              }
-              if (verified || softVerified || listVerified) {
-                await api('/api/worker/submitted', {
-                  method: 'POST',
-                  body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
-                });
-                await reportTask(item, 'SUBMITTED_VERIFIED', listVerified ? 'SUBMITTED_VERIFIED_APPLICATIONS_LIST' : softVerified ? 'SUBMITTED_FORM_CONSUMED' : 'SUBMITTED_VERIFIED', {
-                  provider,
-                  stageReport,
-                });
-                await report(item.jobKey, listVerified ? 'Skickade ansökan (bekräftad i ansökningslistan)' : softVerified ? 'Skickade ansökan (formuläret försvann — klart)' : 'Skickade ansökan (bekräftad)', page.url());
-                return;
-              }
-              const validationErrors = await visibleValidationErrors(page);
-              await report(item.jobKey, 'Submit verifierades inte', validationErrors.join(' · ').slice(0, 260));
-              // fall through to stagehand fallback / NO_FORM_FOUND
-            } else {
-              await report(item.jobKey, 'Submit-knapp saknas efter auktorisering', 'claim ok men clickSubmit misslyckades');
-            }
-          } else {
-            await report(item.jobKey, 'Submit ej auktoriserad', claim.reason || 'unknown');
+          if (commit.status === 'DENIED') {
+            const needsConsent = /no_commit|consent|auto_disabled|policy/i.test(commit.reason);
+            await reportTask(item, needsConsent ? 'BLOCKED_HUMAN' : 'RETRY_SCHEDULED', 'SUBMIT_AUTHORIZATION_DENIED', {
+              provider,
+              stageReport,
+              lastError: commit.reason,
+            });
           }
+          return;
         } else if (hasSubmit && formComplete && !mayAutoSubmit) {
           // Review page (no fields) but user has not confirmed submit yet. Park
           // safely so the human can approve before the final click.
@@ -931,7 +839,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
           if (zeroFieldApplyClicks >= 2) {
             const reason = `apply action repeated ${zeroFieldApplyClicks} times but no form fields appeared`;
             await report(item.jobKey, 'Ansökningsknapp fastnade utan formulär', reason);
-            await softEscalate({
+            await escalate({
               item,
               phase: 'APPLY_BUTTON_LOOP_NO_FIELDS',
               reason,
@@ -945,7 +853,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
           if (page.url() === beforeUrl && postClickFields === 0) {
             const reason = 'apply button clicked but no navigation, popup, or form appeared';
             await report(item.jobKey, 'Ansökningsknapp gav ingen ny sida', reason);
-            await softEscalate({
+            await escalate({
               item,
               phase: 'APPLY_BUTTON_NO_PROGRESS',
               reason,
@@ -986,7 +894,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
           : 'no fillable form found';
         await report(item.jobKey, 'Stötte på ett hinder', reason);
         if (await tryEmailFallback(item, page, provider, stageReport)) return;
-        await softEscalate({
+        await escalate({
           item,
           phase: 'NO_FORM_FOUND',
           reason,
@@ -1019,25 +927,13 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
           stagehand,
           page,
           item,
-          purpose: 'full_apply',
+          purpose: 'prepare_form',
           provider,
           detail: `field mapping failed: ${reason}`,
         });
         if (delegated.attempted) {
           await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
           await page.waitForTimeout(2000);
-          if (await verifySubmitted(page, page.url())) {
-            await api('/api/worker/submitted', {
-              method: 'POST',
-              body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
-            });
-            await reportTask(item, 'SUBMITTED_VERIFIED', 'SUBMITTED_VERIFIED_AFTER_MAPPING_FAILURE_AGENT', {
-              provider,
-              stageReport,
-            });
-            await report(item.jobKey, 'Skickade ansökan (bekräftad via Browserbase-agent)', page.url());
-            return;
-          }
           const refreshed = await extractFields(page);
           fields = refreshed.fields;
           handles = refreshed.handles;
@@ -1055,7 +951,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
             reason: 'ai_mapping_failed',
             required: true,
           }));
-        await softEscalate({
+        await escalate({
           item,
           phase: 'FIELD_MAPPING_FAILED',
           reason,
@@ -1098,7 +994,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
           stagehand,
           page,
           item,
-          purpose: fillResult.filled.length === 0 ? 'full_apply' : 'fill_missing',
+          purpose: fillResult.filled.length === 0 ? 'prepare_form' : 'fill_missing',
           provider,
           detail: fillResult.filled.length === 0
             ? 'deterministic fill produced 0 filled fields'
@@ -1107,18 +1003,6 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
         if (assisted.attempted) {
           await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
           await page.waitForTimeout(1500);
-          if (await verifySubmitted(page, page.url())) {
-            await api('/api/worker/submitted', {
-              method: 'POST',
-              body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
-            });
-            await reportTask(item, 'SUBMITTED_VERIFIED', 'SUBMITTED_VERIFIED_DURING_AGENT_FILL', {
-              provider,
-              stageReport,
-            });
-            await report(item.jobKey, 'Skickade ansökan (bekräftad via Browserbase-agent)', page.url());
-            return;
-          }
           const refreshed = await extractFields(page);
           fields = refreshed.fields;
           handles = refreshed.handles;
@@ -1216,7 +1100,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
         }));
         const reason = `0 of ${fields.length} detected field(s) filled; refusing to advance blindly`;
         await report(item.jobKey, 'Fyllning misslyckades — går inte vidare blint', reason);
-        await softEscalate({
+        await escalate({
           item,
           phase: 'ZERO_FIELDS_FILLED',
           reason,
@@ -1263,7 +1147,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
               continue;
             }
           }
-          await softEscalate({
+          await escalate({
             item,
             phase: 'MISSING_REQUIRED_FIELDS',
             reason,
@@ -1292,7 +1176,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
       if (signatureCount >= 3 && stepFilledCount === 0 && stepMissing === 0 && hasNext) {
         const reason = `same empty form step repeated ${signatureCount} times (${fields.length} visible fields, no required fields filled)`;
         await report(item.jobKey, 'Tom steg-loop upptäckt', reason);
-        await softEscalate({
+        await escalate({
           item,
           phase: 'EMPTY_FORM_STEP_LOOP',
           reason,
@@ -1337,7 +1221,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
           } else {
             allMissing.push({ label: 'CV (obligatorisk fil)', reason: 'required_file_not_attached', required: true });
             await report(item.jobKey, 'Obligatoriskt CV-fält kunde inte bevisas bifogat', 'Skickar inte halvfärdig ansökan — eskalerar istället.');
-            await softEscalate({
+            await escalate({
               item,
               phase: 'REQUIRED_CV_NOT_ATTACHED',
               reason: 'required file input still empty after bulletproof re-attach',
@@ -1349,307 +1233,26 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
             return;
           }
         }
-        const claim = await api<{ ok: boolean; reason?: string }>('/api/worker/claim-submit', {
-          method: 'POST',
-          body: JSON.stringify({ jobKey: item.jobKey, auto: Boolean(item.autoSubmit) }),
+        await browserLease.renewNow();
+        const commit = await executeSubmissionCommit({
+          broker: actionBroker,
+          item,
+          page,
+          provider,
+          stageReport,
+          workerId: WORKER_ID,
         });
-        if (claim.ok) {
-          await report(item.jobKey, item.autoSubmit ? 'Skickar ansökan (autopilot)' : 'Skickar ansökan');
-          const answers = await snapshotFormAnswers(page);
-          if (answers.length) answerSnapshots.set(item.jobKey, answers);
-          const beforeUrl = page.url();
-          const submit = await clickSubmit(page);
-          if (submit.clicked) {
-            await report(item.jobKey, 'Submit klickad', submit.strategy);
-            await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
-            const verified = await verifySubmitted(page, beforeUrl);
-            let softVerified = false;
-            if (!verified) {
-              softVerified = await softSubmitSuccess(page);
-            }
-            let listVerified = false;
-            if (!verified && !softVerified && (await visibleValidationErrors(page)).length === 0) {
-              listVerified = await verifyViaApplicationsList(page, item.title);
-              if (listVerified) await report(item.jobKey, 'Verifierad via portalens ansökningslista', 'Jobbet syns under Mina ansökningar.');
-            }
-            if (verified || softVerified || listVerified) {
-              await api('/api/worker/submitted', {
-                method: 'POST',
-                body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
-              });
-              await reportTask(item, 'SUBMITTED_VERIFIED', listVerified ? 'SUBMITTED_VERIFIED_APPLICATIONS_LIST' : softVerified ? 'SUBMITTED_FORM_CONSUMED' : 'SUBMITTED_VERIFIED', {
-                provider,
-                stageReport,
-              });
-              await report(item.jobKey, listVerified ? 'Skickade ansökan (bekräftad i ansökningslistan)' : softVerified ? 'Skickade ansökan (formuläret försvann — klart)' : 'Skickade ansökan (bekräftad)', page.url());
-            } else {
-              const validationErrors = await visibleValidationErrors(page);
-              if (validationErrors.length > 0) {
-                await report(item.jobKey, 'Submit stoppades av validering', validationErrors.join(' · ').slice(0, 260));
-              }
-              const repaired = await stagehandAssist({
-                stagehand,
-                page,
-                item,
-                purpose: validationErrors.length > 0 ? 'repair_after_submit' : 'submit',
-                provider,
-                detail: validationErrors.length > 0 ? validationErrors.join(' · ').slice(0, 240) : 'no success signal after first submit',
-              });
-              if (repaired.attempted) {
-                await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
-                await page.waitForTimeout(2000);
-                const verifiedAfterRepair = await verifySubmitted(page, beforeUrl);
-                if (verifiedAfterRepair) {
-                  await api('/api/worker/submitted', {
-                    method: 'POST',
-                    body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
-                  });
-                  await reportTask(item, 'SUBMITTED_VERIFIED', validationErrors.length > 0 ? 'SUBMITTED_VERIFIED_AFTER_REPAIR' : 'SUBMITTED_VERIFIED_STAGEHAND', {
-                    provider,
-                    stageReport,
-                  });
-                  await report(item.jobKey, 'Skickade ansökan (bekräftad efter Playground)', page.url());
-                  return;
-                }
-              }
-              const delegated = await stagehandAssist({
-                stagehand,
-                page,
-                item,
-                purpose: 'full_apply',
-                provider,
-                detail: 'delegated Browserbase agent fallback after unverified submit',
-              });
-              if (delegated.attempted) {
-                await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
-                await page.waitForTimeout(2500);
-                const verifiedAfterDelegation = await verifySubmitted(page, beforeUrl);
-                if (verifiedAfterDelegation) {
-                  await api('/api/worker/submitted', {
-                    method: 'POST',
-                    body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
-                  });
-                  await reportTask(item, 'SUBMITTED_VERIFIED', 'SUBMITTED_VERIFIED_DELEGATED_BROWSERBASE_AGENT', {
-                    provider,
-                    stageReport,
-                  });
-                  await report(item.jobKey, 'Skickade ansökan (bekräftad via Browserbase-agent)', page.url());
-                  return;
-                }
-              }
-              if (validationErrors.length > 0) {
-                const localOwned = await runLocalStagehandOwnedFullApply({
-                  item,
-                  provider,
-                  stageReport,
-                  reason: `submit validation unresolved: ${validationErrors.join(' · ').slice(0, 180)}`,
-                });
-                if (localOwned.submitted) return;
-                if (!localOwned.clickedSubmit) {
-                  const skyvern = await runSkyvernFallback({
-                    item,
-                    provider,
-                    stageReport,
-                    reason: localOwned.reason
-                      ? `submit unverified after local Stagehand: ${localOwned.reason}`
-                      : 'submit validation unresolved',
-                  });
-                  if (skyvern.submitted || skyvern.clickedSubmit) return;
-                }
-              }
-              const finalValidationErrors = await visibleValidationErrors(page);
-              if (finalValidationErrors.length > 0) {
-                const finalMissing = await requiredStillMissing(page);
-                const reason = `submit validation unresolved: ${finalValidationErrors.join(' · ').slice(0, 240)}`;
-                await api('/api/worker/submit-failed', {
-                  method: 'POST',
-                  body: JSON.stringify({ jobKey: item.jobKey, reason }),
-                }).catch(() => {});
-                await deadLetter(item.jobKey, 'submit_validation_unresolved', reason, await capture(page, {
-                  applyUrl: item.applyUrl,
-                  provider,
-                  stageReport,
-                  validationErrors,
-                  finalValidationErrors,
-                  finalMissing,
-                }));
-                if (requiresHumanTruth(finalMissing)) {
-                  await parkWaitpoint({
-                    item,
-                    kind: 'ANSWER_QUESTION',
-                    summary: `Portalen kräver ett steg som inte kan skapas från sparad profil: ${finalMissing.map((field) => field.label).join(' · ').slice(0, 260)}`,
-                    filled: allFilled,
-                    missing: finalMissing,
-                    provider,
-                    stageReport,
-                  }).catch(() => null);
-                  await reportTask(item, 'BLOCKED_HUMAN', 'REQUIRED_HUMAN_INPUT_AFTER_SUBMIT', {
-                    provider,
-                    stageReport,
-                    lastError: reason,
-                  });
-                  await report(item.jobKey, 'Exakt komplettering krävs', finalMissing.map((field) => field.label).join(' · ').slice(0, 240));
-                } else {
-                  await requestProfileFields(item.jobKey, finalMissing);
-                  await reportTask(item, 'RETRY_SCHEDULED', 'SUBMIT_VALIDATION_RETRY', {
-                    provider,
-                    stageReport,
-                    lastError: reason,
-                  });
-                  await report(item.jobKey, 'Validering kvar — återköar autonomt', finalValidationErrors.join(' · ').slice(0, 240));
-                }
-                return;
-              }
-              await deadLetter(item.jobKey, 'submit_unverified', 'submit clicked but no success signal detected', await capture(page, {
-                applyUrl: item.applyUrl,
-                provider,
-                stageReport,
-                validationErrors,
-                finalValidationErrors,
-              }));
-              await api('/api/worker/unverified-submission', {
-                method: 'POST',
-                body: JSON.stringify({
-                  jobKey: item.jobKey,
-                  externalRef: page.url(),
-                  reason: finalValidationErrors.length > 0
-                    ? `submit validation unresolved: ${finalValidationErrors.join(' · ').slice(0, 240)}`
-                    : 'submit clicked but no success signal detected',
-                }),
-              }).catch(() => {});
-              await reportTask(item, 'SUBMIT_UNVERIFIED', 'SUBMIT_CLICKED_UNVERIFIED', {
-                provider,
-                stageReport,
-                lastError: finalValidationErrors.length > 0
-                  ? `submit validation unresolved: ${finalValidationErrors.join(' · ').slice(0, 240)}`
-                  : 'submit clicked but no success signal detected',
-              });
-              await report(
-                item.jobKey,
-                'Submit klickad men inte verifierad',
-                finalValidationErrors.length > 0
-                  ? `Validering kvar: ${finalValidationErrors.join(' · ').slice(0, 220)}`
-                  : 'Jobbet markerades inte som ansökt. Diagnostik sparad för patch/retry.',
-              );
-            }
-            return;
-          }
-          const reason = 'submit button not found after authorize';
-          const assistedSubmit = await stagehandAssist({
-            stagehand,
-            page,
-            item,
-            purpose: 'submit',
-            provider,
-            detail: reason,
-          });
-          if (assistedSubmit.progressed) {
-            await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
-            const verified = (await verifySubmitted(page, beforeUrl)) || (await softSubmitSuccess(page));
-            if (verified) {
-              await api('/api/worker/submitted', {
-                method: 'POST',
-                body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
-              });
-              await reportTask(item, 'SUBMITTED_VERIFIED', 'SUBMITTED_VERIFIED_STAGEHAND', {
-                provider,
-                stageReport,
-              });
-              await report(item.jobKey, 'Skickade ansökan (bekräftad via Playground-assist)', page.url());
-              return;
-            }
-            const delegated = await stagehandAssist({
-              stagehand,
-              page,
-              item,
-              purpose: 'full_apply',
-              provider,
-              detail: 'delegated Browserbase agent fallback after Stagehand submit',
-            });
-            if (delegated.attempted) {
-              await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
-              await page.waitForTimeout(2500);
-              const verifiedAfterDelegation = await verifySubmitted(page, beforeUrl);
-              if (verifiedAfterDelegation) {
-                await api('/api/worker/submitted', {
-                  method: 'POST',
-                  body: JSON.stringify({ jobKey: item.jobKey, externalRef: page.url() }),
-                });
-                await reportTask(item, 'SUBMITTED_VERIFIED', 'SUBMITTED_VERIFIED_DELEGATED_BROWSERBASE_AGENT', {
-                  provider,
-                  stageReport,
-                });
-                await report(item.jobKey, 'Skickade ansökan (bekräftad via Browserbase-agent)', page.url());
-                return;
-              }
-            }
-            const submitRejectionErrors = await visibleValidationErrors(page);
-            if (submitRejectionErrors.length > 0) {
-              const localOwned = await runLocalStagehandOwnedFullApply({
-                item,
-                provider,
-                stageReport,
-                reason: `stagehand submit rejected by validation: ${submitRejectionErrors.join(' · ').slice(0, 180)}`,
-              });
-              if (localOwned.submitted) return;
-              if (!localOwned.clickedSubmit) {
-                const skyvern = await runSkyvernFallback({
-                  item,
-                  provider,
-                  stageReport,
-                  reason: localOwned.reason
-                    ? `submit button/stagehand submit did not verify: ${localOwned.reason}`
-                    : 'submit button/stagehand submit did not produce a success signal',
-                });
-                if (skyvern.submitted || skyvern.clickedSubmit) return;
-              }
-            }
-            const finalValidationErrors = await visibleValidationErrors(page);
-            await deadLetter(item.jobKey, 'stagehand_submit_unverified', 'stagehand submit action ran but no success signal detected', await capture(page, {
-              applyUrl: item.applyUrl,
-              provider,
-              stageReport,
-              finalValidationErrors,
-            }));
-            await api('/api/worker/unverified-submission', {
-              method: 'POST',
-              body: JSON.stringify({
-                jobKey: item.jobKey,
-                externalRef: page.url(),
-                reason: finalValidationErrors.length > 0
-                  ? `stagehand submit validation unresolved: ${finalValidationErrors.join(' · ').slice(0, 240)}`
-                  : 'stagehand submit action ran but no success signal detected',
-              }),
-            }).catch(() => {});
-            await reportTask(item, 'SUBMIT_UNVERIFIED', 'STAGEHAND_SUBMIT_UNVERIFIED', {
-              provider,
-              stageReport,
-              lastError: finalValidationErrors.length > 0
-                ? `stagehand submit validation unresolved: ${finalValidationErrors.join(' · ').slice(0, 240)}`
-                : 'stagehand submit action ran but no success signal detected',
-            });
-            await report(
-              item.jobKey,
-              'Playground-assist klickade submit men verifiering saknas',
-              finalValidationErrors.length > 0
-                ? `Validering kvar: ${finalValidationErrors.join(' · ').slice(0, 220)}`
-                : 'Markerar inte som ansökt förrän portalbekräftelse finns.',
-            );
-            return;
-          }
-          await api('/api/worker/submit-failed', { method: 'POST', body: JSON.stringify({ jobKey: item.jobKey, reason }) }).catch(() => {});
-          await report(item.jobKey, 'Submit-knapp saknas efter godkännande', reason);
-          await softEscalate({
-            item,
-            phase: 'SUBMIT_BUTTON_NOT_FOUND',
-            reason,
-            page,
+        if (commit.status === 'DENIED') {
+          const needsConsent = /no_commit|consent|auto_disabled|policy/i.test(commit.reason);
+          await reportTask(item, needsConsent ? 'BLOCKED_HUMAN' : 'RETRY_SCHEDULED', 'SUBMIT_AUTHORIZATION_DENIED', {
             provider,
             stageReport,
+            lastError: commit.reason,
           });
-          return;
         }
-        await report(item.jobKey, 'Submit ej auktoriserad ännu', claim.reason);
+        // A consumed grant or attempted click is terminal for this attempt. The
+        // executor never hands an uncertain outcome to Stagehand or Skyvern.
+        return;
       }
 
       if (hasSubmit) {
@@ -1666,7 +1269,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
           return;
         }
         const reason = 'submit mandate missing';
-        await softEscalate({
+        await escalate({
           item,
           phase: 'SUBMIT_CONFIRMATION_REQUIRED',
           reason,
@@ -1688,7 +1291,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
         detail: reason,
       });
       if (assistedAdvance.progressed) continue;
-      await softEscalate({
+      await escalate({
         item,
         phase: 'NAVIGATION_STUCK',
         reason,
@@ -1700,7 +1303,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
     }
 
     const reason = `max form steps reached (${MAX_FORM_STEPS})`;
-    await softEscalate({
+    await escalate({
       item,
       phase: 'MAX_FORM_STEPS',
       reason,
@@ -1711,6 +1314,21 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
     return;
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'error';
+    if (browserLease.isLost()) {
+      log.error({ message: 'browser lease lost; engine stopped fail-closed', jobKey: item.jobKey, error: msg });
+      await deadLetter(item.jobKey, 'browser_lease_lost', msg, {
+        applyUrl: item.applyUrl,
+        leaseId: browserLease.leaseId,
+        generation: browserLease.generation,
+        externalState: 'UNKNOWN',
+      });
+      await reportTask(item, 'UNKNOWN_EXTERNAL_STATE', 'UNKNOWN_EXTERNAL_STATE_BROWSER_LEASE_LOST', {
+        provider: providerForUrl(item.applyUrl),
+        lastError: 'Browser lease renewal failed; all engines were stopped and automatic retry is disabled.',
+      });
+      await report(item.jobKey, 'Browser-leasen förlorades', 'Alla motorer stoppades. Jobbet är parkerat för att förhindra stale-worker-åtgärder.');
+      return;
+    }
     log.error({ message: 'process job error', jobKey: item.jobKey, error: msg });
     await deadLetter(item.jobKey, 'unexpected', msg, await capture(page, { applyUrl: item.applyUrl }));
     await reportFailed(item.jobKey, msg);
@@ -1719,6 +1337,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
       lastError: msg,
     });
   } finally {
+    browserLease.signal.removeEventListener('abort', stopEngineOnLeaseLoss);
     if (stagehand) await stagehand.close({ force: true }).catch(() => {});
     await page.close().catch(() => {});
     if (perJob) await perJob.close().catch(() => {});
@@ -1729,9 +1348,21 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem): P
 
 export async function processJob(shared: BrowserContext | null, item: QueueItem): Promise<void> {
   inFlight++;
+  let browserLease: BrowserLeaseHandle | null = null;
   try {
-    return await processJobImpl(shared, item);
+    browserLease = await acquireBrowserLease(item);
+    return await processJobImpl(shared, item, browserLease);
+  } catch (error) {
+    if (/BROWSER_PROFILE_BUSY/i.test(error instanceof Error ? error.message : String(error))) {
+      await reportTask(item, 'RETRY_SCHEDULED', 'BROWSER_PROFILE_BUSY', {
+        provider: providerForUrl(item.applyUrl),
+        lastError: 'En annan browseruppgift använder profilens session.',
+      });
+      return;
+    }
+    throw error;
   } finally {
+    await browserLease?.release();
     inFlight--;
   }
 }
@@ -1748,14 +1379,26 @@ async function reportMetricsIfDue(): Promise<void> {
 
 export async function tick(shared: Session | null): Promise<Session | null> {
   if (shuttingDown) return shared;
+  let missionActive = false;
   try {
+    try {
+      const autopilot = await api<{ runs: number }>('/api/worker/autopilot/tick', {
+        method: 'POST',
+        headers: { 'x-worker-id': WORKER_ID },
+        body: '{}',
+        timeoutMs: 120_000,
+      });
+      missionActive = autopilot.runs > 0;
+      setMissionAwake(missionActive);
+    } catch (error) {
+      log.warn({ message: 'durable autopilot tick failed; browser queue continues', error });
+    }
     await maintenanceSweepIfDue();
     void sweepGmailConfirmationsIfDue();
     void sendDigestIfDue();
     void triggerAgentIfDue();
     await refreshRuntimeSettingsIfDue();
     if (inQuietHours()) { idleLog(`[discreet] Tysta timmar (${QUIET_HOURS}) — pausar ansökningar, jobb ligger kvar i kön.`); return shared; }
-    if (dailyCapReached()) { idleLog(`[discreet] Dagligt tak (${getDailyApplyCap()}) ansökningar nått — pausar till imorgon.`); return shared; }
     let queue: QueueItem[] = [];
     try {
       const claimed = await api<{ queue: QueueItem[] }>(`/api/worker/apply-tasks/claim?limit=${WORKER_CONCURRENCY}`, {
@@ -1791,29 +1434,16 @@ export async function tick(shared: Session | null): Promise<Session | null> {
       }
       return shared;
     }
+    missionActive = true;
+    setMissionAwake(true);
     log.info(`Plockade ${queue.length} jobb. Samtidighet: ${WORKER_CONCURRENCY}.`);
-    let batchSession = shared;
-    let batchContext = shared?.context ?? null;
-    if (!batchContext && !useBrowserbase) {
-      try {
-        batchSession = await acquire(HEADLESS);
-        batchContext = batchSession.context;
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        await Promise.all(queue.map((item) => reportTask(item, 'RETRY_SCHEDULED', 'LOCAL_BROWSER_START_FAILED', {
-          provider: providerForUrl(item.applyUrl),
-          lastError: message,
-        })));
-        log.error({ message: '[browser-on-demand] Kunde inte starta Chromium', error: message });
-        return shared;
-      }
-    }
     for (let i = 0; i < queue.length; i += WORKER_CONCURRENCY) {
       const batch = queue.slice(i, i + WORKER_CONCURRENCY);
       const results = await Promise.allSettled(
         batch.map(async (item) => {
           try {
-            const budget = await checkBudget(item.applyRunId ?? 'worker');
+            if (!item.userId) throw new Error('BUDGET_TENANT_REQUIRED');
+            const budget = await checkBudget(item.applyRunId ?? 'worker', item.userId);
             if (!budget.withinBudget || budget.tight) {
               log.warn({
                 message: 'Budget cap reached, skipping job',
@@ -1833,9 +1463,13 @@ export async function tick(shared: Session | null): Promise<Session | null> {
               return;
             }
           } catch (e) {
-            log.warn({ message: 'Budget check failed, proceeding without kill-switch', jobKey: item.jobKey, error: e });
+            log.error({ message: 'Budget check unavailable; expensive task deferred', jobKey: item.jobKey, error: e });
+            await reportTask(item, 'RETRY_SCHEDULED', 'BUDGET_CHECK_UNAVAILABLE', {
+              reason: e instanceof Error ? e.message : String(e),
+            });
+            return;
           }
-          return processJob(batchContext, item);
+          return processJob(shared?.context ?? null, item);
         }),
       );
       results.forEach((result, idx) => {
@@ -1844,40 +1478,34 @@ export async function tick(shared: Session | null): Promise<Session | null> {
         }
       });
     }
-    return batchSession;
+    return shared;
   } catch (err) {
     log.error({ message: 'tick error', error: err });
     return shared;
   } finally {
+    setMissionAwake(missionActive || inFlight > 0);
     await reportMetricsIfDue();
+    void heartbeat({
+      status: 'HEALTHY',
+      success: true,
+      details: {
+        inFlight,
+        concurrency: WORKER_CONCURRENCY,
+        stagehandEnabled: process.env.STAGEHAND_ENABLED !== 'false',
+        stagehandOwned: process.env.STAGEHAND_LOCAL_OWNED !== 'false',
+        stagehandOwnedFirst: false,
+        skyvernEnabled: SKYVERN_ENABLED,
+      },
+    }).catch(() => {});
   }
 }
 
 // ── Login mode ─────────────────────────────────────────────────────────────
 
 async function runLogin(): Promise<void> {
-  if (useBrowserbase) {
-    const bb = new Browserbase({ apiKey: BB_API_KEY });
-    let contextId = BB_CONTEXT_ID;
-    if (!contextId) {
-      const ctx = await bb.contexts.create(browserbaseProject());
-      contextId = ctx.id;
-      console.log(`\nCreated a persistent context. Set this env on the worker:\n  BROWSERBASE_CONTEXT_ID=${contextId}\n`);
-    }
-    const session = await bb.sessions.create({
-      ...browserbaseProject(),
-      keepAlive: true,
-      browserSettings: { context: { id: contextId, persist: true } },
-    });
-    const dbg = await bb.sessions.debug(session.id);
-    console.log('Open this live view and sign in to the sites you apply through (LinkedIn, etc.):');
-    console.log(`  ${dbg.debuggerFullscreenUrl}\n`);
-    console.log('When done, stop this process (Ctrl-C). The logins persist on the context.');
-    await new Promise<void>(() => {}); // keep the session alive until Ctrl-C
-    return;
-  }
-  console.log('Login mode — a browser will open. Sign in to the sites you apply through, then close it.');
-  const { context } = await acquire(false);
+  console.log('Login mode — Nexus opens the tenant-isolated persistent browser. Close it when sign-in is complete.');
+  const profileKey = process.env.NEXUS_LOCAL_USER_EMAIL || 'local-user';
+  const { context } = await acquire(false, undefined, 'local', profileKey);
   for (const url of LOGIN_URLS) {
     const page = await context.newPage();
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
@@ -1906,6 +1534,8 @@ export async function shutdown(signal?: string): Promise<number> {
     }
     try { await flushWorkerState(); } catch { /* ignore */ }
     try { await flushReports(); } catch { /* ignore */ }
+    await stopHeartbeat();
+    stopMissionAwake();
     return inFlight > 0 ? 1 : 0;
   })();
   return shutdownPromise;
@@ -1916,6 +1546,7 @@ export async function shutdown(signal?: string): Promise<number> {
 async function main() {
   process.on('unhandledRejection', (e) => log.error({ message: 'unhandledRejection', error: e }));
   process.on('uncaughtException', (e) => log.error({ message: 'uncaughtException', error: e }));
+  startHeartbeat();
 
   if (LOGIN_MODE) {
     process.on('SIGTERM', () => { console.log('[login] SIGTERM ignored'); });
@@ -1934,13 +1565,7 @@ async function main() {
   console.log(
     `Nexus apply worker started. App: ${APP_URL}. Poll: ${POLL_INTERVAL_MS}ms. ` +
     `Metrics: ${METRICS_INTERVAL_MS}ms. ` +
-    `Browser: ${APPLY_BROWSER_MODE === 'tiered'
-      ? `tiered local-first${useBrowserbase && BROWSERBASE_ESCALATION_ENABLED ? ' + Browserbase fallback' : ''}`
-      : useBrowserbase
-        ? 'Browserbase (cloud, per-user)'
-        : REQUIRE_BROWSERBASE
-          ? 'Browserbase REQUIRED but not configured'
-          : `local (${USER_DATA_DIR})`}.`,
+    `Browser: Stagehand-owned local Chromium + Playwright (${USER_DATA_DIR}); Skyvern is exclusive fallback.`,
   );
 
   if (METRICS_INTERVAL_MS > 0) {

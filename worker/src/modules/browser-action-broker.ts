@@ -1,0 +1,374 @@
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { createHash } from 'node:crypto';
+import net from 'node:net';
+import type { BrowserContext, Route, WebSocketRoute } from 'playwright';
+
+export type BrowserActionKind =
+  | 'NAVIGATE'
+  | 'SCROLL'
+  | 'FILL'
+  | 'CLICK'
+  | 'CV_UPLOAD'
+  | 'PORTAL_ACCOUNT_CREATE'
+  | 'TERMS_ACCEPT'
+  | 'FINAL_SUBMIT';
+
+export type SideEffectKind =
+  | 'CV_UPLOAD'
+  | 'PORTAL_ACCOUNT_CREATE'
+  | 'TERMS_ACCEPT'
+  | 'FINAL_SUBMIT'
+  | 'EMAIL_SEND';
+
+export type BrowserActionDecision = 'ALLOW' | 'DENY' | 'HOST_HANDLED';
+
+export interface ProposedBrowserAction {
+  kind: BrowserActionKind;
+  url?: string;
+  currentUrl?: string;
+  fieldType?: string;
+  valueRef?: string;
+  grantToken?: string;
+  description?: string;
+  isFormSubmit?: boolean;
+}
+
+export interface LocalSideEffectGrant {
+  token: string;
+  kind: SideEffectKind;
+  grantId: string;
+  intentId: string;
+  userId: string;
+  jobKey: string;
+  taskId?: string;
+  attempt?: number;
+  workerId: string | null;
+  leaseSnapshot: string | null;
+  fenceSnapshot: string | null;
+  fenceGeneration: number | null;
+  cancelEpoch: number | null;
+  policyHash: string;
+  factHash: string | null;
+  documentHash: string | null;
+  snapshotHash: string;
+  quotaReservationId: string;
+  dayKey: string;
+  slot: number;
+  cap: number;
+  origin: string;
+  ttlMs: number;
+  issuedAt: number;
+  expiresAt: number;
+}
+
+type Resolver = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+
+const BLOCKED_PORTS = new Set(['3210', '3000', '8000', '9222', '9223', '9515']);
+const KNOWN_ATS_SUFFIXES = [
+  'greenhouse.io',
+  'lever.co',
+  'teamtailor.com',
+  'myworkdayjobs.com',
+  'workday.com',
+  'smartrecruiters.com',
+  'successfactors.com',
+  'oraclecloud.com',
+  'jobylon.com',
+  'varbi.com',
+  'reachmee.com',
+  'talentech.io',
+];
+
+function normalizedHostname(value: string): string {
+  return value.toLowerCase().replace(/\.$/, '');
+}
+
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, nested]) => [key, canonical(nested)]),
+    );
+  }
+  return value;
+}
+
+function hashSnapshot(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
+}
+
+function stockholmDayKey(date: Date): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/Stockholm',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((entry) => entry.type === type)?.value ?? '';
+  return `${part('year')}-${part('month')}-${part('day')}`;
+}
+
+function matchesHostnameSuffix(hostname: string, suffix: string): boolean {
+  return hostname === suffix || hostname.endsWith(`.${suffix}`);
+}
+
+function isBlockedIpv4(address: string): boolean {
+  const octets = address.split('.').map(Number);
+  if (octets.length !== 4 || octets.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return true;
+  const [a, b, c] = octets;
+  return a === 0
+    || a === 10
+    || a === 127
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 0 && (c === 0 || c === 2))
+    || (a === 192 && b === 168)
+    || (a === 192 && b === 88 && c === 99)
+    || (a === 100 && b >= 64 && b <= 127)
+    || (a === 198 && (b === 18 || b === 19))
+    || (a === 198 && b === 51 && c === 100)
+    || (a === 203 && b === 0 && c === 113)
+    || a >= 224;
+}
+
+function isBlockedIp(address: string): boolean {
+  const family = net.isIP(address);
+  if (family === 4) return isBlockedIpv4(address);
+  if (family !== 6) return true;
+  const lower = address.toLowerCase().split('%')[0];
+  if (lower === '::' || lower === '::1') return true;
+  if (lower.startsWith('fe8') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb')) return true;
+  if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
+  if (lower.startsWith('ff')) return true;
+  if (lower.startsWith('64:ff9b:') || lower.startsWith('100:')) return true;
+  if (lower.startsWith('2001:0000:') || lower.startsWith('2001:0:')) return true;
+  if (lower.startsWith('2001:db8:') || lower.startsWith('2002:')) return true;
+  if (lower.startsWith('::ffff:')) return isBlockedIpv4(lower.slice('::ffff:'.length));
+  return false;
+}
+
+function parsePublicHttpUrl(raw: string): URL | null {
+  try {
+    const url = new URL(raw);
+    // Production application traffic is HTTPS-only. Loopback control planes use
+    // separate authenticated clients and are never reachable through this broker.
+    if (url.protocol !== 'https:') return null;
+    if (url.username || url.password) return null;
+    if (BLOCKED_PORTS.has(url.port)) return null;
+    const hostname = normalizedHostname(url.hostname);
+    if (!hostname || hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local')) return null;
+    if (net.isIP(hostname) && isBlockedIp(hostname)) return null;
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+async function defaultResolver(hostname: string): Promise<Array<{ address: string; family: number }>> {
+  return dnsLookup(hostname, { all: true, verbatim: true });
+}
+
+/**
+ * Host-owned policy boundary for browser actions. Model/page proposals are data;
+ * this broker alone decides whether the host may execute them.
+ */
+export class BrowserActionBroker {
+  private readonly userId?: string;
+  private readonly jobKey: string;
+  private readonly taskId?: string;
+  private readonly attempt?: number;
+  private readonly workerId?: string;
+  private readonly initialHost: string;
+  private readonly allowedHosts = new Set<string>();
+  private readonly resolver: Resolver;
+  private readonly resolvedAddresses = new Map<string, { addresses: string[]; checkedAt: number }>();
+  private readonly grants = new Map<SideEffectKind, LocalSideEffectGrant>();
+
+  constructor(args: {
+    applyUrl: string;
+    userId?: string;
+    jobKey: string;
+    taskId?: string;
+    attempt?: number;
+    workerId?: string;
+    allowedOrigins?: string[];
+    resolver?: Resolver;
+  }) {
+    const initial = parsePublicHttpUrl(args.applyUrl);
+    if (!initial) throw new Error('UNSAFE_APPLY_ORIGIN');
+    this.initialHost = normalizedHostname(initial.hostname);
+    this.allowedHosts.add(this.initialHost);
+    for (const raw of args.allowedOrigins ?? []) {
+      const parsed = parsePublicHttpUrl(raw);
+      if (parsed) this.allowedHosts.add(normalizedHostname(parsed.hostname));
+    }
+    this.userId = args.userId;
+    this.jobKey = args.jobKey;
+    this.taskId = args.taskId;
+    this.attempt = args.attempt;
+    this.workerId = args.workerId;
+    this.resolver = args.resolver ?? defaultResolver;
+  }
+
+  registerGrant(grant: LocalSideEffectGrant): void {
+    const now = Date.now();
+    const hash = /^[a-f0-9]{64}$/;
+    if (!grant.grantId || !grant.intentId || !grant.quotaReservationId) throw new Error('GRANT_IDENTITY_MISSING');
+    if (this.userId && grant.userId !== this.userId) throw new Error('GRANT_USER_MISMATCH');
+    if (grant.jobKey !== this.jobKey) throw new Error('GRANT_JOB_MISMATCH');
+    if (this.taskId && grant.taskId !== this.taskId) throw new Error('GRANT_TASK_MISMATCH');
+    if (this.attempt !== undefined && grant.attempt !== this.attempt) throw new Error('GRANT_ATTEMPT_MISMATCH');
+    if (this.workerId && grant.workerId !== this.workerId) throw new Error('GRANT_WORKER_MISMATCH');
+    if (grant.ttlMs !== 45_000 || grant.expiresAt - grant.issuedAt !== grant.ttlMs) throw new Error('GRANT_TTL_INVALID');
+    if (grant.issuedAt > now + 5_000 || grant.issuedAt < now - grant.ttlMs || grant.expiresAt <= now) throw new Error('GRANT_EXPIRY_INVALID');
+    if (!Number.isSafeInteger(grant.cap) || grant.cap < 1 || grant.cap > 3) throw new Error('GRANT_QUOTA_CAP_INVALID');
+    if (!Number.isSafeInteger(grant.slot) || grant.slot < 1 || grant.slot > grant.cap) throw new Error('GRANT_QUOTA_SLOT_INVALID');
+    if (grant.dayKey !== stockholmDayKey(new Date(grant.issuedAt))) throw new Error('GRANT_QUOTA_DAY_INVALID');
+    if (!hash.test(grant.policyHash)
+      || (grant.factHash !== null && !hash.test(grant.factHash))
+      || (grant.documentHash !== null && !hash.test(grant.documentHash))
+      || !hash.test(grant.snapshotHash)) throw new Error('GRANT_HASH_INVALID');
+    if (!Number.isSafeInteger(grant.fenceGeneration)
+      || Number(grant.fenceGeneration) < 1
+      || !grant.fenceSnapshot
+      || !grant.leaseSnapshot?.startsWith(`v1:${grant.fenceGeneration}:`)
+      || !hash.test(grant.leaseSnapshot.slice(grant.leaseSnapshot.lastIndexOf(':') + 1))) {
+      throw new Error('GRANT_FENCE_INVALID');
+    }
+    const origin = parsePublicHttpUrl(grant.origin);
+    if (!origin || origin.protocol !== 'https:' || origin.origin !== grant.origin) throw new Error('GRANT_ORIGIN_INVALID');
+    const expectedSnapshotHash = hashSnapshot({
+      userId: grant.userId,
+      jobKey: grant.jobKey,
+      taskId: grant.taskId ?? null,
+      attempt: grant.attempt ?? null,
+      workerId: grant.workerId,
+      leaseSnapshot: grant.leaseSnapshot,
+      fenceSnapshot: grant.fenceSnapshot,
+      fenceGeneration: grant.fenceGeneration,
+      cancelEpoch: grant.cancelEpoch,
+      policyHash: grant.policyHash,
+      factHash: grant.factHash,
+      documentHash: grant.documentHash,
+      origin: grant.origin,
+      quota: {
+        reservationId: grant.quotaReservationId,
+        dayKey: grant.dayKey,
+        slot: grant.slot,
+        cap: grant.cap,
+      },
+    });
+    if (expectedSnapshotHash !== grant.snapshotHash) throw new Error('GRANT_SNAPSHOT_HASH_MISMATCH');
+    this.grants.set(grant.kind, grant);
+  }
+
+  private hostAllowed(hostname: string): boolean {
+    if (this.allowedHosts.has(hostname)) return true;
+    // A transition into a known ATS is allowed, but it is pinned into this
+    // broker's graph only after DNS validation succeeds.
+    return KNOWN_ATS_SUFFIXES.some((suffix) => matchesHostnameSuffix(hostname, suffix));
+  }
+
+  private async validatePublicResolution(hostname: string): Promise<boolean> {
+    try {
+      const addresses = (await this.resolver(hostname)).map(({ address }) => address.toLowerCase()).sort();
+      if (addresses.length === 0 || addresses.some((address) => isBlockedIp(address))) return false;
+      const pinned = this.resolvedAddresses.get(hostname);
+      if (pinned && (pinned.addresses.length !== addresses.length || pinned.addresses.some((address, index) => address !== addresses[index]))) {
+        return false;
+      }
+      this.resolvedAddresses.set(hostname, { addresses, checkedAt: Date.now() });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async authorizeNavigation(rawUrl: string): Promise<BrowserActionDecision> {
+    const url = parsePublicHttpUrl(rawUrl);
+    if (!url) return 'DENY';
+    const hostname = normalizedHostname(url.hostname);
+    if (!this.hostAllowed(hostname)) return 'DENY';
+    if (!(await this.validatePublicResolution(hostname))) return 'DENY';
+    this.allowedHosts.add(hostname);
+    return 'ALLOW';
+  }
+
+  async authorizeNetworkRequest(rawUrl: string): Promise<BrowserActionDecision> {
+    const url = parsePublicHttpUrl(rawUrl);
+    if (!url) return 'DENY';
+    const hostname = normalizedHostname(url.hostname);
+    if (!this.hostAllowed(hostname)) return 'DENY';
+    return (await this.validatePublicResolution(hostname)) ? 'ALLOW' : 'DENY';
+  }
+
+  async authorize(action: ProposedBrowserAction): Promise<BrowserActionDecision> {
+    if (action.kind === 'NAVIGATE') return action.url ? this.authorizeNavigation(action.url) : 'DENY';
+    if (action.kind === 'SCROLL') return 'ALLOW';
+    if (action.kind === 'CLICK') {
+      const description = (action.description ?? '').toLowerCase();
+      if (!description) return 'DENY';
+      if (action.isFormSubmit) return 'DENY';
+      if (/(submit|send application|skicka (in )?ansökan|slutför ansökan|complete application|final|confirm application)/i.test(description)) return 'DENY';
+      if (/(captcha|robot|bankid|two.?factor|2fa|mfa|verification code|verifieringskod)/i.test(description)) return 'DENY';
+      if (/(newsletter|marketing|nyhetsbrev|erbjudanden|kampanj)/i.test(description)) return 'DENY';
+      if (/(terms|privacy|gdpr|consent|villkor|integritet|samtycke|create account|skapa konto|register)/i.test(description)) return 'HOST_HANDLED';
+      return 'ALLOW';
+    }
+    if (action.kind === 'FILL') {
+      const type = (action.fieldType ?? '').toLowerCase();
+      if (/password|otp|one.?time|personnummer|national.?id|bankid|secret|credential/.test(type)) return 'HOST_HANDLED';
+      return action.valueRef ? 'ALLOW' : 'DENY';
+    }
+    const grantKind = action.kind as SideEffectKind;
+    const grant = this.grants.get(grantKind);
+    if (!grant || !action.grantToken || grant.token !== action.grantToken) return 'DENY';
+    if (grant.expiresAt <= Date.now()) {
+      this.grants.delete(grantKind);
+      return 'DENY';
+    }
+    const target = parsePublicHttpUrl(action.currentUrl ?? action.url ?? '');
+    if (!target || target.origin !== grant.origin) return 'DENY';
+    // Every irreversible capability is single-use locally as well as server-side.
+    this.grants.delete(grantKind);
+    return grantKind === 'FINAL_SUBMIT' ? 'ALLOW' : 'HOST_HANDLED';
+  }
+}
+
+const guardedContexts = new WeakSet<BrowserContext>();
+
+/** Enforce origin/DNS policy on every request, redirect and WebSocket. */
+export async function installNavigationGuard(context: BrowserContext, broker: BrowserActionBroker): Promise<void> {
+  if (guardedContexts.has(context)) return;
+  guardedContexts.add(context);
+  await context.route('**/*', async (route: Route) => {
+    const request = route.request();
+    const decision = request.isNavigationRequest()
+      ? await broker.authorize({ kind: 'NAVIGATE', url: request.url() })
+      : await broker.authorizeNetworkRequest(request.url());
+    if (decision === 'ALLOW') await route.continue();
+    else await route.abort('blockedbyclient');
+  });
+  await context.routeWebSocket('**/*', async (webSocket: WebSocketRoute) => {
+    let mapped: string;
+    try {
+      const url = new URL(webSocket.url());
+      if (url.protocol !== 'wss:') throw new Error('insecure websocket');
+      url.protocol = 'https:';
+      mapped = url.toString();
+    } catch {
+      await webSocket.close({ code: 1008, reason: 'Nexus network policy' });
+      return;
+    }
+    const decision = await broker.authorize({ kind: 'NAVIGATE', url: mapped });
+    if (decision === 'ALLOW') webSocket.connectToServer();
+    else await webSocket.close({ code: 1008, reason: 'Nexus network policy' });
+  });
+}
+
+export const browserActionPolicyInternals = {
+  isBlockedIp,
+  parsePublicHttpUrl,
+};

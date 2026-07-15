@@ -1,15 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import dotenv from 'dotenv';
-import { PrismaClient } from '@prisma/client';
-import { PrismaPg } from '@prisma/adapter-pg';
-import { Pool } from 'pg';
-import { decryptSecret } from '../lib/crypto';
-import { selectSkyvernModel } from './openrouter-model-router';
+import os from 'node:os';
 
 const repo = path.resolve(import.meta.dirname, '..');
-const runtimePath = path.join(repo, '.nexus-local', 'runtime.env');
-dotenv.config({ path: runtimePath });
 
 function replaceEnv(source: string, updates: Record<string, string>) {
   const pending = new Map(Object.entries(updates));
@@ -26,108 +19,36 @@ function replaceEnv(source: string, updates: Record<string, string>) {
   return `${lines.join('\n')}\n`;
 }
 
-const logs: string[] = [];
-const log = (msg: string) => {
-  logs.push(msg);
-  console.log(msg);
-};
-
 async function main() {
-  const databaseUrl = process.env.LOCAL_DATABASE_URL ?? 'postgresql://nexus:nexus@127.0.0.1:54329/nexus';
-  const email = (process.env.NEXUS_LOCAL_USER_EMAIL ?? 'local-user@example.com').toLowerCase();
-  const pool = new Pool({ connectionString: databaseUrl, max: 1 });
-  const prisma = new PrismaClient({ adapter: new PrismaPg(pool) });
-  try {
-    const user = await prisma.user.findUnique({ where: { email } });
-    if (!user) throw new Error(`Local Nexus user not found: ${email}`);
-    const openrouter = await prisma.apiKey.findFirst({
-      where: { user_id: user.id, provider: 'openrouter', is_active: true },
-      orderBy: { updated_at: 'desc' },
-    });
-    const gemini = await prisma.apiKey.findFirst({
-      where: { user_id: user.id, provider: 'google', is_active: true },
-      orderBy: { updated_at: 'desc' },
-    });
-    const alibaba = await prisma.apiKey.findFirst({
-      where: { user_id: user.id, provider: 'alibaba', is_active: true },
-      orderBy: { updated_at: 'desc' },
-    });
-    if (!openrouter && !gemini && !alibaba) throw new Error('No active OpenRouter, Google/Gemini or Alibaba/Qwen key is available for local Skyvern');
-
-    const target = path.join(repo, 'skyvern-local', '.env');
-    const existing = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : '';
-    let next: string;
-    let skyvernModel: string;
-    let sourceLabel: string;
-    if (openrouter) {
-      const apiKey = decryptSecret(openrouter.ciphertext);
-      const model = await selectSkyvernModel(apiKey, {
-        requireVision: true,
-        minContext: 32_768,
-        // Default balanced: do the job as well as possible, then pick the most
-        // price-worthy model above the capability floor. Override via env vars.
-        minIntelligence: Number(process.env.NEXUS_OPENROUTER_MIN_INTEL ?? '25'),
-        maxUsdPer1MTokens: Number(process.env.NEXUS_OPENROUTER_MAX_PRICE ?? '0'),
-        mode: (process.env.NEXUS_OPENROUTER_MODE ?? 'balanced') as 'economy' | 'balanced' | 'quality',
-        log,
-      });
-      skyvernModel = 'OPENAI_COMPATIBLE';
-      sourceLabel = openrouter.label ?? 'OpenRouter key';
-      next = replaceEnv(existing, {
-        ENABLE_OPENAI_COMPATIBLE: 'true',
-        OPENAI_COMPATIBLE_MODEL_KEY: 'OPENAI_COMPATIBLE',
-        OPENAI_COMPATIBLE_MODEL_NAME: model.id,
-        OPENAI_COMPATIBLE_API_KEY: apiKey,
-        OPENAI_COMPATIBLE_API_BASE: 'https://openrouter.ai/api/v1',
-        OPENAI_COMPATIBLE_SUPPORTS_VISION: 'true',
-        LLM_KEY: skyvernModel,
-        SECONDARY_LLM_KEY: skyvernModel,
-        ENABLE_GEMINI: gemini ? 'true' : 'false',
-        GEMINI_API_KEY: gemini ? decryptSecret(gemini.ciphertext) : '',
-      });
-    } else if (gemini) {
-      const apiKey = decryptSecret(gemini.ciphertext);
-      skyvernModel = 'GEMINI_2.5_FLASH_LITE';
-      sourceLabel = gemini.label ?? 'Google key';
-      next = replaceEnv(existing, {
-        ENABLE_OPENAI_COMPATIBLE: 'false',
-        OPENAI_COMPATIBLE_MODEL_KEY: '',
-        OPENAI_COMPATIBLE_MODEL_NAME: '',
-        OPENAI_COMPATIBLE_API_KEY: '',
-        OPENAI_COMPATIBLE_API_BASE: '',
-        OPENAI_COMPATIBLE_SUPPORTS_VISION: 'false',
-        LLM_KEY: skyvernModel,
-        SECONDARY_LLM_KEY: skyvernModel,
-        ENABLE_GEMINI: 'true',
-        GEMINI_API_KEY: apiKey,
-      });
-    } else {
-      const apiKey = decryptSecret(alibaba!.ciphertext);
-      skyvernModel = 'OPENAI_COMPATIBLE';
-      sourceLabel = alibaba!.label ?? 'Alibaba/Qwen key';
-      next = replaceEnv(existing, {
-        ENABLE_OPENAI_COMPATIBLE: 'true',
-        OPENAI_COMPATIBLE_MODEL_KEY: 'OPENAI_COMPATIBLE',
-        OPENAI_COMPATIBLE_MODEL_NAME: 'qwen/qwen3.7-plus',
-        OPENAI_COMPATIBLE_API_KEY: apiKey,
-        OPENAI_COMPATIBLE_API_BASE: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-        OPENAI_COMPATIBLE_SUPPORTS_VISION: 'true',
-        LLM_KEY: skyvernModel,
-        SECONDARY_LLM_KEY: skyvernModel,
-        ENABLE_GEMINI: 'false',
-        GEMINI_API_KEY: '',
-      });
-    }
-    fs.writeFileSync(target, next, { mode: 0o600 });
-    fs.chmodSync(target, 0o600);
-    const modelId = openrouter
-      ? (next.match(/^OPENAI_COMPATIBLE_MODEL_NAME=(.*)$/m)?.[1] ?? 'unknown')
-      : skyvernModel;
-    console.log(JSON.stringify({ success: true, skyvernModel, sourceLabel, modelId, logs }));
-  } finally {
-    await prisma.$disconnect();
-    await pool.end();
+  if (!process.env.OPENROUTER_API_KEY?.trim()) {
+    throw new Error('OpenRouter key must be loaded from macOS Keychain into the trusted host process');
   }
+  const stateDir = process.env.NEXUS_STATE_DIR ?? path.join(os.homedir(), '.nexus-data');
+  const target = process.env.SKYVERN_ENV_FILE ?? path.join(stateDir, 'skyvern.env');
+  const existing = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : '';
+  const modelId = 'qwen/qwen3-vl-8b-instruct';
+  const skyvernModel = 'OPENAI_COMPATIBLE';
+  const next = replaceEnv(existing, {
+    ENABLE_OPENAI_COMPATIBLE: 'true',
+    OPENAI_COMPATIBLE_MODEL_KEY: skyvernModel,
+    OPENAI_COMPATIBLE_MODEL_NAME: modelId,
+    // These inert values are overridden with an ephemeral loopback bearer and
+    // random port for each run. A reusable provider key is never written here.
+    OPENAI_COMPATIBLE_API_KEY: 'NEXUS_HOST_GATEWAY_ONLY',
+    OPENAI_COMPATIBLE_API_BASE: 'http://127.0.0.1:1/v1',
+    OPENAI_COMPATIBLE_SUPPORTS_VISION: 'true',
+    LLM_KEY: skyvernModel,
+    SECONDARY_LLM_KEY: skyvernModel,
+    ENABLE_OPENAI: 'false',
+    ENABLE_ANTHROPIC: 'false',
+    ENABLE_GEMINI: 'false',
+    GEMINI_API_KEY: '',
+    SKYVERN_TELEMETRY: 'false',
+  });
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, next, { mode: 0o600 });
+  fs.chmodSync(target, 0o600);
+  console.log(JSON.stringify({ success: true, skyvernModel, modelId, providerCredentialPersisted: false }));
 }
 
 main().catch((error) => {

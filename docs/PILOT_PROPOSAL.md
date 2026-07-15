@@ -42,7 +42,7 @@ The worker will pause and ask for help in the following cases:
 - **Stop the worker:** `launchctl bootout gui/$(id -u) com.nexus.agent-cron` or pause the apply queue.
 - **Cancel a run:** Set the apply run to `PAUSED` or resolve the `CONFIRM_SUBMIT` waitpoint with `confirmed=false`.
 - **Undo a submit:** If a submit is accidentally approved, the user should manually contact the portal/employer; the worker does not send follow-up emails.
-- **Database safety:** SQLite snapshot is in `.nexus-local/nexus-v3.db`; the user can copy it before the pilot.
+- **Database safety:** SQLite snapshot is in `.nexus-data/nexus-v3.db`; the user can copy it before the pilot.
 
 ## 8. Success Criteria
 - [ ] Worker claims the job, logs in, and fills all required fields without error.

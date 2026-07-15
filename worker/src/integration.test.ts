@@ -1,4 +1,4 @@
-import { describe, it, beforeEach } from 'node:test';
+import { describe, it, beforeEach, after } from 'node:test';
 import assert from 'node:assert';
 import type { BrowserContext, Page } from 'playwright';
 import type { QueueItem, Session } from './modules/types.js';
@@ -10,7 +10,7 @@ process.env.WORKER_SECRET = 'secret';
 process.env.NEXUS_SHUTDOWN_TIMEOUT_MS = '100';
 process.env.MAX_RETRIES = '0';
 process.env.MAX_FORM_STEPS = '1';
-process.env.STAGEHAND_ENABLED = 'true';
+process.env.STAGEHAND_ENABLED = 'false';
 process.env.STAGEHAND_LOCAL = 'true';
 process.env.STAGEHAND_LOCAL_OWNED = 'true';
 process.env.STAGEHAND_LOCAL_CDP = 'false';
@@ -20,10 +20,6 @@ process.env.SKYVERN_API_KEY = 'fake-skyvern-key';
 process.env.SKYVERN_BASE_URL = MOCK_APP_URL;
 process.env.SKYVERN_MIN_RERUN_MS = '1000';
 process.env.SKYVERN_LOCAL_MANAGED = 'false';
-process.env.BROWSERBASE_WORKER_ENABLED = 'true';
-process.env.BROWSERBASE_API_KEY = 'fake-browserbase-key';
-process.env.BROWSERBASE_ESCALATION_ENABLED = 'true';
-process.env.APPLY_BROWSER_MODE = 'tiered';
 process.env.HEADLESS = 'true';
 process.env.MAINTENANCE_SWEEP_MS = '0';
 process.env.GMAIL_CONFIRMATION_SWEEP_MS = '0';
@@ -37,10 +33,10 @@ const index = await import('./index.js');
 const {
   tick,
   runSkyvernFallback,
-  runLocalStagehandOwnedFullApply,
+  runLocalStagehandOwnedPreparation,
   getSkyvernGlobalCooldownUntil,
-  browserbaseAvailable,
   chooseBrowserRuntime,
+  shutdown,
 } = index;
 const {
   initWorkerState,
@@ -55,6 +51,7 @@ const { flushReports } = await import('./modules/reporter.js');
 let apiState = new Map<string, unknown>();
 let fetchCalls: string[] = [];
 let updateBodies: Record<string, unknown>[] = [];
+let budgetBodies: Record<string, unknown>[] = [];
 let claimCount = 0;
 let claimQueue: QueueItem[] = [];
 
@@ -93,6 +90,8 @@ const fakeContext = {
   newPage: async () => fakePage,
   addCookies: async () => {},
   on: () => {},
+  route: async () => {},
+  routeWebSocket: async () => {},
 } as unknown as BrowserContext;
 
 const fakeSession = { context: fakeContext, close: async () => {} } as unknown as Session;
@@ -132,7 +131,27 @@ async function mockFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
     return Response.json({ success: true, queue: claimQueue });
   }
 
+  if (url.pathname === '/api/worker/browser-lease') {
+    if (body.action === 'RELEASE') return Response.json({ success: true, released: true });
+    return Response.json({
+      success: true,
+      lease: {
+        id: `lease-${String(body.ownerTaskId ?? 'test')}`,
+        fenceToken: 'f'.repeat(43),
+        generation: 1,
+        leaseUntil: new Date(Date.now() + 120_000).toISOString(),
+      },
+    });
+  }
+
   if (url.pathname === '/api/worker/budget') {
+    if (init?.method === 'POST') {
+      budgetBodies.push(body);
+      if (body.action === 'reserve') {
+        return Response.json({ success: true, reservationId: `budget-${budgetBodies.length}` });
+      }
+      return Response.json({ success: true });
+    }
     return Response.json({
       success: true,
       withinBudget: true,
@@ -218,6 +237,21 @@ async function mockFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
     });
   }
 
+  if (url.pathname === '/v1/runs/run1/timeline') {
+    return Response.json([
+      {
+        type: 'thought',
+        thought: {
+          thought_id: 'thought-1',
+          input_token_count: 120,
+          output_token_count: 30,
+          thought_cost: 0.004,
+        },
+        children: [],
+      },
+    ]);
+  }
+
   return new Response(JSON.stringify({ success: false, error: 'not found' }), { status: 404 });
 }
 
@@ -226,6 +260,7 @@ beforeEach(async () => {
   apiState = new Map<string, unknown>();
   fetchCalls = [];
   updateBodies = [];
+  budgetBodies = [];
   claimCount = 0;
   claimQueue = [];
 
@@ -233,11 +268,14 @@ beforeEach(async () => {
   await flushReports().catch(() => {});
   await Promise.all(WORKER_STATE_KEYS.map((key) => deleteWorkerState(key).catch(() => {})));
 
-  apiState.set('browserbase:cooldown', 0);
   apiState.set('stagehand:cooldown', 0);
   apiState.set('skyvern:cooldown', 0);
   apiState.set('skyvern:runs', {});
   await initWorkerState();
+});
+
+after(async () => {
+  await shutdown();
 });
 
 function makeQueueItem(overrides: Partial<QueueItem> & { applyTaskId: string; applyRunId: string; jobKey: string }): QueueItem {
@@ -256,7 +294,6 @@ function makeQueueItem(overrides: Partial<QueueItem> & { applyTaskId: string; ap
     transientAnswers: {},
     engineStats: {},
     skyvernLastRunAt: null,
-    stagehandLlm: null,
     applyAccount: { email: null, password: null, autoCreate: false },
     ...overrides,
   };
@@ -266,17 +303,15 @@ describe('integration', () => {
   it('restart: persisted cooldowns are reloaded and respected', async () => {
     const future = Date.now() + 60 * 60 * 1000;
 
-    await Promise.all(['skyvern:cooldown', 'stagehand:cooldown', 'browserbase:cooldown'].map((key) => deleteWorkerState(key)));
+    await Promise.all(['skyvern:cooldown', 'stagehand:cooldown'].map((key) => deleteWorkerState(key)));
     apiState.set('skyvern:cooldown', future);
     apiState.set('stagehand:cooldown', future);
-    apiState.set('browserbase:cooldown', future);
     apiState.set('skyvern:runs', {});
     await initWorkerState();
 
     const all = await loadAllWorkerState();
     assert.strictEqual(all['skyvern:cooldown'], future);
     assert.strictEqual(all['stagehand:cooldown'], future);
-    assert.strictEqual(all['browserbase:cooldown'], future);
 
     assert.strictEqual(await loadWorkerState<number>('skyvern:cooldown'), future);
     assert.strictEqual(await getSkyvernGlobalCooldownUntil(), future);
@@ -285,14 +320,16 @@ describe('integration', () => {
 
     const skyvern = await runSkyvernFallback({ item, provider: 'Generic', stageReport: [], reason: 'test' });
     assert.strictEqual(skyvern.attempted, false);
-    assert.ok(String(skyvern.reason).startsWith('skyvern_rate_limit_cooldown_until_'), `unexpected reason: ${skyvern.reason}`);
+    assert.strictEqual(
+      skyvern.reason,
+      'skyvern_local_managed_required',
+      'an external Skyvern URL must fail closed before any provider interaction',
+    );
 
-    const stagehand = await runLocalStagehandOwnedFullApply({ item, provider: 'Generic', stageReport: [], reason: 'test' });
+    const stagehand = await runLocalStagehandOwnedPreparation({ item, provider: 'Generic', stageReport: [], reason: 'test' });
     assert.strictEqual(stagehand.attempted, false);
-    assert.ok(String(stagehand.reason).startsWith('stagehand_model_cooldown_until_'), `unexpected reason: ${stagehand.reason}`);
+    assert.strictEqual(stagehand.reason, 'stagehand_local_owned_disabled');
 
-    assert.strictEqual(index.browserbaseUnavailableUntil, future);
-    assert.strictEqual(browserbaseAvailable(), false);
     assert.strictEqual(chooseBrowserRuntime(item), 'local');
   });
 
@@ -325,16 +362,19 @@ describe('integration', () => {
     assert.ok(updateBodies.some((b) => b.status === 'RETRY_SCHEDULED' && b.phase === 'PAGE_LOAD_FAILED'));
   });
 
-  it('duplicate prevention: Skyvern fallback is not run twice for the same jobKey within SKYVERN_MIN_RERUN_MS', async () => {
+  it('Skyvern safety boundary: external/non-managed configuration never starts a run', async () => {
     const item = makeQueueItem({ applyTaskId: 'task-skyvern', applyRunId: 'run-skyvern', jobKey: 'job-skyvern' });
 
     const first = await runSkyvernFallback({ item, provider: 'Generic', stageReport: [], reason: 'test' });
-    assert.strictEqual(first.attempted, true);
+    assert.strictEqual(first.attempted, false);
     assert.strictEqual(first.submitted, false);
+    assert.strictEqual(first.reason, 'skyvern_local_managed_required');
+    assert.strictEqual(budgetBodies.length, 0, 'disabled Skyvern must not reserve provider budget');
+    assert.ok(!fetchCalls.includes('/v1/run/tasks'), 'disabled Skyvern must not call a provider endpoint');
 
     const second = await runSkyvernFallback({ item, provider: 'Generic', stageReport: [], reason: 'test' });
     assert.strictEqual(second.attempted, false);
-    assert.strictEqual(second.reason, 'skyvern_recent_run_skipped');
+    assert.strictEqual(second.reason, 'skyvern_local_managed_required');
   });
 
   it('duplicate prevention: apply-tasks/claim returns distinct tasks', async () => {

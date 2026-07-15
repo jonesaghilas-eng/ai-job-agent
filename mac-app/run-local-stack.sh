@@ -2,12 +2,13 @@
 set -euo pipefail
 
 REPO="${NEXUS_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-STATE_DIR="$REPO/.nexus-local"
+STATE_DIR="$HOME/.nexus-data"
 RUNTIME_ENV="$STATE_DIR/runtime.env"
 APP_PORT="${NEXUS_LOCAL_PORT:-3210}"
 APP_URL="http://127.0.0.1:${APP_PORT}"
 DATABASE_URL="file:$STATE_DIR/nexus-v3.db"
 LAUNCH_LABEL="com.nexus.desktop.local"
+export NEXUS_DESKTOP_RUNTIME=true
 
 # Load .env.local only for local development; desktop launchd sets these explicitly.
 if [ -f "$REPO/.env.local" ]; then
@@ -18,13 +19,6 @@ if [ -f "$REPO/.env.local" ]; then
   set +a
 fi
 
-if [ -z "${NEXUS_LOCAL_USER_EMAIL:-}" ] || [ -z "${NEXUS_LOCAL_USER_NAME:-}" ]; then
-  echo "Missing required local identity. Set NEXUS_LOCAL_USER_EMAIL and NEXUS_LOCAL_USER_NAME in .env.local or in the launch environment." >&2
-  exit 1
-fi
-
-LOCAL_EMAIL="$NEXUS_LOCAL_USER_EMAIL"
-LOCAL_NAME="$NEXUS_LOCAL_USER_NAME"
 LAUNCH_AGENT="$HOME/Library/LaunchAgents/${LAUNCH_LABEL}.plist"
 LEGACY_HUB="$HOME/Library/LaunchAgents/com.nexus.hub.plist"
 AGENT_CRON_LABEL="com.nexus.agent-cron"
@@ -57,34 +51,63 @@ touch "$BUILD_LOCK"
 trap "rm -f '$BUILD_LOCK'" EXIT INT TERM HUP
 
 if [ ! -f "$RUNTIME_ENV" ]; then
-  printf 'WORKER_SECRET=%s\n' "$(openssl rand -hex 32)" > "$RUNTIME_ENV"
-  printf 'APP_ENCRYPTION_KEY=%s\n' "$(openssl rand -base64 32)" >> "$RUNTIME_ENV"
+  : > "$RUNTIME_ENV"
+  chmod 600 "$RUNTIME_ENV"
 fi
 
+# Import any legacy plaintext values, generate independent channel secrets and
+# remove all secret assignments from runtime.env before the service starts.
+NEXUS_DESKTOP_RUNTIME=true "$REPO/mac-app/migrate-secrets-to-keychain.sh" >/dev/null
+
+set -a
 # shellcheck disable=SC1090
 source "$RUNTIME_ENV"
+set +a
 # shellcheck disable=SC1091
 source "$REPO/mac-app/load-keychain-secrets.sh"
 
+for required_secret in WORKER_SECRET APP_ENCRYPTION_KEY NEXUS_DESKTOP_BOOTSTRAP_TOKEN NEXUS_SESSION_SECRET; do
+  if [ -z "${!required_secret:-}" ]; then
+    echo "Missing required Keychain secret: $required_secret" >&2
+    exit 1
+  fi
+done
+unset required_secret
+
+if [ -z "${NEXUS_LOCAL_USER_EMAIL:-}" ] || [ -z "${NEXUS_LOCAL_USER_NAME:-}" ]; then
+  echo "Missing required local identity. Set NEXUS_LOCAL_USER_EMAIL and NEXUS_LOCAL_USER_NAME in .nexus-data/runtime.env." >&2
+  exit 1
+fi
+LOCAL_EMAIL="$NEXUS_LOCAL_USER_EMAIL"
+LOCAL_NAME="$NEXUS_LOCAL_USER_NAME"
+
 export PATH="/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin:$PATH"
-export DATABASE_URL APP_URL WORKER_SECRET APP_ENCRYPTION_KEY
+export DATABASE_URL APP_URL WORKER_SECRET APP_ENCRYPTION_KEY NEXUS_DESKTOP_BOOTSTRAP_TOKEN NEXUS_SESSION_SECRET
 : "${GOOGLE_CLIENT_ID:=}"
 : "${GOOGLE_CLIENT_SECRET:=}"
 : "${AI_GATEWAY_API_KEY:=}"
 : "${OPENROUTER_API_KEY:=}"
-: "${BROWSERBASE_API_KEY:=}"
-: "${BROWSERBASE_PROJECT_ID:=}"
 : "${OPENAI_API_KEY:=}"
 : "${PG_POOL_MAX:=5}"
 export GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET AI_GATEWAY_API_KEY OPENROUTER_API_KEY
-export BROWSERBASE_API_KEY BROWSERBASE_PROJECT_ID OPENAI_API_KEY
+export OPENAI_API_KEY
 export PG_POOL_MAX
 export NEXUS_LOCAL_MODE=true
+export NEXUS_STATE_DIR="$STATE_DIR"
+export USER_DATA_DIR="$STATE_DIR/worker-profile"
 export NEXUS_LOCAL_USER_EMAIL="$LOCAL_EMAIL"
 export NEXUS_LOCAL_USER_NAME="$LOCAL_NAME"
 export NEXT_PUBLIC_NEXUS_LOCAL_MODE=true
 export NEXT_PUBLIC_NEXUS_LOCAL_USER_EMAIL="$LOCAL_EMAIL"
 export NEXT_PUBLIC_NEXUS_LOCAL_USER_NAME="$LOCAL_NAME"
+export WORKER_CONCURRENCY=1
+export NEXUS_DAILY_BUDGET_USD="${NEXUS_DAILY_BUDGET_USD:-0.50}"
+export NEXUS_RUN_BUDGET_USD="${NEXUS_RUN_BUDGET_USD:-0.15}"
+export NEXUS_VISION_BUDGET_USD="${NEXUS_VISION_BUDGET_USD:-0.03}"
+export NEXUS_NORMAL_MODEL="deepseek/deepseek-v4-flash"
+export NEXUS_VISION_MODEL="qwen/qwen3-vl-8b-instruct"
+export NEXUS_BUILD_SHA="${NEXUS_BUILD_SHA:-$(git -C "$REPO" rev-parse --short=12 HEAD 2>/dev/null || printf 'local')}"
+export NEXUS_CONFIG_HASH="${NEXUS_CONFIG_HASH:-$(printf '%s' "$NEXUS_DESKTOP_RUNTIME|$NEXUS_LOCAL_USER_EMAIL|${STAGEHAND_ENABLED:-true}|${STAGEHAND_LOCAL_OWNED:-true}|${SKYVERN_ENABLED:-false}|$NEXUS_NORMAL_MODEL|$NEXUS_DAILY_BUDGET_USD|$NEXUS_RUN_BUDGET_USD|$NEXUS_VISION_BUDGET_USD" | shasum -a 256 | awk '{print $1}')}"
 
 cd "$REPO"
 
@@ -125,8 +148,12 @@ else
 fi
 "$REPO/mac-app/apply-local-migrations.sh" >/dev/null
 
-if ! npx tsx mac-app/sync-local-integrations.ts > "$STATE_DIR/integrations.log" 2>&1; then
-  printf '[%s] Skyvern integration sync skipped; see integrations.log\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.err.log"
+if [ "${SKYVERN_ENABLED:-false}" = "true" ]; then
+  if ! NEXUS_STATE_DIR="$STATE_DIR" "$REPO/mac-app/setup-local-skyvern.sh" > "$STATE_DIR/skyvern-setup.log" 2>&1; then
+    printf '[%s] Local Skyvern setup failed; see skyvern-setup.log\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.err.log"
+  elif ! SKYVERN_ENV_FILE="$STATE_DIR/skyvern.env" npx tsx mac-app/sync-local-integrations.ts > "$STATE_DIR/integrations.log" 2>&1; then
+    printf '[%s] Skyvern integration sync skipped; see integrations.log\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.err.log"
+  fi
 fi
 
 needs_build=1
@@ -147,7 +174,8 @@ else
   rm -rf "$REPO/.next-local"
   env \
     DATABASE_URL="$DATABASE_URL" APP_URL="$APP_URL" WORKER_SECRET="$WORKER_SECRET" APP_ENCRYPTION_KEY="$APP_ENCRYPTION_KEY" \
-    NEXUS_LOCAL_MODE=true NEXUS_LOCAL_USER_EMAIL="$LOCAL_EMAIL" NEXUS_LOCAL_USER_NAME="$LOCAL_NAME" \
+    NEXUS_DESKTOP_BOOTSTRAP_TOKEN="$NEXUS_DESKTOP_BOOTSTRAP_TOKEN" NEXUS_SESSION_SECRET="$NEXUS_SESSION_SECRET" \
+    NEXUS_LOCAL_MODE=true NEXUS_DESKTOP_RUNTIME=true NEXUS_LOCAL_USER_EMAIL="$LOCAL_EMAIL" NEXUS_LOCAL_USER_NAME="$LOCAL_NAME" \
     NEXT_PUBLIC_NEXUS_LOCAL_MODE=true NEXT_PUBLIC_NEXUS_LOCAL_USER_EMAIL="$LOCAL_EMAIL" NEXT_PUBLIC_NEXUS_LOCAL_USER_NAME="$LOCAL_NAME" \
     npm run build > "$STATE_DIR/build.log" 2>&1
 fi
@@ -181,8 +209,6 @@ launchctl kickstart -k "gui/$(id -u)/$LAUNCH_LABEL"
 sed "s|__NEXUS_REPO__|$REPO|g" "$REPO/mac-app/${AGENT_CRON_LABEL}.plist" > "$AGENT_CRON_PLIST"
 launchctl bootout "gui/$(id -u)" "$AGENT_CRON_PLIST" >/dev/null 2>&1 || true
 launchctl bootstrap "gui/$(id -u)" "$AGENT_CRON_PLIST"
-
-docker compose -f skyvern-local/docker-compose.yml stop skyvern skyvern-ui postgres >/dev/null 2>&1 || true
 
 for _ in $(seq 1 45); do
   if curl -fsS "$APP_URL/api/health" >/dev/null 2>&1; then

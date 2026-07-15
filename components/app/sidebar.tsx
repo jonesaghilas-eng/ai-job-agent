@@ -13,6 +13,8 @@ function NavLink({ href, label, icon: Icon, pathname }: typeof NAV_ITEMS[number]
     <Link
       href={href}
       aria-current={active ? 'page' : undefined}
+      data-slot="sidebar-link"
+      data-active={active}
       className={cn(
         'flex items-center gap-3 rounded-md px-3 py-2 text-sm transition-colors duration-200',
         active
@@ -33,23 +35,23 @@ export function Sidebar() {
   const account = NAV_ITEMS.filter((i) => i.group === 'account');
 
   return (
-    <aside className="sticky top-0 hidden h-screen w-[236px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar px-3 py-4 md:flex">
-      <Link href="/" className="mb-7 rounded-lg px-2 py-1.5 focus-visible:ring-2 focus-visible:ring-ring">
+    <aside data-slot="app-sidebar" className="hidden h-screen w-[236px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar px-3 py-4 md:flex">
+      <Link href="/" data-slot="sidebar-brand" className="mb-7 rounded-lg px-2 py-1.5 focus-visible:ring-2 focus-visible:ring-ring">
         <NexusMark />
       </Link>
 
-      <nav className="flex flex-1 flex-col gap-1" aria-label="Primary">
-        <p className="mb-1 px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70">Arbetsyta</p>
+      <nav data-slot="sidebar-nav" className="flex flex-1 flex-col gap-1" aria-label="Huvudnavigering">
+        <p data-slot="nav-label" className="mb-1 px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70">Arbetsyta</p>
         {workspace.map((item) => (
           <NavLink key={item.href} {...item} pathname={pathname} />
         ))}
 
-        <p className="mb-1 mt-6 px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70">Uppföljning</p>
+        <p data-slot="nav-label" className="mb-1 mt-6 px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70">Uppföljning</p>
         {activity.map((item) => (
           <NavLink key={item.href} {...item} pathname={pathname} />
         ))}
 
-        <p className="mb-1 mt-6 px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70">Konto</p>
+        <p data-slot="nav-label" className="mb-1 mt-6 px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70">Konto</p>
         {account.map((item) => (
           <NavLink key={item.href} {...item} pathname={pathname} />
         ))}

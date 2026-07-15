@@ -12,7 +12,7 @@ export async function POST(req: Request) {
   const unauthorized = checkWorkerAuth(req);
   if (unauthorized) return unauthorized;
 
-  let body: { jobKey?: string; provider?: string | null; applyUrl?: string | null; expectedEmail?: string | null };
+  let body: { jobKey?: string; provider?: string | null; applyUrl?: string | null; expectedEmail?: string | null; createdAfter?: string | null };
   try {
     body = await req.json();
   } catch {
@@ -29,7 +29,7 @@ export async function POST(req: Request) {
         }),
         prisma.job.findUnique({
           where: { id: body.jobKey },
-          select: { company: true, apply_target: true, url: true },
+          select: { title: true, company: true, apply_target: true, url: true },
         }),
       ]);
       if (!user?.gmail_refresh_token) {
@@ -38,8 +38,10 @@ export async function POST(req: Request) {
       return await findInboxVerification(user, {
         provider: body.provider,
         company: job?.company,
+        jobTitle: job?.title,
         applyUrl: body.applyUrl ?? job?.apply_target ?? job?.url,
         expectedEmail: body.expectedEmail ?? user.gmail_email ?? user.email,
+        createdAfter: body.createdAfter,
       });
     });
     if (result === null) return NextResponse.json({ success: false, error: 'Unknown jobKey' }, { status: 404 });

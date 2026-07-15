@@ -4,13 +4,14 @@
  *
  * Extracted from ../index.ts — imports shared utilities from there.
  */
-import type { Page } from 'playwright';
+import type { Page, Response } from 'playwright';
+import { createHash } from 'node:crypto';
 import type { QueueItem } from './types.js';
 import { api } from './api-client.js';
 import { report } from './reporter.js';
 import { sleep, pageRoots } from './browser-session.js';
 import { bodyText, clickAction, fillVisibleEverywhere } from './form-filler.js';
-import { findAction, countFillableFields } from './form-extractor.js';
+import { findAction } from './form-extractor.js';
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 const INBOX_VERIFICATION_TIMEOUT_MS = Number(process.env.INBOX_VERIFICATION_TIMEOUT_MS ?? String(90 * 1000));
@@ -40,6 +41,7 @@ type InboxVerification =
       magicLink?: string;
       subject?: string;
       from?: string;
+      messageId?: string;
     };
 
 // ── Inbox verification ─────────────────────────────────────────────────────────
@@ -52,6 +54,7 @@ async function fetchInboxVerification(item: QueueItem, provider: string): Promis
       provider,
       applyUrl: item.applyUrl,
       expectedEmail: item.applyAccount?.email ?? null,
+      createdAfter: item.verificationStartedAt ?? null,
     }),
   });
   return res.verification;
@@ -151,67 +154,147 @@ export async function continueWithInboxVerification(page: Page, item: QueueItem,
 
 // ── Submit verification ────────────────────────────────────────────────────────
 
+export type SubmissionEvidenceStrength = 'STRONG' | 'MEDIUM' | 'WEAK';
+
+export interface HostSubmissionEvidence {
+  strength: SubmissionEvidenceStrength;
+  source: 'HOST_DOM' | 'HOST_NETWORK' | 'PORTAL_APPLICATION_LIST';
+  type: 'SUBMISSION_RECEIPT' | 'THANK_YOU_PAGE' | 'GENERAL_TEXT' | 'CONFIRMATION_URL' | 'PORTAL_APPLICATION_ID' | 'SUBMISSION_RESPONSE';
+  hash: string;
+  correlationKey: string;
+  observedAt: string;
+}
+
+function evidenceHash(value: string): string {
+  return createHash('sha256').update(value.replace(/\s+/g, ' ').trim()).digest('hex');
+}
+
+function evidence(
+  strength: SubmissionEvidenceStrength,
+  source: HostSubmissionEvidence['source'],
+  type: HostSubmissionEvidence['type'],
+  value: string,
+  correlationKey: string,
+): HostSubmissionEvidence {
+  return { strength, source, type, hash: evidenceHash(value), correlationKey, observedAt: new Date().toISOString() };
+}
+
+export function hasQualifiedSubmissionEvidence(items: HostSubmissionEvidence[]): boolean {
+  if (items.some((item) => item.strength === 'STRONG'
+    && ((item.source === 'HOST_NETWORK' && item.type === 'SUBMISSION_RECEIPT')
+      || (item.source === 'PORTAL_APPLICATION_LIST' && item.type === 'PORTAL_APPLICATION_ID')))) return true;
+  const medium = items.filter((item) => item.strength === 'MEDIUM');
+  const independent = new Set(medium.map((item) => item.source));
+  return independent.size >= 2;
+}
+
+function findProviderReference(value: unknown, depth = 0): string | null {
+  if (depth > 5 || value === null || value === undefined) return null;
+  if (Array.isArray(value)) {
+    for (const entry of value.slice(0, 50)) {
+      const found = findProviderReference(entry, depth + 1);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (typeof value !== 'object') return null;
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (/(application|submission|confirmation|receipt|reference)[_-]?(id|number|ref|code)?$/i.test(key)) {
+      const candidate = String(entry ?? '').trim();
+      if (/^[A-Z0-9][A-Z0-9_-]{5,127}$/i.test(candidate)) return candidate;
+    }
+    const nested = findProviderReference(entry, depth + 1);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+/** Begin host-side network observation immediately before the single submit click. */
+export function observeSubmissionNetworkEvidence(page: Page, jobKey: string): { stop: () => Promise<HostSubmissionEvidence[]> } {
+  const pending = new Set<Promise<void>>();
+  const found = new Map<string, HostSubmissionEvidence>();
+  const onResponse = (response: Response) => {
+    const request = response.request();
+    if (request.method() === 'GET' || response.status() < 200 || response.status() >= 300) return;
+    if (!/(apply|application|submit|candidate|recruit|career|job)/i.test(response.url())) return;
+    const contentType = response.headers()['content-type'] ?? '';
+    if (!/json/i.test(contentType)) return;
+    const work = response.json().then((body: unknown) => {
+      const reference = findProviderReference(body);
+      if (reference) {
+        const item = evidence('STRONG', 'HOST_NETWORK', 'SUBMISSION_RECEIPT', `${response.url()}:${reference}`, evidenceHash(jobKey));
+        found.set(`${item.source}:${item.type}:${item.hash}`, item);
+        return;
+      }
+      const compact = JSON.stringify(body).slice(0, 20_000);
+      if (/"(?:success|submitted|received|complete|status)"\s*:\s*(?:true|"(?:success|submitted|received|complete|completed)")/i.test(compact)) {
+        const item = evidence('MEDIUM', 'HOST_NETWORK', 'SUBMISSION_RESPONSE', `${response.url()}:${compact}`, evidenceHash(jobKey));
+        found.set(`${item.source}:${item.type}:${item.hash}`, item);
+      }
+    }).catch(() => {});
+    pending.add(work);
+    void work.finally(() => pending.delete(work));
+  };
+  page.on('response', onResponse);
+  return {
+    stop: async () => {
+      page.off('response', onResponse);
+      await Promise.allSettled([...pending]);
+      return [...found.values()];
+    },
+  };
+}
+
+/**
+ * Collect host-observed evidence without trusting model output. Generic success
+ * copy and URL changes remain weak; they can never verify a submission alone.
+ */
+export async function collectHostSubmissionEvidence(
+  page: Page,
+  beforeUrl: string,
+  jobTitle = '',
+  jobKey = jobTitle,
+): Promise<HostSubmissionEvidence[]> {
+  const deadline = Date.now() + 15_000;
+  const found = new Map<string, HostSubmissionEvidence>();
+  const titleNeedle = jobTitle.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 32);
+  while (Date.now() < deadline) {
+    const url = page.url();
+    if (url !== beforeUrl && /thank|tack\b|success|received|confirmation|submitted/i.test(url)) {
+      const item = evidence('WEAK', 'HOST_DOM', 'CONFIRMATION_URL', url, 'navigation');
+      found.set(`${item.source}:${item.type}:${item.hash}`, item);
+    }
+    let text = '';
+    try { text = await page.locator('body').innerText({ timeout: 3000 }); } catch { /* ignore */ }
+    const normalized = text.replace(/\s+/g, ' ').trim();
+    const success = /(tack för din ansökan|tack för att du ansökte|tack.*vi (har )?(tagit emot|mottagit)|ansökan (har )?(skickats|mottagits|registrerats|tagits emot)|din ansökan är (skickad|mottagen|registrerad)|vi har (tagit emot|mottagit) din ansökan|thank you for (your )?appl|thanks for applying|application (was )?(received|submitted|sent|complete)|your application has been|we('|’)ve received your application|we have received your application)/i;
+    const successMatch = normalized.match(success);
+    if (successMatch) {
+      const reference = normalized.match(/(?:application|ansökan|confirmation|bekräftelse|reference|referens|receipt|kvitto)(?:\s+(?:number|nummer|id|nr))?\s*[:#-]?\s*([A-Z0-9][A-Z0-9_-]{5,})/i);
+      if (reference?.[1]) {
+        const item = evidence('MEDIUM', 'HOST_DOM', 'THANK_YOU_PAGE', `${successMatch[0]}:${reference[1]}`, evidenceHash(jobKey));
+        found.set(`${item.source}:${item.type}:${item.hash}`, item);
+      } else if (titleNeedle.length >= 6 && normalized.toLowerCase().includes(titleNeedle)) {
+        const item = evidence('MEDIUM', 'HOST_DOM', 'THANK_YOU_PAGE', `${successMatch[0]}:${titleNeedle}`, evidenceHash(jobKey));
+        found.set(`${item.source}:${item.type}:${item.hash}`, item);
+      } else {
+        const item = evidence('WEAK', 'HOST_DOM', 'GENERAL_TEXT', successMatch[0], 'generic-copy');
+        found.set(`${item.source}:${item.type}:${item.hash}`, item);
+      }
+    }
+    if (hasQualifiedSubmissionEvidence([...found.values()])) break;
+    await page.waitForTimeout(1000);
+  }
+  return [...found.values()];
+}
+
 /**
  * Did the submit actually land? Don't assume a click == success. Look for success
  * URL patterns or confirmation copy (SV/EN). Returns false when we can't tell, so
  * the caller can flag it for review instead of silently claiming success.
  */
 export async function verifySubmitted(page: Page, beforeUrl: string): Promise<boolean> {
-  const deadline = Date.now() + 15_000;
-  while (Date.now() < deadline) {
-    const url = page.url();
-    // URL tokens must be CONFIRMATION-specific. "application"/"klar"/"complete" match
-    // plain form URLs (ApplicationForm.aspx marked BILIA applied without submitting).
-    if (url !== beforeUrl && /thank|tack\b|success|received|confirmation|submitted/i.test(url)) return true;
-    let text = '';
-    try { text = await page.locator('body').innerText({ timeout: 3000 }); } catch { /* ignore */ }
-    if (/(tack för din ansökan|tack för att du ansökte|tack för ditt meddelande|tack.*vi (har )?(tagit emot|mottagit)|ansökan (har )?(skickats|mottagits|registrerats|tagits emot)|din ansökan är (skickad|mottagen|registrerad)|vi har (tagit emot|mottagit) din ansökan|bekräftelse.*ansökan|vi (hör|återkommer|kontaktar) (av oss|dig)|thank you for (your )?appl|thanks for applying|thank you.*message|thanks.*we('|’)ll be in touch|form (was )?sent successfully|message (was )?(sent|received)|application (was )?(received|submitted|sent|complete)|your application has been|we('|’)ve received your application|we have received your application)/i.test(text)) {
-      return true;
-    }
-    const selectorHit = await page.evaluate(() => {
-      const visible = (el: Element) => {
-        const rect = el.getBoundingClientRect();
-        const style = window.getComputedStyle(el);
-        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-      };
-      const successSelectors = [
-        '.wpcf7-mail-sent-ok',
-        '.wpcf7 form.sent .wpcf7-response-output',
-        '.elementor-message-success',
-        '.wpforms-confirmation-container-full',
-        '.wpforms-confirmation-scroll',
-        '.gform_confirmation_message',
-        '.ff-message-success',
-        '.frm_message',
-        '.success',
-        '.submitted',
-        '[data-testid*="success" i]',
-        '[class*="success" i]',
-        '[role="status"]',
-        '[aria-live]',
-      ];
-      return successSelectors.some((selector) => {
-        const nodes = Array.from(document.querySelectorAll(selector));
-        return nodes.some((node) => visible(node) && /(tack|thank|sent|success|mottag|skick|received|confirmation|klart|done)/i.test(node.textContent || ''));
-      });
-    }).catch(() => false);
-    if (selectorHit) return true;
-    await page.waitForTimeout(1000);
-  }
-  return false;
-}
-
-/**
- * Soft success: a submit that CONSUMED the form (no fillable fields remain) with no
- * visible validation errors is almost certainly through, even without a "thank you"
- * string. Accepting this instead of re-submitting is what lifts the completion rate
- * AND avoids double-applying. Conservative on purpose — requires the form to be gone
- * (a multi-step "Next" still shows fields, so it won't false-positive).
- */
-export async function softSubmitSuccess(page: Page): Promise<boolean> {
-  if ((await visibleValidationErrors(page)).length > 0) return false;
-  const remaining = await countFillableFields(page).catch(() => 1);
-  return remaining === 0;
+  return hasQualifiedSubmissionEvidence(await collectHostSubmissionEvidence(page, beforeUrl));
 }
 
 /**
@@ -251,15 +334,13 @@ export async function snapshotFormAnswers(page: { evaluate: <R>(fn: () => R) => 
         let a = '';
         if (type === 'checkbox' || type === 'radio') {
           if (!(el as HTMLInputElement).checked) continue;
-          a = (el as HTMLInputElement).value && (el as HTMLInputElement).value !== 'on'
-            ? (el as HTMLInputElement).value
-            : 'Ja (ikryssad)';
+          a = '[SELECTED]';
         } else if (el.tagName.toLowerCase() === 'select') {
-          a = text((el as HTMLSelectElement).selectedOptions?.[0] ?? null) || (el as HTMLSelectElement).value;
+          a = (el as HTMLSelectElement).value ? '[SELECTED]' : '';
         } else if (type === 'file') {
-          a = (el as HTMLInputElement).files?.length ? `Fil bifogad: ${(el as HTMLInputElement).files![0].name}` : '';
+          a = (el as HTMLInputElement).files?.length ? '[FILE_ATTACHED]' : '';
         } else {
-          a = String((el as HTMLInputElement | HTMLTextAreaElement).value || '');
+          a = String((el as HTMLInputElement | HTMLTextAreaElement).value || '') ? '[FILLED]' : '';
         }
         a = a.replace(/\s+/g, ' ').trim().slice(0, 140);
         if (!a) continue;
@@ -283,24 +364,36 @@ export async function snapshotFormAnswers(page: { evaluate: <R>(fn: () => R) => 
  * title. Read-only: navigates and returns; never clicks actions in the list.
  */
 export async function verifyViaApplicationsList(page: Page, jobTitle: string): Promise<boolean> {
+  return Boolean(await verifyViaApplicationsListEvidence(page, jobTitle));
+}
+
+export async function verifyViaApplicationsListEvidence(page: Page, jobTitle: string, jobKey = jobTitle): Promise<HostSubmissionEvidence | null> {
   try {
     const link = await findAction(page, ['mina ansökningar', 'my applications', 'mina sidor', 'application status', 'ansökningsstatus', 'candidate home']);
-    if (!link) return false;
+    if (!link) return null;
     const beforeUrl = page.url();
     await link.click({ timeout: 5000 }).catch(() => {});
     await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
     await page.waitForTimeout(1500);
-    const text = await page.locator('body').innerText({ timeout: 5000 }).catch(() => '');
-    // Match on a meaningful prefix of the title (lists truncate long titles).
     const needle = jobTitle.trim().slice(0, 24).toLowerCase();
-    const found = needle.length >= 6 && text.toLowerCase().includes(needle)
-      && /(skickad|inskickad|mottagen|under granskning|received|submitted|in review|applied)/i.test(text);
-    if (found) return true;
+    const matchedRow = needle.length >= 6 ? await page.evaluate((titlePrefix) => {
+      const status = /(skickad|inskickad|mottagen|under granskning|received|submitted|in review|applied)/i;
+      const selectors = 'tr, li, [role="row"], article, [data-testid*="application" i], [class*="application" i], [class*="job" i]';
+      const rows = Array.from(document.querySelectorAll(selectors));
+      for (const row of rows) {
+        const text = (row.textContent || '').replace(/\s+/g, ' ').trim();
+        if (text.toLowerCase().includes(titlePrefix) && status.test(text)) return text.slice(0, 500);
+      }
+      return '';
+    }, needle).catch(() => '') : '';
+    if (matchedRow) {
+      return evidence('STRONG', 'PORTAL_APPLICATION_LIST', 'PORTAL_APPLICATION_ID', matchedRow, evidenceHash(jobKey));
+    }
     // Not found — go back so the caller's page state is untouched.
     await page.goto(beforeUrl, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
-    return false;
+    return null;
   } catch {
-    return false;
+    return null;
   }
 }
 

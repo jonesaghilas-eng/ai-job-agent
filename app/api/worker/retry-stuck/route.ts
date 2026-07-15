@@ -55,7 +55,7 @@ export async function POST(req: Request) {
       where: { id: { in: targets.map((t) => t.id) } },
       // Reset attempt_count so the claim route (MAX_ATTEMPTS) will serve them again —
       // justified because the blocking condition (no Gmail read / no session) changed.
-      data: { status: ApplyTaskStatus.QUEUED, phase: 'RETRY_AFTER_UNBLOCK', attempt_count: 0, next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
+      data: { status: ApplyTaskStatus.QUEUED, phase: 'RETRY_AFTER_UNBLOCK', attempt_count: 0, attempt_phase: null, phase_attempt_count: 0, phase_started_at: null, phase_deadline_at: null, next_attempt_at: new Date(), lease_until: null, worker_id: null, last_error: null },
     });
     await prisma.job.updateMany({
       where: { id: { in: targets.map((t) => t.job_id) }, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED'] } },

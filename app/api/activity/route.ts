@@ -9,7 +9,7 @@ export const dynamic = 'force-dynamic';
 /**
  * The live view only renders these compact fields. Keeping large diagnostics,
  * screenshots and answer snapshots out of this high-frequency endpoint avoids
- * turning an open dashboard tab into a continuous Supabase egress stream.
+ * turning an open dashboard tab into a continuous DB poll.
  */
 function activityPayload(payload: unknown): Record<string, unknown> | null {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
@@ -48,7 +48,11 @@ export async function GET() {
           take: 25,
           select: { id: true, job_key: true, type: true, payload: true, source: true, occurred_at: true },
         }),
-        prisma.waitpoint.findMany({ where: { status: 'OPEN' }, select: { kind: true, prompt: true } }),
+        prisma.waitpoint.findMany({
+          where: { status: 'OPEN', kind: { in: ['ANSWER_QUESTION', 'SOLVE_CAPTCHA'] } },
+          select: { kind: true, prompt: true },
+          take: 100,
+        }),
         prisma.job.count({
           where: {
             status: 'APPROVED',
@@ -153,7 +157,7 @@ export async function GET() {
             : null,
         },
         feed,
-      });
+      }, { headers: { 'Cache-Control': 'max-age=1, stale-while-revalidate=2' } });
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Activity failed';

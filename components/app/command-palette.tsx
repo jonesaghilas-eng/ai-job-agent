@@ -35,16 +35,16 @@ export function CommandPalette() {
 
   return (
     <CommandDialog open={open} onOpenChange={setOpen}>
-      <CommandInput placeholder="Search or run a command…" />
+      <CommandInput placeholder="Sök eller kör ett kommando…" />
       <CommandList>
-        <CommandEmpty>No results found.</CommandEmpty>
-        <CommandGroup heading="Actions">
-          <CommandItem onSelect={() => go('/session')}>
+        <CommandEmpty>Inga resultat.</CommandEmpty>
+        <CommandGroup heading="Gör">
+          <CommandItem onSelect={() => go('/autopilot')}>
             <Play aria-hidden="true" />
-            Kör agenten
+            Starta Autopilot
           </CommandItem>
         </CommandGroup>
-        <CommandGroup heading="Navigate">
+        <CommandGroup heading="Navigera">
           {NAV_ITEMS.map(({ href, label, icon: Icon }) => (
             <CommandItem key={href} value={label} onSelect={() => go(href)}>
               <Icon aria-hidden="true" />

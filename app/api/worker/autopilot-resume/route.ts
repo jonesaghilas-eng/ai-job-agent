@@ -2,9 +2,9 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { runAsOperator, runWithTenant, setOperator } from '@/lib/tenant';
-import { ensureApplyAccountCredentials } from '@/lib/apply-account';
+import { ensurePortalAccountCredentials } from '@/lib/apply-account';
 import { resolveWaitpoint, WaitpointKind } from '@/lib/waitpoint';
-import { ApplyRunStatus, ApplyTaskStatus, providerForApplyUrl, refreshApplyRunCounts } from '@/lib/apply/run';
+import { ApplyRunStatus, ApplyTaskStatus, REQUEUE_AFTER_INPUT_STATUSES, providerForApplyUrl, refreshApplyRunCounts, resumeParentAutopilotRuns } from '@/lib/apply/run';
 import { recordEvent, JobEventType } from '@/lib/events';
 
 export const runtime = 'nodejs';
@@ -93,10 +93,10 @@ async function ensureDurableApplyTask(job: {
       },
     });
   }
-  await prisma.submissionIntent.updateMany({
-    where: { job_key: job.id, status: { in: ['IN_FLIGHT', 'RECOVERING'] }, verified_at: null },
-    data: { status: 'FAILED', last_error: 'Reset by full autopilot resume after unverified in-flight submit' },
+  const possibleSubmit = await prisma.submissionIntent.count({
+    where: { job_key: job.id, status: { in: ['IN_FLIGHT', 'RECOVERING', 'VERIFIED'] } },
   });
+  if (possibleSubmit > 0) return null;
 
   const recyclable = await prisma.applyTask.findMany({
     where: {
@@ -107,7 +107,6 @@ async function ensureDurableApplyTask(job: {
           ApplyTaskStatus.BROWSER_RUNNING,
           ApplyTaskStatus.BLOCKED_HUMAN,
           ApplyTaskStatus.FAILED,
-          ApplyTaskStatus.SUBMIT_UNVERIFIED,
           ApplyTaskStatus.RETRY_SCHEDULED,
         ],
       },
@@ -125,9 +124,16 @@ async function ensureDurableApplyTask(job: {
         lease_until: null,
         worker_id: null,
         last_error: null,
+        attempt_count: 0,
+        attempt_phase: null,
+        phase_attempt_count: 0,
+        phase_started_at: null,
+        phase_deadline_at: null,
       },
     });
-    await Promise.all([...new Set(recyclable.map((task) => task.apply_run_id))].map((runId) => refreshApplyRunCounts(runId)));
+    const applyRunIds = [...new Set(recyclable.map((task) => task.apply_run_id))];
+    await resumeParentAutopilotRuns(applyRunIds);
+    await Promise.all(applyRunIds.map((runId) => refreshApplyRunCounts(runId)));
     return recyclable[0].apply_run_id;
   }
 
@@ -182,7 +188,7 @@ export async function POST(req: Request) {
   const jobs = await runAsOperator(() =>
     prisma.job.findMany({
       where: { id: { in: waitpoints.map((wp) => wp.job_key) } },
-      select: { id: true, user_id: true, title: true, company: true, status: true },
+      select: { id: true, user_id: true, title: true, company: true, status: true, url: true, apply_target: true },
     }),
   );
   const jobsById = new Map(jobs.map((job) => [job.id, job]));
@@ -207,7 +213,9 @@ export async function POST(req: Request) {
       skipped.push({ waitpointId: wp.id, jobKey: wp.job_key, reason: 'user_not_found' });
       continue;
     }
-    const credentials = await runWithTenant(user.id, () => ensureApplyAccountCredentials(user).catch(() => null));
+    const credentials = await runWithTenant(user.id, () =>
+      ensurePortalAccountCredentials(user, job.apply_target ?? job.url).catch(() => null),
+    );
     const applyEmail = credentials?.email ?? null;
     if (!credentials?.email || !credentials.password) {
       skipped.push({ waitpointId: wp.id, jobKey: wp.job_key, reason: 'apply_account_credentials_missing' });
@@ -237,7 +245,7 @@ export async function POST(req: Request) {
       const tasks = await prisma.applyTask.findMany({
         where: {
           job_id: wp.job_key,
-          status: { in: [ApplyTaskStatus.BLOCKED_HUMAN, ApplyTaskStatus.FAILED, ApplyTaskStatus.SUBMIT_UNVERIFIED] },
+          status: { in: REQUEUE_AFTER_INPUT_STATUSES },
         },
         select: { id: true, apply_run_id: true },
       });
@@ -251,9 +259,16 @@ export async function POST(req: Request) {
             lease_until: null,
             worker_id: null,
             last_error: null,
+            attempt_count: 0,
+            attempt_phase: null,
+            phase_attempt_count: 0,
+            phase_started_at: null,
+            phase_deadline_at: null,
           },
         });
-        await Promise.all([...new Set(tasks.map((task) => task.apply_run_id))].map((runId) => refreshApplyRunCounts(runId)));
+        const applyRunIds = [...new Set(tasks.map((task) => task.apply_run_id))];
+        await resumeParentAutopilotRuns(applyRunIds);
+        await Promise.all(applyRunIds.map((runId) => refreshApplyRunCounts(runId)));
       }
       await prisma.job.updateMany({
         where: { id: wp.job_key, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED'] } },

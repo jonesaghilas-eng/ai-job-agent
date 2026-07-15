@@ -40,7 +40,7 @@ However, the repository is **not production-ready today**. There are **critical 
 │                    ┌────────────┬────────┼──────────┬────────────┐      │
 │                    ▼            ▼        ▼          ▼            ▼      │
 │               SQLite      Browser Worker   Telegram   cron/      │      │
-│          (.nexus-local/   (Playwright +   poller    maintenance  │      │
+│          (.nexus-data/   (Playwright +   poller    maintenance  │      │
 │           nexus-v3.db)    Stagehand)       │         (launchd)    │      │
 │                           │                │                      │      │
 │                           ▼                ▼                      │      │
@@ -455,7 +455,7 @@ However, the repository is **not production-ready today**. There are **critical 
 **Tasks:**
 1. Add Zod schema validation for `app/api/v1/commands/route.ts`.
 2. Add `AiLog` write failure and `recordCost` failure to a structured warn log (not silent swallow).
-3. Refresh OpenRouter model prices/capabilities at least daily and cache in `.nexus-local/openrouter-prices.json`.
+3. Refresh OpenRouter model prices/capabilities at least daily and cache in `.nexus-data/openrouter-prices.json`.
 4. Add per-task, per-run, per-hour, per-day budget caps.
 5. Add explicit `maxCost` per routing decision and abort on overrun.
 6. Log every routing decision (model, provider, estimated cost, reason) to `AiLog`.
@@ -482,7 +482,7 @@ However, the repository is **not production-ready today**. There are **critical 
 - `app/api/ready/route.ts` (new)
 
 **Tasks:**
-1. Add a lightweight `lib/logger.ts` (pino or winston) with JSON output in `.nexus-local/`.
+1. Add a lightweight `lib/logger.ts` (pino or winston) with JSON output in `.nexus-data/`.
 2. Add `correlationId`/`runId`/`taskId` to every log line.
 3. Add `app/api/ready` route that checks DB, Keychain, and worker health.
 4. Add metrics endpoint (`app/api/metrics`) or local file with queue depth, success/failure/retry rates, model costs, browser outcomes.
@@ -516,7 +516,7 @@ However, the repository is **not production-ready today**. There are **critical 
 1. Create `.env.example` and `worker/.env.example` with all required/optional variables.
 2. Document install steps: `git clone`, `npm install`, `mac-app/migrate-secrets-to-keychain.sh`, `./script/build_and_run.sh --verify`.
 3. Document upgrade path: backup, build, restart, verify `/api/ready`.
-4. Document rollback: restore from `.nexus-local/backups/`, revert `git` branch.
+4. Document rollback: restore from `.nexus-data/backups/`, revert `git` branch.
 5. Document recovery: stuck task, worker crash, database repair, credential rotation.
 6. Remove `mac-app/docker-compose.local.yml` or move to `docs/legacy/`.
 7. Update `worker/README.md` to remove Railway references.
@@ -722,7 +722,7 @@ With one senior engineer, **3–5 weeks** is realistic. Parallel work on Phases 
 
 2. **Database rollback:**
    - `mac-app/backup-local-data.sh` creates timestamped SQLite backups before every build.
-   - Restore: `cp .nexus-local/backups/sqlite/<timestamp>/nexus-v3.db .nexus-local/nexus-v3.db`.
+   - Restore: `cp .nexus-data/backups/sqlite/<timestamp>/nexus-v3.db .nexus-data/nexus-v3.db`.
    - Test restores on a copy before relying on them.
 
 3. **launchd rollback:**

@@ -5,14 +5,14 @@
  * requeues any blocked jobs.
  */
 
-import { generateText } from 'ai';
 import { z } from 'zod';
-import { resolveModel } from '../ai';
+import { runObject } from '../ai';
 import { resolveLlmForUser } from '../ai-tasks';
 import { parsePreferences, sanitizePreferences } from '../preferences';
 import { mutatePreferences } from '../preferences-store';
 import { answerWaitpoint, latestOpenQuestion } from './answer-waitpoint';
 import type { User } from '@prisma/client';
+import { upsertCandidateAnswer } from '../profile-memory';
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9åäö]+/g, '_').replace(/^_|_$/g, '').slice(0, 40);
 
@@ -29,6 +29,25 @@ interface FieldNeed {
   label: string;
 }
 
+const TRANSIENT_ANSWER = /verifieringskod|bekräftelsekod|engångskod|e-?postkod|sms[-\s]?kod|2fa|mfa|magic link|bankid|one[-\s]?time|otp/i;
+
+function deterministicAnswer(message: string, needs: FieldNeed[]): { key: string; label: string; value: string }[] {
+  const value = message.trim();
+  if (!value || /^(status|hjälp|help|\/status|\/help|hoppa över|skip)$/i.test(value)) return [];
+  if (needs.length === 1 && !value.endsWith('?')) return [{ ...needs[0], value }];
+
+  const lines = value.split(/\n+/).map((line) => line.trim()).filter(Boolean);
+  return lines.flatMap((line, index) => {
+    const numbered = line.match(/^\d+[.)]\s*(.+)$/);
+    if (numbered && needs[index]) return [{ ...needs[index], value: numbered[1].trim() }];
+    const pair = line.match(/^([^:]{2,120}):\s*(.+)$/);
+    if (!pair) return [];
+    const label = pair[1].trim();
+    const need = needs.find((candidate) => candidate.label.toLowerCase() === label.toLowerCase() || slug(candidate.label) === slug(label));
+    return need ? [{ ...need, value: pair[2].trim() }] : [];
+  });
+}
+
 async function detectIntentAndFields(
   user: User,
   message: string,
@@ -36,13 +55,17 @@ async function detectIntentAndFields(
 ): Promise<{ intent: 'answer' | 'question' | 'skip' | 'greeting' | 'unrelated' | 'unclear'; fields?: { key: string; label: string; value: string }[] }> {
   const llm = await resolveLlmForUser(user);
   if (!llm || !llm.score.apiKey) {
-    return { intent: needs.length ? 'answer' : 'unrelated', fields: [] };
+    const fields = deterministicAnswer(message, needs);
+    return fields.length ? { intent: 'answer', fields } : { intent: needs.length ? 'unclear' : 'unrelated' };
   }
 
   const prefs = parsePreferences(user.preferences_json);
   const facts = prefs.facts.slice(-10).map((f) => `${f.label}: ${f.value}`).join('\n');
 
-  const model = resolveModel(llm.score);
+  const intentSchema = z.object({
+    intent: z.enum(['answer', 'question', 'skip', 'greeting', 'unrelated', 'unclear']),
+    fields: z.array(z.object({ label: z.string(), value: z.string() })).default([]),
+  });
   const system = [
     'Du tolkar användarens korta Telegram-meddelande i kontexten av en autonom jobbansökningsagent.',
     'Avgör avsikten och extrahera eventuella svar på efterfrågade fält. Svara alltid med giltig JSON.',
@@ -65,10 +88,13 @@ async function detectIntentAndFields(
   ].join('\n');
 
   try {
-    const { text } = await generateText({ model, system, prompt });
-    const jsonMatch = text.match(/\{[\s\S]*\}/);
-    const parsed = jsonMatch ? JSON.parse(jsonMatch[0]) : null;
-    if (!parsed || typeof parsed.intent !== 'string') return { intent: 'unclear' };
+    const { object: parsed } = await runObject(llm.score, {
+      schema: intentSchema,
+      system,
+      prompt,
+      tags: ['telegram_answer'],
+      budget: { runId: `telegram:${user.id}`, node: 'TELEGRAM_ANSWER', maxUsd: 0.005 },
+    });
 
     const intent = ['answer', 'question', 'skip', 'greeting', 'unrelated', 'unclear'].includes(parsed.intent)
       ? (parsed.intent as TelegramAnswerResult['intent'])
@@ -106,6 +132,7 @@ export async function handleTelegramAnswer(user: User, message: string): Promise
   }
 
   const { intent, fields } = await detectIntentAndFields(user, message, needs);
+  const resolvedFields = fields?.length ? fields : deterministicAnswer(message, needs);
 
   if (intent === 'greeting') {
     return { intent, reply: 'Hej! Säg till om du vill ha status, köra fler ansökningar, eller svara på en väntande fråga.' };
@@ -127,33 +154,42 @@ export async function handleTelegramAnswer(user: User, message: string): Promise
     return { intent, reply: 'Jag är inte säker på om det är ett svar på en väntande fråga. Om du vill svara på en blockerad fråga, upprepa bara svaret. Du kan också skriva "status" eller "hjälp".' };
   }
 
-  if (!fields || fields.length === 0) {
+  if (!resolvedFields || resolvedFields.length === 0) {
     return { intent: 'unclear', reply: 'Jag kunde inte matcha ditt svar mot någon väntande fråga. Skriv svaret tydligt, eller skriv "hoppa över".' };
   }
 
   // Persist reusable answers to the profile first, then resolve the waitpoint if any.
-  const answeredKeys = new Set(fields.map((field) => field.key));
+  const persistentFields = resolvedFields.filter((field) => !TRANSIENT_ANSWER.test(field.label));
+  const answeredKeys = new Set(persistentFields.map((field) => field.key));
   await mutatePreferences(user.id, (latest) => {
     const profile = { ...latest.apply_profile };
-    for (const field of fields) profile[field.key] = field.value.slice(0, 300);
+    for (const field of persistentFields) profile[field.key] = field.value.slice(0, 300);
     const remainingRequests = latest.apply_requests.filter((request) => !answeredKeys.has(request.key));
     return sanitizePreferences({ apply_profile: profile, apply_requests: remainingRequests }, latest);
   });
+  await Promise.all(persistentFields.map((field) => upsertCandidateAnswer({
+    userId: user.id,
+    question: field.label,
+    answer: field.value.slice(0, 500),
+    source: 'telegram',
+    verified: true,
+    confidence: 1,
+  })));
 
   let requeued = 0;
   if (waitpoint) {
     const res = await answerWaitpoint(
       user.id,
       waitpoint.id,
-      fields.map((f) => ({ label: f.label, value: f.value })),
+      resolvedFields.map((f) => ({ label: f.label, value: f.value, transient: TRANSIENT_ANSWER.test(f.label) })),
     );
     requeued = res.requeued;
   }
 
-  const savedLabels = fields.map((f) => f.label).join(', ');
+  const savedLabels = resolvedFields.map((f) => f.label).join(', ');
   return {
     intent: 'answer',
-    saved: fields.map((f) => f.label),
+    saved: resolvedFields.map((f) => f.label),
     requeued,
     reply: `Sparade: ${savedLabels}. ${requeued > 0 ? `Återköade ${requeued} jobb.` : ''}`.trim(),
   };

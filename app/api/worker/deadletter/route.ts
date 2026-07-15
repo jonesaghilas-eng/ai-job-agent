@@ -3,9 +3,31 @@ import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
 import { recordEvent, JobEventType } from '@/lib/events';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+
+async function externalizeScreenshot(jobKey: string, diagnostics: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const next = { ...diagnostics };
+  const screenshot = typeof next.screenshot === 'string' ? next.screenshot : null;
+  delete next.screenshot;
+  if (!screenshot) return next;
+  const match = screenshot.match(/^data:image\/(jpeg|png);base64,([\s\S]+)$/);
+  if (!match) return next;
+  const buffer = Buffer.from(match[2], 'base64');
+  if (buffer.length === 0 || buffer.length > 600_000) return next;
+  const directory = path.join(os.homedir(), '.nexus-data', 'diagnostics');
+  await fs.mkdir(directory, { recursive: true });
+  const extension = match[1] === 'png' ? 'png' : 'jpg';
+  const filename = `${jobKey.replace(/[^a-zA-Z0-9-]/g, '')}-${Date.now()}.${extension}`;
+  await fs.writeFile(path.join(directory, filename), buffer);
+  next.screenshotPath = `.nexus-data/diagnostics/${filename}`;
+  next.screenshotBytes = buffer.length;
+  return next;
+}
 
 /**
  * The worker tried hard (retries/fallbacks) and still couldn't finish a job. It
@@ -29,10 +51,11 @@ export async function POST(req: Request) {
 
   try {
     await withJobOwner(body.jobKey, async () => {
+      const diagnostics = await externalizeScreenshot(body.jobKey!, body.diagnostics ?? {});
       await prisma.deadLetter.create({
         data: {
           task_type: 'BROWSER_APPLY',
-          payload: { jobKey: body.jobKey, step: body.step ?? null, ...(body.diagnostics ?? {}) },
+          payload: { jobKey: body.jobKey, step: body.step ?? null, ...diagnostics },
           attempts: 1,
           last_error: body.error ?? null,
         },

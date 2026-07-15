@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
 import { prisma } from './db';
-import { runWithTenant } from './tenant';
+import { runAsOperator, runWithTenant } from './tenant';
 import { getProfile, getApplyProfile, getProfileByUserId, setPersonal, setContact, setEducation, setWork, setSkills, setLanguages, setCoverLetters, setAnswers, nodeText, scoreRelevance } from './profile';
+import { upsertCandidateAnswer, upsertCandidateFact } from './profile-memory';
 import type { User } from '@prisma/client';
 
 let user: User;
@@ -90,6 +91,52 @@ test('getProfile and getApplyProfile read from ProfileNode and User', async () =
 
 test('getProfileByUserId throws for missing user', async () => {
   await assert.rejects(getProfileByUserId('nonexistent-user'));
+});
+
+test('getApplyProfile never mixes canonical memory between users in operator mode', async () => {
+  const other = await prisma.user.create({
+    data: { name: 'Bertil Berg', email: 'bertil@example.com', cv_text: 'Säljare' },
+  });
+  await runWithTenant(user.id, async () => {
+    await upsertCandidateFact({
+      userId: user.id,
+      key: 'city',
+      value: 'Göteborg',
+      source: 'test',
+      verified: true,
+    });
+    await upsertCandidateAnswer({
+      userId: user.id,
+      question: 'Kan du arbeta helger?',
+      answer: 'Ja, enligt överenskommelse',
+      aliases: ['Helgarbete'],
+      source: 'test',
+      verified: true,
+    });
+  });
+  await runWithTenant(other.id, async () => {
+    await upsertCandidateFact({
+      userId: other.id,
+      key: 'phone',
+      value: '+46 70 999 99 99',
+      source: 'test',
+      verified: true,
+    });
+    await upsertCandidateAnswer({
+      userId: other.id,
+      question: 'Har du truckkort?',
+      answer: 'Ja',
+      source: 'test',
+      verified: true,
+    });
+  });
+
+  const apply = await runAsOperator(() => getApplyProfile(user));
+  assert.strictEqual(apply.city, 'Göteborg');
+  assert.strictEqual(apply.kan_du_arbeta_helger, 'Ja, enligt överenskommelse');
+  assert.strictEqual(apply.helgarbete, 'Ja, enligt överenskommelse');
+  assert.strictEqual(apply.phone, '+46 70 123 45 67');
+  assert.strictEqual(apply.har_du_truckkort, undefined);
 });
 
 after(async () => {

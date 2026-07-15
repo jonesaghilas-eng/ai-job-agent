@@ -1,39 +1,445 @@
-import type { SubmissionIntent } from '@prisma/client';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { Prisma, type SubmissionIntent } from '@prisma/client';
 import { prisma } from '../db';
 import { recordEvent, JobEventType } from '../events';
 import { hasResolvedWaitpoint, WaitpointKind } from '../waitpoint';
+import { parsePreferences } from '../preferences';
+import { getAutonomyPolicy, canPerformRight, policyHash as autonomyPolicyHash } from '../autonomy/policy';
 
 /**
- * External side-effect boundary for submitting an application.
+ * Irreversible submission boundary.
  *
- * Honest framing: we cannot guarantee *exactly-once* against the outside world
- * (an email provider or ATS may have accepted a request we never saw the ack
- * for). What we CAN guarantee is **at-most-once inside our system** plus a
- * **verify-on-resume** step that closes the "crashed after the external call,
- * before we recorded success" window.
+ * Browser submission is a capability flow:
+ * PREPARED -> (daily quota + consumed FINAL_SUBMIT grant) -> IN_FLIGHT
+ *            -> VERIFIED only with qualifying host evidence
+ *            -> SUBMIT_UNVERIFIED for every ambiguous outcome.
  *
- * Two-phase marker:
- *   PREPARED ──(claim, BEFORE the external call)──▶ IN_FLIGHT ──(success)──▶ VERIFIED
- *
- * If a run crashes while IN_FLIGHT, the next attempt does NOT blind-retry: it
- * runs the caller's `verify()` to learn whether the application actually landed.
- * If it did → finalize. If it didn't → safe to perform once. If we can't verify
- * (no verifier) → we stop and ask a human rather than risk a double-submit.
- *
- * §A.2 (Execution Fidelity Layer): in BROWSER_ASSISTED mode the boundary refuses
- * to go IN_FLIGHT unless a CONFIRM_SUBMIT waitpoint has been resolved by a human.
+ * `claim-submit` consumes the one-use grant before returning it to the worker.
+ * This is deliberate: transferring the token is the authorization for exactly
+ * one immediate click, and a second claim cannot issue another token.
  */
 
 export type SubmissionMode = 'API_AUTO' | 'BROWSER_ASSISTED' | 'HUMAN_ONLY';
+export type EvidenceStrength = 'STRONG' | 'MEDIUM' | 'WEAK';
+
+export const FINAL_SUBMIT_GRANT_TTL_MS = 45_000;
+export const DEFAULT_DAILY_SUBMIT_CAP = 3;
+
+export type SubmissionEvidenceInput = {
+  // Accepted for wire compatibility, but never trusted. The server recomputes it.
+  strength?: EvidenceStrength | string;
+  source?: string;
+  type?: string;
+  value?: string;
+  hash?: string;
+  correlationKey?: string;
+};
+
+export type ClassifiedSubmissionEvidence = {
+  source: string;
+  type: string;
+  strength: EvidenceStrength;
+  correlationKey: string | null;
+  evidenceHash: string;
+  hostObserved: boolean;
+};
+
+export type FinalSubmitGrant = {
+  token: string;
+  kind: 'FINAL_SUBMIT';
+  grantId: string;
+  intentId: string;
+  userId: string;
+  jobKey: string;
+  taskId?: string;
+  attempt?: number;
+  workerId: string | null;
+  leaseSnapshot: string | null;
+  fenceSnapshot: string | null;
+  fenceGeneration: number | null;
+  cancelEpoch: number | null;
+  policyHash: string;
+  factHash: string | null;
+  documentHash: string | null;
+  snapshotHash: string;
+  quotaReservationId: string;
+  dayKey: string;
+  slot: number;
+  cap: number;
+  origin: string;
+  ttlMs: number;
+  issuedAt: string;
+  expiresAt: string;
+};
+
+export type ClaimSubmitBinding = {
+  userId?: string;
+  taskId?: string;
+  attempt?: number;
+  workerId?: string;
+  leaseToken?: string;
+  browserFence?: string;
+  browserLeaseGeneration?: number;
+  cancelEpoch?: number;
+  policyHash?: string;
+  factHash?: string;
+  documentHash?: string;
+  origin?: string;
+};
+
+export type ClaimResult =
+  | { ok: true; intent: SubmissionIntent; intentId: string; grant: FinalSubmitGrant }
+  | {
+      ok: false;
+      reason:
+        | 'already_verified'
+        | 'no_commit'
+        | 'in_flight'
+        | 'quota_disabled'
+        | 'quota_exceeded'
+        | 'stale_snapshot'
+        | 'invalid_origin'
+        | 'autonomy_submit_not_consented';
+    };
+
+export type ConfirmGrantResult =
+  | {
+      ok: true;
+      intent: SubmissionIntent;
+      applyRunIds: string[];
+      evidence: { strong: number; independentMedium: number };
+    }
+  | {
+      ok: false;
+      reason:
+        | 'no_intent'
+        | 'intent_mismatch'
+        | 'grant_missing'
+        | 'grant_not_consumed'
+        | 'grant_snapshot_mismatch'
+        | 'evidence_not_qualified';
+      intent?: SubmissionIntent;
+      applyRunIds: string[];
+    };
 
 export type SubmitOutcome =
   | { status: 'VERIFIED'; intent: SubmissionIntent; externalRef?: string }
   | { status: 'ALREADY_VERIFIED'; intent: SubmissionIntent }
-  | { status: 'BLOCKED_NO_COMMIT'; intent: SubmissionIntent } // browser mode, human hasn't confirmed
-  | { status: 'NEEDS_VERIFICATION'; intent: SubmissionIntent }; // crashed IN_FLIGHT, can't auto-verify
+  | { status: 'SUBMIT_UNVERIFIED'; intent: SubmissionIntent; externalRef?: string }
+  | { status: 'BLOCKED_NO_COMMIT'; intent: SubmissionIntent }
+  | { status: 'NEEDS_VERIFICATION'; intent: SubmissionIntent };
+
+type GrantRow = {
+  id: string;
+  user_id: string;
+  intent_id: string;
+  quota_reservation_id: string;
+  token_hash: string;
+  kind: string;
+  status: string;
+  job_key: string;
+  task_id: string | null;
+  attempt: number | bigint | null;
+  worker_id: string | null;
+  lease_snapshot: string | null;
+  fence_snapshot: string | null;
+  cancel_epoch: number | bigint | null;
+  policy_hash: string;
+  fact_hash: string | null;
+  document_hash: string | null;
+  origin: string;
+  snapshot_hash: string;
+  ttl_ms: number | bigint;
+  issued_at: Date | string;
+  expires_at: Date | string;
+  consumed_at: Date | string;
+  completed_at: Date | string | null;
+};
+
+type QuotaRow = {
+  id: string;
+  user_id: string;
+  intent_id: string;
+  day_key: string;
+  slot: number | bigint;
+  daily_cap: number | bigint;
+  status: string;
+};
+
+type Snapshot = {
+  userId: string;
+  jobKey: string;
+  taskId: string | null;
+  attempt: number | null;
+  workerId: string | null;
+  leaseSnapshot: string | null;
+  fenceSnapshot: string | null;
+  fenceGeneration: number | null;
+  cancelEpoch: number | null;
+  policyHash: string;
+  factHash: string | null;
+  documentHash: string | null;
+  origin: string;
+};
+
+class ClaimAbort extends Error {
+  constructor(readonly reason: Extract<ClaimResult, { ok: false }>['reason']) {
+    super(reason);
+  }
+}
+
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, nested]) => [key, canonical(nested)]),
+    );
+  }
+  return value;
+}
+
+function sha256(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function hashSnapshot(value: unknown): string {
+  return sha256(JSON.stringify(canonical(value)));
+}
+
+function encodeLeaseSnapshot(fenceToken: string, generation: number): string {
+  return `v1:${generation}:${sha256(fenceToken)}`;
+}
+
+function decodeLeaseSnapshot(value: string | null): { generation: number; tokenHash: string } | null {
+  const match = value?.match(/^v1:(\d+):([a-f0-9]{64})$/);
+  if (!match) return null;
+  const generation = Number(match[1]);
+  return Number.isSafeInteger(generation) && generation >= 1
+    ? { generation, tokenHash: match[2] }
+    : null;
+}
+
+function normalizedToken(value: unknown): string {
+  return typeof value === 'string'
+    ? value.trim().toUpperCase().replace(/[^A-Z0-9_]+/g, '_').slice(0, 80)
+    : '';
+}
+
+function normalizeOrigin(value: string | null | undefined): string | null {
+  if (!value) return null;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeExternalRef(value: string | undefined, fallbackOrigin: string): string {
+  if (!value) return fallbackOrigin;
+  const origin = normalizeOrigin(value);
+  if (origin) return origin;
+  return value.trim().slice(0, 180);
+}
+
+function isStableExternalReference(value: string | undefined): value is string {
+  if (!value) return false;
+  const trimmed = value.trim();
+  return trimmed.length >= 8
+    && trimmed.length <= 180
+    && !normalizeOrigin(trimmed)
+    && !/\s/.test(trimmed);
+}
+
+function dateValue(value: Date | string): Date {
+  return value instanceof Date ? value : new Date(value);
+}
+
+function numberValue(value: number | bigint | null): number | null {
+  return value === null ? null : Number(value);
+}
+
+function rawPreference(json: string | null | undefined, key: string): unknown {
+  if (!json) return undefined;
+  try {
+    const parsed = JSON.parse(json) as Record<string, unknown>;
+    return parsed[key];
+  } catch {
+    return undefined;
+  }
+}
 
 export function submissionKey(jobKey: string): string {
   return `submit:${jobKey}`;
+}
+
+export function stockholmDayKey(date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/Stockholm',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((item) => item.type === type)?.value ?? '';
+  return `${part('year')}-${part('month')}-${part('day')}`;
+}
+
+export function effectiveDailySubmitCap(
+  preferencesJson: string | null | undefined,
+  configuredValue: string | undefined = process.env.NEXUS_DAILY_SUBMIT_CAP,
+): number {
+  const configuredNumber = configuredValue === undefined ? DEFAULT_DAILY_SUBMIT_CAP : Number(configuredValue);
+  const configured = configuredValue === undefined
+    ? DEFAULT_DAILY_SUBMIT_CAP
+    : Number.isSafeInteger(configuredNumber) && configuredNumber >= 0
+      ? Math.min(configuredNumber, DEFAULT_DAILY_SUBMIT_CAP)
+      : 0; // explicit malformed configuration must fail closed
+  const userValue = rawPreference(preferencesJson, 'daily_apply_cap');
+  if (typeof userValue !== 'number' || !Number.isSafeInteger(userValue) || userValue < 0) return configured;
+  return Math.min(configured, userValue, DEFAULT_DAILY_SUBMIT_CAP);
+}
+
+export class SubmitQuotaUnavailableError extends Error {
+  constructor(readonly reason: 'quota_disabled' | 'quota_exceeded') {
+    super(reason);
+  }
+}
+
+export type ReservedSubmitQuota = {
+  reservationId: string;
+  dayKey: string;
+  slot: number;
+  cap: number;
+  reservedAt: Date;
+};
+
+/**
+ * Shared browser/email quota primitive. The caller must first perform a write
+ * in the same transaction (normally the intent state claim), which serializes
+ * SQLite writers before this function counts and occupies a unique daily slot.
+ */
+export async function reserveDailySubmitQuota(
+  tx: Prisma.TransactionClient,
+  args: {
+    userId: string;
+    intentId: string;
+    preferencesJson?: string | null;
+    now?: Date;
+  },
+): Promise<ReservedSubmitQuota> {
+  const cap = effectiveDailySubmitCap(args.preferencesJson);
+  if (cap === 0) throw new SubmitQuotaUnavailableError('quota_disabled');
+
+  const dayKey = stockholmDayKey(args.now);
+  const slots = await tx.$queryRaw<Array<{ slot: number | bigint }>>(Prisma.sql`
+    SELECT "slot"
+    FROM "SubmitQuotaReservation"
+    WHERE "user_id" = ${args.userId}
+      AND "day_key" = ${dayKey}
+      AND "status" IN ('RESERVED', 'COMMITTED', 'POSSIBLY_COMMITTED')
+    ORDER BY "slot" ASC
+  `);
+  const used = new Set(slots.map((row) => Number(row.slot)));
+  let slot = 1;
+  while (slot <= cap && used.has(slot)) slot += 1;
+  if (slot > cap) throw new SubmitQuotaUnavailableError('quota_exceeded');
+
+  const reservationId = randomUUID();
+  const reservedAt = args.now ?? new Date();
+  await tx.$executeRaw(Prisma.sql`
+    INSERT INTO "SubmitQuotaReservation" (
+      "id", "user_id", "intent_id", "day_key", "slot", "daily_cap",
+      "status", "reserved_at", "committed_at"
+    ) VALUES (
+      ${reservationId}, ${args.userId}, ${args.intentId}, ${dayKey}, ${slot}, ${cap},
+      'RESERVED', ${reservedAt}, NULL
+    )
+  `);
+  return { reservationId, dayKey, slot, cap, reservedAt };
+}
+
+export function finalSubmitGrantExpiry(issuedAt: Date): Date {
+  return new Date(issuedAt.getTime() + FINAL_SUBMIT_GRANT_TTL_MS);
+}
+
+const DIGEST_PATTERN = /^(?:[a-f0-9]{64}|[A-Za-z0-9_-]{43})$/;
+const WEAK_EVIDENCE_TYPES = new Set([
+  'MODEL_CLAIM',
+  'GENERAL_TEXT',
+  'CONFIRMATION_URL',
+  'URL',
+  'SCREENSHOT',
+  'SINGLE_SCREENSHOT',
+]);
+
+/** Classify host evidence. The caller-provided `strength` is intentionally ignored. */
+export function classifySubmissionEvidence(
+  input: SubmissionEvidenceInput,
+  jobKey: string,
+  grantId = '',
+): ClassifiedSubmissionEvidence {
+  const source = normalizedToken(input.source) || 'UNKNOWN';
+  const type = normalizedToken(input.type) || 'UNKNOWN';
+  const correlationKey = typeof input.correlationKey === 'string' ? input.correlationKey.trim().slice(0, 160) : '';
+  const suppliedHash = typeof input.hash === 'string' ? input.hash.trim().replace(/^sha256:/i, '') : '';
+  const safeValue = typeof input.value === 'string' && !normalizeOrigin(input.value)
+    ? input.value.trim().slice(0, 180)
+    : '';
+  const contentDigest = DIGEST_PATTERN.test(suppliedHash)
+    ? suppliedHash.toLowerCase()
+    : safeValue
+      ? sha256(safeValue)
+      : '';
+  const jobBound = correlationKey === jobKey || correlationKey === sha256(jobKey);
+  const hostObserved = ['HOST_NETWORK', 'HOST_DOM', 'PORTAL_APPLICATION_LIST', 'GMAIL_API', 'HUMAN'].includes(source);
+
+  let strength: EvidenceStrength = 'WEAK';
+  if (hostObserved && jobBound && contentDigest && !WEAK_EVIDENCE_TYPES.has(type)) {
+    if (
+      (source === 'HOST_NETWORK' && type === 'SUBMISSION_RECEIPT')
+      || (source === 'PORTAL_APPLICATION_LIST' && type === 'PORTAL_APPLICATION_ID')
+      || (source === 'GMAIL_API' && type === 'GMAIL_RECEIPT')
+      || (source === 'HUMAN' && type === 'MANUAL_CONFIRMATION')
+    ) {
+      strength = 'STRONG';
+    } else if (
+      (source === 'HOST_DOM' && (type === 'THANK_YOU_PAGE' || type === 'PORTAL_STATUS'))
+      || (source === 'HOST_NETWORK' && type === 'SUBMISSION_RESPONSE')
+      || (source === 'PORTAL_APPLICATION_LIST' && type === 'PORTAL_STATUS')
+    ) {
+      strength = 'MEDIUM';
+    }
+  }
+
+  return {
+    source,
+    type,
+    strength,
+    correlationKey: correlationKey || null,
+    evidenceHash: sha256(JSON.stringify(canonical({
+      grantId,
+      jobKey,
+      source,
+      type,
+      correlationKey,
+      contentDigest: contentDigest || sha256('missing'),
+    }))),
+    hostObserved,
+  };
+}
+
+export function submissionEvidenceQualification(
+  evidence: Array<Pick<ClassifiedSubmissionEvidence, 'strength' | 'source' | 'evidenceHash'>>,
+): { qualified: boolean; strong: number; independentMedium: number } {
+  const unique = new Map(evidence.map((item) => [item.evidenceHash, item]));
+  const strong = [...unique.values()].filter((item) => item.strength === 'STRONG').length;
+  const independentMedium = new Set(
+    [...unique.values()].filter((item) => item.strength === 'MEDIUM').map((item) => item.source),
+  ).size;
+  return { qualified: strong >= 1 || independentMedium >= 2, strong, independentMedium };
 }
 
 async function ensureIntent(jobKey: string, mode: SubmissionMode): Promise<SubmissionIntent> {
@@ -45,56 +451,102 @@ async function ensureIntent(jobKey: string, mode: SubmissionMode): Promise<Submi
   });
 }
 
+async function insertStrongExternalEvidence(
+  tx: Prisma.TransactionClient,
+  intent: SubmissionIntent,
+  externalRef: string,
+  grantId?: string,
+): Promise<void> {
+  const evidenceHash = sha256(`external:${intent.id}:${externalRef}`);
+  await tx.$executeRaw(Prisma.sql`
+    INSERT OR IGNORE INTO "SubmissionEvidence" (
+      "id", "user_id", "intent_id", "grant_id", "evidence_type", "source",
+      "strength", "correlation_key", "evidence_hash", "host_observed",
+      "reference", "confidence", "raw_snapshot", "collected_at", "created_at"
+    ) VALUES (
+      ${randomUUID()}, ${intent.user_id}, ${intent.id}, ${grantId ?? null}, 'GMAIL_RECEIPT', 'GMAIL_API',
+      'STRONG', ${intent.job_key}, ${evidenceHash}, true,
+      ${externalRef.slice(0, 180)}, 1.0, NULL, ${new Date()}, ${new Date()}
+    )
+  `);
+}
+
 async function finalizeVerified(intent: SubmissionIntent, externalRef?: string): Promise<SubmissionIntent> {
-  const updated = await prisma.submissionIntent.update({
-    where: { id: intent.id },
-    data: { status: 'VERIFIED', verified_at: new Date(), external_ref: externalRef ?? intent.external_ref },
+  if (!isStableExternalReference(externalRef)) {
+    throw new Error('A stable non-URL external receipt is required before VERIFIED');
+  }
+  return prisma.$transaction(async (tx) => {
+    const grants = await tx.$queryRaw<Array<{ id: string; quota_reservation_id: string }>>(Prisma.sql`
+      SELECT "id", "quota_reservation_id"
+      FROM "SideEffectGrant"
+      WHERE "user_id" = ${intent.user_id}
+        AND "intent_id" = ${intent.id}
+        AND "kind" = 'FINAL_SUBMIT'
+        AND "status" IN ('CONSUMED', 'POSSIBLY_COMMITTED')
+      ORDER BY "issued_at" DESC
+      LIMIT 1
+    `);
+    const grant = grants[0];
+    await insertStrongExternalEvidence(tx, intent, externalRef, grant?.id);
+    const claimed = await tx.submissionIntent.updateMany({
+      where: { id: intent.id, status: { not: 'VERIFIED' } },
+      data: {
+        status: 'VERIFIED',
+        verified_at: new Date(),
+        external_ref: externalRef.slice(0, 180),
+        last_error: null,
+      },
+    });
+    const updated = await tx.submissionIntent.findUniqueOrThrow({ where: { id: intent.id } });
+    if (claimed.count > 0) {
+      if (grant) {
+        await tx.$executeRaw(Prisma.sql`
+          UPDATE "SideEffectGrant"
+          SET "status" = 'VERIFIED', "completed_at" = ${new Date()}
+          WHERE "id" = ${grant.id}
+        `);
+        await tx.$executeRaw(Prisma.sql`
+          UPDATE "SubmitQuotaReservation"
+          SET "status" = 'COMMITTED', "committed_at" = ${new Date()}
+          WHERE "id" = ${grant.quota_reservation_id}
+        `);
+      }
+      await tx.jobEvent.create({
+        data: {
+          job_key: intent.job_key,
+          type: JobEventType.SUBMITTED,
+          payload: { intent_id: intent.id, mode: intent.mode, external_ref: updated.external_ref },
+          source: 'system',
+        },
+      });
+    }
+    return updated;
   });
-  await recordEvent({
-    jobKey: intent.job_key,
-    type: JobEventType.SUBMITTED,
-    payload: { intent_id: intent.id, mode: intent.mode, external_ref: updated.external_ref },
-    source: 'system',
-  });
-  return updated;
 }
 
 /**
- * Run a submission through the two-phase boundary.
- *
- * @param perform the external side effect (send email / submit form). Called at
- *   most once per landed submission. Returns an optional provider reference.
- * @param verify  OPTIONAL idempotent check answering "did this already land?".
- *   Used only on the crash-resume path. Omit it for channels with no safe check
- *   (then a crashed IN_FLIGHT becomes NEEDS_VERIFICATION → human confirms).
+ * API/email two-phase boundary. Browser workers use claimSubmit plus
+ * confirmSubmittedWithGrant below.
  */
 export async function submitWithBoundary(args: {
   jobKey: string;
   mode: SubmissionMode;
   perform: () => Promise<{ externalRef?: string }>;
   verify?: () => Promise<{ landed: boolean; externalRef?: string }>;
+  deferExternalVerification?: boolean;
 }): Promise<SubmitOutcome> {
   const intent = await ensureIntent(args.jobKey, args.mode);
 
-  // Already done — exactly-once-in-system: never perform twice.
-  if (intent.status === 'VERIFIED') {
-    return { status: 'ALREADY_VERIFIED', intent };
-  }
+  if (intent.status === 'VERIFIED') return { status: 'ALREADY_VERIFIED', intent };
 
-  // Crash-resume: a prior attempt went IN_FLIGHT and we never recorded success.
-  // Verify instead of blind-retrying.
-  if (intent.status === 'IN_FLIGHT') {
-    if (!args.verify) {
-      return { status: 'NEEDS_VERIFICATION', intent };
-    }
+  if (intent.status === 'IN_FLIGHT' || intent.status === 'SUBMIT_UNVERIFIED') {
+    if (!args.verify) return { status: 'NEEDS_VERIFICATION', intent };
     const check = await args.verify();
-    if (check.landed) {
+    if (check.landed && check.externalRef) {
       const done = await finalizeVerified(intent, check.externalRef);
       return { status: 'VERIFIED', intent: done, externalRef: done.external_ref ?? undefined };
     }
-    // Confirmed it didn't land → atomically claim recovery so two concurrent
-    // recoveries can't both perform(). Exactly one wins IN_FLIGHT -> RECOVERING;
-    // the loser (or a later arrival seeing RECOVERING) gets NEEDS_VERIFICATION.
+    if (check.landed) return { status: 'NEEDS_VERIFICATION', intent };
     const reclaim = await prisma.submissionIntent.updateMany({
       where: { id: intent.id, status: 'IN_FLIGHT' },
       data: { status: 'RECOVERING' },
@@ -104,43 +556,56 @@ export async function submitWithBoundary(args: {
       if (fresh.status === 'VERIFIED') return { status: 'ALREADY_VERIFIED', intent: fresh };
       return { status: 'NEEDS_VERIFICATION', intent: fresh };
     }
-    // We hold the recovery claim (status RECOVERING) — fall through to perform once.
   }
 
-  // §A.2 hard boundary: browser submissions require an explicit human commit.
   if (args.mode === 'BROWSER_ASSISTED') {
     const committed = await hasResolvedWaitpoint(args.jobKey, WaitpointKind.CONFIRM_SUBMIT);
-    if (!committed) {
-      return { status: 'BLOCKED_NO_COMMIT', intent };
-    }
+    if (!committed) return { status: 'BLOCKED_NO_COMMIT', intent };
   }
 
-  // Claim atomically and write the IN_FLIGHT marker BEFORE the external call.
-  // Only one caller can move PREPARED/FAILED -> IN_FLIGHT; concurrent callers lose.
   if (intent.status !== 'IN_FLIGHT') {
     const claim = await prisma.submissionIntent.updateMany({
       where: { id: intent.id, status: { in: ['PREPARED', 'FAILED'] } },
       data: { status: 'IN_FLIGHT', in_flight_at: new Date() },
     });
     if (claim.count === 0) {
-      // Lost the race; re-read and report current state honestly.
       const fresh = await prisma.submissionIntent.findUniqueOrThrow({ where: { id: intent.id } });
       if (fresh.status === 'VERIFIED') return { status: 'ALREADY_VERIFIED', intent: fresh };
       return { status: 'NEEDS_VERIFICATION', intent: fresh };
     }
   }
 
-  // The external side effect. From here, a crash leaves status IN_FLIGHT and the
-  // next attempt will verify rather than re-send.
   try {
     const result = await args.perform();
+    if (args.deferExternalVerification || !result.externalRef) {
+      const pending = await prisma.submissionIntent.update({
+        where: { id: intent.id },
+        data: {
+          status: 'SUBMIT_UNVERIFIED',
+          external_ref: result.externalRef?.slice(0, 180) ?? intent.external_ref,
+          last_error: result.externalRef ? null : 'No qualifying provider acknowledgement',
+        },
+      });
+      await recordEvent({
+        jobKey: args.jobKey,
+        type: JobEventType.WORKER_STEP,
+        payload: {
+          step: 'Ansökan skickad - väntar på arbetsgivarens kvittens',
+          intent_id: intent.id,
+          mode: intent.mode,
+          external_ref: pending.external_ref,
+        },
+        source: 'system',
+      });
+      return { status: 'SUBMIT_UNVERIFIED', intent: pending, externalRef: pending.external_ref ?? undefined };
+    }
     const done = await finalizeVerified(intent, result.externalRef);
     return { status: 'VERIFIED', intent: done, externalRef: done.external_ref ?? undefined };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     await prisma.submissionIntent.update({
       where: { id: intent.id },
-      data: { status: 'FAILED', last_error: message },
+      data: { status: 'RECOVERING', last_error: message },
     });
     await recordEvent({
       jobKey: args.jobKey,
@@ -152,65 +617,673 @@ export async function submitWithBoundary(args: {
   }
 }
 
-/**
- * Split two-phase boundary for the browser worker, where the external action
- * (clicking submit) happens in the worker, not here.
- *
- * `claimSubmit` writes the IN_FLIGHT marker BEFORE the worker clicks — and only
- * if the human has resolved the CONFIRM_SUBMIT waitpoint (§A.2). If a prior
- * attempt is already IN_FLIGHT (worker crashed mid-submit), it returns
- * `in_flight` so the worker verifies/asks rather than blind-clicking again.
- */
-export type ClaimResult =
-  | { ok: true; intent: SubmissionIntent }
-  | { ok: false; reason: 'already_verified' | 'no_commit' | 'in_flight' };
-
-export async function claimSubmit(jobKey: string, mode: SubmissionMode): Promise<ClaimResult> {
-  const intent = await ensureIntent(jobKey, mode);
-  if (intent.status === 'VERIFIED') return { ok: false, reason: 'already_verified' };
-
-  if (mode === 'BROWSER_ASSISTED') {
-    const committed = await hasResolvedWaitpoint(jobKey, WaitpointKind.CONFIRM_SUBMIT);
-    if (!committed) return { ok: false, reason: 'no_commit' };
-  }
-  if (intent.status === 'IN_FLIGHT' || intent.status === 'RECOVERING') {
-    return { ok: false, reason: 'in_flight' };
-  }
-
-  const claim = await prisma.submissionIntent.updateMany({
-    where: { id: intent.id, status: { in: ['PREPARED', 'FAILED'] } },
-    data: { status: 'IN_FLIGHT', in_flight_at: new Date() },
+async function buildSnapshot(
+  tx: Prisma.TransactionClient,
+  jobKey: string,
+  mode: SubmissionMode,
+  binding: ClaimSubmitBinding,
+): Promise<{
+  snapshot: Snapshot;
+  preferencesJson: string | null;
+  autoSubmit: boolean;
+  taskMode: string | null;
+  intent: SubmissionIntent;
+}> {
+  const job = await tx.job.findUnique({
+    where: { id: jobKey },
+    select: { id: true, user_id: true, url: true, apply_target: true },
   });
-  if (claim.count === 0) {
-    const fresh = await prisma.submissionIntent.findUniqueOrThrow({ where: { id: intent.id } });
-    return { ok: false, reason: fresh.status === 'VERIFIED' ? 'already_verified' : 'in_flight' };
-  }
-  const claimed = await prisma.submissionIntent.findUniqueOrThrow({ where: { id: intent.id } });
-  return { ok: true, intent: claimed };
+  if (!job || (binding.userId && binding.userId !== job.user_id)) throw new ClaimAbort('stale_snapshot');
+
+  const user = await tx.user.findUnique({
+    where: { id: job.user_id },
+    select: {
+      preferences_json: true,
+      profile_settings_json: true,
+      profile_facts_json: true,
+      profile_answers_json: true,
+      cv_text: true,
+      cv_filename: true,
+      cv_file: true,
+    },
+  });
+  if (!user) throw new ClaimAbort('stale_snapshot');
+
+  const task = binding.taskId
+    ? await tx.applyTask.findFirst({
+        where: { id: binding.taskId, job_id: jobKey, status: 'BROWSER_RUNNING' },
+        include: { applyRun: { select: { mode: true, settings_json: true } } },
+      })
+    : await tx.applyTask.findFirst({
+        where: { job_id: jobKey, status: 'BROWSER_RUNNING' },
+        orderBy: { updated_at: 'desc' },
+        include: { applyRun: { select: { mode: true, settings_json: true } } },
+      });
+  if (binding.taskId && !task) throw new ClaimAbort('stale_snapshot');
+  if (task?.lease_until && task.lease_until.getTime() <= Date.now()) throw new ClaimAbort('stale_snapshot');
+  if (binding.attempt !== undefined && task?.attempt_count !== binding.attempt) throw new ClaimAbort('stale_snapshot');
+  if (binding.workerId && task?.worker_id !== binding.workerId) throw new ClaimAbort('stale_snapshot');
+
+  if (!task
+    || !binding.leaseToken
+    || !binding.browserFence
+    || !Number.isSafeInteger(binding.browserLeaseGeneration)
+    || Number(binding.browserLeaseGeneration) < 1) throw new ClaimAbort('stale_snapshot');
+  const browserLease = await tx.browserLease.findFirst({
+    where: {
+      id: binding.browserFence,
+      user_id: job.user_id,
+      owner_task_id: task.id,
+      status: 'ACTIVE',
+    },
+    select: { id: true, fence_token: true, generation: true, lease_until: true },
+  });
+  if (!browserLease
+    || browserLease.fence_token !== binding.leaseToken
+    || browserLease.generation !== binding.browserLeaseGeneration
+    || browserLease.lease_until.getTime() <= Date.now()) throw new ClaimAbort('stale_snapshot');
+  const fenceSnapshot = browserLease.id;
+  const fenceGeneration = browserLease.generation;
+
+  const derivedOrigin = normalizeOrigin(binding.origin)
+    ?? normalizeOrigin(job.apply_target)
+    ?? normalizeOrigin(job.url);
+  if (!derivedOrigin) throw new ClaimAbort('invalid_origin');
+
+  const prefs = parsePreferences(user.preferences_json);
+  const autoSubmit = prefs.auto_submit === true;
+  const autonomyPolicy = getAutonomyPolicy(prefs);
+  const policyHash = hashSnapshot({
+    autoSubmit,
+    mode,
+    applyRunMode: task?.applyRun.mode ?? null,
+    applyRunSettings: task?.applyRun.settings_json ?? null,
+    profileSettings: user.profile_settings_json ?? null,
+    autonomyPolicyHash: autonomyPolicyHash(autonomyPolicy),
+  });
+  const factHash = hashSnapshot({ facts: user.profile_facts_json, answers: user.profile_answers_json });
+  const documentHash = hashSnapshot({ cv: user.cv_file ?? user.cv_text, filename: user.cv_filename });
+  if (binding.policyHash && binding.policyHash !== policyHash) throw new ClaimAbort('stale_snapshot');
+  if (binding.factHash && binding.factHash !== factHash) throw new ClaimAbort('stale_snapshot');
+  if (binding.documentHash && binding.documentHash !== documentHash) throw new ClaimAbort('stale_snapshot');
+
+  const intent = await tx.submissionIntent.upsert({
+    where: { idempotency_key: submissionKey(jobKey) },
+    update: {},
+    create: {
+      user_id: job.user_id,
+      job_key: jobKey,
+      idempotency_key: submissionKey(jobKey),
+      mode,
+      status: 'PREPARED',
+    },
+  });
+
+  return {
+    intent,
+    preferencesJson: user.preferences_json,
+    autoSubmit,
+    taskMode: task?.applyRun.mode ?? null,
+    snapshot: {
+      userId: job.user_id,
+      jobKey,
+      taskId: task?.id ?? null,
+      attempt: task?.attempt_count ?? null,
+      workerId: task?.worker_id ?? null,
+      leaseSnapshot: encodeLeaseSnapshot(browserLease.fence_token, browserLease.generation),
+      fenceSnapshot,
+      fenceGeneration,
+      // ApplyTask has no durable cancel epoch yet; do not trust a caller-only value.
+      cancelEpoch: null,
+      policyHash,
+      factHash,
+      documentHash,
+      origin: derivedOrigin,
+    },
+  };
 }
 
-/** Finalize after the worker clicked submit: mark VERIFIED + record SUBMITTED. */
+/**
+ * Atomically creates the intent, reserves one Stockholm-day quota slot and
+ * consumes one FINAL_SUBMIT grant before the browser is allowed to click.
+ */
+export async function claimSubmit(
+  jobKey: string,
+  mode: SubmissionMode,
+  binding: ClaimSubmitBinding = {},
+): Promise<ClaimResult> {
+  try {
+    return await prisma.$transaction(async (tx) => {
+      const built = await buildSnapshot(tx, jobKey, mode, binding);
+      const { intent, snapshot } = built;
+      const autonomyPolicy = getAutonomyPolicy(parsePreferences(built.preferencesJson));
+      if (intent.status === 'VERIFIED') return { ok: false, reason: 'already_verified' } as const;
+      if (['IN_FLIGHT', 'RECOVERING', 'SUBMIT_UNVERIFIED'].includes(intent.status)) {
+        return { ok: false, reason: 'in_flight' } as const;
+      }
+
+      // Version-bound global consent is required for any FINAL_SUBMIT action,
+      // regardless of whether the per-job CONFIRM_SUBMIT waitpoint was resolved.
+      if (!canPerformRight(autonomyPolicy, 'submit')) {
+        return { ok: false, reason: 'autonomy_submit_not_consented' } as const;
+      }
+
+      const humanCommit = await tx.waitpoint.count({
+        where: { job_key: jobKey, kind: WaitpointKind.CONFIRM_SUBMIT, status: 'RESOLVED' },
+      });
+      if (mode === 'HUMAN_ONLY' || (mode === 'BROWSER_ASSISTED' && humanCommit === 0)) {
+        return { ok: false, reason: 'no_commit' } as const;
+      }
+      if (mode === 'API_AUTO' && !built.autoSubmit && humanCommit === 0) {
+        return { ok: false, reason: 'no_commit' } as const;
+      }
+
+      const cap = effectiveDailySubmitCap(built.preferencesJson);
+      if (cap === 0) return { ok: false, reason: 'quota_disabled' } as const;
+
+      // This conditional write obtains SQLite's writer lock before counting and
+      // reserving a daily slot, so concurrent jobs cannot overbook the cap.
+      const claimed = await tx.submissionIntent.updateMany({
+        where: { id: intent.id, status: { in: ['PREPARED', 'FAILED'] } },
+        data: { status: 'IN_FLIGHT', in_flight_at: new Date(), last_error: null },
+      });
+      if (claimed.count === 0) throw new ClaimAbort('in_flight');
+
+      const grantId = randomUUID();
+      const token = randomBytes(32).toString('base64url');
+      const tokenHash = sha256(token);
+      const issuedAt = new Date();
+      const expiresAt = finalSubmitGrantExpiry(issuedAt);
+      let quota: ReservedSubmitQuota;
+      try {
+        quota = await reserveDailySubmitQuota(tx, {
+          userId: snapshot.userId,
+          intentId: intent.id,
+          preferencesJson: built.preferencesJson,
+          now: issuedAt,
+        });
+      } catch (error) {
+        if (error instanceof SubmitQuotaUnavailableError) throw new ClaimAbort(error.reason);
+        throw error;
+      }
+      const { reservationId, dayKey, slot } = quota;
+      const snapshotHash = hashSnapshot({ ...snapshot, quota: { reservationId, dayKey, slot, cap } });
+      await tx.$executeRaw(Prisma.sql`
+        INSERT INTO "SideEffectGrant" (
+          "id", "user_id", "intent_id", "quota_reservation_id", "token_hash",
+          "kind", "status", "job_key", "task_id", "attempt", "worker_id",
+          "lease_snapshot", "fence_snapshot", "cancel_epoch", "policy_hash",
+          "fact_hash", "document_hash", "origin", "snapshot_hash", "ttl_ms",
+          "issued_at", "expires_at", "consumed_at", "completed_at"
+        ) VALUES (
+          ${grantId}, ${snapshot.userId}, ${intent.id}, ${reservationId}, ${tokenHash},
+          'FINAL_SUBMIT', 'CONSUMED', ${jobKey}, ${snapshot.taskId}, ${snapshot.attempt}, ${snapshot.workerId},
+          ${snapshot.leaseSnapshot}, ${snapshot.fenceSnapshot}, ${snapshot.cancelEpoch}, ${snapshot.policyHash},
+          ${snapshot.factHash}, ${snapshot.documentHash}, ${snapshot.origin}, ${snapshotHash}, ${FINAL_SUBMIT_GRANT_TTL_MS},
+          ${issuedAt}, ${expiresAt}, ${issuedAt}, NULL
+        )
+      `);
+
+      const claimedIntent = await tx.submissionIntent.findUniqueOrThrow({ where: { id: intent.id } });
+      return {
+        ok: true,
+        intent: claimedIntent,
+        intentId: claimedIntent.id,
+        grant: {
+          token,
+          kind: 'FINAL_SUBMIT',
+          grantId,
+          intentId: claimedIntent.id,
+          userId: snapshot.userId,
+          jobKey,
+          ...(snapshot.taskId ? { taskId: snapshot.taskId } : {}),
+          ...(snapshot.attempt !== null ? { attempt: snapshot.attempt } : {}),
+          workerId: snapshot.workerId,
+          leaseSnapshot: snapshot.leaseSnapshot,
+          fenceSnapshot: snapshot.fenceSnapshot,
+          fenceGeneration: snapshot.fenceGeneration,
+          cancelEpoch: snapshot.cancelEpoch,
+          policyHash: snapshot.policyHash,
+          factHash: snapshot.factHash,
+          documentHash: snapshot.documentHash,
+          snapshotHash,
+          quotaReservationId: reservationId,
+          dayKey,
+          slot,
+          cap,
+          origin: snapshot.origin,
+          ttlMs: FINAL_SUBMIT_GRANT_TTL_MS,
+          issuedAt: issuedAt.toISOString(),
+          expiresAt: expiresAt.toISOString(),
+        },
+      };
+    }, { timeout: 20_000, maxWait: 10_000 });
+  } catch (error) {
+    if (error instanceof ClaimAbort) return { ok: false, reason: error.reason };
+    throw error;
+  }
+}
+
+async function taskRunIds(tx: Prisma.TransactionClient, jobKey: string): Promise<string[]> {
+  const tasks = await tx.applyTask.findMany({
+    where: { job_id: jobKey },
+    select: { apply_run_id: true },
+  });
+  return [...new Set(tasks.map((task) => task.apply_run_id))];
+}
+
+async function markPossiblyCommitted(
+  tx: Prisma.TransactionClient,
+  args: { jobKey: string; intent?: SubmissionIntent; grant?: GrantRow; reason: string },
+): Promise<string[]> {
+  // A malformed replay must never downgrade an already evidence-backed commit.
+  if (args.intent?.status === 'VERIFIED') return taskRunIds(tx, args.jobKey);
+  if (args.intent && args.intent.status !== 'VERIFIED') {
+    await tx.submissionIntent.updateMany({
+      where: { id: args.intent.id, status: { not: 'VERIFIED' } },
+      data: { status: 'SUBMIT_UNVERIFIED', last_error: args.reason },
+    });
+  }
+  if (args.grant && args.grant.status !== 'VERIFIED') {
+    await tx.$executeRaw(Prisma.sql`
+      UPDATE "SideEffectGrant"
+      SET "status" = 'POSSIBLY_COMMITTED', "completed_at" = ${new Date()}
+      WHERE "id" = ${args.grant.id} AND "status" <> 'VERIFIED'
+    `);
+    await tx.$executeRaw(Prisma.sql`
+      UPDATE "SubmitQuotaReservation"
+      SET "status" = 'POSSIBLY_COMMITTED', "committed_at" = ${new Date()}
+      WHERE "id" = ${args.grant.quota_reservation_id} AND "status" <> 'COMMITTED'
+    `);
+  }
+  await tx.job.updateMany({
+    where: { id: args.jobKey, status: { notIn: ['REJECTED', 'DISCARDED'] } },
+    data: { status: 'SUBMIT_UNVERIFIED', last_error: args.reason },
+  });
+  const application = await tx.application.findFirst({
+    where: { job_id: args.jobKey },
+    orderBy: { timestamp: 'desc' },
+    select: { id: true },
+  });
+  if (application) {
+    await tx.application.update({ where: { id: application.id }, data: { status: 'SUBMIT_UNVERIFIED' } });
+  }
+  const runIds = await taskRunIds(tx, args.jobKey);
+  await tx.applyTask.updateMany({
+    where: { job_id: args.jobKey, status: { notIn: ['SUBMITTED_VERIFIED', 'SKIPPED'] } },
+    data: {
+      status: 'SUBMIT_UNVERIFIED',
+      phase: 'SUBMIT_UNVERIFIED',
+      lease_until: null,
+      worker_id: null,
+      next_attempt_at: null,
+      last_error: args.reason,
+    },
+  });
+  return runIds;
+}
+
+async function validateGrantSnapshot(
+  tx: Prisma.TransactionClient,
+  grant: GrantRow,
+  externalRef?: string,
+): Promise<boolean> {
+  const quotaRows = await tx.$queryRaw<QuotaRow[]>(Prisma.sql`
+    SELECT "id", "user_id", "intent_id", "day_key", "slot", "daily_cap", "status"
+    FROM "SubmitQuotaReservation"
+    WHERE "id" = ${grant.quota_reservation_id}
+    LIMIT 1
+  `);
+  const quota = quotaRows[0];
+  if (
+    !quota
+    || quota.user_id !== grant.user_id
+    || quota.intent_id !== grant.intent_id
+    || !['RESERVED', 'POSSIBLY_COMMITTED', 'COMMITTED'].includes(quota.status)
+  ) return false;
+
+  const reconstructedSnapshotHash = hashSnapshot({
+    userId: grant.user_id,
+    jobKey: grant.job_key,
+    taskId: grant.task_id,
+    attempt: numberValue(grant.attempt),
+    workerId: grant.worker_id,
+    leaseSnapshot: grant.lease_snapshot,
+    fenceSnapshot: grant.fence_snapshot,
+    fenceGeneration: decodeLeaseSnapshot(grant.lease_snapshot)?.generation ?? null,
+    cancelEpoch: numberValue(grant.cancel_epoch),
+    policyHash: grant.policy_hash,
+    factHash: grant.fact_hash,
+    documentHash: grant.document_hash,
+    origin: grant.origin,
+    quota: {
+      reservationId: quota.id,
+      dayKey: quota.day_key,
+      slot: Number(quota.slot),
+      cap: Number(quota.daily_cap),
+    },
+  });
+  if (reconstructedSnapshotHash !== grant.snapshot_hash) return false;
+
+  const user = await tx.user.findUnique({
+    where: { id: grant.user_id },
+    select: {
+      preferences_json: true,
+      profile_settings_json: true,
+      profile_facts_json: true,
+      profile_answers_json: true,
+      cv_text: true,
+      cv_filename: true,
+      cv_file: true,
+    },
+  });
+  if (!user) return false;
+
+  const task = grant.task_id
+    ? await tx.applyTask.findFirst({
+        where: { id: grant.task_id, job_id: grant.job_key },
+        include: { applyRun: { select: { mode: true, settings_json: true } } },
+      })
+    : null;
+  if (grant.task_id && !task) return false;
+  if (task && grant.attempt !== null && task.attempt_count !== numberValue(grant.attempt)) return false;
+  if (task && grant.worker_id && task.worker_id !== grant.worker_id && task.status !== 'SUBMITTED_VERIFIED') return false;
+  if (task?.lease_until && grant.status === 'CONSUMED' && task.lease_until.getTime() <= Date.now()) return false;
+
+  const encodedLease = decodeLeaseSnapshot(grant.lease_snapshot);
+  if (!task || !grant.fence_snapshot || !encodedLease) return false;
+  const browserLease = await tx.browserLease.findFirst({
+    where: {
+      id: grant.fence_snapshot,
+      user_id: grant.user_id,
+      owner_task_id: task.id,
+      status: 'ACTIVE',
+    },
+    select: { id: true, fence_token: true, generation: true, lease_until: true },
+  });
+  if (!browserLease
+    || browserLease.lease_until.getTime() <= Date.now()
+    || browserLease.generation !== encodedLease.generation
+    || encodeLeaseSnapshot(browserLease.fence_token, browserLease.generation) !== grant.lease_snapshot) return false;
+
+  const prefs = parsePreferences(user.preferences_json);
+  const autoSubmit = prefs.auto_submit === true;
+  const autonomyPolicy = getAutonomyPolicy(prefs);
+  const policyHash = hashSnapshot({
+    autoSubmit,
+    mode: (await tx.submissionIntent.findUnique({ where: { id: grant.intent_id }, select: { mode: true } }))?.mode,
+    applyRunMode: task?.applyRun.mode ?? null,
+    applyRunSettings: task?.applyRun.settings_json ?? null,
+    profileSettings: user.profile_settings_json ?? null,
+    autonomyPolicyHash: autonomyPolicyHash(autonomyPolicy),
+  });
+  if (policyHash !== grant.policy_hash) return false;
+  if (hashSnapshot({ facts: user.profile_facts_json, answers: user.profile_answers_json }) !== grant.fact_hash) return false;
+  if (hashSnapshot({ cv: user.cv_file ?? user.cv_text, filename: user.cv_filename }) !== grant.document_hash) return false;
+
+  const externalOrigin = normalizeOrigin(externalRef);
+  if (externalOrigin && externalOrigin !== grant.origin) return false;
+  const consumedAt = dateValue(grant.consumed_at);
+  const expiresAt = dateValue(grant.expires_at);
+  return Number.isFinite(consumedAt.getTime())
+    && Number.isFinite(expiresAt.getTime())
+    && consumedAt.getTime() <= expiresAt.getTime()
+    && (grant.status !== 'CONSUMED' || Date.now() <= expiresAt.getTime())
+    && Number(grant.ttl_ms) <= FINAL_SUBMIT_GRANT_TTL_MS;
+}
+
+async function storeGrantEvidence(
+  tx: Prisma.TransactionClient,
+  userId: string,
+  intentId: string,
+  grantId: string,
+  jobKey: string,
+  evidence: SubmissionEvidenceInput[],
+): Promise<ClassifiedSubmissionEvidence[]> {
+  const classified = evidence.slice(0, 12).map((item) => classifySubmissionEvidence(item, jobKey, grantId));
+  for (const item of classified) {
+    await tx.$executeRaw(Prisma.sql`
+      INSERT OR IGNORE INTO "SubmissionEvidence" (
+        "id", "user_id", "intent_id", "grant_id", "evidence_type", "source",
+        "strength", "correlation_key", "evidence_hash", "host_observed",
+        "reference", "confidence", "raw_snapshot", "collected_at", "created_at"
+      ) VALUES (
+        ${randomUUID()}, ${userId}, ${intentId}, ${grantId}, ${item.type}, ${item.source},
+        ${item.strength}, ${item.correlationKey}, ${item.evidenceHash}, ${item.hostObserved},
+        NULL, ${item.strength === 'STRONG' ? 1 : item.strength === 'MEDIUM' ? 0.7 : 0},
+        NULL, ${new Date()}, ${new Date()}
+      )
+    `);
+  }
+  return tx.$queryRaw<ClassifiedSubmissionEvidence[]>(Prisma.sql`
+    SELECT
+      "source",
+      "evidence_type" AS "type",
+      "strength",
+      "correlation_key" AS "correlationKey",
+      "evidence_hash" AS "evidenceHash",
+      "host_observed" AS "hostObserved"
+    FROM "SubmissionEvidence"
+    WHERE "user_id" = ${userId} AND "intent_id" = ${intentId} AND "grant_id" = ${grantId}
+  `);
+}
+
+/**
+ * Complete a browser submission. This never creates an intent or grant. Missing
+ * authorization or weak evidence parks the job as SUBMIT_UNVERIFIED and returns
+ * a conflict to the route.
+ */
+export async function confirmSubmittedWithGrant(args: {
+  jobKey: string;
+  intentId?: string;
+  grantToken?: string;
+  externalRef?: string;
+  evidence?: SubmissionEvidenceInput[];
+}): Promise<ConfirmGrantResult> {
+  return prisma.$transaction(async (tx) => {
+    const intent = await tx.submissionIntent.findUnique({
+      where: { idempotency_key: submissionKey(args.jobKey) },
+    });
+    if (!intent) {
+      const applyRunIds = await markPossiblyCommitted(tx, {
+        jobKey: args.jobKey,
+        reason: 'submitted callback rejected: no pre-existing submission intent',
+      });
+      return { ok: false, reason: 'no_intent', applyRunIds };
+    }
+    if (args.intentId && args.intentId !== intent.id) {
+      const applyRunIds = await markPossiblyCommitted(tx, {
+        jobKey: args.jobKey,
+        intent,
+        reason: 'submitted callback rejected: intent snapshot mismatch',
+      });
+      return { ok: false, reason: 'intent_mismatch', intent, applyRunIds };
+    }
+
+    const tokenHash = args.grantToken ? sha256(args.grantToken) : '';
+    const grants = tokenHash
+      ? await tx.$queryRaw<GrantRow[]>(Prisma.sql`
+          SELECT * FROM "SideEffectGrant"
+          WHERE "user_id" = ${intent.user_id}
+            AND "intent_id" = ${intent.id}
+            AND "job_key" = ${args.jobKey}
+            AND "token_hash" = ${tokenHash}
+            AND "kind" = 'FINAL_SUBMIT'
+          LIMIT 1
+        `)
+      : [];
+    const grant = grants[0];
+    if (!grant) {
+      const applyRunIds = await markPossiblyCommitted(tx, {
+        jobKey: args.jobKey,
+        intent,
+        reason: 'submitted callback rejected: FINAL_SUBMIT grant missing',
+      });
+      return { ok: false, reason: 'grant_missing', intent, applyRunIds };
+    }
+    if (!['CONSUMED', 'POSSIBLY_COMMITTED', 'VERIFIED'].includes(grant.status)) {
+      const applyRunIds = await markPossiblyCommitted(tx, {
+        jobKey: args.jobKey,
+        intent,
+        grant,
+        reason: 'submitted callback rejected: FINAL_SUBMIT grant was not consumed',
+      });
+      return { ok: false, reason: 'grant_not_consumed', intent, applyRunIds };
+    }
+
+    // Idempotent replay: once both durable rows are VERIFIED, the original
+    // qualifying evidence is authoritative even if profile/lease state changed.
+    if (intent.status === 'VERIFIED' && grant.status === 'VERIFIED') {
+      const stored = await storeGrantEvidence(
+        tx,
+        intent.user_id,
+        intent.id,
+        grant.id,
+        args.jobKey,
+        args.evidence ?? [],
+      );
+      const qualification = submissionEvidenceQualification(stored);
+      if (!qualification.qualified) {
+        return { ok: false, reason: 'evidence_not_qualified', intent, applyRunIds: [] };
+      }
+      return {
+        ok: true,
+        intent,
+        applyRunIds: [],
+        evidence: { strong: qualification.strong, independentMedium: qualification.independentMedium },
+      };
+    }
+
+    const snapshotValid = await validateGrantSnapshot(tx, grant, args.externalRef);
+    if (!snapshotValid) {
+      const applyRunIds = await markPossiblyCommitted(tx, {
+        jobKey: args.jobKey,
+        intent,
+        grant,
+        reason: 'submitted callback rejected: authorization snapshot changed',
+      });
+      return { ok: false, reason: 'grant_snapshot_mismatch', intent, applyRunIds };
+    }
+
+    const stored = await storeGrantEvidence(
+      tx,
+      intent.user_id,
+      intent.id,
+      grant.id,
+      args.jobKey,
+      args.evidence ?? [],
+    );
+    const qualification = submissionEvidenceQualification(stored);
+    if (!qualification.qualified) {
+      const applyRunIds = await markPossiblyCommitted(tx, {
+        jobKey: args.jobKey,
+        intent,
+        grant,
+        reason: 'submit may have committed but host evidence is not qualified',
+      });
+      const pending = await tx.submissionIntent.findUniqueOrThrow({ where: { id: intent.id } });
+      return { ok: false, reason: 'evidence_not_qualified', intent: pending, applyRunIds };
+    }
+
+    const externalRef = sanitizeExternalRef(args.externalRef, grant.origin);
+    const updatedCount = await tx.submissionIntent.updateMany({
+      where: { id: intent.id, status: { in: ['IN_FLIGHT', 'SUBMIT_UNVERIFIED'] } },
+      data: { status: 'VERIFIED', verified_at: new Date(), external_ref: externalRef, last_error: null },
+    });
+    if (updatedCount.count === 0) {
+      const applyRunIds = await markPossiblyCommitted(tx, {
+        jobKey: args.jobKey,
+        intent,
+        grant,
+        reason: 'submit evidence arrived from an invalid intent state',
+      });
+      return { ok: false, reason: 'grant_snapshot_mismatch', intent, applyRunIds };
+    }
+
+    await tx.$executeRaw(Prisma.sql`
+      UPDATE "SideEffectGrant"
+      SET "status" = 'VERIFIED', "completed_at" = ${new Date()}
+      WHERE "id" = ${grant.id} AND "status" IN ('CONSUMED', 'POSSIBLY_COMMITTED')
+    `);
+    await tx.$executeRaw(Prisma.sql`
+      UPDATE "SubmitQuotaReservation"
+      SET "status" = 'COMMITTED', "committed_at" = ${new Date()}
+      WHERE "id" = ${grant.quota_reservation_id}
+    `);
+    await tx.job.updateMany({
+      where: { id: args.jobKey, status: { notIn: ['REJECTED', 'DISCARDED'] } },
+      data: { status: 'APPLIED', last_error: null, retry_count: 0, next_retry_at: null },
+    });
+    const application = await tx.application.findFirst({
+      where: { job_id: args.jobKey },
+      orderBy: { timestamp: 'desc' },
+      select: { id: true },
+    });
+    if (application) {
+      await tx.application.update({ where: { id: application.id }, data: { status: 'SUBMITTED' } });
+    }
+    const applyRunIds = await taskRunIds(tx, args.jobKey);
+    await tx.applyTask.updateMany({
+      where: { job_id: args.jobKey, status: { notIn: ['SUBMITTED_VERIFIED', 'SKIPPED'] } },
+      data: {
+        status: 'SUBMITTED_VERIFIED',
+        phase: 'SUBMITTED_VERIFIED',
+        lease_until: null,
+        worker_id: null,
+        next_attempt_at: null,
+        last_error: null,
+      },
+    });
+    await tx.jobEvent.create({
+      data: {
+        job_key: args.jobKey,
+        type: JobEventType.SUBMITTED,
+        payload: {
+          intent_id: intent.id,
+          grant_id: grant.id,
+          mode: intent.mode,
+          external_ref: externalRef,
+          evidence: { strong: qualification.strong, independent_medium: qualification.independentMedium },
+        },
+        source: 'host',
+      },
+    });
+    const verified = await tx.submissionIntent.findUniqueOrThrow({ where: { id: intent.id } });
+    return {
+      ok: true,
+      intent: verified,
+      applyRunIds,
+      evidence: { strong: qualification.strong, independentMedium: qualification.independentMedium },
+    };
+  }, { timeout: 20_000, maxWait: 10_000 });
+}
+
+/** Legacy helper: still fail-closed and requires an existing consumed grant. */
 export async function confirmSubmitted(jobKey: string, externalRef?: string): Promise<SubmissionIntent> {
   const intent = await prisma.submissionIntent.findUnique({
     where: { idempotency_key: submissionKey(jobKey) },
   });
   if (!intent) throw new Error('No submission intent to confirm');
   if (intent.status === 'VERIFIED') return intent;
+  if (!externalRef) throw new Error('Qualifying external evidence is required before VERIFIED');
   return finalizeVerified(intent, externalRef);
 }
 
 /**
- * Verifiering som kommer efteråt från en extern sanningskälla, t.ex. Gmail-kvitto
- * från portal/arbetsgivare. Den får skapa intent om en äldre worker hann klicka
- * submit innan boundary-raden skrevs, men markerar fortfarande bara VERIFIED när
- * den externa bekräftelsen faktiskt finns.
+ * A later external truth source (currently Gmail) may verify only an existing
+ * intent. It can never manufacture authorization after a browser/model click.
  */
 export async function confirmSubmittedFromExternal(
   jobKey: string,
   externalRef?: string,
-  mode: SubmissionMode = 'BROWSER_ASSISTED',
+  _mode: SubmissionMode = 'BROWSER_ASSISTED',
 ): Promise<SubmissionIntent> {
-  const intent = await ensureIntent(jobKey, mode);
+  void _mode; // retained for source compatibility; external evidence never changes the stored mode
+  const intent = await prisma.submissionIntent.findUnique({
+    where: { idempotency_key: submissionKey(jobKey) },
+  });
+  if (!intent) throw new Error('No pre-existing submission intent to verify');
   if (intent.status === 'VERIFIED') return intent;
+  if (!externalRef) throw new Error('Qualifying external evidence is required before VERIFIED');
   return finalizeVerified(intent, externalRef);
 }

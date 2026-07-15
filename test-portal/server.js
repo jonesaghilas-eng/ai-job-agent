@@ -53,11 +53,6 @@ function addCookie(res, value) {
   res.setHeader('Set-Cookie', [...list, value]);
 }
 
-function setMfaCookie(res, required) {
-  if (required) addCookie(res, 'mfa-required=1; Path=/; SameSite=Lax');
-  else addCookie(res, 'mfa-required=; Path=/; Max-Age=0');
-}
-
 function parseQuery(req) {
   const [pathname, search] = req.url.split('?');
   return { pathname, query: querystring.parse(search || '') };
@@ -222,7 +217,6 @@ function postInject(req, res, flag) {
     injection.network = false;
     injection.captcha = false;
     injection.mfa = false;
-    setMfaCookie(res, false);
     json(res, { ok: true, injections: { ...injection } });
   } else {
     injection[flag] = true;
@@ -231,9 +225,7 @@ function postInject(req, res, flag) {
 }
 
 function loginPage(req, res, session, error = '') {
-  const cookies = parseCookies(req);
-  const mfaRequired = injection.mfa || cookies['mfa-required'] === '1' || req.query.mfa === '1';
-  if (mfaRequired) setMfaCookie(res, true);
+  const mfaRequired = injection.mfa || req.query.mfa === '1';
   const mfaField = mfaRequired ? `<div class="field"><label for="mfaCode">MFA code</label><input type="text" id="mfaCode" name="mfaCode" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" required></div>` : '';
   const errorHtml = error ? `<div class="error">${error}</div>` : '';
   const body = `
@@ -251,18 +243,27 @@ function loginPage(req, res, session, error = '') {
 
 function handleLogin(req, res, session) {
   const body = normaliseFields(req.body.fields);
-  const cookies = parseCookies(req);
-  const mfaRequired = injection.mfa || cookies['mfa-required'] === '1' || req.query.mfa === '1';
+  const mfaRequired = injection.mfa || req.query.mfa === '1';
   if (body.email !== VALID_CREDENTIALS.email || body.password !== VALID_CREDENTIALS.password) {
     return loginPage(req, res, session, 'Invalid email or password.');
   }
   if (mfaRequired && body.mfaCode !== MFA_CODE) {
     return loginPage(req, res, session, 'Invalid MFA code.');
   }
+  session.user = { email: body.email, loggedInAt: Date.now() };
   redirect(res, '/profile');
 }
 
+function requireLogin(req, res, session) {
+  if (!session.user) {
+    redirect(res, '/login');
+    return false;
+  }
+  return true;
+}
+
 function profilePage(req, res, session, message = '') {
+  if (!requireLogin(req, res, session)) return;
   const p = session.profile || {};
   const msg = message ? `<div class="success">${message}</div>` : '';
   const body = `
@@ -281,6 +282,7 @@ function profilePage(req, res, session, message = '') {
 }
 
 function handleProfile(req, res, session) {
+  if (!requireLogin(req, res, session)) return;
   const body = normaliseFields(req.body.fields);
   session.profile = {
     name: body.name || '',
@@ -292,6 +294,7 @@ function handleProfile(req, res, session) {
 }
 
 function applyPage(req, res, session, error = '') {
+  if (!requireLogin(req, res, session)) return;
   const step = parseInt(req.query.step || '1', 10);
   if (step < 1 || step > 5) return redirect(res, '/apply?step=1');
 
@@ -418,6 +421,7 @@ function applyPage(req, res, session, error = '') {
 }
 
 function handleApply(req, res, session) {
+  if (!requireLogin(req, res, session)) return;
   const step = parseInt(req.query.step || '1', 10);
   if (step < 1 || step > 5) return redirect(res, '/apply?step=1');
 

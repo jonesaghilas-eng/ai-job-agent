@@ -6,8 +6,9 @@ import { promisify } from 'node:util';
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { LOCAL_MODE } from '@/lib/local-mode';
-import { resolveLlmForUser } from '@/lib/ai-tasks';
 import { withUser } from '@/lib/with-tenant';
+import { heartbeatState } from '@/lib/ops/heartbeats';
+import { runtimeConfig } from '@/lib/runtime-config';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -44,29 +45,97 @@ async function containerStats() {
   }
 }
 
+async function localSkyvernProcess() {
+  const pidFile = path.join(process.env.NEXUS_STATE_DIR || path.join(os.homedir(), '.nexus-data'), 'skyvern.pid');
+  try {
+    const pid = Number(await fs.promises.readFile(pidFile, 'utf8'));
+    if (!Number.isInteger(pid) || pid <= 1) return null;
+    process.kill(pid, 0);
+    const { stdout } = await exec('/bin/ps', ['-o', 'rss=', '-p', String(pid)], { timeout: 3000 });
+    const rssBytes = Math.max(0, Number(stdout.trim()) || 0) * 1024;
+    return { pid, rssBytes };
+  } catch {
+    return null;
+  }
+}
+
 export async function GET() {
   if (!LOCAL_MODE) return NextResponse.json({ success: false, error: 'Local system status is available only in Nexus Desktop' }, { status: 404 });
   return withUser(async (user) => {
-    const [llm, stats, browserBytes, counts] = await Promise.all([
-      resolveLlmForUser(user).catch(() => null),
+    const config = runtimeConfig();
+    const [stats, skyvernProcess, browserBytes, counts, heartbeats] = await Promise.all([
       containerStats(),
-      directoryBytes(path.join(repo, '.nexus-local', 'worker-profile')),
+      localSkyvernProcess(),
+      directoryBytes(path.join(repo, '.nexus-data', 'worker-profile')),
       Promise.all([
-        prisma.job.count(), prisma.application.count(), prisma.jobEvent.count(), prisma.profileNode.count(),
+        prisma.job.count({ where: { user_id: user.id } }),
+        prisma.application.count({ where: { user_id: user.id } }),
+        prisma.jobEvent.count({ where: { user_id: user.id } }),
+        prisma.candidateFact.count({ where: { user_id: user.id } }),
       ]),
+      prisma.serviceHeartbeat.findMany({
+        where: { user_id: user.id },
+        orderBy: { last_tick_at: 'desc' },
+      }),
     ]);
-    const skyvern = stats.find((row) => row.name === 'skyvern-local-skyvern-1');
+    const latest = new Map<string, (typeof heartbeats)[number]>();
+    for (const heartbeat of heartbeats) {
+      if (!latest.has(heartbeat.service)) latest.set(heartbeat.service, heartbeat);
+    }
+    const service = (name: string) => {
+      const heartbeat = latest.get(name);
+      if (!heartbeat) return { status: 'STOPPED', fresh: false, ageMs: null, lastSuccessAt: null, lastError: null };
+      const state = heartbeatState(heartbeat.last_tick_at, heartbeat.status);
+      return {
+        status: state.effectiveStatus,
+        fresh: state.fresh,
+        ageMs: state.ageMs,
+        lastSuccessAt: heartbeat.last_success_at,
+        lastError: heartbeat.last_error,
+        buildSha: heartbeat.build_sha,
+        configHash: heartbeat.config_hash,
+        activeLeaseId: heartbeat.active_lease_id,
+        details: heartbeat.details,
+      };
+    };
+    const worker = service('worker');
+    const telegram = service('telegram');
+    const gmail = service('gmail');
+    const legacySkyvern = stats.find((row) => row.name === 'skyvern-local-skyvern-1');
     return NextResponse.json({
       success: true,
+      runtime: {
+        mode: config.mode,
+        buildSha: config.buildSha,
+        configHash: config.configHash,
+        models: config.models,
+        budgets: config.budgets,
+      },
       machine: { totalMemory: os.totalmem(), freeMemory: os.freemem(), loadAverage: os.loadavg()[0], cpuCount: os.cpus().length },
       services: {
-        database: 'connected', worker: 'running', stagehand: llm?.score.apiKey ? 'ready' : 'missing_key',
-        stagehandProvider: llm?.score.provider ?? null, stagehandModel: llm?.score.model ?? null,
-        skyvern: skyvern ? 'running' : 'sleeping', skyvernMemory: skyvern?.memory ?? null,
+        database: { status: 'HEALTHY', fresh: true },
+        worker,
+        telegram,
+        stagehand: {
+          status: config.browser.stagehandEnabled && worker.status === 'HEALTHY' ? 'HEALTHY' : config.browser.stagehandEnabled ? 'STOPPED' : 'DISABLED',
+          model: config.models.normal,
+          owned: config.browser.stagehandOwned,
+        },
+        skyvern: {
+          status: skyvernProcess || legacySkyvern ? 'HEALTHY' : config.browser.skyvernEnabled ? 'SLEEPING' : 'DISABLED',
+          memoryBytes: skyvernProcess?.rssBytes ?? null,
+          memory: legacySkyvern?.memory ?? null,
+          pid: skyvernProcess?.pid ?? null,
+        },
         gmailOAuth: process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET ? 'configured' : 'missing',
-        gmail: user.gmail_refresh_token ? 'connected' : 'needs_consent',
+        gmail: {
+          ...gmail,
+          connected: Boolean(user.gmail_refresh_token),
+          email: user.gmail_email,
+          lastSweepAt: user.gmail_last_sweep_at,
+        },
       },
-      storage: { jobs: counts[0], applications: counts[1], events: counts[2], profileNodes: counts[3], browserProfileBytes: browserBytes },
+      storage: { jobs: counts[0], applications: counts[1], events: counts[2], candidateFacts: counts[3], browserProfileBytes: browserBytes },
     });
   });
 }

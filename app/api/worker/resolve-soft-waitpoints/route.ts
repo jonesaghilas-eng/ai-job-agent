@@ -4,7 +4,7 @@ import { checkWorkerAuth } from '@/lib/worker-auth';
 import { runAsOperator, runWithTenant, setOperator } from '@/lib/tenant';
 import { isHardHumanWaitpoint } from '@/lib/waitpoint';
 import { recordEvent, JobEventType } from '@/lib/events';
-import { ApplyTaskStatus, refreshApplyRunCounts } from '@/lib/apply/run';
+import { ApplyTaskStatus, REQUEUE_AFTER_INPUT_STATUSES, refreshApplyRunCounts, resumeParentAutopilotRuns } from '@/lib/apply/run';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -62,7 +62,7 @@ export async function POST(req: Request) {
       const tasks = await prisma.applyTask.findMany({
         where: {
           job_id: { in: jobKeys },
-          status: { in: [ApplyTaskStatus.BLOCKED_HUMAN, ApplyTaskStatus.FAILED, ApplyTaskStatus.SUBMIT_UNVERIFIED, ApplyTaskStatus.RETRY_SCHEDULED] },
+          status: { in: REQUEUE_AFTER_INPUT_STATUSES },
         },
         select: { id: true, apply_run_id: true },
       });
@@ -76,9 +76,16 @@ export async function POST(req: Request) {
             lease_until: null,
             worker_id: null,
             last_error: null,
+            attempt_count: 0,
+            attempt_phase: null,
+            phase_attempt_count: 0,
+            phase_started_at: null,
+            phase_deadline_at: null,
           },
         });
-        await Promise.all([...new Set(tasks.map((task) => task.apply_run_id))].map((runId) => refreshApplyRunCounts(runId)));
+        const applyRunIds = [...new Set(tasks.map((task) => task.apply_run_id))];
+        await resumeParentAutopilotRuns(applyRunIds);
+        await Promise.all(applyRunIds.map((runId) => refreshApplyRunCounts(runId)));
       }
     }
   });

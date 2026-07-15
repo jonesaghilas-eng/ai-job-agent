@@ -11,7 +11,7 @@ interface ApplicationData {
 /**
  * EXPERIMENTAL: Browser Automation for Job Applications
  * This module is DISABLED by default. 
- * Vercel Serverless Functions do not support full Playwright browsers easily. 
+ * Serverless functions do not support full Playwright browsers easily.
  * This is intended for local usage or with an external Browserless service.
  */
 export async function autoApply(data: ApplicationData): Promise<{ success: boolean; message: string }> {

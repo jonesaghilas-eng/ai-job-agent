@@ -59,8 +59,11 @@ export async function openWaitpoint(args: {
     source: 'system',
   });
 
-  // Subscriber: notification is best-effort and never throws into the caller.
-  void notifyWaitpointOpened(wp);
+  // Persist the durable notification before returning. Provider delivery still
+  // happens asynchronously through DeliveryOutbox and can never mutate run state.
+  await notifyWaitpointOpened(wp).catch((error) => {
+    console.error('Could not enqueue waitpoint notification:', error instanceof Error ? error.message : error);
+  });
 
   return wp;
 }

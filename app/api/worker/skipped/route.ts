@@ -4,6 +4,7 @@ import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
 import { recordEvent, JobEventType } from '@/lib/events';
 import { ApplyTaskStatus, refreshApplyRunCounts } from '@/lib/apply/run';
+import { notifyWorkerEvent } from '@/lib/notify';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';

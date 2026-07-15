@@ -2,24 +2,55 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { withUser } from '@/lib/with-tenant';
 
-export async function GET() {
+const DEFAULT_TAKE = 200;
+const MAX_TAKE = 500;
+
+export async function GET(req: Request) {
   try {
     return await withUser(async (user) => {
-      const jobs = await prisma.job.findMany({
-        where: { user_id: user.id },
-        include: {
-          applications: true,
-        },
-        orderBy: {
-          created_at: 'desc',
-        },
-      });
+      const url = new URL(req.url);
+      const take = Math.min(Math.max(Number(url.searchParams.get('take') ?? DEFAULT_TAKE), 1), MAX_TAKE);
+      const skip = Math.max(Number(url.searchParams.get('skip') ?? 0), 0);
+
+      // Only select columns needed for the list view — full `description` is
+      // fetched on demand by the job drawer. This keeps the payload small
+      // (was 3.3MB with 954 jobs, now ~200KB).
+      const [jobs, total] = await Promise.all([
+        prisma.job.findMany({
+          where: { user_id: user.id },
+          select: {
+            id: true,
+            user_id: true,
+            run_id: true,
+            title: true,
+            company: true,
+            url: true,
+            location: true,
+            score: true,
+            strategy_json: true,
+            apply_method: true,
+            apply_target: true,
+            status: true,
+            retry_count: true,
+            next_retry_at: true,
+            last_error: true,
+            created_at: true,
+            updated_at: true,
+            applications: { select: { id: true, status: true, cover_letter: true } },
+          },
+          orderBy: { created_at: 'desc' },
+          skip,
+          take,
+        }),
+        prisma.job.count({ where: { user_id: user.id } }),
+      ]);
 
       const jobKeys = jobs.map((job) => job.id);
       const [latestErrors, recentEvents, latestReports, verifiedTasks, verifiedIntents, verifiedEvents] = await Promise.all([
         prisma.jobEvent.findMany({
           where: { user_id: user.id, job_key: { in: jobKeys }, type: 'ERROR' },
-          orderBy: { occurred_at: 'desc' },
+          orderBy: [{ job_key: 'asc' }, { occurred_at: 'desc' }],
+          distinct: ['job_key'],
           select: { job_key: true, payload: true, occurred_at: true, source: true },
         }),
         prisma.jobEvent.findMany({
@@ -29,7 +60,7 @@ export async function GET() {
           select: { job_key: true, type: true, payload: true, occurred_at: true, source: true },
         }),
         prisma.jobEvent.findMany({
-          where: { user_id: user.id, job_key: { in: jobKeys }, type: 'WORKER_STEP', payload: { path: ['step'], equals: 'Slutrapport' } },
+          where: { user_id: user.id, job_key: { in: jobKeys }, type: 'WORKER_STEP' },
           orderBy: { occurred_at: 'desc' },
           take: 200,
           select: { job_key: true, type: true, payload: true, occurred_at: true, source: true },
@@ -50,6 +81,8 @@ export async function GET() {
               { source: 'gmail-confirmation' },
             ],
           },
+          orderBy: [{ job_key: 'asc' }, { occurred_at: 'desc' }],
+          distinct: ['job_key'],
           select: { job_key: true },
         }),
       ]);
@@ -67,6 +100,8 @@ export async function GET() {
         }
       }
       for (const report of latestReports) {
+        const payload = report.payload as Record<string, unknown> | null;
+        if (payload?.step !== 'Slutrapport') continue;
         const list = recentByJob.get(report.job_key) ?? [];
         const exists = list.some((event) => event.occurred_at.getTime() === report.occurred_at.getTime() && event.type === report.type);
         if (!exists) {
@@ -90,6 +125,7 @@ export async function GET() {
         return latest
           ? {
               ...job,
+              description: '', // fetched on demand by the drawer
               submission_verification,
               latest_error: {
                 payload: latest.payload,
@@ -98,10 +134,10 @@ export async function GET() {
               },
               recent_events: recentByJob.get(job.id) ?? [],
             }
-          : { ...job, submission_verification, recent_events: recentByJob.get(job.id) ?? [] };
+          : { ...job, description: '', submission_verification, recent_events: recentByJob.get(job.id) ?? [] };
       });
 
-      return NextResponse.json({ success: true, jobs: enriched });
+      return NextResponse.json({ success: true, jobs: enriched, take, skip, total });
     });
   } catch (error) {
     console.error("Error fetching jobs:", error);

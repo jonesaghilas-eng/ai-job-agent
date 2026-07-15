@@ -37,7 +37,7 @@ export async function GET() {
       const jobById = new Map(jobs.map((j) => [j.id, j]));
       // Latest quality report per job (the worker's Slutrapport event).
       const reports = await prisma.jobEvent.findMany({
-        where: { job_key: { in: tasks.map((t) => t.job_id) }, type: 'WORKER_STEP', payload: { path: ['step'], equals: 'Slutrapport' } },
+        where: { job_key: { in: tasks.map((t) => t.job_id) }, type: 'WORKER_STEP' },
         orderBy: { occurred_at: 'desc' },
         take: 100,
         select: { job_key: true, payload: true, occurred_at: true },
@@ -45,8 +45,8 @@ export async function GET() {
       const reportByJob = new Map<string, string>();
       const answersByJob = new Map<string, Array<{ q: string; a: string }>>();
       for (const r of reports) {
-        if (reportByJob.has(r.job_key)) continue;
         const payload = r.payload as Record<string, unknown> | null;
+        if (payload?.step !== 'Slutrapport' || reportByJob.has(r.job_key)) continue;
         const detail = payload?.detail;
         if (typeof detail === 'string') reportByJob.set(r.job_key, detail);
         const answers = (payload?.data as Record<string, unknown> | undefined)?.answers;

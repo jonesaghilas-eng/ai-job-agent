@@ -2,7 +2,6 @@ import { z } from 'zod';
 import type { User } from '@prisma/client';
 import { runObject } from './ai';
 import { resolveLlmForUser } from './ai-tasks';
-import { recordCost } from './budget';
 import { prisma } from './db';
 import { parsePreferences, sanitizePreferences } from './preferences';
 import { createNode, deleteNode, getProfileNodes, ProfileKind } from './profile';
@@ -131,15 +130,15 @@ export async function synthesizeStrategy(user: User): Promise<Strategy> {
     .map((n) => `${n.key}: ${(n.value as { text?: string } | null)?.text ?? ''}`)
     .join('\n');
 
-  const { object, usage } = await runObject(llm.cover, {
+  const { object } = await runObject(llm.cover, {
     schema: strategySchema,
     system:
       "You are an expert Swedish career strategist. From the candidate's real CV and their own intake answers, decide (1) the best generic job-title search queries to find matching roles on a Swedish job board, and (2) a truthful positioning strategy. " +
       'CRITICAL: ground everything ONLY in the provided CV and answers. Never invent skills, titles, or experience the candidate did not state. If they are changing careers, base the queries on their DESIRED roles but position them honestly using their real, transferable experience. Strictly respect anything they said must NOT be claimed about them.',
     prompt: `CV:\n${user.cv_text || '(none provided)'}\n\nIntake answers:\n${intake || '(none)'}\n\nStated desired roles: ${prefs.queries.join(', ') || '(none)'}`,
     tags: ['strategy'],
+    budget: { runId: 'adhoc-onboarding', node: 'STRATEGY' },
   });
-  await recordCost({ runId: 'adhoc-onboarding', node: 'STRATEGY', model: llm.cover.model, usage });
 
   const updated = sanitizePreferences({ queries: object.queries, strategy: object.positioning }, prefs);
   await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(updated) } });

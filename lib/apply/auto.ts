@@ -45,6 +45,7 @@ export async function autoApplyEmail(user: User, jobId: string): Promise<AutoApp
     outcome = await submitWithBoundary({
       jobKey: job.id,
       mode: 'API_AUTO',
+      deferExternalVerification: true,
       perform: async () => ({
         externalRef: useGmail
           ? await sendViaGmail(user, plan.email)
@@ -70,23 +71,28 @@ export async function autoApplyEmail(user: User, jobId: string): Promise<AutoApp
   await prisma.$transaction(async (tx) => {
     await tx.job.updateMany({
       where: { id: job.id, status: { notIn: ['APPLIED', 'REJECTED'] } },
-      data: { status: 'APPLIED' },
+      data: { status: outcome.status === 'SUBMIT_UNVERIFIED' ? 'SUBMIT_UNVERIFIED' : 'APPLIED' },
     });
     if (application) {
-      await tx.application.update({ where: { id: application.id }, data: { status: 'SUBMITTED' } });
+      await tx.application.update({
+        where: { id: application.id },
+        data: { status: outcome.status === 'SUBMIT_UNVERIFIED' ? 'SUBMIT_UNVERIFIED' : 'SUBMITTED' },
+      });
     }
   });
   await recordEvent({
     jobKey: job.id,
     type: JobEventType.WORKER_STEP,
     payload: {
-      step: 'E-postansökan skickad',
+      step: outcome.status === 'SUBMIT_UNVERIFIED'
+        ? 'E-postansökan skickad - inväntar arbetsgivarens kvittens'
+        : 'E-postansökan verifierad',
       detail: `${plan.email.subject} · till ${plan.email.to}`,
       method: useGmail ? 'GMAIL' : 'RESEND',
       subject: plan.email.subject,
       to: plan.email.to,
       externalRef: outcome.intent.external_ref ?? null,
-      employerConfirmation: false,
+      employerConfirmation: outcome.status !== 'SUBMIT_UNVERIFIED',
     },
     source: 'email',
   });

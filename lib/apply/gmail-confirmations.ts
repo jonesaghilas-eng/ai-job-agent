@@ -5,6 +5,8 @@ import { runAsOperator, runWithTenant } from '@/lib/tenant';
 import { GmailSendError, getGmailMessageSummary, getGmailMessageText, searchGmailMessages } from './gmail';
 import { confirmSubmittedFromExternal } from './submission';
 import { ApplyTaskStatus, refreshApplyRunCounts } from './run';
+import { upsertHeartbeat } from '@/lib/ops/heartbeats';
+import { runtimeConfig } from '@/lib/runtime-config';
 
 type CandidateJob = {
   id: string;
@@ -35,6 +37,26 @@ export type GmailConfirmationSweepResult = {
   errors: { jobKey?: string; message: string }[];
   matches: { jobKey: string; title: string; company: string; match: GmailConfirmationMatch; dryRun: boolean }[];
 };
+
+async function reportSweepHeartbeat(
+  userId: string,
+  status: 'HEALTHY' | 'DEGRADED',
+  success: boolean,
+  error: string | null,
+  details: Record<string, unknown>,
+) {
+  const config = runtimeConfig();
+  await runWithTenant(userId, () => upsertHeartbeat(userId, {
+    service: 'gmail',
+    instanceId: `gmail:${userId}`,
+    status,
+    success,
+    error,
+    buildSha: config.buildSha,
+    configHash: config.configHash,
+    details,
+  })).catch(() => {});
+}
 
 const CONFIRMATION_RE =
   /(tack för din ansökan|tack för att du ansökte|vi har (tagit emot|mottagit) din ansökan|din ansökan (är|har blivit) (mottagen|registrerad|skickad)|ansökan (har )?(mottagits|registrerats|skickats|tagits emot)|thank you for (your )?(application|applying)|thanks for applying|we (have |'ve |’ve )received your application|application (received|submitted|sent|complete))/i;
@@ -116,7 +138,12 @@ function scoreMessage(job: CandidateJob, message: { headers: Record<string, stri
     && /(tack|mottag|återkommer|aterkommer|received|application|ansökan)/i.test(raw);
   if (isLikelyDirectReply) signals.push('direct_reply_like');
 
-  const hasIdentity = companyMatches.length > 0 || titleMatches.length >= 2 || providerMatches.length > 0 || isLikelyDirectReply;
+  // A generic "thanks for applying" message is not an identity signal. Require
+  // company/title evidence, or provider plus a title token, to avoid assigning
+  // one receipt to many vaguely similar retail/sales jobs.
+  const hasIdentity = companyMatches.length > 0
+    || titleMatches.length >= 2
+    || (providerMatches.length > 0 && titleMatches.length >= 1);
   if (!signals.includes('confirmation_phrase') || !hasIdentity) return null;
 
   let confidence = 0.55;
@@ -134,15 +161,20 @@ function scoreMessage(job: CandidateJob, message: { headers: Record<string, stri
   };
 }
 
+const PER_JOB_GMAIL_DEADLINE_MS = 8_000;
+
 export async function findGmailConfirmationForJob(
   user: Pick<User, 'gmail_refresh_token'>,
   job: CandidateJob,
 ): Promise<GmailConfirmationMatch | null> {
+  const deadline = Date.now() + PER_JOB_GMAIL_DEADLINE_MS;
   const seen = new Set<string>();
   let best: GmailConfirmationMatch | null = null;
   for (const query of queriesFor(job)) {
-    const hits = await searchGmailMessages(user, query, 8);
+    if (Date.now() > deadline) break;
+    const hits = await searchGmailMessages(user, query, 5);
     for (const hit of hits) {
+      if (Date.now() > deadline) break;
       if (seen.has(hit.id)) continue;
       seen.add(hit.id);
       const summary = await getGmailMessageSummary(user, hit.id);
@@ -154,12 +186,81 @@ export async function findGmailConfirmationForJob(
     }
     if (best && best.confidence >= 0.85) break;
   }
-  return best;
+  return best && best.confidence >= 0.78 ? best : null;
+}
+
+async function findGmailConfirmationsForJobs(
+  user: Pick<User, 'gmail_refresh_token' | 'gmail_last_sweep_at'>,
+  jobs: CandidateJob[],
+): Promise<Map<string, GmailConfirmationMatch>> {
+  const matches = new Map<string, GmailConfirmationMatch>();
+  if (jobs.length === 0) return matches;
+
+  // Incremental cursor: only fetch messages since the last sweep. On the very
+  // first run (no cursor) or when the cursor is older than 45 days, fall back
+  // to a 45-day window so we don't miss anything but also don't scan forever.
+  let dateFilter = 'newer_than:45d';
+  const lastSweep = user.gmail_last_sweep_at;
+  if (lastSweep) {
+    const ageDays = (Date.now() - new Date(lastSweep).getTime()) / (24 * 60 * 60 * 1000);
+    if (ageDays <= 45) {
+      const d = new Date(lastSweep);
+      const yyyy = d.getFullYear();
+      const mm = String(d.getMonth() + 1).padStart(2, '0');
+      const dd = String(d.getDate()).padStart(2, '0');
+      dateFilter = `after:${yyyy}/${mm}/${dd}`;
+    }
+  }
+
+  // One inbox scan per account replaces many nearly identical Gmail searches
+  // per job. This is both faster and much less likely to hit Gmail quotas.
+  const hits = await searchGmailMessages(
+    user,
+    `${dateFilter} {ansökan application applied mottagit mottagen received submitted}`,
+    100,
+  );
+  const messages = [];
+  for (const hit of hits) {
+    const summary = await getGmailMessageSummary(user, hit.id);
+    const message = await getGmailMessageText(user, hit.id).catch(() => ({ ...summary, text: summary.snippet ?? '' }));
+    messages.push(message);
+  }
+
+  const candidates: Array<{ jobId: string; match: GmailConfirmationMatch }> = [];
+  for (const job of jobs) {
+    for (const message of messages) {
+      const scored = scoreMessage(job, message);
+      if (!scored || scored.confidence < 0.78) continue;
+      candidates.push({
+        jobId: job.id,
+        match: { ...scored, messageId: message.id, threadId: message.threadId },
+      });
+    }
+  }
+
+  // A Gmail receipt is evidence for exactly one application. Allocate the
+  // strongest identity pair first so a generic subject cannot verify several
+  // similar retail/sales jobs in the same sweep.
+  const usedMessageIds = new Set<string>();
+  for (const candidate of candidates.sort((a, b) => b.match.confidence - a.match.confidence)) {
+    if (matches.has(candidate.jobId) || usedMessageIds.has(candidate.match.messageId)) continue;
+    matches.set(candidate.jobId, candidate.match);
+    usedMessageIds.add(candidate.match.messageId);
+  }
+  return matches;
 }
 
 async function markVerifiedFromGmail(job: CandidateJob, match: GmailConfirmationMatch): Promise<void> {
   await runWithTenant(job.user_id, async () => {
-    await confirmSubmittedFromExternal(job.id, `gmail-confirmation:${match.messageId}`);
+    const externalRef = `gmail-confirmation:${match.messageId}`;
+    const existingOwner = await prisma.submissionIntent.findFirst({
+      where: { external_ref: externalRef, status: 'VERIFIED', job_key: { not: job.id } },
+      select: { job_key: true },
+    });
+    if (existingOwner) {
+      throw new Error(`Gmail confirmation ${match.messageId} already verifies job ${existingOwner.job_key}`);
+    }
+    await confirmSubmittedFromExternal(job.id, externalRef);
     const tasks = await prisma.applyTask.findMany({
       where: { job_id: job.id, status: { notIn: [ApplyTaskStatus.SUBMITTED_VERIFIED, ApplyTaskStatus.SKIPPED] } },
       select: { id: true, apply_run_id: true },
@@ -271,35 +372,81 @@ export async function sweepGmailConfirmations(args: {
       select: { job_key: true },
     }),
   );
-  const alreadyConfirmedJobs = new Set(alreadyConfirmed.map((event) => event.job_key));
+  const revokedConfirmations = await runAsOperator(async () =>
+    await prisma.jobEvent.findMany({
+      where: {
+        job_key: { in: jobs.map((job) => job.id) },
+        type: JobEventType.WORKER_STEP,
+        source: 'gmail-confirmation-correction',
+      },
+      select: { job_key: true },
+    }),
+  );
+  const revokedJobs = new Set(revokedConfirmations.map((event) => event.job_key));
+  const alreadyConfirmedJobs = new Set(
+    alreadyConfirmed.map((event) => event.job_key).filter((jobKey) => !revokedJobs.has(jobKey)),
+  );
   const candidates = jobs.filter((job) => !alreadyConfirmedJobs.has(job.id));
 
   const users = await runAsOperator(async () =>
     await prisma.user.findMany({
       where: { id: { in: [...new Set(candidates.map((job) => job.user_id))] } },
-      select: { id: true, email: true, gmail_email: true, gmail_refresh_token: true },
+      select: { id: true, email: true, gmail_email: true, gmail_refresh_token: true, gmail_last_sweep_at: true },
     }),
   );
   const byUser = new Map(users.map((user) => [user.id, user]));
   const reconnectReported = new Set<string>();
 
+  const jobsByUser = new Map<string, CandidateJob[]>();
   for (const job of candidates) {
-    result.checked += 1;
-    const user = byUser.get(job.user_id);
+    const list = jobsByUser.get(job.user_id) ?? [];
+    list.push(job);
+    jobsByUser.set(job.user_id, list);
+  }
+
+  for (const [userId, userJobs] of jobsByUser) {
+    const user = byUser.get(userId);
     if (!user?.gmail_refresh_token) {
-      result.skippedNoGmail += 1;
+      result.checked += userJobs.length;
+      result.skippedNoGmail += userJobs.length;
+      await reportSweepHeartbeat(userId, 'DEGRADED', false, 'GMAIL_NOT_CONNECTED', { checked: userJobs.length, verified: 0 });
       continue;
     }
     try {
-      const match = await findGmailConfirmationForJob(user, job);
-      if (!match) continue;
-      result.matched += 1;
-      result.matches.push({ jobKey: job.id, title: job.title, company: job.company, match, dryRun: Boolean(args.dryRun) });
-      if (!args.dryRun) {
-        await markVerifiedFromGmail(job, match);
-        result.verified += 1;
+      let batchMatches: Map<string, GmailConfirmationMatch>;
+      if (args.jobKey) {
+        batchMatches = new Map();
+        const targetedMatch = await findGmailConfirmationForJob(user, userJobs[0]);
+        if (targetedMatch) batchMatches.set(args.jobKey, targetedMatch);
+      } else {
+        batchMatches = await findGmailConfirmationsForJobs(user, userJobs);
       }
+      for (const job of userJobs) {
+        result.checked += 1;
+        const match = batchMatches.get(job.id);
+        if (!match) continue;
+        result.matched += 1;
+        result.matches.push({ jobKey: job.id, title: job.title, company: job.company, match, dryRun: Boolean(args.dryRun) });
+        if (!args.dryRun) {
+          await markVerifiedFromGmail(job, match);
+          result.verified += 1;
+        }
+      }
+      // Update the incremental cursor so the next sweep only fetches new messages.
+      if (!args.dryRun && result.checked > 0) {
+        await runAsOperator(async () =>
+          prisma.user.update({ where: { id: userId }, data: { gmail_last_sweep_at: new Date() } }),
+        ).catch(() => {});
+      }
+      await reportSweepHeartbeat(userId, 'HEALTHY', true, null, {
+        checked: userJobs.length,
+        matched: [...batchMatches.keys()].length,
+        verified: args.dryRun ? 0 : [...batchMatches.keys()].length,
+        dryRun: Boolean(args.dryRun),
+      });
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      await reportSweepHeartbeat(userId, 'DEGRADED', false, message, { checked: userJobs.length, verified: 0 });
       if (error instanceof GmailSendError && error.reason === 'permission_denied') {
         if (!reconnectReported.has(user.id)) {
           reconnectReported.add(user.id);
@@ -308,10 +455,10 @@ export async function sweepGmailConfirmations(args: {
         continue;
       }
       if (error instanceof GmailSendError && error.reason === 'service_disabled') {
-        result.errors.push({ jobKey: job.id, message: error.message });
+        result.errors.push({ message: error.message });
         continue;
       }
-      result.errors.push({ jobKey: job.id, message: error instanceof Error ? error.message : String(error) });
+      result.errors.push({ message: error instanceof Error ? error.message : String(error) });
     }
   }
 

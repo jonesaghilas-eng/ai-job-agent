@@ -3,33 +3,29 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { runAsOperator, setOperator } from '@/lib/tenant';
-import { ApplyTaskStatus, refreshApplyRunCounts } from '@/lib/apply/run';
+import { ApplyTaskStatus, refreshApplyRunCounts, TERMINAL } from '@/lib/apply/run';
+import {
+  APPLY_PHASE_TIMEOUT_MS,
+  APPLY_TOTAL_MAX_ATTEMPTS,
+  nextApplyPhaseAttempt,
+} from '@/lib/apply/retry-policy';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-const MAX_ATTEMPTS = 5;
-const MAX_SUBMIT_UNVERIFIED_ATTEMPTS = Math.max(1, Number(process.env.MAX_SUBMIT_UNVERIFIED_ATTEMPTS ?? '1'));
-
 // Deterministic dead-ends: re-running these opens a fresh browser session and
 // reaches the exact same wall, so we never reschedule them (that was the worker
 // "working in vain" — NO_FORM_FOUND ×5 etc.). Human-blocked ones wait for the
-// user, not for a retry. Match on the phase with the ESCALATE_BROWSERBASE_ prefix
-// stripped so escalated variants are caught too.
+// user, not for a retry.
 const TERMINAL_PHASES = new Set<string>([
-  'NO_FORM_FOUND',
-  'TEAMTAILOR_EMPTY_FORM_LOOP',
-  'GENERIC_EMPTY_FORM_LOOP',
-  'AUTH_ROBOT_LOCAL_RETRY',
-  'LOGIN_ACCOUNT_AUTOMATION_RETRY',
   'JOB_CLOSED',
   'SUBMIT_CONFIRMATION_REQUIRED',
   'MISSING_TRUTHFUL',
-  'BROWSERBASE_NOT_CONFIGURED',
+  'MISSING_TRUTHFUL_INFORMATION',
 ]);
 function isTerminalPhase(phase: string | null | undefined): boolean {
   if (!phase) return false;
-  return TERMINAL_PHASES.has(String(phase).replace(/^ESCALATE_BROWSERBASE_/, ''));
+  return TERMINAL_PHASES.has(String(phase));
 }
 const RETRY_STATUSES = new Set<string>([ApplyTaskStatus.RETRY_SCHEDULED]);
 
@@ -81,29 +77,28 @@ export async function POST(req: Request) {
   const requested = body.status && Object.values(ApplyTaskStatus).includes(body.status as ApplyTaskStatus)
     ? body.status
     : task.status;
-  const shouldRetryUnverifiedSubmit =
-    requested === ApplyTaskStatus.SUBMIT_UNVERIFIED &&
-    task.attempt_count < MAX_SUBMIT_UNVERIFIED_ATTEMPTS;
-  const effectiveStatus = shouldRetryUnverifiedSubmit ? ApplyTaskStatus.RETRY_SCHEDULED : requested;
-  const effectivePhase = shouldRetryUnverifiedSubmit
-    ? 'SUBMIT_UNVERIFIED_RETRY_SCHEDULED'
+  // Once submit may have happened, only verification is safe. A fresh browser
+  // retry could create a duplicate real application.
+  const effectiveStatus = requested;
+  const effectivePhase = requested === ApplyTaskStatus.SUBMIT_UNVERIFIED
+    ? 'VERIFYING_SUBMISSION'
     : body.phase ?? task.phase;
-  const retryDelayMs = effectivePhase === 'BROWSERBASE_QUOTA_EXHAUSTED'
-    ? 30 * 60 * 1000
-    : String(effectivePhase).startsWith('ESCALATE_BROWSERBASE')
-      ? 5_000
-      : Math.min(5 * 60 * 1000, 20_000 * Math.max(task.attempt_count, 1));
+  const retryDelayMs = Math.min(5 * 60 * 1000, 20_000 * Math.max(task.attempt_count, 1));
+  const phaseAttempt = requested === ApplyTaskStatus.RETRY_SCHEDULED
+    ? nextApplyPhaseAttempt(task.attempt_phase, task.phase_attempt_count, effectivePhase)
+    : null;
   // A deterministic dead-end must not be rescheduled — go terminal immediately so
   // the worker stops re-opening browsers for a wall it can't get past.
   const terminal = isTerminalPhase(effectivePhase);
-  const nextAttemptAt = RETRY_STATUSES.has(effectiveStatus) && !terminal
+  const retryExhausted = Boolean(phaseAttempt?.exhausted) || task.attempt_count >= APPLY_TOTAL_MAX_ATTEMPTS;
+  const nextAttemptAt = RETRY_STATUSES.has(effectiveStatus) && !terminal && !retryExhausted
     ? new Date(Date.now() + retryDelayMs)
     : null;
   const finalStatus = terminal
     ? effectiveStatus === ApplyTaskStatus.RETRY_SCHEDULED
       ? ApplyTaskStatus.FAILED
       : effectiveStatus
-    : requested === ApplyTaskStatus.RETRY_SCHEDULED && task.attempt_count >= MAX_ATTEMPTS
+    : requested === ApplyTaskStatus.RETRY_SCHEDULED && retryExhausted
       ? ApplyTaskStatus.FAILED
       : effectiveStatus;
 
@@ -119,7 +114,22 @@ export async function POST(req: Request) {
     lease_until: finalStatus === ApplyTaskStatus.BROWSER_RUNNING ? new Date(Date.now() + 15 * 60 * 1000) : null,
     worker_id: finalStatus === ApplyTaskStatus.BROWSER_RUNNING ? task.worker_id : null,
     next_attempt_at: nextAttemptAt,
+    phase_deadline_at: finalStatus === ApplyTaskStatus.BROWSER_RUNNING
+      ? new Date(Date.now() + APPLY_PHASE_TIMEOUT_MS)
+      : null,
   };
+  if (finalStatus === ApplyTaskStatus.BROWSER_RUNNING) {
+    data.last_progress_at = new Date();
+    if (task.phase !== effectivePhase) data.phase_started_at = new Date();
+  }
+  if (phaseAttempt) {
+    data.attempt_phase = phaseAttempt.phase;
+    data.phase_attempt_count = phaseAttempt.count;
+    if (retryExhausted) {
+      data.last_error = body.lastError
+        ?? `Samma fas misslyckades ${phaseAttempt.count} gånger och stoppades för diagnostik`;
+    }
+  }
   if (body.stageReport !== undefined) {
     data.stage_report = body.stageReport as Prisma.InputJsonValue;
   }
@@ -127,6 +137,11 @@ export async function POST(req: Request) {
   await runAsOperator(async () => {
     await prisma.applyTask.update({ where: { id: task.id }, data });
   });
-  const run = await refreshApplyRunCounts(task.apply_run_id);
-  return NextResponse.json({ success: true, run });
+  // Only recount the apply-run on terminal transitions; intermediate progress
+  // updates (BROWSER_RUNNING, etc.) don't need the expensive aggregation.
+  if (TERMINAL.has(finalStatus)) {
+    const run = await refreshApplyRunCounts(task.apply_run_id);
+    return NextResponse.json({ success: true, run });
+  }
+  return NextResponse.json({ success: true });
 }
