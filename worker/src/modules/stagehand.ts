@@ -15,6 +15,7 @@ import { sleep, safeProfileKey } from './browser-session.js';
 import { isLlmCapacityError, llmCapacityCooldownMs } from './skyvern.js';
 import { saveWorkerState, registerHydration } from './worker-state.js';
 import { logger } from './logger.js';
+import { externalAgentRunLifecycle } from './external-agent-run.js';
 
 const log = logger('stagehand');
 
@@ -293,12 +294,38 @@ async function executeReadOnlyPreparation(args: {
   deadlineMs: number;
   maxSteps: number;
   toolTimeoutMs: number;
+  provider?: string;
+  reason?: string;
 }): Promise<ReadOnlyPreparation> {
   const controller = new AbortController();
   let abortedByDeadline = false;
   let abortTimer: ReturnType<typeof setTimeout> | undefined;
   let hardStopTimer: ReturnType<typeof setTimeout> | undefined;
+  let runId: string | undefined;
+  let externalRunCreated = false;
   const inventory = await collectSafePageInventory(args.page, args.item);
+
+  if (args.item.userId && args.item.applyTaskId) {
+    try {
+      const run = await externalAgentRunLifecycle.create({
+        jobKey: args.item.jobKey,
+        applyTaskId: args.item.applyTaskId,
+        engine: 'stagehand',
+        budgetUsd: 0,
+        deadlineMs: args.deadlineMs,
+      });
+      runId = run.id;
+      externalRunCreated = true;
+      await externalAgentRunLifecycle.start({
+        jobKey: args.item.jobKey,
+        runId: run.id,
+        budgetUsd: 0,
+        deadlineMs: args.deadlineMs,
+      }).catch(() => {});
+    } catch (error) {
+      log.warn({ message: 'failed to create ExternalAgentRun for Stagehand', jobKey: args.item.jobKey, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
 
   const agent = args.stagehand.agent({
     mode: 'dom',
@@ -334,6 +361,8 @@ async function executeReadOnlyPreparation(args: {
     hardStopTimer = setTimeout(() => resolve({ kind: 'hard_stop' }), deadlineMs + graceMs);
   });
 
+  let result: ReadOnlyPreparation | undefined;
+  let runError: string | undefined;
   try {
     let outcome = await Promise.race([execution, hardStop]);
     if (outcome.kind === 'hard_stop') {
@@ -341,27 +370,61 @@ async function executeReadOnlyPreparation(args: {
       await quarantineStagehandRuntime(args.item, args.stagehand);
       outcome = await Promise.race([execution, boundedDelay(graceMs).then(() => ({ kind: 'hard_stop' as const }))]);
       if (outcome.kind === 'hard_stop') {
-        return { completed: false, aborted: true, unknownExternalState: true, proposals: 0 };
+        result = { completed: false, aborted: true, unknownExternalState: true, proposals: 0 };
+        return result;
       }
     }
 
     if (outcome.kind === 'error') {
       if (abortedByDeadline || controller.signal.aborted) {
-        return { completed: false, aborted: true, unknownExternalState: false, proposals: 0 };
+        result = { completed: false, aborted: true, unknownExternalState: false, proposals: 0 };
+        return result;
       }
       throw outcome.error;
     }
 
     const proposals = Array.isArray(outcome.result.actions) ? outcome.result.actions.length : 0;
-    return {
+    result = {
       completed: !abortedByDeadline && !controller.signal.aborted,
       aborted: abortedByDeadline || controller.signal.aborted,
       unknownExternalState: false,
       proposals,
     };
+    return result;
+  } catch (error) {
+    runError = error instanceof Error ? error.message : String(error);
+    throw error;
   } finally {
     if (abortTimer) clearTimeout(abortTimer);
     if (hardStopTimer) clearTimeout(hardStopTimer);
+    if (runId && externalRunCreated) {
+      const status = runError
+        ? 'FAILED'
+        : result?.unknownExternalState
+          ? 'CANCELLED'
+          : result?.aborted
+            ? 'CANCELLED'
+            : result?.completed
+              ? 'COMPLETED'
+              : 'FAILED';
+      const resultPayload = result
+        ? {
+            completed: result.completed,
+            aborted: result.aborted,
+            unknownExternalState: result.unknownExternalState,
+            proposals: result.proposals,
+            provider: args.provider,
+            reason: args.reason,
+          }
+        : undefined;
+      externalAgentRunLifecycle.complete({
+        jobKey: args.item.jobKey,
+        runId,
+        status,
+        result: resultPayload,
+        error: runError,
+      }).catch(() => {});
+    }
   }
 }
 
@@ -388,6 +451,8 @@ export async function stagehandDomAssist(args: {
       deadlineMs: STAGEHAND_PREPARE_DEADLINE_MS,
       maxSteps: STAGEHAND_MAX_STEPS,
       toolTimeoutMs: STAGEHAND_TOOL_TIMEOUT_MS,
+      provider: normalizeStagehandPurpose(args.purpose),
+      reason: args.purpose,
     });
     if (prepared.unknownExternalState) {
       await report(args.item.jobKey, 'Stagehand karantänsatt', 'UNKNOWN_EXTERNAL_STATE');
@@ -495,6 +560,8 @@ export async function stagehandAssist(args: {
       deadlineMs: STAGEHAND_PREPARE_DEADLINE_MS,
       maxSteps: STAGEHAND_MAX_STEPS,
       toolTimeoutMs: STAGEHAND_TOOL_TIMEOUT_MS,
+      provider: args.provider,
+      reason: args.detail ?? args.purpose,
     });
     if (prepared.unknownExternalState) {
       await report(args.item.jobKey, 'Stagehand karantänsatt', 'UNKNOWN_EXTERNAL_STATE');
@@ -888,6 +955,8 @@ export async function runLocalStagehandOwnedPreparation(args: {
       deadlineMs: STAGEHAND_OWNED_DEADLINE_MS,
       maxSteps: STAGEHAND_OWNED_MAX_STEPS,
       toolTimeoutMs: STAGEHAND_OWNED_TOOL_TIMEOUT_MS,
+      provider: args.provider,
+      reason: args.reason,
     });
 
     if (prepared.unknownExternalState) {

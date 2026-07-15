@@ -49,6 +49,7 @@ export async function createExternalAgentRun(
 }
 
 export interface StartExternalAgentRunInput {
+  userId?: string;
   externalRunId?: string;
   budgetUsd?: number;
   deadlineMs?: number;
@@ -62,7 +63,7 @@ export async function startExternalAgentRun(
   const now = input.now ?? new Date();
   try {
     return await prisma.externalAgentRun.update({
-      where: { id, status: { in: [ExternalAgentRunStatus.PENDING, ExternalAgentRunStatus.RUNNING] } },
+      where: { id, user_id: input.userId, status: { in: [ExternalAgentRunStatus.PENDING, ExternalAgentRunStatus.RUNNING] } },
       data: {
         status: ExternalAgentRunStatus.RUNNING,
         external_run_id: input.externalRunId,
@@ -80,10 +81,11 @@ export async function heartbeatExternalAgentRun(
   id: string,
   costUsd = 0,
   now?: Date,
+  userId?: string,
 ): Promise<ExternalAgentRun | null> {
   try {
     return await prisma.externalAgentRun.update({
-      where: { id },
+      where: { id, user_id: userId },
       data: {
         heartbeat_at: now ?? new Date(),
         cost_usd: { increment: costUsd },
@@ -99,10 +101,11 @@ export async function completeExternalAgentRun(
   status: 'COMPLETED' | 'FAILED' | 'CANCELLED',
   result?: Prisma.InputJsonValue,
   error?: string,
+  userId?: string,
 ): Promise<ExternalAgentRun | null> {
   try {
     return await prisma.externalAgentRun.update({
-      where: { id, status: { not: 'COMPLETED' } },
+      where: { id, user_id: userId, status: { not: 'COMPLETED' } },
       data: {
         status,
         result_json: result ?? Prisma.JsonNull,
@@ -115,10 +118,13 @@ export async function completeExternalAgentRun(
   }
 }
 
-export async function requestCancelExternalAgentRun(id: string): Promise<ExternalAgentRun | null> {
+export async function requestCancelExternalAgentRun(
+  id: string,
+  userId?: string,
+): Promise<ExternalAgentRun | null> {
   try {
     return await prisma.externalAgentRun.update({
-      where: { id, status: { in: [ExternalAgentRunStatus.PENDING, ExternalAgentRunStatus.RUNNING] } },
+      where: { id, user_id: userId, status: { in: [ExternalAgentRunStatus.PENDING, ExternalAgentRunStatus.RUNNING] } },
       data: { cancel_requested: true },
     });
   } catch {
@@ -126,9 +132,9 @@ export async function requestCancelExternalAgentRun(id: string): Promise<Externa
   }
 }
 
-export async function shouldCancelExternalAgentRun(id: string): Promise<boolean> {
+export async function shouldCancelExternalAgentRun(id: string, userId?: string): Promise<boolean> {
   const run = await prisma.externalAgentRun.findUnique({
-    where: { id },
+    where: { id, user_id: userId },
     select: { cancel_requested: true, status: true, deadline_at: true },
   });
   if (!run) return true;
@@ -138,9 +144,9 @@ export async function shouldCancelExternalAgentRun(id: string): Promise<boolean>
   return false;
 }
 
-export async function isExternalAgentRunExpired(id: string): Promise<boolean> {
+export async function isExternalAgentRunExpired(id: string, userId?: string): Promise<boolean> {
   const run = await prisma.externalAgentRun.findUnique({
-    where: { id },
+    where: { id, user_id: userId },
     select: { deadline_at: true },
   });
   if (!run?.deadline_at) return false;
