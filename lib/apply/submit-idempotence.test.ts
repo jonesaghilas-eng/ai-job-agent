@@ -16,6 +16,7 @@ import {
   effectiveDailySubmitCap,
   FINAL_SUBMIT_GRANT_TTL_MS,
   finalSubmitGrantExpiry,
+  isExactSubmitWaitpointBinding,
   stockholmDayKey,
   submissionEvidenceQualification,
 } from './submission';
@@ -58,6 +59,7 @@ describe('FINAL_SUBMIT grant policy', () => {
       { strength: 'STRONG', source: 'HOST_DOM', type: 'GENERAL_TEXT' },
       { strength: 'STRONG', source: 'HOST_DOM', type: 'CONFIRMATION_URL' },
       { strength: 'STRONG', source: 'HOST_DOM', type: 'SCREENSHOT' },
+      { strength: 'STRONG', source: 'HUMAN', type: 'MANUAL_CONFIRMATION' },
     ];
     for (const input of weakInputs) {
       const classified = classifySubmissionEvidence(
@@ -67,6 +69,28 @@ describe('FINAL_SUBMIT grant policy', () => {
       );
       assert.equal(classified.strength, 'WEAK');
     }
+  });
+
+  it('accepts submit confirmation only for the exact task, attempt and cancellation epoch', () => {
+    const snapshot = { taskId: 'task-1', attempt: 3, cancelEpoch: 7 };
+    const prompt = {
+      taskId: 'task-1',
+      attemptCount: 3,
+      cancelEpoch: 7,
+      attemptKey: 'task-1:3:7',
+    };
+    assert.equal(isExactSubmitWaitpointBinding(prompt, { confirmed: true }, snapshot), true);
+    assert.equal(isExactSubmitWaitpointBinding(
+      { ...prompt, attemptCount: 2, attemptKey: 'task-1:2:7' },
+      { confirmed: true },
+      snapshot,
+    ), false);
+    assert.equal(isExactSubmitWaitpointBinding(
+      { ...prompt, cancelEpoch: 6, attemptKey: 'task-1:3:6' },
+      { confirmed: true },
+      snapshot,
+    ), false);
+    assert.equal(isExactSubmitWaitpointBinding(prompt, { confirmed: false }, snapshot), false);
   });
 
   it('requires the evidence to be cryptographically job-bound', () => {

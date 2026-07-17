@@ -108,15 +108,11 @@ struct NexusWebView: NSViewRepresentable {
       let nsError = error as NSError
       let timestamp = ISO8601DateFormatter().string(from: Date())
       let line = "[\(timestamp)] \(phase) url=\(loadedURL?.absoluteString ?? "unknown") domain=\(nsError.domain) code=\(nsError.code) message=\(nsError.localizedDescription)\n"
-      let repo = Bundle.main.bundleURL
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-      let file = repo.appendingPathComponent(".nexus-local/webview.log")
+      let file = diagnosticsDirectory().appendingPathComponent("webview.log")
       guard let data = line.data(using: .utf8) else { return }
       if FileManager.default.fileExists(atPath: file.path), let handle = try? FileHandle(forWritingTo: file) {
         defer { try? handle.close() }
-        try? handle.seekToEnd()
+        _ = try? handle.seekToEnd()
         try? handle.write(contentsOf: data)
       } else {
         try? data.write(to: file, options: .atomic)
@@ -125,11 +121,7 @@ struct NexusWebView: NSViewRepresentable {
 
     private func recordConsole(_ message: String) {
       let timestamp = ISO8601DateFormatter().string(from: Date())
-      let repo = Bundle.main.bundleURL
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-      let file = repo.appendingPathComponent(".nexus-local/webview-console.log")
+      let file = diagnosticsDirectory().appendingPathComponent("webview-console.log")
       guard let data = "[\(timestamp)] \(message)\n".data(using: .utf8) else { return }
       if FileManager.default.fileExists(atPath: file.path), let handle = try? FileHandle(forWritingTo: file) {
         defer { try? handle.close() }
@@ -138,6 +130,16 @@ struct NexusWebView: NSViewRepresentable {
       } else {
         try? data.write(to: file, options: .atomic)
       }
+    }
+
+    private func diagnosticsDirectory() -> URL {
+      let directory = RuntimeEnvironment.stateDirectoryURL
+      try? FileManager.default.createDirectory(
+        at: directory,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      return directory
     }
 
     private func scheduleRetry(in webView: WKWebView) {

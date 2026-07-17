@@ -22,10 +22,10 @@ import {
  */
 
 export const PROMPTS = {
-  SEARCH_PLAN_V1: 'search_plan_v1',
-  SCORE_V1: 'score_v2_1',
-  STRATEGY_V1: 'strategy_v1',
-  COVER_LETTER_V1: 'cover_letter_v1',
+  SEARCH_PLAN_V1: 'search_plan_v2_verified_facts',
+  SCORE_V1: 'score_v3_verified_facts',
+  STRATEGY_V1: 'strategy_v2_grounded_facts',
+  COVER_LETTER_V1: 'cover_letter_v2_grounded_facts',
   CRITIQUE_V1: 'critique_v1',
 } as const;
 
@@ -155,14 +155,20 @@ export type AiSearchPlan = z.infer<typeof searchPlanSchema>;
 export async function buildAiSearchPlan(
   cfg: LlmConfig,
   runId: string,
-  input: { cv: string; profile: string; currentQueries: string[]; exclusions: string[]; instructions?: string },
+  input: {
+    candidateFactRefs: string;
+    searchPreferences: string;
+    currentQueries: string[];
+    exclusions: string[];
+    instructions?: string;
+  },
 ): Promise<AiSearchPlan> {
   const { object } = await runObject(cfg, {
     schema: searchPlanSchema,
     system:
-      'You design high-recall, high-precision searches for the Swedish job market. Build concise JobTech/Platsbanken search terms from the candidate CV, onboarding profile and explicit preferences. Group adjacent roles into honest role families. Do not invent qualifications or target unrelated occupations. Never generate a query that conflicts with an explicit exclusion. Define quality criteria that distinguish concrete, credible vacancies from vague advertising, perpetual high-volume funnels, misleading earning claims and fake/candidate-pool postings. Judge evidence in each ad rather than banning whole job categories. Queries should be short occupation phrases in Swedish or commonly used English, with selected location variants. Return a structured plan only.',
+      'You design high-recall, high-precision searches for the Swedish job market. Build concise JobTech/Platsbanken search terms only from verified, data-reduced candidate fact references and explicit non-sensitive search preferences. Group adjacent roles into honest role families. Do not invent qualifications or target unrelated occupations. Never generate a query that conflicts with an explicit exclusion. Define quality criteria that distinguish concrete, credible vacancies from vague advertising, perpetual high-volume funnels, misleading earning claims and fake/candidate-pool postings. Judge evidence in each ad rather than banning whole job categories. Queries should be short occupation phrases in Swedish or commonly used English, with selected location variants. Return a structured plan only.',
     prompt:
-      `CURRENT TARGETS:\n${input.currentQueries.join('\n')}\n\nEXCLUSIONS:\n${input.exclusions.join('\n') || 'none'}\n\nPROFILE:\n${input.profile.slice(0, 10_000)}\n\nCV:\n${input.cv.slice(0, 14_000)}${input.instructions ? `\n\nSESSION STEER:\n${input.instructions}` : ''}`,
+      `CURRENT TARGETS:\n${input.currentQueries.join('\n')}\n\nEXCLUSIONS:\n${input.exclusions.join('\n') || 'none'}\n\nSEARCH PREFERENCES:\n${input.searchPreferences.slice(0, 8_000)}\n\nVERIFIED CANDIDATE FACT REFS:\n${input.candidateFactRefs.slice(0, 14_000)}${input.instructions ? `\n\nSESSION STEER:\n${input.instructions}` : ''}`,
     tags: ['search_plan', PROMPTS.SEARCH_PLAN_V1],
     budget: { runId, node: 'SEARCH_PLAN' },
   });
@@ -173,19 +179,19 @@ export async function scoreJob(
   cfg: LlmConfig,
   jobId: string,
   job: { title: string; description: string },
-  cvText: string,
+  candidateFactRefs: string,
   runId: string,
-  prefs = '',
+  searchPreferences = '',
 ): Promise<JobAssessment> {
   const start = Date.now();
   const action = 'SCORE_JOB';
   const promptVersion = PROMPTS.SCORE_V1;
   const MAX_JOB_DESC = 8_000;
-  const MAX_CV = 12_000;
+  const MAX_FACTS = 12_000;
   const jobText = `Job title: ${job.title}\nJob description:\n${job.description.slice(0, MAX_JOB_DESC)}`;
   const promptSnapshot =
-    `CV:\n${cvText.slice(0, MAX_CV)}\n\n${jobText}` +
-    (prefs ? `\n\nCANDIDATE CONTEXT:\n${prefs}` : '');
+    `VERIFIED CANDIDATE FACT REFS:\n${candidateFactRefs.slice(0, MAX_FACTS)}\n\n${jobText}` +
+    (searchPreferences ? `\n\nNON-SENSITIVE SEARCH PREFERENCES:\n${searchPreferences}` : '');
   const aiCallId = generateAiCallId(jobId, action, promptVersion, runId);
 
   const existingLog = await prisma.aiLog.findUnique({ where: { ai_call_id: aiCallId } });
@@ -223,7 +229,7 @@ export async function scoreJob(
       'START WITH THE JOB TITLE. Read the title AND the description together. If the title alone points to a fundamentally different occupation (e.g. retail/shop assistant, factory/production, warehouse, driving, hospitality, kitchen, cleaner) than what the candidate targets and has done, score it 0.2 or below — no matter how generic the overlap (e.g. "communication", "teamwork"). Do NOT reward transferable-skill hand-waving across unrelated professions.\n\n' +
       'For jobs in the right occupation, score on skills, seniority and domain, and weigh CANDIDATE CONTEXT heavily: reward matches to target roles, seniority, locations, industries, languages and must-haves and to the most relevant experience; strongly penalize stated dealbreakers, excluded companies, and every HARD CONSTRAINT (location, work authorization, must-not-claim); lean toward role types that led to past interviews and away from those that led to rejections. Separately judge job quality and legitimacy from the evidence in the ad: concrete employer and duties, plausible requirements, real terms and a credible hiring intent. A category such as sales is never bad by itself; lower quality only when the actual ad looks like vague advertising, a perpetual volume funnel, misleading income claims, a fake/candidate-pool post, or lacks a concrete job.\n\n' +
       QUALITY_BASELINE + '\n\n' +
-      'Use exactly these weighted dimensions: role_match 0-30, experience_evidence 0-25, practical_constraints 0-20, ad_quality 0-15, conditions_growth 0-10. Cite decisive evidence from the CV/profile or vacancy in the evidence list. Put every proven hard factual conflict in hard_conflicts. confidence reflects how complete and unambiguous the evidence is. quality_score evaluates the vacancy itself. legitimacy_risk estimates whether this is a real, concrete hiring opportunity. score is the weighted total divided by 100 before the legitimacy discount. A strong keyword match cannot rescue a dubious vacancy.',
+      'Use exactly these weighted dimensions: role_match 0-30, experience_evidence 0-25, practical_constraints 0-20, ad_quality 0-15, conditions_growth 0-10. Cite decisive evidence from the verified fact references, search preferences or vacancy in the evidence list. Put every proven hard factual conflict in hard_conflicts. confidence reflects how complete and unambiguous the evidence is. quality_score evaluates the vacancy itself. legitimacy_risk estimates whether this is a real, concrete hiring opportunity. score is the weighted total divided by 100 before the legitimacy discount. A strong keyword match cannot rescue a dubious vacancy.',
     prompt: promptSnapshot,
     tags: ['score', promptVersion],
     budget: { runId, node: action },
@@ -249,7 +255,7 @@ export async function scoreJob(
     jobId,
     action,
     promptVersion,
-    modelVersion: cfg.model,
+    modelVersion: usedModel,
     promptSnapshot,
     rawResponse: JSON.stringify(object),
     latencyMs: Date.now() - start,
@@ -263,9 +269,9 @@ export async function scoreJob(
 export async function scoreJobsBatch(
   cfg: LlmConfig,
   jobs: { id: string; title: string; company: string; description: string; location?: string | null }[],
-  cvText: string,
+  candidateFactRefs: string,
   runId: string,
-  context = '',
+  searchPreferences = '',
 ): Promise<Map<string, JobAssessment>> {
   const batch = jobs.slice(0, 8);
   if (batch.length === 0) return new Map();
@@ -278,8 +284,8 @@ export async function scoreJobsBatch(
       'candidate pool, perpetual volume funnel, implausible compensation claim or unclear employer lowers vacancy quality and legitimacy. ' +
       'A job category is never rejected by stereotype. Proven factual conflicts belong in hard_conflicts. Return one assessment for every job_id.',
     prompt: [
-      `CANDIDATE CV:\n${cvText.slice(0, 14_000)}`,
-      `CANDIDATE CONTEXT:\n${context.slice(0, 8_000) || '(none)'}`,
+      `VERIFIED CANDIDATE FACT REFS:\n${candidateFactRefs.slice(0, 14_000)}`,
+      `NON-SENSITIVE SEARCH PREFERENCES:\n${searchPreferences.slice(0, 8_000) || '(none)'}`,
       `VACANCIES:\n${JSON.stringify(batch.map((job) => ({
         job_id: job.id,
         title: job.title,
@@ -315,25 +321,25 @@ export async function scoreJobsBatch(
 }
 
 /**
- * Step 1 of drafting: read the ad + CV and form an explicit strategy — what the
+ * Step 1 of drafting: read the ad + verified fact refs and form a strategy — what the
  * employer is really hiring for and the strongest angle for THIS candidate.
  */
 export async function buildStrategy(
   cfg: LlmConfig,
   jobId: string,
   job: { title: string; company: string; description: string },
-  cvText: string,
+  candidateFactRefs: string,
   runId: string,
-  prefs = '',
+  documentPreferences = '',
 ): Promise<JobStrategy> {
   const start = Date.now();
   const action = 'BUILD_STRATEGY';
   const promptVersion = PROMPTS.STRATEGY_V1;
   const MAX_JOB_DESC = 8_000;
-  const MAX_CV = 12_000;
+  const MAX_FACTS = 12_000;
   const promptSnapshot =
-    `CV:\n${cvText.slice(0, MAX_CV)}\n\nJob: ${job.title}\nCompany: ${job.company}\nDesc:\n${job.description.slice(0, MAX_JOB_DESC)}` +
-    (prefs ? `\n\nCANDIDATE CONTEXT:\n${prefs}` : '');
+    `VERIFIED CANDIDATE FACT REFS:\n${candidateFactRefs.slice(0, MAX_FACTS)}\n\nJob: ${job.title}\nCompany: ${job.company}\nDesc:\n${job.description.slice(0, MAX_JOB_DESC)}` +
+    (documentPreferences ? `\n\nNON-SENSITIVE DOCUMENT PREFERENCES:\n${documentPreferences}` : '');
   const aiCallId = generateAiCallId(jobId, action, promptVersion, runId);
 
   const existingLog = await prisma.aiLog.findUnique({ where: { ai_call_id: aiCallId } });
@@ -349,7 +355,7 @@ export async function buildStrategy(
   const { object, model: usedModel } = await runObject(cfg, {
     schema: strategySchema,
     system:
-      'You are a senior career strategist. Read the job ad and the candidate CV, then produce a concrete application strategy: what this employer actually values, the candidate\'s strongest honest angle, the specific points to hit, and the right tone. Ground everything in the real CV — never invent experience.',
+      'You are a senior career strategist. Read the job ad and verified candidate fact refs, then produce a concrete application strategy. Ground every candidate angle in those refs; never infer or invent experience, traits, credentials, dates, availability, legal status or achievements.',
     prompt: promptSnapshot,
     tags: ['strategy', promptVersion],
     budget: { runId, node: action },
@@ -361,7 +367,7 @@ export async function buildStrategy(
     jobId,
     action,
     promptVersion,
-    modelVersion: cfg.model,
+    modelVersion: usedModel,
     promptSnapshot,
     rawResponse: JSON.stringify(object),
     latencyMs: Date.now() - start,
@@ -374,20 +380,20 @@ export async function generateCoverLetter(
   cfg: LlmConfig,
   jobId: string,
   job: { title: string; company: string; description: string },
-  cvText: string,
+  candidateFactRefs: string,
   strategy: JobStrategy,
   runId: string,
-  prefs = '',
+  documentPreferences = '',
 ): Promise<string> {
   const start = Date.now();
   const action = 'GENERATE_COVER_LETTER';
   const promptVersion = PROMPTS.COVER_LETTER_V1;
   const MAX_JOB_DESC = 8_000;
-  const MAX_CV = 12_000;
+  const MAX_FACTS = 12_000;
   const promptSnapshot =
-    `CV:\n${cvText.slice(0, MAX_CV)}\n\nJob: ${job.title}\nCompany: ${job.company}\nDesc:\n${job.description.slice(0, MAX_JOB_DESC)}\n\n` +
+    `VERIFIED CANDIDATE FACT REFS:\n${candidateFactRefs.slice(0, MAX_FACTS)}\n\nJob: ${job.title}\nCompany: ${job.company}\nDesc:\n${job.description.slice(0, MAX_JOB_DESC)}\n\n` +
     `STRATEGY:\n${JSON.stringify(strategy, null, 2)}` +
-    (prefs ? `\n\nCANDIDATE CONTEXT (honor tone + guidance; use the relevant experience):\n${prefs}` : '');
+    (documentPreferences ? `\n\nNON-SENSITIVE DOCUMENT PREFERENCES:\n${documentPreferences}` : '');
   const aiCallId = generateAiCallId(jobId, action, promptVersion, runId);
 
   const existingLog = await prisma.aiLog.findUnique({ where: { ai_call_id: aiCallId } });
@@ -397,7 +403,7 @@ export async function generateCoverLetter(
 
   const { text, model: usedModel } = await runText(cfg, {
     system:
-      'Write a specific, non-generic cover letter that executes the provided STRATEGY: hit its key points, adopt its tone, and map the candidate\'s real experience to this job. Open with a concrete hook, avoid clichés, keep it under 300 words. Return only the letter text.',
+      'Write a specific, non-generic cover letter that executes the provided STRATEGY using only the verified candidate fact references. Never infer or invent a candidate claim. Open with a concrete hook, avoid clichés, keep it under 300 words. Return only the letter text.',
     prompt: promptSnapshot,
     tags: ['cover_letter', promptVersion],
     budget: { runId, node: action },
@@ -409,7 +415,7 @@ export async function generateCoverLetter(
     jobId,
     action,
     promptVersion,
-    modelVersion: cfg.model,
+    modelVersion: usedModel,
     promptSnapshot,
     rawResponse: text,
     latencyMs: Date.now() - start,
@@ -464,7 +470,7 @@ export async function critiqueCoverLetter(
     jobId,
     action,
     promptVersion,
-    modelVersion: cfg.model,
+    modelVersion: usedModel,
     promptSnapshot,
     rawResponse: JSON.stringify(object),
     latencyMs: Date.now() - start,

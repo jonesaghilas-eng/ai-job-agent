@@ -65,6 +65,21 @@ test('worker route requires the worker bearer even on loopback', async () => {
   assert.equal(allowed.status, 200);
 });
 
+test('readiness accepts only the exact worker capability or normal owner auth', async () => {
+  const missing = await proxy(new NextRequest('http://127.0.0.1:3210/api/readiness'));
+  assert.equal(missing.status, 401);
+
+  const invalid = await proxy(new NextRequest('http://127.0.0.1:3210/api/readiness', {
+    headers: { authorization: 'Bearer wrong' },
+  }));
+  assert.equal(invalid.status, 401);
+
+  const allowed = await proxy(new NextRequest('http://127.0.0.1:3210/api/readiness', {
+    headers: { authorization: `Bearer ${worker}` },
+  }));
+  assert.equal(allowed.status, 200);
+});
+
 test('public pairing redeem still rejects cross-site POST', async () => {
   const response = await proxy(new NextRequest('https://nexus.test/api/v1/devices/pairing/redeem', {
     method: 'POST',
@@ -72,4 +87,3 @@ test('public pairing redeem still rejects cross-site POST', async () => {
   }));
   assert.equal(response.status, 403);
 });
-

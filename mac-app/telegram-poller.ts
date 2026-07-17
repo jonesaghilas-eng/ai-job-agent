@@ -43,7 +43,12 @@ async function sendHeartbeat(status: 'STARTING' | 'HEALTHY' | 'DEGRADED' | 'STOP
       configHash: process.env.NEXUS_CONFIG_HASH || '',
       success: status === 'HEALTHY',
       error: error || null,
-      details: {},
+      details: {
+        releaseId: process.env.NEXUS_RELEASE_ID || 'unversioned',
+        schemaVersion: process.env.NEXUS_SCHEMA_VERSION || 'unversioned',
+        schemaHash: process.env.NEXUS_SCHEMA_HASH || 'UNLOCKED',
+        dependencyHash: process.env.NEXUS_DEPENDENCY_HASH || 'UNLOCKED',
+      },
     }),
     signal: AbortSignal.timeout(10_000),
   }).catch(() => {});

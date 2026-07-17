@@ -334,6 +334,9 @@ type ApplyAccountStatus = {
   autoCreate: boolean;
   passwordConfigured: boolean;
   passwordMasked: string | null;
+  cvUpload: boolean;
+  termsAccept: boolean;
+  emailSend: boolean;
 };
 
 // Standard fields most application forms ask for. The list can grow — the agent
@@ -865,6 +868,9 @@ function ApplyAccountCard() {
     autoCreate: false,
     passwordConfigured: false,
     passwordMasked: null,
+    cvUpload: false,
+    termsAccept: false,
+    emailSend: false,
   });
   const [password, setPassword] = useState('');
   const [clearPassword, setClearPassword] = useState(false);
@@ -879,6 +885,9 @@ function ApplyAccountCard() {
             autoCreate: Boolean(d.account.autoCreate),
             passwordConfigured: Boolean(d.account.passwordConfigured),
             passwordMasked: d.account.passwordMasked ?? null,
+            cvUpload: Boolean(d.account.cvUpload),
+            termsAccept: Boolean(d.account.termsAccept),
+            emailSend: Boolean(d.account.emailSend),
           });
         }
       })
@@ -895,9 +904,13 @@ function ApplyAccountCard() {
         body: JSON.stringify({
           email: account.email,
           autoCreate: account.autoCreate,
-          portalAccountConsentVersion: account.autoCreate ? 'portal-account-v1' : '',
+          portalAccountConsentVersion: account.autoCreate ? 'nexus-autonomy-v1' : '',
           password: clearPassword ? '' : password,
           clearPassword,
+          cvUpload: account.cvUpload,
+          termsAccept: account.termsAccept,
+          emailSend: account.emailSend,
+          autonomyConsentVersion: 'nexus-autonomy-v1',
         }),
       });
       const d = await res.json().catch(() => ({ success: false }));
@@ -910,6 +923,9 @@ function ApplyAccountCard() {
         autoCreate: Boolean(d.account.autoCreate),
         passwordConfigured: Boolean(d.account.passwordConfigured),
         passwordMasked: d.account.passwordMasked ?? null,
+        cvUpload: Boolean(d.account.cvUpload),
+        termsAccept: Boolean(d.account.termsAccept),
+        emailSend: Boolean(d.account.emailSend),
       });
       setPassword('');
       setClearPassword(false);
@@ -975,9 +991,29 @@ function ApplyAccountCard() {
               />
               <span>
                 <span className="block font-medium">Tillåt agenten att skapa kandidatkonton när portalen kräver det</span>
-                <span className="text-muted-foreground">Gäller version portal-account-v1 och endast verifierade ATS-domäner. Portalvillkor kräver ett separat samtycke och accepteras inte av denna inställning.</span>
+                <span className="text-muted-foreground">Gäller policyversion nexus-autonomy-v1 och endast verifierade ATS-domäner. Portalvillkor kräver ett separat samtycke.</span>
               </span>
             </label>
+
+            <div className="space-y-2 rounded-lg border border-border bg-muted/20 p-3">
+              <p className="text-sm font-medium">Separata autonoma behörigheter</p>
+              <p className="text-xs text-muted-foreground">Varje val är versionsbundet, kan återkallas separat och används endast genom ett 45-sekunders engångsgrant.</p>
+              {([
+                ['cvUpload', 'Tillåt uppladdning av mitt verifierade CV'],
+                ['termsAccept', 'Tillåt obligatoriska portalvillkor (aldrig marknadsföring)'],
+                ['emailSend', 'Tillåt e-postansökan endast till verifierad mottagare'],
+              ] as const).map(([key, label]) => (
+                <label key={key} className="flex items-start gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={account[key]}
+                    onChange={(e) => setAccount((current) => ({ ...current, [key]: e.target.checked }))}
+                    className="mt-0.5 size-4 accent-[var(--brand)]"
+                  />
+                  <span>{label}</span>
+                </label>
+              ))}
+            </div>
 
             {account.passwordConfigured && (
               <label className="flex items-center gap-2 text-sm text-muted-foreground">

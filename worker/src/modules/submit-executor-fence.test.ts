@@ -22,6 +22,10 @@ function queueItem(overrides: Partial<QueueItem> = {}): QueueItem {
     browserFenceToken: 'f'.repeat(43),
     browserLeaseGeneration: 4,
     browserLeaseUntil: new Date(Date.now() + 120_000).toISOString(),
+    cancelEpoch: 2,
+    policyHash: 'a'.repeat(64),
+    factHash: 'b'.repeat(64),
+    documentHash: 'c'.repeat(64),
     ...overrides,
   };
 }
@@ -58,6 +62,10 @@ describe('FINAL_SUBMIT browser fence binding', () => {
     assert.equal(requestBodies[0]?.browserFence, 'lease-1');
     assert.equal(requestBodies[0]?.browserLeaseGeneration, 4);
     assert.equal(requestBodies[0]?.workerId, 'worker-1');
+    assert.equal(requestBodies[0]?.cancelEpoch, 2);
+    assert.equal(requestBodies[0]?.policyHash, 'a'.repeat(64));
+    assert.equal(requestBodies[0]?.factHash, 'b'.repeat(64));
+    assert.equal(requestBodies[0]?.documentHash, 'c'.repeat(64));
   });
 
   it('fails before claim-submit when the in-memory lease has expired', async () => {

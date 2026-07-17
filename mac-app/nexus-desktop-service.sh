@@ -5,15 +5,33 @@ set -euo pipefail
 set +x
 
 REPO="${NEXUS_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-STATE_DIR="$HOME/.nexus-data"
+PACKAGED_RUNTIME=false
+[ ! -f "$REPO/.nexus-packaged-runtime" ] || PACKAGED_RUNTIME=true
+STATE_DIR="${NEXUS_STATE_DIR:-${HOME:?}/.nexus-data}"
 RUNTIME_ENV="$STATE_DIR/runtime.env"
 APP_PORT="${NEXUS_LOCAL_PORT:-3210}"
 APP_URL="http://127.0.0.1:${APP_PORT}"
 DATABASE_URL="file:$STATE_DIR/nexus-v3.db"
 export NEXUS_DESKTOP_RUNTIME=true
 
+mkdir -p "$STATE_DIR"
+umask 077
+PAUSE_FILE="$STATE_DIR/paused"
+while [ -f "$PAUSE_FILE" ]; do
+  printf '[%s] Paused by %s. Waiting.\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$PAUSE_FILE" >> "$STATE_DIR/desktop-service.out.log"
+  sleep 30
+done
+
+# A launchd service must be independently bootable after a fresh install or a
+# partial/legacy upgrade. It cannot assume run-local-stack.sh already created
+# the non-secret runtime file.
+if [ ! -f "$RUNTIME_ENV" ]; then
+  : > "$RUNTIME_ENV"
+  chmod 600 "$RUNTIME_ENV"
+fi
+
 # Load .env.local only for local development; desktop launchd sets these explicitly.
-if [ -f "$REPO/.env.local" ]; then
+if [ "$PACKAGED_RUNTIME" != "true" ] && [ -f "$REPO/.env.local" ]; then
   # shellcheck disable=SC1090
   set -a
   # shellcheck disable=SC1090
@@ -23,7 +41,9 @@ fi
 
 # Export the typed desktop runtime as one environment. worker/.env is a
 # development-only file and must never override production flags.
-NEXUS_DESKTOP_RUNTIME=true "$REPO/mac-app/migrate-secrets-to-keychain.sh" >/dev/null
+NEXUS_STATE_DIR="$STATE_DIR" NEXUS_DESKTOP_RUNTIME=true \
+  "$REPO/mac-app/migrate-secrets-to-keychain.sh" >/dev/null
+unset NEXUS_LOCAL_USER_EMAIL NEXUS_LOCAL_USER_NAME
 set -a
 # shellcheck disable=SC1090
 source "$RUNTIME_ENV"
@@ -42,15 +62,26 @@ unset required_secret
 # runtime.env is the desktop identity source of truth. Reading LOCAL_EMAIL
 # before it allowed a stale development .env.local (including test@example.com)
 # to select the wrong tenant for the lifetime of the service.
-if [ -z "${NEXUS_LOCAL_USER_EMAIL:-}" ] || [ -z "${NEXUS_LOCAL_USER_NAME:-}" ]; then
-  echo "Missing required local identity. Set NEXUS_LOCAL_USER_EMAIL and NEXUS_LOCAL_USER_NAME in .nexus-data/runtime.env." >&2
-  exit 1
+if [ -z "${NEXUS_LOCAL_USER_EMAIL:-}" ]; then
+  device_id="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+  printf 'NEXUS_LOCAL_USER_EMAIL=nexus-%s@device.invalid\n' "$device_id" >> "$RUNTIME_ENV"
+  NEXUS_LOCAL_USER_EMAIL="nexus-$device_id@device.invalid"
 fi
+if [ -z "${NEXUS_LOCAL_USER_NAME:-}" ]; then
+  printf 'NEXUS_LOCAL_USER_NAME=Nexus\n' >> "$RUNTIME_ENV"
+  NEXUS_LOCAL_USER_NAME="Nexus"
+fi
+chmod 600 "$RUNTIME_ENV"
 LOCAL_EMAIL="$NEXUS_LOCAL_USER_EMAIL"
 LOCAL_NAME="$NEXUS_LOCAL_USER_NAME"
 # Keep native Node modules ABI-compatible with the Node/npm used to install
 # dependencies. /usr/local/bin is the pinned Nexus runtime on this machine.
-export PATH="/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin:$PATH"
+if [ "$PACKAGED_RUNTIME" = "true" ]; then
+  export PATH="$REPO/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  export PLAYWRIGHT_BROWSERS_PATH="$REPO/playwright-browsers"
+else
+  export PATH="/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin:$PATH"
+fi
 export DATABASE_URL APP_URL WORKER_SECRET APP_ENCRYPTION_KEY NEXUS_DESKTOP_BOOTSTRAP_TOKEN NEXUS_SESSION_SECRET
 : "${GOOGLE_CLIENT_ID:=}"
 : "${GOOGLE_CLIENT_SECRET:=}"
@@ -67,31 +98,27 @@ export USER_DATA_DIR="$STATE_DIR/worker-profile"
 export NEXUS_LOCAL_USER_EMAIL="$LOCAL_EMAIL"
 export NEXUS_LOCAL_USER_NAME="$LOCAL_NAME"
 export NEXT_PUBLIC_NEXUS_LOCAL_MODE=true
-export NEXT_PUBLIC_NEXUS_LOCAL_USER_EMAIL="$NEXUS_LOCAL_USER_EMAIL"
-export NEXT_PUBLIC_NEXUS_LOCAL_USER_NAME="$NEXUS_LOCAL_USER_NAME"
 export WORKER_CONCURRENCY=1
-export NEXUS_DAILY_BUDGET_USD="${NEXUS_DAILY_BUDGET_USD:-0.50}"
-export NEXUS_RUN_BUDGET_USD="${NEXUS_RUN_BUDGET_USD:-0.15}"
-export NEXUS_VISION_BUDGET_USD="${NEXUS_VISION_BUDGET_USD:-0.03}"
+export NEXUS_DAILY_BUDGET_USD="${NEXUS_DAILY_BUDGET_USD:-0.03}"
+export NEXUS_RUN_BUDGET_USD="${NEXUS_RUN_BUDGET_USD:-0.01}"
+export NEXUS_VISION_BUDGET_USD="${NEXUS_VISION_BUDGET_USD:-0.005}"
 export NEXUS_NORMAL_MODEL="deepseek/deepseek-v4-flash"
 export NEXUS_VISION_MODEL="qwen/qwen3-vl-8b-instruct"
-export NEXUS_BUILD_SHA="${NEXUS_BUILD_SHA:-$(git -C "$REPO" rev-parse --short=12 HEAD 2>/dev/null || printf 'local')}"
-export NEXUS_CONFIG_HASH="${NEXUS_CONFIG_HASH:-$(printf '%s' "$NEXUS_DESKTOP_RUNTIME|$NEXUS_LOCAL_USER_EMAIL|${STAGEHAND_ENABLED:-true}|${STAGEHAND_LOCAL_OWNED:-true}|${SKYVERN_ENABLED:-false}|$NEXUS_NORMAL_MODEL|$NEXUS_DAILY_BUDGET_USD|$NEXUS_RUN_BUDGET_USD|$NEXUS_VISION_BUDGET_USD" | shasum -a 256 | awk '{print $1}')}"
+# shellcheck disable=SC1091
+source "$REPO/mac-app/load-release-identity.sh"
+export AUTO_SOURCE_ENABLED="${AUTO_SOURCE_ENABLED:-true}"
+export AUTO_TRIGGER_EVERY_MS="${AUTO_TRIGGER_EVERY_MS:-3600000}"
 
 cd "$REPO"
-
-PAUSE_FILE="$STATE_DIR/paused"
-while [ -f "$PAUSE_FILE" ]; do
-  printf '[%s] Paused by %s. Waiting.\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$PAUSE_FILE" >> "$STATE_DIR/desktop-service.out.log"
-  sleep 30
-done
 
 # Prefer standalone output (no npm/node_modules needed at runtime). Fall back to
 # the classic `next start` when standalone hasn't been built yet.
 STANDALONE_SERVER="$REPO/.next-local/standalone/server.js"
 if [ ! -f "$STANDALONE_SERVER" ] && [ ! -f "$REPO/.next-local/BUILD_ID" ]; then
   printf '[%s] Missing local Next bundle; attempting one automatic rebuild\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.err.log"
-  if "$REPO/mac-app/run-local-stack.sh" >> "$STATE_DIR/desktop-service.out.log" 2>&1; then
+  if NEXUS_IN_SERVICE_BOOTSTRAP=true \
+    NEXUS_REPO="$REPO" NEXUS_STATE_DIR="$STATE_DIR" NEXUS_LOCAL_PORT="$APP_PORT" \
+    "$REPO/mac-app/run-local-stack.sh" >> "$STATE_DIR/desktop-service.out.log" 2>&1; then
     printf '[%s] Automatic rebuild succeeded; starting service\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.out.log"
   else
     printf '[%s] Automatic rebuild failed; see build.log and desktop-service.out.log\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.err.log"
@@ -193,6 +220,9 @@ start_poller() {
     export NEXUS_STATE_DIR="$STATE_DIR"
     export TELEGRAM_POLL_INTERVAL_MS="${TELEGRAM_POLL_INTERVAL_MS:-1000}"
     cd "$REPO"
+    if [ -f "$REPO/bin/telegram-poller.mjs" ]; then
+      exec "$REPO/bin/node" "$REPO/bin/telegram-poller.mjs"
+    fi
     exec "$REPO/node_modules/.bin/tsx" mac-app/telegram-poller.ts
   ) >> "$STATE_DIR/poller.log" 2>&1 &
   poller_pid=$!
@@ -214,7 +244,6 @@ start_worker() {
     export SKYVERN_HOME="$STATE_DIR/skyvern-home"
     export SKYVERN_ENV_FILE="$STATE_DIR/skyvern.env"
     export SKYVERN_BIN="$STATE_DIR/skyvern-venv/bin/skyvern"
-    export SKYVERN_BASE_URL="http://127.0.0.1:8000"
     if [ "${SKYVERN_ENABLED:-false}" = "true" ] && [ -f "$SKYVERN_ENV_FILE" ]; then
       set -a
       # shellcheck disable=SC1090
@@ -229,28 +258,34 @@ start_worker() {
 }
 
 run_pair() {
-  pkill -f "$REPO/worker/node_modules/tsx.*src/index.ts" >/dev/null 2>&1 || true
+  if [ "${NEXUS_ISOLATED_RUNTIME:-false}" != "true" ]; then
+    pkill -f "$REPO/worker/node_modules/tsx.*src/index.ts" >/dev/null 2>&1 || true
+  fi
   # A poller orphaned by an interrupted launchd restart otherwise competes for
   # Telegram getUpdates and produces a permanent 409 conflict loop.
-  pkill -f "$REPO/node_modules/.bin/tsx mac-app/telegram-poller.ts" >/dev/null 2>&1 || true
-  pkill -f "node.*mac-app/telegram-poller" >/dev/null 2>&1 || true
+  if [ "${NEXUS_ISOLATED_RUNTIME:-false}" != "true" ]; then
+    pkill -f "$REPO/node_modules/.bin/tsx mac-app/telegram-poller.ts" >/dev/null 2>&1 || true
+    pkill -f "node.*mac-app/telegram-poller" >/dev/null 2>&1 || true
+  fi
   pkill -f "$STATE_DIR/worker-profile/.*-stagehand" >/dev/null 2>&1 || true
   # Wait for the old Telegram poller to fully release the getUpdates session
   # before starting a new one; Telegram punishes overlapping getUpdates calls
   # with a 409 conflict that can persist for many seconds.
-  for _ in $(seq 1 20); do
-    if ! pgrep -f "telegram-poller\.ts" >/dev/null 2>&1; then
-      break
-    fi
-    sleep 0.25
-  done
+  if [ "${NEXUS_ISOLATED_RUNTIME:-false}" != "true" ]; then
+    for _ in $(seq 1 20); do
+      if ! pgrep -f "telegram-poller\.ts" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.25
+    done
+  fi
   # Remove stale lock file so the new poller can start immediately.
   rm -f "$STATE_DIR/telegram-poller.pid"
   clear_app_port
   if [ -f "$STANDALONE_SERVER" ]; then
     # v3: standalone output — no npm/node_modules needed, runs with the system Node.
     # The standalone server reads PORT from the environment (no --port flag).
-    PORT="$APP_PORT" HOSTNAME="127.0.0.1" node "$STANDALONE_SERVER" >> "$STATE_DIR/next.log" 2>&1 &
+    PORT="$APP_PORT" HOSTNAME="127.0.0.1" "${NEXUS_NODE_BIN:-node}" "$STANDALONE_SERVER" >> "$STATE_DIR/next.log" 2>&1 &
   else
     "$REPO/node_modules/.bin/next" start --hostname 127.0.0.1 --port "$APP_PORT" >> "$STATE_DIR/next.log" 2>&1 &
   fi

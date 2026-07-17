@@ -2,9 +2,10 @@
 set -euo pipefail
 
 REPO="${NEXUS_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-RUNTIME_ENV="$HOME/.nexus-data/runtime.env"
+STATE_DIR="${NEXUS_STATE_DIR:-${HOME:?}/.nexus-data}"
+RUNTIME_ENV="$STATE_DIR/runtime.env"
 SERVICE="com.nexus.desktop.secret"
-BACKUP="$HOME/.nexus-data/backups/runtime.env.$(date +%Y%m%d-%H%M%S).bak"
+BACKUP="$STATE_DIR/backups/runtime.env.$(date +%Y%m%d-%H%M%S).bak"
 
 [ -f "$RUNTIME_ENV" ] || exit 0
 mkdir -p "$(dirname "$BACKUP")"

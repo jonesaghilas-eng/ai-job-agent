@@ -78,9 +78,14 @@ export async function resolveWaitpoint(args: {
   id: string;
   resolution: Prisma.InputJsonValue;
 }): Promise<Waitpoint> {
+  const now = new Date();
   const result = await prisma.waitpoint.updateMany({
-    where: { id: args.id, status: 'OPEN' },
-    data: { status: 'RESOLVED', resolution: args.resolution, resolved_at: new Date() },
+    where: {
+      id: args.id,
+      status: 'OPEN',
+      OR: [{ expires_at: null }, { expires_at: { gt: now } }],
+    },
+    data: { status: 'RESOLVED', resolution: args.resolution, resolved_at: now },
   });
 
   if (result.count === 0) {

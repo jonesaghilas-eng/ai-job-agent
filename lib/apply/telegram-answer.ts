@@ -1,13 +1,11 @@
 /**
  * Interprets free-form Telegram replies so the user can answer pending profile
- * questions / waitpoints without leaving the chat. Uses a small LLM call to match
- * the message against the known missing fields, then persists the answer and
- * requeues any blocked jobs.
+ * questions / waitpoints without leaving the chat. Parsing is deterministic and
+ * host-local: an OTP, magic link, personal identifier or other user reply must
+ * never be copied into an external model prompt.
  */
 
 import { z } from 'zod';
-import { runObject } from '../ai';
-import { resolveLlmForUser } from '../ai-tasks';
 import { parsePreferences, sanitizePreferences } from '../preferences';
 import { mutatePreferences } from '../preferences-store';
 import { answerWaitpoint, latestOpenQuestion } from './answer-waitpoint';
@@ -48,72 +46,19 @@ function deterministicAnswer(message: string, needs: FieldNeed[]): { key: string
   });
 }
 
-async function detectIntentAndFields(
-  user: User,
+function detectIntentAndFields(
   message: string,
   needs: FieldNeed[],
-): Promise<{ intent: 'answer' | 'question' | 'skip' | 'greeting' | 'unrelated' | 'unclear'; fields?: { key: string; label: string; value: string }[] }> {
-  const llm = await resolveLlmForUser(user);
-  if (!llm || !llm.score.apiKey) {
-    const fields = deterministicAnswer(message, needs);
-    return fields.length ? { intent: 'answer', fields } : { intent: needs.length ? 'unclear' : 'unrelated' };
+): { intent: 'answer' | 'question' | 'skip' | 'greeting' | 'unrelated' | 'unclear'; fields?: { key: string; label: string; value: string }[] } {
+  const trimmed = message.trim();
+  if (/^(hej|hejsan|hallå|hello|hi)[!. ]*$/i.test(trimmed)) return { intent: 'greeting' };
+  if (/^(hoppa över|hoppa over|skip|ignorera)[!. ]*$/i.test(trimmed)) return { intent: 'skip' };
+  const fields = deterministicAnswer(trimmed, needs);
+  if (fields.length) return { intent: 'answer', fields };
+  if (trimmed.endsWith('?') || /^(vad|hur|varför|varfor|kan du|status|hjälp|help)\b/i.test(trimmed)) {
+    return { intent: 'question' };
   }
-
-  const prefs = parsePreferences(user.preferences_json);
-  const facts = prefs.facts.slice(-10).map((f) => `${f.label}: ${f.value}`).join('\n');
-
-  const intentSchema = z.object({
-    intent: z.enum(['answer', 'question', 'skip', 'greeting', 'unrelated', 'unclear']),
-    fields: z.array(z.object({ label: z.string(), value: z.string() })).default([]),
-  });
-  const system = [
-    'Du tolkar användarens korta Telegram-meddelande i kontexten av en autonom jobbansökningsagent.',
-    'Avgör avsikten och extrahera eventuella svar på efterfrågade fält. Svara alltid med giltig JSON.',
-    'Möjliga avsikter: answer (användaren svarar på en eller flera frågor), question (ställer en fråga), skip (vill hoppa över/ignorera), greeting (hälsning), unrelated (inget med pågående ansökningar att göra), unclear (oklart).',
-    'Om meddelandet innehåller ett svar, mappa det till exakta fältetiketter från listan. Varje fält ska ha en label (från listan) och ett value (användarens svar).',
-    'Hämta inte fakta själv; relevanta minnen visas nedan.',
-  ].join(' ');
-
-  const prompt = [
-    'Efterfrågade fält:',
-    needs.length ? needs.map((n) => `- ${n.label}`).join('\n') : '(inga pågående frågor)',
-    '',
-    'Tidigare minnen (kan vara relevanta):',
-    facts || '(inga)',
-    '',
-    `Användarens meddelande: "${message.slice(0, 1000)}"`,
-    '',
-    'Svara med JSON i detta format:',
-    '{"intent": "answer|question|skip|greeting|unrelated|unclear", "fields": [{"label": "exakt fältetikett", "value": "användarens svar"}]}',
-  ].join('\n');
-
-  try {
-    const { object: parsed } = await runObject(llm.score, {
-      schema: intentSchema,
-      system,
-      prompt,
-      tags: ['telegram_answer'],
-      budget: { runId: `telegram:${user.id}`, node: 'TELEGRAM_ANSWER', maxUsd: 0.005 },
-    });
-
-    const intent = ['answer', 'question', 'skip', 'greeting', 'unrelated', 'unclear'].includes(parsed.intent)
-      ? (parsed.intent as TelegramAnswerResult['intent'])
-      : 'unclear';
-
-    const fields = Array.isArray(parsed.fields)
-      ? parsed.fields.flatMap((field: { label?: unknown; value?: unknown }) => {
-          if (typeof field.label !== 'string' || typeof field.value !== 'string') return [];
-          const label = field.label.trim();
-          const need = needs.find((candidate) =>
-            candidate.label.toLowerCase() === label.toLowerCase() || slug(candidate.label) === slug(label));
-          return need ? [{ key: need.key, label: need.label, value: field.value.trim() }] : [];
-        })
-      : [];
-
-    return { intent, fields };
-  } catch {
-    return { intent: 'unclear' };
-  }
+  return { intent: needs.length ? 'unclear' : 'unrelated' };
 }
 
 export async function handleTelegramAnswer(user: User, message: string): Promise<TelegramAnswerResult> {
@@ -131,7 +76,7 @@ export async function handleTelegramAnswer(user: User, message: string): Promise
     }
   }
 
-  const { intent, fields } = await detectIntentAndFields(user, message, needs);
+  const { intent, fields } = detectIntentAndFields(message, needs);
   const resolvedFields = fields?.length ? fields : deterministicAnswer(message, needs);
 
   if (intent === 'greeting') {
@@ -144,8 +89,10 @@ export async function handleTelegramAnswer(user: User, message: string): Promise
 
   if (intent === 'skip') {
     if (waitpoint) {
-      await answerWaitpoint(user.id, waitpoint.id, []);
-      return { intent, reply: 'Okej, jag hoppade över det steget. Fortsätter med nästa jobb.' };
+      return {
+        intent,
+        reply: 'Det blockerade steget kan inte hoppas över automatiskt. Avbryt den enskilda ansökan i Nexus om du inte vill svara.',
+      };
     }
     return { intent, reply: 'Det finns inget aktivt steg att hoppa över just nu.' };
   }
@@ -158,38 +105,54 @@ export async function handleTelegramAnswer(user: User, message: string): Promise
     return { intent: 'unclear', reply: 'Jag kunde inte matcha ditt svar mot någon väntande fråga. Skriv svaret tydligt, eller skriv "hoppa över".' };
   }
 
-  // Persist reusable answers to the profile first, then resolve the waitpoint if any.
-  const persistentFields = resolvedFields.filter((field) => !TRANSIENT_ANSWER.test(field.label));
-  const answeredKeys = new Set(persistentFields.map((field) => field.key));
-  await mutatePreferences(user.id, (latest) => {
-    const profile = { ...latest.apply_profile };
-    for (const field of persistentFields) profile[field.key] = field.value.slice(0, 300);
-    const remainingRequests = latest.apply_requests.filter((request) => !answeredKeys.has(request.key));
-    return sanitizePreferences({ apply_profile: profile, apply_requests: remainingRequests }, latest);
-  });
-  await Promise.all(persistentFields.map((field) => upsertCandidateAnswer({
-    userId: user.id,
-    question: field.label,
-    answer: field.value.slice(0, 500),
-    source: 'telegram',
-    verified: true,
-    confidence: 1,
-  })));
-
   let requeued = 0;
+  let savedFields = resolvedFields;
   if (waitpoint) {
     const res = await answerWaitpoint(
       user.id,
       waitpoint.id,
       resolvedFields.map((f) => ({ label: f.label, value: f.value, transient: TRANSIENT_ANSWER.test(f.label) })),
     );
+    if (!res.ok) {
+      return {
+        intent: 'unclear',
+        reply: 'Den väntande frågan är inte längre aktiv eller hör till ett äldre försök. Inget svar sparades.',
+      };
+    }
     requeued = res.requeued;
+  } else {
+    // A profile-only question has no side-effect task to resume, so the user's
+    // explicit answer may be stored locally. Task-bound answers always use the
+    // atomic service above.
+    const persistentFields = resolvedFields.filter((field) => !TRANSIENT_ANSWER.test(field.label));
+    if (persistentFields.length === 0) {
+      return {
+        intent: 'unclear',
+        reply: 'Engångskoder och magic links tas bara emot för en aktiv, task-bunden fråga. Inget sparades.',
+      };
+    }
+    savedFields = persistentFields;
+    const answeredKeys = new Set(persistentFields.map((field) => field.key));
+    await mutatePreferences(user.id, (latest) => {
+      const profile = { ...latest.apply_profile };
+      for (const field of persistentFields) profile[field.key] = field.value.slice(0, 300);
+      const remainingRequests = latest.apply_requests.filter((request) => !answeredKeys.has(request.key));
+      return sanitizePreferences({ apply_profile: profile, apply_requests: remainingRequests }, latest);
+    });
+    await Promise.all(persistentFields.map((field) => upsertCandidateAnswer({
+      userId: user.id,
+      question: field.label,
+      answer: field.value.slice(0, 500),
+      source: 'telegram_manual',
+      verified: true,
+      confidence: 1,
+    })));
   }
 
-  const savedLabels = resolvedFields.map((f) => f.label).join(', ');
+  const savedLabels = savedFields.map((f) => f.label).join(', ');
   return {
     intent: 'answer',
-    saved: resolvedFields.map((f) => f.label),
+    saved: savedFields.map((f) => f.label),
     requeued,
     reply: `Sparade: ${savedLabels}. ${requeued > 0 ? `Återköade ${requeued} jobb.` : ''}`.trim(),
   };

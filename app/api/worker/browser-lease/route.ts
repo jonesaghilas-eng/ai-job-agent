@@ -79,9 +79,23 @@ export async function POST(req: Request) {
   const ownerTaskId = body.ownerTaskId;
 
   return runAsOperator(async () => {
+    const taskAuthorityActive = async (at: Date) => Boolean(await prisma.applyTask.findFirst({
+      where: {
+        id: ownerTaskId,
+        user_id: userId,
+        status: 'BROWSER_RUNNING',
+        lease_until: { gt: at },
+        OR: [
+          { applyRun: { autopilot_run_id: null } },
+          { applyRun: { autopilotRun: { status: 'RUNNING' } } },
+        ],
+      },
+      select: { id: true },
+    }));
     if (body.action === 'ACQUIRE') {
       for (let casAttempt = 0; casAttempt < MAX_ACQUIRE_CAS_ATTEMPTS; casAttempt += 1) {
         const now = new Date();
+        if (!(await taskAuthorityActive(now))) return fenceRejected();
         const leaseUntil = new Date(now.getTime() + LEASE_MS);
         const fenceToken = randomBytes(32).toString('base64url');
         try {
@@ -195,6 +209,7 @@ export async function POST(req: Request) {
     }
 
     const leaseUntil = new Date(now.getTime() + LEASE_MS);
+    if (!(await taskAuthorityActive(now))) return fenceRejected();
     const renewed = await prisma.browserLease.updateMany({
       where: {
         id: leaseId,

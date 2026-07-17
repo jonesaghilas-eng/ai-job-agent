@@ -11,6 +11,17 @@ const nextConfig: NextConfig = {
   // builds. The local UI needs desktop flags compiled into client chunks;
   // sharing `.next` let a later normal build silently replace them.
   distDir: isLocalDesktopBuild ? '.next-local' : '.next',
+  // Runtime state is never an application dependency. Explicit exclusions
+  // keep Next's conservative file tracer from copying a live browser profile,
+  // database, uploaded document, or log into a standalone desktop artifact.
+  outputFileTracingExcludes: {
+    '/*': [
+      './worker/nexus-profile/**/*',
+      './.nexus-data/**/*',
+      './.nexus-local/**/*',
+      './worker/.nexus-data/**/*',
+    ],
+  },
   turbopack: {
     root: __dirname,
   },
@@ -19,8 +30,6 @@ const nextConfig: NextConfig = {
   // initialize auth and crashes before rendering its first screen.
   env: {
     NEXT_PUBLIC_NEXUS_LOCAL_MODE: process.env.NEXT_PUBLIC_NEXUS_LOCAL_MODE ?? 'false',
-    NEXT_PUBLIC_NEXUS_LOCAL_USER_EMAIL: process.env.NEXT_PUBLIC_NEXUS_LOCAL_USER_EMAIL ?? '',
-    NEXT_PUBLIC_NEXUS_LOCAL_USER_NAME: process.env.NEXT_PUBLIC_NEXUS_LOCAL_USER_NAME ?? '',
   },
 };
 

@@ -11,10 +11,14 @@ type ResumeDoc = {
   links: string[]; summary: string;
   experience: { role: string; company: string; period: string; bullets: string[] }[];
   skills: string[]; education: { school: string; detail: string; period: string }[];
+  provenance: {
+    version: string;
+    documentHash: string;
+    factSnapshotHash: string;
+    claimToFact: { path: string; factIds: string[] }[];
+  };
 };
 type Scan = { ats_score: number; present_keywords: string[]; missing_keywords: string[]; suggestions: string[] };
-
-const LANGUAGES = ['English', 'Svenska', 'Deutsch', 'Français', 'Español', 'Nederlands', 'Norsk', 'Dansk'];
 
 function resumeToText(r: ResumeDoc): string {
   const exp = r.experience
@@ -36,9 +40,6 @@ export default function DocumentsPage() {
   const [resume, setResume] = useState<ResumeDoc | null>(null);
   const [scanJob, setScanJob] = useState('');
   const [scan, setScan] = useState<Scan | null>(null);
-  const [text, setText] = useState('');
-  const [language, setLanguage] = useState('Svenska');
-  const [translated, setTranslated] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
 
   async function run<T>(key: string, url: string, body: unknown, onOk: (json: T) => void) {
@@ -105,6 +106,9 @@ export default function DocumentsPage() {
               ))}
             </div>
             {resume.skills.length > 0 && <p className="mt-4 text-sm"><span className="font-medium">Skills:</span> {resume.skills.join(', ')}</p>}
+            <p className="mt-4 text-xs text-muted-foreground">
+              Verifierad faktagrund · {resume.provenance.claimToFact.length} påståenden spårade · dokument {resume.provenance.documentHash.slice(0, 12)}
+            </p>
           </div>
         )}
       </section>
@@ -130,19 +134,13 @@ export default function DocumentsPage() {
         )}
       </section>
 
-      {/* Translate */}
+      {/* Translation remains disabled until translated claims can retain the
+          same fact-level provenance as the source artifact. */}
       <section className="mt-10">
         <h2 className="font-display text-lg">Translate</h2>
-        <textarea value={text} onChange={(e) => setText(e.target.value)} rows={4} placeholder="Paste résumé or cover-letter text…" className="mt-3 w-full rounded-md border border-border bg-card px-3 py-2 text-sm" />
-        <div className="mt-2 flex flex-col gap-3 sm:flex-row">
-          <select value={language} onChange={(e) => setLanguage(e.target.value)} className="flex-1 rounded-md border border-border bg-card px-3 py-2 text-sm" aria-label="Target language">
-            {LANGUAGES.map((l) => <option key={l} value={l}>{l}</option>)}
-          </select>
-          <Button disabled={!text.trim() || busy === 'translate'} onClick={() => run<{ translated: string }>('translate', '/api/resume/translate', { text, language }, (j) => setTranslated(j.translated))}>
-            {busy === 'translate' ? 'Translating…' : 'Translate'}
-          </Button>
-        </div>
-        {translated && <p className="mt-4 whitespace-pre-line rounded-xl border border-border bg-card p-5 text-sm">{translated}</p>}
+        <p className="mt-3 rounded-xl border border-border bg-card p-5 text-sm text-muted-foreground">
+          Fri textöversättning är avstängd i den säkra v1-profilen. Rå CV- eller brevtext skickas aldrig till en extern modell; översättning aktiveras först när claim-to-fact-spårningen kan bevaras genom hela översättningen.
+        </p>
       </section>
     </div>
   );

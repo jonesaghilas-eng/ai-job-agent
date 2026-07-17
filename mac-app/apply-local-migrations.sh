@@ -9,26 +9,9 @@ DATABASE_URL="${DATABASE_URL:-file:$HOME/.nexus-data/nexus-v3.db}"
 
 if [[ "$DATABASE_URL" == file:* ]]; then
   SQLITE_PATH="${DATABASE_URL#file:}"
-  SQLITE3="${SQLITE3:-/usr/bin/sqlite3}"
-
-  # Ensure the migration ledger table exists before we query it.
-  "$SQLITE3" "$SQLITE_PATH" 'CREATE TABLE IF NOT EXISTS "_nexus_local_migrations" (name TEXT PRIMARY KEY, applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP);'
-
-  for migration in "$REPO"/prisma/sqlite-migrations/*.sql; do
-    [ -f "$migration" ] || continue
-    name="$(basename "$migration")"
-
-    # Check whether this migration has already been applied.
-    applied="$("$SQLITE3" "$SQLITE_PATH" ".parameter set :name $name" "SELECT 1 FROM \"_nexus_local_migrations\" WHERE name = :name;")"
-    [ "$applied" = "1" ] && continue
-
-    # Run the migration. -bail stops on the first error.
-    "$SQLITE3" "$SQLITE_PATH" -bail < "$migration"
-
-    # Record the migration. Using parameter substitution protects the ledger
-    # from injection if a filename ever contains special characters.
-    "$SQLITE3" "$SQLITE_PATH" ".parameter set :name $name" "INSERT INTO \"_nexus_local_migrations\" (name) VALUES (:name);"
-  done
+  node "$REPO/mac-app/apply-sqlite-migrations.mjs" \
+    "$SQLITE_PATH" \
+    "$REPO/prisma/sqlite-migrations"
   exit 0
 fi
 
@@ -39,21 +22,41 @@ PSQL="${PSQL:-$(command -v psql || true)}"
 "$PSQL" "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
 CREATE TABLE IF NOT EXISTS "_nexus_local_migrations" (
   name text PRIMARY KEY,
+  checksum text,
+  release_id text,
+  schema_version text,
   applied_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE "_nexus_local_migrations" ADD COLUMN IF NOT EXISTS checksum text;
+ALTER TABLE "_nexus_local_migrations" ADD COLUMN IF NOT EXISTS release_id text;
+ALTER TABLE "_nexus_local_migrations" ADD COLUMN IF NOT EXISTS schema_version text;
 SQL
 
 for migration in "$REPO"/prisma/local-migrations/*.sql; do
   [ -f "$migration" ] || continue
   name="$(basename "$migration")"
+  checksum="$(shasum -a 256 "$migration" | awk '{print $1}')"
 
-  # Check whether this migration has already been applied.
-  applied="$("$PSQL" "$DATABASE_URL" -Atqc "SELECT 1 FROM \"_nexus_local_migrations\" WHERE name = :'name'" -v name="$name")"
-  [ "$applied" = "1" ] && continue
+  recorded="$("$PSQL" "$DATABASE_URL" -Atqc "SELECT COALESCE(checksum, '') FROM \"_nexus_local_migrations\" WHERE name = :'name'" -v name="$name")"
+  if [ -n "$recorded" ]; then
+    if [ "$recorded" != "$checksum" ]; then
+      echo "MIGRATION_CHECKSUM_MISMATCH:$name" >&2
+      exit 1
+    fi
+    continue
+  fi
+  legacy="$("$PSQL" "$DATABASE_URL" -Atqc "SELECT 1 FROM \"_nexus_local_migrations\" WHERE name = :'name' AND checksum IS NULL" -v name="$name")"
+  if [ "$legacy" = "1" ]; then
+    "$PSQL" "$DATABASE_URL" -v ON_ERROR_STOP=1 -1 \
+      -v name="$name" -v checksum="$checksum" -v release_id="${NEXUS_RELEASE_ID:-unversioned}" \
+      -c "UPDATE \"_nexus_local_migrations\" SET checksum = :'checksum', release_id = :'release_id', schema_version = :'name' WHERE name = :'name' AND checksum IS NULL"
+    continue
+  fi
 
-  # Run the migration.
-  "$PSQL" "$DATABASE_URL" -v ON_ERROR_STOP=1 -1 -f "$migration"
-
-  # Record the migration.
-  "$PSQL" "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "INSERT INTO \"_nexus_local_migrations\" (name) VALUES (:'name')" -v name="$name"
+  # Migration and ledger insert are one transaction. A failed statement leaves
+  # neither partial schema changes nor a false applied marker.
+  "$PSQL" "$DATABASE_URL" -v ON_ERROR_STOP=1 -1 \
+    -v name="$name" -v checksum="$checksum" -v release_id="${NEXUS_RELEASE_ID:-unversioned}" \
+    -f "$migration" \
+    -c "INSERT INTO \"_nexus_local_migrations\" (name, checksum, release_id, schema_version) VALUES (:'name', :'checksum', :'release_id', :'name')"
 done

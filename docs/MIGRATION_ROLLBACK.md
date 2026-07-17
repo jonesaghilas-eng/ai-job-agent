@@ -1,78 +1,87 @@
-# Migration Rollback & Recovery
+# Migration, backup, and rollback
 
-## How migrations are applied
+## Safety invariants
 
-Migrations live in `prisma/sqlite-migrations/` and are applied by `mac-app/apply-local-migrations.sh`.
+- Local SQLite migrations are the only desktop schema path.
+- Every migration and its ledger row commit in one `BEGIN IMMEDIATE`
+  transaction.
+- `_nexus_local_migrations.checksum` seals migration history. A changed applied
+  migration stops startup with `MIGRATION_CHECKSUM_MISMATCH`.
+- The global `.nexus-data/paused` marker is never removed by startup.
+- Restore requires both the pause marker and the explicit
+  `NEXUS_RESTORE_CONFIRMED=YES` operator confirmation.
 
-The script:
-
-1. Creates `_nexus_local_migrations` (if missing) to track applied migrations.
-2. Iterates migration files in lexicographic order.
-3. For each migration, runs it once and records the filename.
-
-Migration files use `IF NOT EXISTS` / `DROP IF EXISTS` so re-running is safe, but the ledger prevents re-runs.
-
-## Rollback a single migration
-
-If a migration fails and the app does not start, the failed migration is not recorded in `_nexus_local_migrations`. The fix is:
-
-1. Fix the migration file in `prisma/sqlite-migrations/`.
-2. Run `mac-app/apply-local-migrations.sh` again.
-3. Verify the migration appears in `_nexus_local_migrations`:
-   ```bash
-   sqlite3 .nexus-data/nexus-v3.db 'SELECT name FROM "_nexus_local_migrations" ORDER BY name;'
-   ```
-
-## Recover from a corrupted database
-
-If migrations leave the database in a broken state, stop the app and restore from the latest backup.
-
-Backups are created by `mac-app/backup-local-data.sh` before every migration run and stored in `.nexus-data/backups/sqlite/<timestamp>/`.
+## Apply and verify migrations
 
 ```bash
-# List available backups
-ls -lt .nexus-data/backups/sqlite | head -10
-
-# Restore a backup (replace <timestamp> with the desired directory)
-cp .nexus-data/backups/sqlite/<timestamp>/nexus-v3.db .nexus-data/nexus-v3.db
-
-# Re-apply migrations
-bash mac-app/apply-local-migrations.sh
+NEXUS_REPO="$PWD" ./mac-app/apply-local-migrations.sh
+sqlite3 "$HOME/.nexus-data/nexus-v3.db" \
+  'SELECT name, checksum, release_id FROM "_nexus_local_migrations" ORDER BY name;'
 ```
 
-## Full rollback to pre-Phase 3 state
+The migration runner configures WAL, verifies `quick_check` and
+`foreign_key_check`, and refuses a packaged schema whose latest migration does
+not match the ledger.
 
-Before Phase 3, the baseline was created by `prisma db push` and migrations were applied from `prisma/sqlite-migrations/`. To restore the pre-Phase 3 schema while keeping data:
-
-1. Restore the most recent backup from before the migration run.
-2. Re-run `mac-app/apply-local-migrations.sh`.
-
-If no backup exists, recovery is manual. Contact the maintainer and do not attempt to edit `nexus-v3.db` directly unless you have a copy.
-
-## Validate migration health
-
-Run a quick health check:
+## Verified backups and restore drills
 
 ```bash
-sqlite3 .nexus-data/nexus-v3.db 'PRAGMA integrity_check;'
-sqlite3 .nexus-data/nexus-v3.db 'SELECT name FROM "_nexus_local_migrations" ORDER BY name;'
-sqlite3 .nexus-data/nexus-v3.db 'SELECT name FROM sqlite_master WHERE type="index" AND tbl_name="ApplyTask";'
+backup="$(./mac-app/backup-local-data.sh)"
+./mac-app/restore-local-data.sh --drill "$backup"
 ```
 
-Expected `ApplyTask` indexes:
-- `ApplyTask_user_id_status_idx`
-- `ApplyTask_status_next_attempt_at_idx`
-- `ApplyTask_job_id_idx`
-- `ApplyTask_apply_run_id_idx`
-- `ApplyTask_one_active_per_user_job` (partial unique index)
+The online SQLite backup API captures a consistent snapshot including source
+WAL pages. A complete backup set contains:
 
-The old index `ApplyTask_apply_run_id_job_id_key` should not be present after Phase 3.
+- `nexus-v3-<UTC>.db`
+- `nexus-v3-<UTC>.db.sha256`
+- `nexus-v3-<UTC>.db.manifest.json`
 
-## Performance impact
+The manifest records schema, ledger hash, release/config identity, WAL
+checkpoint state, the four-hour RPO target, snapshot age, and the measured
+restore-drill RTO. A backup is not retained unless every ledger checksum
+matches its packaged migration and the drill copy opens cleanly and passes
+integrity and foreign-key checks. Failed or interrupted sets, including WAL/SHM
+sidecars, are removed; `.nexus-data/backup.failed` keeps readiness closed until
+a complete verified set succeeds.
 
-The Phase 3 migrations are small metadata changes:
+## Restore
 
-- Dropping one index (`ApplyTask_apply_run_id_job_id_key`).
-- Creating one partial unique index (`ApplyTask_one_active_per_user_job`) if missing.
-- No table rewrites or data copies.
-- Expected runtime: < 1 second on databases up to several hundred megabytes.
+Stop the runtime and create the pause marker first:
+
+```bash
+mkdir -p "$HOME/.nexus-data"
+printf 'operator restore\n' > "$HOME/.nexus-data/paused"
+launchctl bootout "gui/$(id -u)" \
+  "$HOME/Library/LaunchAgents/com.nexus.desktop.local.plist" || true
+
+NEXUS_RESTORE_CONFIRMED=YES \
+  ./mac-app/restore-local-data.sh --restore \
+  "$HOME/.nexus-data/backups/sqlite/nexus-v3-<UTC>.db"
+```
+
+Restore validates the file checksum, migration compatibility, integrity, and
+foreign keys before replacing the database atomically. It also takes a safety
+backup of the current database and clears only the stopped database's stale
+`-wal`/`-shm` files. Never copy a database over a live WAL database manually.
+
+Resume is a separate explicit operator action. Keep the pause marker in place
+until the restored database and intended release have been reviewed.
+
+## Controlled upgrade
+
+```bash
+NEXUS_UPGRADE_CONFIRMED=YES ./mac-app/upgrade-local-runtime.sh
+```
+
+The coordinator:
+
+1. enables the durable drain marker and waits for active browser tasks;
+2. pauses the runtime and creates a verified/drilled backup;
+3. retains the previous application bundle;
+4. builds and migrates;
+5. starts with queue claims still held;
+6. verifies release, schema, config, service heartbeats, browser, budget,
+   schema-matching backup/RPO, queue, uncertain external runs, and dead letters;
+7. removes the drain only after pre-readiness passes; and
+8. automatically restores the backup and previous bundle if readiness fails.

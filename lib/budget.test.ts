@@ -1,7 +1,14 @@
 import { describe, it, beforeEach, after } from 'node:test';
 import assert from 'node:assert';
 import { logger } from './logger';
-import { recordCost } from './budget';
+import {
+  PRODUCT_DAILY_BUDGET_USD,
+  PRODUCT_MISSION_BUDGET_USD,
+  PRODUCT_VISION_BUDGET_USD,
+  recordCost,
+  releaseBudget,
+  stockholmBudgetWindow,
+} from './budget';
 
 const originalPrisma = (globalThis as { prisma?: unknown }).prisma;
 
@@ -131,5 +138,68 @@ describe('recordCost', () => {
         usage: { inputTokens: 1_000_000, outputTokens: 0 },
       }),
     );
+  });
+});
+
+describe('product budget boundary', () => {
+  it('pins the hard product ceilings', () => {
+    assert.equal(PRODUCT_DAILY_BUDGET_USD, 0.03);
+    assert.equal(PRODUCT_MISSION_BUDGET_USD, 0.01);
+    assert.equal(PRODUCT_VISION_BUDGET_USD, 0.005);
+  });
+
+  it('uses the Stockholm calendar day in winter', () => {
+    const window = stockholmBudgetWindow(new Date('2026-01-01T23:30:00.000Z'));
+    assert.equal(window.dayKey, '2026-01-02');
+    assert.equal(window.start.toISOString(), '2026-01-01T23:00:00.000Z');
+    assert.equal(window.end.toISOString(), '2026-01-02T23:00:00.000Z');
+  });
+
+  it('uses the Stockholm calendar day across daylight-saving time', () => {
+    const spring = stockholmBudgetWindow(new Date('2026-03-29T12:00:00.000Z'));
+    assert.equal(spring.start.toISOString(), '2026-03-28T23:00:00.000Z');
+    assert.equal(spring.end.toISOString(), '2026-03-29T22:00:00.000Z');
+    assert.equal(spring.end.getTime() - spring.start.getTime(), 23 * 60 * 60 * 1000);
+
+    const autumn = stockholmBudgetWindow(new Date('2026-10-25T12:00:00.000Z'));
+    assert.equal(autumn.start.toISOString(), '2026-10-24T22:00:00.000Z');
+    assert.equal(autumn.end.toISOString(), '2026-10-25T23:00:00.000Z');
+    assert.equal(autumn.end.getTime() - autumn.start.getTime(), 25 * 60 * 60 * 1000);
+  });
+});
+
+describe('uncertain external-run budget holds', () => {
+  it('refuses to release a reservation linked to an unknown external outcome', async () => {
+    let releases = 0;
+    (globalThis as { prisma?: unknown }).prisma = {
+      externalAgentRun: {
+        findFirst: async () => ({ id: 'external-1' }),
+      },
+      budgetReservation: {
+        updateMany: async () => {
+          releases += 1;
+          return { count: 1 };
+        },
+      },
+    };
+    assert.equal(await releaseBudget('reservation-1'), false);
+    assert.equal(releases, 0);
+  });
+
+  it('releases only after no active or uncertain external run remains', async () => {
+    let releases = 0;
+    (globalThis as { prisma?: unknown }).prisma = {
+      externalAgentRun: {
+        findFirst: async () => null,
+      },
+      budgetReservation: {
+        updateMany: async () => {
+          releases += 1;
+          return { count: 1 };
+        },
+      },
+    };
+    assert.equal(await releaseBudget('reservation-2'), true);
+    assert.equal(releases, 1);
   });
 });

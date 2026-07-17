@@ -1,17 +1,34 @@
 'use client';
 
+import { useEffect, useState } from 'react';
+
 interface SessionUser {
   name?: string | null;
   email?: string | null;
-  image?: string | null;
 }
 
 /** Sidebar footer: shows the local desktop user. */
 export function UserMenu() {
-  const currentUser: SessionUser = {
-    name: process.env.NEXT_PUBLIC_NEXUS_LOCAL_USER_NAME || '',
-    email: process.env.NEXT_PUBLIC_NEXUS_LOCAL_USER_EMAIL || '',
-  };
+  const [currentUser, setCurrentUser] = useState<SessionUser>({});
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetch('/api/session', {
+      credentials: 'same-origin',
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok) throw new Error(`Session request failed (${response.status})`);
+        return response.json() as Promise<{ user?: SessionUser }>;
+      })
+      .then((session) => setCurrentUser(session.user ?? {}))
+      .catch((error: unknown) => {
+        if (!(error instanceof DOMException && error.name === 'AbortError')) {
+          setCurrentUser({});
+        }
+      });
+    return () => controller.abort();
+  }, []);
 
   const label = currentUser.name || currentUser.email || 'Användare';
 

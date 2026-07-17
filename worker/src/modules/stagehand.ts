@@ -15,7 +15,12 @@ import { sleep, safeProfileKey } from './browser-session.js';
 import { isLlmCapacityError, llmCapacityCooldownMs } from './skyvern.js';
 import { saveWorkerState, registerHydration } from './worker-state.js';
 import { logger } from './logger.js';
-import { externalAgentRunLifecycle } from './external-agent-run.js';
+import {
+  externalAgentAttemptKey,
+  externalAgentRunBinding,
+  externalAgentRunLifecycle,
+} from './external-agent-run.js';
+import { runtimeGate } from './runtime-gate.js';
 
 const log = logger('stagehand');
 
@@ -301,30 +306,75 @@ async function executeReadOnlyPreparation(args: {
   let abortedByDeadline = false;
   let abortTimer: ReturnType<typeof setTimeout> | undefined;
   let hardStopTimer: ReturnType<typeof setTimeout> | undefined;
+  let authorityTimer: ReturnType<typeof setInterval> | undefined;
+  let authorityCheckInFlight = false;
   let runId: string | undefined;
   let externalRunCreated = false;
   const inventory = await collectSafePageInventory(args.page, args.item);
 
-  if (args.item.userId && args.item.applyTaskId) {
-    try {
-      const run = await externalAgentRunLifecycle.create({
+  const attemptKey = externalAgentAttemptKey(args.item, 'stagehand');
+  const binding = attemptKey
+    ? externalAgentRunBinding(args.item, 'stagehand', attemptKey, null)
+    : null;
+  if (!attemptKey || !binding) {
+    log.warn({ message: 'Stagehand blocked: durable external-run binding is incomplete', jobKey: args.item.jobKey });
+    return { completed: false, aborted: false, unknownExternalState: false, proposals: 0 };
+  }
+  try {
+    const run = await externalAgentRunLifecycle.create({
+      jobKey: args.item.jobKey,
+      engine: 'stagehand',
+      ...binding,
+      budgetUsd: 0,
+      deadlineMs: args.deadlineMs,
+    });
+    runId = run.id;
+    externalRunCreated = true;
+    const started = await externalAgentRunLifecycle.start({
+      jobKey: args.item.jobKey,
+      runId: run.id,
+      budgetUsd: 0,
+      deadlineMs: args.deadlineMs,
+    });
+    if (started.status !== 'RUNNING') throw new Error('EXTERNAL_AGENT_RUN_NOT_STARTED');
+    const checkAuthority = async () => {
+      if (authorityCheckInFlight || controller.signal.aborted || !runId) return;
+      authorityCheckInFlight = true;
+      try {
+        const gate = runtimeGate();
+        if (gate.blocked || await externalAgentRunLifecycle.shouldCancel({
+          jobKey: args.item.jobKey,
+          runId,
+        })) {
+          controller.abort(new Error(gate.blocked
+            ? `stagehand_runtime_${gate.mode.toLowerCase()}`
+            : 'stagehand_durable_cancel_requested'));
+        }
+      } catch {
+        // The authority service is part of the execution lease. If it cannot
+        // confirm that this run still owns the task, stop the model fail-closed.
+        controller.abort(new Error('stagehand_authority_check_unavailable'));
+      } finally {
+        authorityCheckInFlight = false;
+      }
+    };
+    authorityTimer = setInterval(() => {
+      void checkAuthority();
+    }, 1_000);
+    authorityTimer.unref();
+    void checkAuthority();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (runId && externalRunCreated) {
+      await externalAgentRunLifecycle.complete({
         jobKey: args.item.jobKey,
-        applyTaskId: args.item.applyTaskId,
-        engine: 'stagehand',
-        budgetUsd: 0,
-        deadlineMs: args.deadlineMs,
-      });
-      runId = run.id;
-      externalRunCreated = true;
-      await externalAgentRunLifecycle.start({
-        jobKey: args.item.jobKey,
-        runId: run.id,
-        budgetUsd: 0,
-        deadlineMs: args.deadlineMs,
+        runId,
+        status: 'FAILED',
+        error: message,
       }).catch(() => {});
-    } catch (error) {
-      log.warn({ message: 'failed to create ExternalAgentRun for Stagehand', jobKey: args.item.jobKey, error: error instanceof Error ? error.message : String(error) });
     }
+    log.warn({ message: 'failed to persist/start ExternalAgentRun for Stagehand', jobKey: args.item.jobKey, error: message });
+    return { completed: false, aborted: false, unknownExternalState: false, proposals: 0 };
   }
 
   const agent = args.stagehand.agent({
@@ -397,33 +447,41 @@ async function executeReadOnlyPreparation(args: {
   } finally {
     if (abortTimer) clearTimeout(abortTimer);
     if (hardStopTimer) clearTimeout(hardStopTimer);
+    if (authorityTimer) clearInterval(authorityTimer);
     if (runId && externalRunCreated) {
-      const status = runError
-        ? 'FAILED'
-        : result?.unknownExternalState
-          ? 'CANCELLED'
+      if (result?.unknownExternalState) {
+        await externalAgentRunLifecycle.markUncertain({
+          jobKey: args.item.jobKey,
+          runId,
+          status: 'UNKNOWN_EXTERNAL_STATE',
+          error: runError ?? 'Stagehand abort could not be confirmed',
+        }).catch(() => {});
+      } else {
+        const status = runError
+          ? 'FAILED'
           : result?.aborted
-            ? 'CANCELLED'
-            : result?.completed
-              ? 'COMPLETED'
-              : 'FAILED';
-      const resultPayload = result
-        ? {
-            completed: result.completed,
-            aborted: result.aborted,
-            unknownExternalState: result.unknownExternalState,
-            proposals: result.proposals,
-            provider: args.provider,
-            reason: args.reason,
-          }
-        : undefined;
-      externalAgentRunLifecycle.complete({
-        jobKey: args.item.jobKey,
-        runId,
-        status,
-        result: resultPayload,
-        error: runError,
-      }).catch(() => {});
+              ? 'CANCELLED'
+              : result?.completed
+                ? 'COMPLETED'
+                : 'FAILED';
+        const resultPayload = result
+          ? {
+              completed: result.completed,
+              aborted: result.aborted,
+              unknownExternalState: result.unknownExternalState,
+              proposals: result.proposals,
+              provider: args.provider,
+              reason: args.reason,
+            }
+          : undefined;
+        await externalAgentRunLifecycle.complete({
+          jobKey: args.item.jobKey,
+          runId,
+          status,
+          result: resultPayload,
+          error: runError,
+        }).catch(() => {});
+      }
     }
   }
 }

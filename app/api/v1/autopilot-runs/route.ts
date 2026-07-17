@@ -12,9 +12,9 @@ const createSchema = z.object({
   instructions: z.string().trim().max(4_000).optional(),
   durationMinutes: z.number().int().min(1).max(480).optional(),
   deadlineAt: z.string().datetime().optional(),
-  dailyVerifiedLimit: z.number().int().min(1).max(100).optional(),
-  budgetUsd: z.number().positive().max(0.5).optional(),
-  visionBudgetUsd: z.number().min(0).max(0.03).optional(),
+  dailyVerifiedLimit: z.number().int().min(0).max(3).optional(),
+  budgetUsd: z.number().min(0).max(0.01).optional(),
+  visionBudgetUsd: z.number().min(0).max(0.005).optional(),
   jobIds: z.array(z.string().uuid()).max(100).optional(),
   selectionPolicy: z.object({
     minScore: z.number().min(0).max(1).optional(),

@@ -48,6 +48,7 @@ import {
   acquire,
   sleep,
   localProfileKey,
+  browserExecutableReady,
   HEADLESS,
   USER_DATA_DIR,
 } from './modules/browser-session.js';
@@ -81,8 +82,9 @@ import {
   clickAction,
   autonomousDomSweep,
   localBestEffortAnswers,
+  mergeGroundedAnswers,
+  missingRequiredBeforeDom,
   summarizeFilled,
-  aggressiveAutofillRequired,
   requiredStillMissing,
 } from './modules/form-filler.js';
 
@@ -97,12 +99,18 @@ import { acquireBrowserLease, type BrowserLeaseHandle } from './modules/browser-
 import { BrowserActionBroker, installNavigationGuard } from './modules/browser-action-broker.js';
 import { executeSubmissionCommit } from './modules/submit-executor.js';
 import { canSubmit, canUploadCv } from './modules/autonomy-policy.js';
+import { runtimeGate } from './modules/runtime-gate.js';
 
 // ── Skyvern ────────────────────────────────────────────────────────────────
-import { runSkyvernFallback, SKYVERN_ENABLED, skyvernSensitiveValues } from './modules/skyvern.js';
+import {
+  reconcileLocalSkyvernOrphans,
+  runSkyvernFallback,
+  SKYVERN_ENABLED,
+} from './modules/skyvern.js';
 
 // ── CV handler ─────────────────────────────────────────────────────────────
 import { uploadCv, stabilizeAfterCvUpload, cleanupCvTempFiles } from './modules/cv-handler.js';
+import { acceptRequiredPortalTerms } from './modules/terms-handler.js';
 
 // ── Submit & auth ──────────────────────────────────────────────────────────
 import {
@@ -149,7 +157,7 @@ const MAINTENANCE_SWEEP_MS = Number(process.env.MAINTENANCE_SWEEP_MS ?? String(6
 const WORKER_CONCURRENCY = 1;
 const SHUTDOWN_TIMEOUT_MS = Number(process.env.NEXUS_SHUTDOWN_TIMEOUT_MS ?? '30000');
 const METRICS_INTERVAL_MS = Number(process.env.METRICS_INTERVAL_MS ?? '30000');
-const WORKER_ID = `${os.hostname()}-${process.pid}`;
+export const WORKER_ID = `${os.hostname()}-${process.pid}`;
 
 // ── Shutdown state ─────────────────────────────────────────────────────────
 let shuttingDown = false;
@@ -363,7 +371,27 @@ async function acquireLocalApplicationSession(item: QueueItem): Promise<Session>
   return acquire(HEADLESS, undefined, 'local', localProfileKey(item));
 }
 
+export function hasDurableQueueBinding(item: QueueItem): boolean {
+  const hash = /^[a-f0-9]{64}$/;
+  return Boolean(
+    item.userId
+    && item.applyTaskId
+    && item.applyRunId
+    && item.workerId === WORKER_ID
+    && Number.isSafeInteger(item.attemptCount)
+    && Number(item.attemptCount) >= 1
+    && Number.isSafeInteger(item.cancelEpoch)
+    && Number(item.cancelEpoch) >= 0
+    && item.policyHash
+    && hash.test(item.policyHash)
+    && item.factHash
+    && hash.test(item.factHash)
+    && (item.documentHash === null || item.documentHash === undefined || hash.test(item.documentHash)),
+  );
+}
+
 async function processJobImpl(shared: BrowserContext | null, item: QueueItem, browserLease: BrowserLeaseHandle): Promise<void> {
+  item.workerId = WORKER_ID;
   cleanupCvTempFiles();
   browserLease.assertActive();
   const wallLeft = hardWallRemainingMs(item.jobKey);
@@ -392,8 +420,20 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
     taskId: item.applyTaskId,
     attempt: item.attemptCount ?? 0,
     workerId: WORKER_ID,
+    cancelEpoch: item.cancelEpoch ?? 0,
+    allowedOrigins: item.allowedOrigins,
   });
   await installNavigationGuard(context, actionBroker);
+  const stopIfRuntimePaused = async (phase: string): Promise<boolean> => {
+    const gate = runtimeGate();
+    if (gate.mode !== 'PAUSED') return false;
+    await reportTask(item, 'RETRY_SCHEDULED', 'RUNTIME_PAUSED', {
+      provider: providerForUrl(item.applyUrl),
+      lastError: `Global pause kill-switch observed before ${phase}`,
+    });
+    await report(item.jobKey, 'Global paus aktiverad', `Stoppade jobbet säkert före ${phase}.`);
+    return true;
+  };
 
   try {
     await browserLease.setEngine(perJob?.engine === 'stagehand' ? 'STAGEHAND' : 'PLAYWRIGHT', perJob?.connectUrl);
@@ -426,13 +466,23 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
   browserLease.signal.addEventListener('abort', stopEngineOnLeaseLoss, { once: true });
   if (browserLease.signal.aborted) stopEngineOnLeaseLoss();
   const runSkyvernExclusive = async (args: { provider: string; stageReport: StageReport[]; reason: string }) => {
+    if (await stopIfRuntimePaused('SKYVERN_START')) {
+      return { attempted: false, submitted: false, reason: 'runtime_paused' };
+    }
     const browserAddress = perJob?.connectUrl ?? null;
-    if (!SKYVERN_ENABLED) return runSkyvernFallback({ item, ...args, browserAddress, broker: actionBroker });
+    if (!SKYVERN_ENABLED) {
+      return runSkyvernFallback({
+        item,
+        ...args,
+        browserAddress,
+        broker: actionBroker,
+        authoritySignal: browserLease.signal,
+      });
+    }
     if (!browserAddress) {
       return { attempted: false, submitted: false, reason: 'skyvern_same_session_cdp_missing' };
     }
-    const sensitiveValues = skyvernSensitiveValues(item);
-    const sensitiveStatePresent = await page.evaluate(({ deniedValues }) => {
+    const sensitiveStatePresent = await page.evaluate(() => {
       const visible = (el: Element) => {
         const rect = el.getBoundingClientRect();
         const style = window.getComputedStyle(el);
@@ -441,17 +491,14 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
       const populatedField = Array.from(document.querySelectorAll('input, textarea, select, [contenteditable="true"]')).some((node) => {
         const field = node as HTMLInputElement | HTMLTextAreaElement;
         const type = ((field as HTMLInputElement).type || field.tagName).toLowerCase();
-        if (!visible(field) || ['hidden', 'button', 'submit', 'checkbox', 'radio', 'file'].includes(type)) return false;
+        if (type === 'file') return Boolean((field as HTMLInputElement).files?.length);
+        if (!visible(field) || ['hidden', 'button', 'submit', 'checkbox', 'radio'].includes(type)) return false;
         return String(field.value ?? field.textContent ?? '').trim().length > 0;
       });
       if (populatedField) return true;
       const visibleText = String(document.body?.innerText ?? '').toLocaleLowerCase('sv-SE');
-      if (/\b(?:19|20)?\d{6}[-+]?\d{4}\b/.test(visibleText)) return true;
-      return deniedValues.some((value) => {
-        const normalized = value.trim().toLocaleLowerCase('sv-SE');
-        return normalized.length >= 4 && visibleText.includes(normalized);
-      });
-    }, { deniedValues: sensitiveValues }).catch(() => true);
+      return /\b(?:19|20)?\d{6}[-+]?\d{4}\b/.test(visibleText);
+    }).catch(() => true);
     await report(item.jobKey, 'Byter browsermotor', 'Skyvern får exklusiv kontroll över samma pausade browser-session.');
     await browserLease.setEngine('SKYVERN', browserAddress);
     let result: Awaited<ReturnType<typeof runSkyvernFallback>> | null = null;
@@ -462,6 +509,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
         browserAddress,
         broker: actionBroker,
         sensitiveStatePresent,
+        authoritySignal: browserLease.signal,
       });
       if (result.externalStateUnknown) {
         await reportTask(item, 'UNKNOWN_EXTERNAL_STATE', 'UNKNOWN_EXTERNAL_STATE', {
@@ -566,9 +614,10 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
     const repeatedStepSignatures = new Map<string, number>();
 
     for (let step = 1; step <= MAX_FORM_STEPS; step++) {
+      if (await stopIfRuntimePaused(`FORM_STEP_${step}`)) return;
       await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
       await page.waitForTimeout(step === 1 ? 2500 : 1200);
-      await acceptConsent(page);
+      await acceptConsent(page, actionBroker);
       await page.waitForTimeout(500);
 
       if (serverError) {
@@ -614,7 +663,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
         }
         if (!captcha) {
           await report(item.jobKey, 'Försöker login/konto automatiskt', `${provider} · ${item.applyAccount?.autoCreate ? 'konto-skapande tillåtet' : 'login först'}`);
-          const auth = await attemptAccountAutomation(page, item);
+          const auth = await attemptAccountAutomation(page, item, actionBroker);
           if (auth.status === 'continued') {
             await report(item.jobKey, 'Login/konto klart — fortsätter', auth.reason);
             continue;
@@ -759,7 +808,14 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
         if (embedded.applicationUrl && embedded.applicationUrl !== page.url()) {
           if (/^mailto:/i.test(embedded.applicationUrl)) {
             await report(item.jobKey, 'Hittade e-postansökan i sidan', embedded.applicationUrl);
-            await applyDiscoveredEmail(item, embedded.applicationUrl, provider, stageReport);
+            await applyDiscoveredEmail(
+              item,
+              embedded.applicationUrl,
+              provider,
+              stageReport,
+              actionBroker,
+              page.url(),
+            );
             return;
           }
           await report(item.jobKey, 'Hittade inbäddad ansökningslänk', embedded.applicationUrl);
@@ -771,7 +827,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
 
         if (await hasAction(page, NEXT_ACTIONS)) {
           await report(item.jobKey, `Steg ${step} klart — fortsätter`);
-          await clickAction(page, NEXT_ACTIONS);
+          await clickAction(page, NEXT_ACTIONS, actionBroker, 'NEXT_STEP');
           await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
           await page.waitForTimeout(1200);
           continue;
@@ -786,6 +842,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
         const submitNow = formComplete && mayAutoSubmit;
         if (submitNow && hasSubmit) {
           await report(item.jobKey, 'Review-sida klar — försöker submit', 'Inga fält att fylla i, hittade submit-knapp');
+          if (await stopIfRuntimePaused('FINAL_SUBMIT')) return;
           await browserLease.renewNow();
           const commit = await executeSubmissionCommit({
             broker: actionBroker,
@@ -794,6 +851,11 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
             provider,
             stageReport,
             workerId: WORKER_ID,
+            assertAuthority: async () => {
+              if (runtimeGate().blocked) throw new Error('RUNTIME_PAUSED_BEFORE_FINAL_DISPATCH');
+              await browserLease.renewNow();
+              browserLease.assertActive();
+            },
           });
           if (commit.status === 'DENIED') {
             const needsConsent = /no_commit|consent|auto_disabled|policy/i.test(commit.reason);
@@ -818,7 +880,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
 
         const beforeUrl = page.url();
         const popupPromise = page.waitForEvent('popup', { timeout: 8000 }).catch(() => null);
-        const clicked = await clickAction(page, INITIAL_APPLY_ACTIONS);
+        const clicked = await clickAction(page, INITIAL_APPLY_ACTIONS, actionBroker, 'OPEN_APPLICATION');
         const popup = await popupPromise;
         if (clicked) {
           if (popup) {
@@ -909,63 +971,125 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
 
       let answers: FieldAnswer[];
       try {
-        if (item.phase?.startsWith('WAITPOINT_CONFIRM_SUBMIT_RESOLVED') && item.readyToSubmit) {
-          // The user already confirmed submission and the form was filled in the
-          // previous run. Reuse the values captured from the page so we don't
-          // replay the expensive LLM mapping for steps that are already done.
-          answers = fields.map((f) => ({ name: f.name, value: f.value ?? '', confident: true, reason: 'resumed_from_previous_run' }));
-        } else {
-          const mapped = await api<{ answers: FieldAnswer[] }>(
-            '/api/worker/map-fields',
-            { method: 'POST', body: JSON.stringify({ jobKey: item.jobKey, fields, page: { url: page.url(), provider, step } }) },
-          );
-          answers = mapped.answers;
-        }
+        // Re-map on every lease, including a resumed confirmation flow.
+        // Values already present in the page are untrusted portal state: they
+        // may be defaults, stale values from another attempt, or prompt-
+        // injected content. Only fresh host-grounded mappings may authorize a
+        // candidate value before commit.
+        const mapped = await api<{ answers: FieldAnswer[] }>(
+          '/api/worker/map-fields',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              jobKey: item.jobKey,
+              applyTaskId: item.applyTaskId,
+              attemptCount: item.attemptCount,
+              fields,
+              page: { url: page.url(), provider, step },
+            }),
+          },
+        );
+        answers = mapped.answers;
       } catch (error) {
         const reason = error instanceof Error ? error.message : 'field_mapping_failed';
         await report(item.jobKey, 'Formulärmappning misslyckades', reason);
-        const delegated = await stagehandAssist({
-          stagehand,
-          page,
-          item,
-          purpose: 'prepare_form',
-          provider,
-          detail: `field mapping failed: ${reason}`,
-        });
-        if (delegated.attempted) {
-          await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
-          await page.waitForTimeout(2000);
-          const refreshed = await extractFields(page);
-          fields = refreshed.fields;
-          handles = refreshed.handles;
-          fileHandles = refreshed.fileHandles;
-          if (fields.length > 0 || fileHandles.length > 0) {
-            await report(item.jobKey, 'Fortsätter efter agentåterhämtning', `${fields.length} fält, ${fileHandles.length} filuppladdning(ar)`);
-            continue;
-          }
-        }
         const missing = fields
           .filter((field) => field.required)
           .map((field) => ({
             label: field.label || field.name,
             name: field.name,
-            reason: 'ai_mapping_failed',
+            reason: 'verified_truth_mapping_unavailable',
             required: true,
           }));
-        await escalate({
+        if (missing.length > 0) {
+          await requestProfileFields(item.jobKey, missing);
+          await parkWaitpoint({
+            item,
+            kind: 'ANSWER_QUESTION',
+            summary: 'Verifierad ansökningsdata kunde inte hämtas. Inga formulärvärden skrevs. Bekräfta de saknade uppgifterna för just detta task/attempt.',
+            filled: allFilled,
+            missing,
+            provider,
+            stageReport,
+          });
+          await reportTask(item, 'BLOCKED_HUMAN', 'VERIFIED_TRUTH_MAPPING_UNAVAILABLE', {
+            provider,
+            stageReport,
+            lastError: reason,
+          });
+        } else {
+          await reportTask(item, 'RETRY_SCHEDULED', 'FIELD_MAPPING_FAILED_BEFORE_DOM_WRITE', {
+            provider,
+            stageReport,
+            lastError: reason,
+          });
+        }
+        return;
+      }
+
+      // Merge only host-local values (verified queue profile, one-use transient
+      // answer, local identity or CredentialRef), then stop before the first DOM
+      // write if any required fact is absent.
+      answers = mergeGroundedAnswers(answers, localBestEffortAnswers(item, fields));
+      const missingBeforeDom = missingRequiredBeforeDom(fields, answers);
+      const termsMissingBeforeDom = missingBeforeDom.filter((missing) =>
+        /terms.*grant|required.*terms|villkor|privacy|gdpr|samtycke|consent/i.test(`${missing.reason} ${missing.label}`),
+      );
+      const truthMissingBeforeDom = missingBeforeDom.filter((missing) => !termsMissingBeforeDom.includes(missing));
+      if (truthMissingBeforeDom.length > 0) {
+        const reason = `${truthMissingBeforeDom.length} required verified value(s) missing before DOM write`;
+        await report(item.jobKey, 'Behöver verifierad information', reason);
+        await requestProfileFields(item.jobKey, truthMissingBeforeDom);
+        await parkWaitpoint({
           item,
-          phase: 'FIELD_MAPPING_FAILED',
-          reason,
-          page,
+          kind: 'ANSWER_QUESTION',
+          summary: 'Workern saknar verifierad information och har därför inte skrivit något i formuläret. Svara en gång så binds svaret till detta task/attempt.',
+          filled: allFilled,
+          missing: truthMissingBeforeDom,
           provider,
           stageReport,
-          diagnostics: { missing },
+        });
+        await reportTask(item, 'BLOCKED_HUMAN', 'MISSING_VERIFIED_FACT_BEFORE_DOM_WRITE', {
+          provider,
+          stageReport,
+          lastError: reason,
         });
         return;
       }
-      let fillResult = await fill(handles, fields, answers);
+      if (termsMissingBeforeDom.length > 0) {
+        const accepted = await acceptRequiredPortalTerms({
+          page,
+          item,
+          broker: actionBroker,
+          requiredLabels: termsMissingBeforeDom.map((missing) => missing.label),
+        });
+        if (accepted < termsMissingBeforeDom.length) {
+          await parkWaitpoint({
+            item,
+            kind: 'ANSWER_QUESTION',
+            summary: 'Obligatoriska portalvillkor kräver ett separat versionsbundet opt-in och ett färskt TERMS_ACCEPT-grant. Inga kandidatvärden skrevs.',
+            filled: allFilled,
+            missing: termsMissingBeforeDom,
+            provider,
+            stageReport,
+          });
+          await reportTask(item, 'BLOCKED_HUMAN', 'TERMS_ACCEPT_GRANT_REQUIRED', {
+            provider,
+            stageReport,
+            lastError: 'required portal terms could not be grant-authorized',
+          });
+          return;
+        }
+      }
+
+      let fillResult = await fill(handles, fields, answers, actionBroker, page.url());
       let sweepCount = await autonomousDomSweep(page, item);
       if (sweepCount) await report(item.jobKey, 'Autonom efterfyllning', `${sweepCount} standardfält/samtycken/dropdowns`);
+      const termsAccepted = await acceptRequiredPortalTerms({ page, item, broker: actionBroker });
+      if (termsAccepted) {
+        sweepCount += termsAccepted;
+        await report(item.jobKey, 'Obligatoriska portalvillkor godkända', `${termsAccepted} versionsbundna TERMS_ACCEPT-grant användes`);
+      }
       allFilled.push(...fillResult.filled.map((f) => ({ ...f, label: `Steg ${step}: ${f.label}` })));
       let domMissing = await requiredStillMissing(page);
       await report(
@@ -976,7 +1100,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
 
       if (fields.length > 0 && fillResult.filled.length === 0) {
         const localAnswers = localBestEffortAnswers(item, fields);
-        const localFill = await fill(handles, fields, localAnswers);
+        const localFill = await fill(handles, fields, localAnswers, actionBroker, page.url());
         if (localFill.filled.length) {
           fillResult.filled.push(...localFill.filled);
           allFilled.push(...localFill.filled.map((f) => ({ ...f, label: `Steg ${step} lokal fallback: ${f.label}` })));
@@ -1010,10 +1134,19 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
           fileHandles = refreshed.fileHandles;
           const retryMapped = await api<{ answers: FieldAnswer[] }>(
             '/api/worker/map-fields',
-            { method: 'POST', body: JSON.stringify({ jobKey: item.jobKey, fields, page: { url: page.url(), provider, step, retry: true } }) },
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                jobKey: item.jobKey,
+                applyTaskId: item.applyTaskId,
+                attemptCount: item.attemptCount,
+                fields,
+                page: { url: page.url(), provider, step, retry: true },
+              }),
+            },
           ).catch(() => null);
           if (retryMapped?.answers?.length) {
-            fillResult = await fill(handles, fields, retryMapped.answers);
+            fillResult = await fill(handles, fields, retryMapped.answers, actionBroker, page.url());
             if (fillResult.filled.length) {
               allFilled.push(...fillResult.filled.map((f) => ({ ...f, label: `Steg ${step} retry: ${f.label}` })));
               await report(item.jobKey, 'Fyllde efter agentåterhämtning', `${fillResult.filled.length} av ${fields.length} fält`);
@@ -1025,11 +1158,12 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
         }
       }
 
-      const cvUploaded = await uploadCv(item.jobKey, item.userId, fileHandles, page, item.autonomyPolicy).catch(() => 0);
+      if (fileHandles.length > 0 && await stopIfRuntimePaused('CV_UPLOAD')) return;
+      const cvUploaded = await uploadCv(item, fileHandles, page, actionBroker).catch(() => 0);
       if (cvUploaded) {
         allFilled.push({ label: `Steg ${step}: CV`, value: 'uppladdat' });
         await report(item.jobKey, 'Laddade upp CV', `${cvUploaded}/${fileHandles.length} fält`);
-        const cvReady = await stabilizeAfterCvUpload(page);
+        const cvReady = await stabilizeAfterCvUpload(page, actionBroker);
         await report(
           item.jobKey,
           cvReady.nextReady ? 'CV-steg klart — nästa är aktiv' : 'CV uppladdat men nästa blev inte aktiv',
@@ -1056,24 +1190,6 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
         }
       }
 
-      if (domMissing.length > 0 && !requiresHumanTruth(domMissing)) {
-        const aggressiveFilled = await aggressiveAutofillRequired(page);
-        if (aggressiveFilled.length) {
-          fillResult.filled.push(...aggressiveFilled);
-          allFilled.push(...aggressiveFilled.map((f) => ({ ...f, label: `Steg ${step} aggressiv fallback: ${f.label}` })));
-          await report(
-            item.jobKey,
-            'Aggressiv superagent fyllde obligatoriska fält',
-            summarizeFilled(aggressiveFilled) ?? `${aggressiveFilled.length} fält`,
-          );
-          const afterAggressiveSweep = await autonomousDomSweep(page, item);
-          if (afterAggressiveSweep) {
-            sweepCount += afterAggressiveSweep;
-            await report(item.jobKey, 'Autonom efterfyllning efter aggressiv fallback', `${afterAggressiveSweep} standardfält/samtycken/dropdowns`);
-          }
-          domMissing = await requiredStillMissing(page);
-        }
-      }
       allMissing.push(...domMissing);
 
       const stepMissing = domMissing.length + (fileHandles.length > 0 && cvUploaded === 0 ? 1 : 0);
@@ -1194,7 +1310,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
       }
       if (hasNext) {
         await report(item.jobKey, `Steg ${step} klart — fortsätter`);
-        await clickAction(page, NEXT_ACTIONS);
+        await clickAction(page, NEXT_ACTIONS, actionBroker, 'NEXT_STEP');
         await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
         continue;
       }
@@ -1216,7 +1332,8 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
               && (visible(i) || visible(i.closest('label,div,fieldset') ?? i)));
         }).catch(() => false);
         if (requiredFileEmpty) {
-          const reattached = await uploadCv(item.jobKey, item.userId, [], page, item.autonomyPolicy).catch(() => 0);
+          if (await stopIfRuntimePaused('CV_UPLOAD')) return;
+          const reattached = await uploadCv(item, [], page, actionBroker).catch(() => 0);
           if (reattached > 0) {
             await report(item.jobKey, 'CV återbifogat före submit', 'Obligatoriskt filfält var tomt — löst innan ansökan skickas.');
           } else {
@@ -1234,6 +1351,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
             return;
           }
         }
+        if (await stopIfRuntimePaused('FINAL_SUBMIT')) return;
         await browserLease.renewNow();
         const commit = await executeSubmissionCommit({
           broker: actionBroker,
@@ -1242,6 +1360,11 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
           provider,
           stageReport,
           workerId: WORKER_ID,
+          assertAuthority: async () => {
+            if (runtimeGate().blocked) throw new Error('RUNTIME_PAUSED_BEFORE_FINAL_DISPATCH');
+            await browserLease.renewNow();
+            browserLease.assertActive();
+          },
         });
         if (commit.status === 'DENIED') {
           const needsConsent = /no_commit|consent|auto_disabled|policy/i.test(commit.reason);
@@ -1351,6 +1474,19 @@ export async function processJob(shared: BrowserContext | null, item: QueueItem)
   inFlight++;
   let browserLease: BrowserLeaseHandle | null = null;
   try {
+    if (!hasDurableQueueBinding(item)) {
+      log.error({
+        message: 'refusing browser work without a durable task/attempt/fence snapshot',
+        jobKey: item.jobKey,
+      });
+      await deadLetter(item.jobKey, 'invalid_durable_queue_binding', 'Browser work requires a durable ApplyTask binding', {
+        hasTaskId: Boolean(item.applyTaskId),
+        hasRunId: Boolean(item.applyRunId),
+        attempt: item.attemptCount ?? null,
+        cancelEpoch: item.cancelEpoch ?? null,
+      }).catch(() => {});
+      return;
+    }
     browserLease = await acquireBrowserLease(item);
     return await processJobImpl(shared, item, browserLease);
   } catch (error) {
@@ -1380,6 +1516,26 @@ async function reportMetricsIfDue(): Promise<void> {
 
 export async function tick(shared: Session | null): Promise<Session | null> {
   if (shuttingDown) return shared;
+  const gate = runtimeGate();
+  if (gate.blocked) {
+    idleLog(`[runtime] ${gate.mode.toLowerCase()} — inga nya uppgifter eller externa sidoeffekter startas.`);
+    const draining = gate.mode === 'DRAINING';
+    await heartbeat({
+      status: draining ? 'HEALTHY' : 'DEGRADED',
+      success: draining,
+      error: draining ? null : `RUNTIME_${gate.mode}`,
+      details: {
+        inFlight,
+        runtimeGate: gate.mode,
+        browserExecutableReady: browserExecutableReady(),
+        stagehandEnabled: process.env.STAGEHAND_ENABLED !== 'false',
+        stagehandOwned: process.env.STAGEHAND_LOCAL_OWNED !== 'false',
+        skyvernEnabled: SKYVERN_ENABLED,
+      },
+    }).catch(() => {});
+    await reportMetricsIfDue();
+    return shared;
+  }
   let missionActive = false;
   try {
     try {
@@ -1406,14 +1562,11 @@ export async function tick(shared: Session | null): Promise<Session | null> {
         headers: { 'x-worker-id': WORKER_ID },
       });
       queue = claimed.queue;
-      if (queue.length === 0) {
-        const legacy = await api<{ queue: QueueItem[] }>('/api/worker/queue');
-        queue = legacy.queue;
-      }
     } catch (e) {
-      log.error({ message: 'durable task claim failed, falling back to legacy queue', error: e });
-      const legacy = await api<{ queue: QueueItem[] }>('/api/worker/queue');
-      queue = legacy.queue;
+      // Browser execution without a durable ApplyTask has no task/attempt,
+      // cancel epoch or fencing snapshot. Never fall back to the legacy queue.
+      log.error({ message: 'durable task claim failed; browser work remains fail-closed', error: e });
+      queue = [];
     }
     if (queue.length === 0) {
       const n = Date.now();
@@ -1442,6 +1595,13 @@ export async function tick(shared: Session | null): Promise<Session | null> {
       const batch = queue.slice(i, i + WORKER_CONCURRENCY);
       const results = await Promise.allSettled(
         batch.map(async (item) => {
+          const currentGate = runtimeGate();
+          if (currentGate.blocked) {
+            await reportTask(item, 'RETRY_SCHEDULED', `RUNTIME_${currentGate.mode}`, {
+              reason: `Runtime gate changed to ${currentGate.mode} after claim`,
+            });
+            return;
+          }
           try {
             if (!item.userId) throw new Error('BUDGET_TENANT_REQUIRED');
             const budget = await checkBudget(item.applyRunId ?? 'worker', item.userId);
@@ -1496,6 +1656,7 @@ export async function tick(shared: Session | null): Promise<Session | null> {
         stagehandOwned: process.env.STAGEHAND_LOCAL_OWNED !== 'false',
         stagehandOwnedFirst: false,
         skyvernEnabled: SKYVERN_ENABLED,
+        browserExecutableReady: browserExecutableReady(),
       },
     }).catch(() => {});
   }
@@ -1547,6 +1708,10 @@ export async function shutdown(signal?: string): Promise<number> {
 async function main() {
   process.on('unhandledRejection', (e) => log.error({ message: 'unhandledRejection', error: e }));
   process.on('uncaughtException', (e) => log.error({ message: 'uncaughtException', error: e }));
+  // Reconcile the exact locally-managed wrapper before accepting queue work.
+  // Failure is fatal: continuing could let an orphan and this worker control
+  // the same external run concurrently.
+  await reconcileLocalSkyvernOrphans();
   startHeartbeat();
 
   if (LOGIN_MODE) {

@@ -56,6 +56,8 @@ export interface ApplyAccount {
 
 export interface QueueItem {
   applyTaskId?: string;
+  workerId?: string | null;
+  cancelEpoch?: number;
   applyRunId?: string;
   autopilotRunId?: string | null;
   attemptCount?: number;
@@ -70,6 +72,8 @@ export interface QueueItem {
   browserLeaseUntil?: string;
   jobKey: string;
   applyUrl: string;
+  /** Host-verified HTTPS origins derived from the persisted job/apply target. */
+  allowedOrigins?: string[];
   title: string;
   company: string;
   contextId?: string | null;
@@ -95,6 +99,10 @@ export interface QueueItem {
   // submit, CV upload, account creation, terms acceptance, and engine/source
   // selection without an extra round-trip.
   autonomyPolicy?: AutonomyPolicy;
+  /** Snapshot bindings supplied by the trusted host; values never leave it. */
+  factHash?: string;
+  policyHash?: string;
+  documentHash?: string | null;
 }
 
 // ── Form fields ────────────────────────────────────────────────────────────
@@ -113,6 +121,15 @@ export interface FieldAnswer {
   value: string;
   confident: boolean;
   reason?: string;
+  sourceKind?:
+    | 'VERIFIED_FACT'
+    | 'VERIFIED_ANSWER'
+    | 'TASK_TRANSIENT'
+    | 'GROUNDED_DOCUMENT'
+    | 'HOST_CREDENTIAL'
+    | 'HOST_POLICY';
+  sourceId?: string;
+  canonicalKey?: string;
 }
 
 export interface FilledField {

@@ -9,27 +9,31 @@ import { AsyncLocalStorage } from 'node:async_hooks';
  * userId === null is an explicit "operator" context (background/worker paths
  * that legitimately span users); queries run unscoped there.
  *
- * In local desktop mode (single user), a global fallback is set so that even
- * if Turbopack's AsyncLocalStorage polyfill drops the context across await
- * boundaries, tenant isolation still works.
+ * There is deliberately no process-global fallback. A fallback can let one
+ * overlapping request inherit another user's authority after an async-context
+ * loss. Missing context therefore fails closed in the Prisma extension.
+ *
+ * The storage instance is pinned on globalThis because Next.js server bundling
+ * can otherwise inline this module into multiple chunks, giving each chunk its
+ * own AsyncLocalStorage and breaking tenant isolation at runtime.
  */
 type TenantStore = { userId: string | null };
 
-const storage = new AsyncLocalStorage<TenantStore>();
-
-// Global fallback for local single-user mode. Set by setTenant() and used by
-// tenantStore() when the ALS context is lost (Turbopack polyfill issue).
-let globalTenant: TenantStore | undefined;
+const GLOBAL_KEY = '__nexusTenantStorage__' as const;
+const globalRef = globalThis as unknown as Record<string, unknown>;
+const storage = (globalRef[GLOBAL_KEY] as AsyncLocalStorage<TenantStore>)
+  ?? new AsyncLocalStorage<TenantStore>();
+if (!globalRef[GLOBAL_KEY]) {
+  globalRef[GLOBAL_KEY] = storage;
+}
 
 /** Set the tenant for the remainder of the current async chain (per request). */
 export function setTenant(userId: string): void {
-  globalTenant = { userId };
   storage.enterWith({ userId });
 }
 
 /** Mark the rest of this chain as operator (worker/cron) — queries run unscoped. */
 export function setOperator(): void {
-  globalTenant = { userId: null };
   storage.enterWith({ userId: null });
 }
 
@@ -43,7 +47,7 @@ export function runAsOperator<T>(fn: () => Promise<T>): Promise<T> {
   return storage.run({ userId: null }, fn);
 }
 
-/** The current store, or the global fallback when no ALS context exists. */
+/** The current request/task-local store. Missing context always fails closed. */
 export function tenantStore(): TenantStore | undefined {
-  return storage.getStore() ?? globalTenant;
+  return storage.getStore();
 }

@@ -47,13 +47,19 @@ budget guards and safe verification commands.
 ## Start and verify
 
 ```bash
-./script/build_and_run.sh
+./script/build_and_run.sh # development only
 curl -fsS http://127.0.0.1:3210/api/health
 ```
 
-The build installs the signed local bundle at `~/Applications/Nexus.app`,
+The development build installs an ad-hoc local bundle at
+`~/Applications/Nexus.app`,
 creates the `launchd` services, initializes or migrates SQLite, builds Next.js,
 and starts the UI, worker and Telegram poller independently.
+
+Production distribution uses `mac-app/package-release.sh --release`. It
+requires a signed clean commit plus Developer ID and notary credentials, and
+produces a repo-independent hardened/notarized bundle with pinned Node,
+Chromium, Python and offline Skyvern dependencies.
 
 Useful checks:
 
@@ -61,8 +67,8 @@ Useful checks:
 npm run lint
 npx tsc --noEmit
 npm run build
-(cd worker && npx tsc --noEmit && npm run test:stagehand)
-npx tsx --test lib/search-strategy.test.ts
+(cd worker && npx tsc --noEmit && npm test)
+npm test
 ./script/build_and_run.sh --verify
 ```
 

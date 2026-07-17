@@ -23,7 +23,7 @@ export async function POST(req: Request) {
       .then((translated) => NextResponse.json({ success: true, translated })));
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to translate';
-    const status = message.includes('API key') ? 400 : 500;
+    const status = /disabled|ungrounded|API key/i.test(message) ? 400 : 500;
     if (status === 500) console.error('Translate failed:', error);
     return NextResponse.json({ success: false, error: message }, { status });
   }

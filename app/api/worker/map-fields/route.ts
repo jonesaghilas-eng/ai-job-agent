@@ -14,14 +14,29 @@ export async function POST(req: Request) {
   const unauthorized = checkWorkerAuth(req);
   if (unauthorized) return unauthorized;
 
-  let body: { jobKey?: string; fields?: FormField[]; page?: { provider?: string; url?: string; step?: number } };
+  let body: {
+    jobKey?: string;
+    applyTaskId?: string;
+    attemptCount?: number;
+    fields?: FormField[];
+    page?: { provider?: string; url?: string; step?: number };
+  };
   try {
     body = await req.json();
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid JSON body' }, { status: 400 });
   }
-  if (!body.jobKey || !Array.isArray(body.fields)) {
-    return NextResponse.json({ success: false, error: 'Require jobKey and fields[]' }, { status: 400 });
+  if (
+    !body.jobKey ||
+    !body.applyTaskId ||
+    !Number.isInteger(body.attemptCount) ||
+    (body.attemptCount ?? 0) < 1 ||
+    !Array.isArray(body.fields)
+  ) {
+    return NextResponse.json({
+      success: false,
+      error: 'Require jobKey, applyTaskId, positive attemptCount and fields[]',
+    }, { status: 400 });
   }
 
   // The worker has no user session; resolve the job's owner (cross-user) and run
@@ -32,17 +47,30 @@ export async function POST(req: Request) {
   if (!user) return NextResponse.json({ success: false, error: 'Job owner not found' }, { status: 404 });
 
   try {
-    const latestTask = await runAsOperator(async () =>
+    const boundTask = await runAsOperator(async () =>
       await prisma.applyTask.findFirst({
-        where: { job_id: job.id },
-        orderBy: { created_at: 'desc' },
+        where: {
+          id: body.applyTaskId!,
+          job_id: job.id,
+          user_id: job.user_id,
+          attempt_count: body.attemptCount!,
+          status: 'BROWSER_RUNNING',
+          lease_until: { gt: new Date() },
+          worker_id: { not: null },
+        },
         select: { apply_run_id: true },
       }),
     );
+    if (!boundTask) {
+      return NextResponse.json({
+        success: false,
+        error: 'Task/attempt binding is stale or not actively leased',
+      }, { status: 409 });
+    }
     const result = await runWithTenant(job.user_id, async () => {
       const portalCredentials = await ensurePortalAccountCredentials(user, job.apply_target ?? job.url).catch(() => null);
       const applyAccountPassword = portalCredentials?.password ?? null;
-      return mapFormFields(user, job, body.fields!, body.page, { applyAccountPassword }, latestTask?.apply_run_id ?? 'adhoc-worker');
+      return mapFormFields(user, job, body.fields!, body.page, { applyAccountPassword }, boundTask.apply_run_id);
     });
     return NextResponse.json({ success: true, ...result });
   } catch (error) {

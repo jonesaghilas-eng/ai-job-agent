@@ -14,7 +14,6 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const exec = promisify(execFile);
-const repo = process.cwd();
 const docker = fs.existsSync('/Applications/Docker.app/Contents/Resources/bin/docker')
   ? '/Applications/Docker.app/Contents/Resources/bin/docker'
   : 'docker';
@@ -63,10 +62,11 @@ export async function GET() {
   if (!LOCAL_MODE) return NextResponse.json({ success: false, error: 'Local system status is available only in Nexus Desktop' }, { status: 404 });
   return withUser(async (user) => {
     const config = runtimeConfig();
+    const stateDir = process.env.NEXUS_STATE_DIR || path.join(os.homedir(), '.nexus-data');
     const [stats, skyvernProcess, browserBytes, counts, heartbeats] = await Promise.all([
       containerStats(),
       localSkyvernProcess(),
-      directoryBytes(path.join(repo, '.nexus-data', 'worker-profile')),
+      directoryBytes(path.join(stateDir, 'worker-profile')),
       Promise.all([
         prisma.job.count({ where: { user_id: user.id } }),
         prisma.application.count({ where: { user_id: user.id } }),
@@ -106,8 +106,12 @@ export async function GET() {
       success: true,
       runtime: {
         mode: config.mode,
+        releaseId: config.releaseId,
         buildSha: config.buildSha,
+        schemaVersion: config.schemaVersion,
+        schemaHash: config.schemaHash,
         configHash: config.configHash,
+        dependencyHash: config.dependencyHash,
         models: config.models,
         budgets: config.budgets,
       },

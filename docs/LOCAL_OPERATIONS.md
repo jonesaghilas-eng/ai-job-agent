@@ -16,10 +16,18 @@ empty file and never reset onboarding data to repair a service.
 ```bash
 ./script/build_and_run.sh --verify
 curl -fsS http://127.0.0.1:3210/api/health
+curl -fsS http://127.0.0.1:3210/api/readiness
 curl -fsS http://127.0.0.1:3210/api/local/system
 curl -fsS http://127.0.0.1:3210/api/gmail/status
 curl -fsS http://127.0.0.1:3210/api/budget
 ```
+
+`/api/health` is liveness. `/api/readiness` is the strict autonomy gate and
+returns 503 unless the release/commit/schema/config/dependency identity matches,
+worker and poller heartbeats are fresh, the browser and budget service are
+safe, the latest drilled backup matches the active release and remains inside
+the four-hour RPO, and there are no stale or uncertain side effects requiring
+an operator.
 
 The desktop service is `com.nexus.desktop.local`. The API, browser worker and
 Telegram poller are independently observable in `.nexus-data/` logs.
@@ -29,15 +37,31 @@ Telegram poller are independently observable in `.nexus-data/` logs.
 Local `.env.local` supplies the hard runtime limits:
 
 ```dotenv
-NEXUS_RUN_USD_CAP=0.20
-NEXUS_DAY_USD_CAP=0.50
-NEXUS_OPENROUTER_MODE=economy
-NEXUS_OPENROUTER_MAX_PRICE=0.60
-NEXUS_OPENROUTER_MIN_INTEL=25
+NEXUS_DAILY_BUDGET_USD=0.03
+NEXUS_RUN_BUDGET_USD=0.01
+NEXUS_VISION_BUDGET_USD=0.005
 ```
 
-`/api/budget` is authoritative for the current day and run caps. Search and
-application workers must stop or downgrade before exceeding them.
+The database reservation service is authoritative for day, mission, and vision
+caps. Zero means disabled, never unlimited. Search and application workers fail
+closed if reservation or reconciliation is unavailable.
+
+## Pause, backup, and upgrade
+
+Creating `$HOME/.nexus-data/paused` is the global kill-switch. Startup,
+maintenance cron, sourcing, and the apply worker never remove it or begin new
+external side effects while it exists.
+
+```bash
+printf 'operator pause\n' > "$HOME/.nexus-data/paused"
+./mac-app/backup-local-data.sh
+```
+
+Use `docs/MIGRATION_ROLLBACK.md` for restore and upgrade procedures. Do not
+delete the pause marker as part of ordinary startup; resume is a distinct,
+intentional operator action. A failed backup creates
+`$HOME/.nexus-data/backup.failed`; readiness remains closed until a later
+verified backup succeeds and clears it.
 
 ## Gmail and identity
 

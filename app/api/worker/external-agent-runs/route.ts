@@ -3,7 +3,9 @@ import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
 import {
   createExternalAgentRun,
+  beginExternalAgentRun,
   startExternalAgentRun,
+  markExternalAgentRunUncertain,
   heartbeatExternalAgentRun,
   completeExternalAgentRun,
   requestCancelExternalAgentRun,
@@ -16,7 +18,9 @@ export const dynamic = 'force-dynamic';
 
 type Action =
   | 'create'
+  | 'begin'
   | 'start'
+  | 'mark-uncertain'
   | 'heartbeat'
   | 'complete'
   | 'cancel'
@@ -53,17 +57,64 @@ export async function POST(req: Request) {
     switch (body.action) {
       case 'create': {
         const engine = body.engine;
-        if (typeof engine !== 'string' || !engine.trim()) {
-          return NextResponse.json({ success: false, error: 'Missing engine' }, { status: 400 });
+        const applyTaskId = typeof body.applyTaskId === 'string' ? body.applyTaskId : '';
+        const attemptKey = typeof body.attemptKey === 'string' ? body.attemptKey : '';
+        const workerId = typeof body.workerId === 'string' ? body.workerId : '';
+        const leaseToken = typeof body.leaseToken === 'string' ? body.leaseToken : '';
+        const browserFence = typeof body.browserFence === 'string' ? body.browserFence : '';
+        const policyHash = typeof body.policyHash === 'string' ? body.policyHash : '';
+        const factHash = typeof body.factHash === 'string' ? body.factHash : '';
+        const documentHash = typeof body.documentHash === 'string' ? body.documentHash : body.documentHash === null ? null : undefined;
+        const releaseId = typeof body.releaseId === 'string' ? body.releaseId : '';
+        const configHash = typeof body.configHash === 'string' ? body.configHash : '';
+        const budgetReservationId = typeof body.budgetReservationId === 'string'
+          ? body.budgetReservationId
+          : body.budgetReservationId === null
+            ? null
+            : undefined;
+        if ((engine !== 'playwright' && engine !== 'stagehand' && engine !== 'skyvern')
+          || !applyTaskId
+          || !/^[a-f0-9]{64}$/.test(attemptKey)
+          || !workerId
+          || !leaseToken
+          || !browserFence
+          || !Number.isSafeInteger(body.attempt)
+          || Number(body.attempt) < 1
+          || !Number.isSafeInteger(body.browserLeaseGeneration)
+          || Number(body.browserLeaseGeneration) < 1
+          || !Number.isSafeInteger(body.cancelEpoch)
+          || Number(body.cancelEpoch) < 0
+          || !/^[a-f0-9]{64}$/.test(policyHash)
+          || !/^[a-f0-9]{64}$/.test(factHash)
+          || (documentHash !== null && !/^[a-f0-9]{64}$/.test(documentHash ?? ''))
+          || !releaseId
+          || !/^[a-f0-9]{64}$/.test(configHash)
+          || budgetReservationId === undefined) {
+          return NextResponse.json({ success: false, error: 'Invalid external run binding' }, { status: 400 });
         }
         const budgetUsd = typeof body.budgetUsd === 'number' ? body.budgetUsd : undefined;
         const deadlineMs = typeof body.deadlineMs === 'number' ? body.deadlineMs : undefined;
-        const applyTaskId = typeof body.applyTaskId === 'string' ? body.applyTaskId : undefined;
+        if (budgetUsd === undefined) {
+          return NextResponse.json({ success: false, error: 'Missing external run budget' }, { status: 400 });
+        }
         const run = await createExternalAgentRun({
           userId,
           jobKey,
           applyTaskId,
-          engine: engine as 'playwright' | 'stagehand' | 'skyvern',
+          engine,
+          attemptKey,
+          attempt: Number(body.attempt),
+          workerId,
+          leaseToken,
+          browserFence,
+          browserLeaseGeneration: Number(body.browserLeaseGeneration),
+          cancelEpoch: Number(body.cancelEpoch),
+          policyHash,
+          factHash,
+          documentHash: documentHash!,
+          releaseId,
+          configHash,
+          budgetReservationId,
           budgetUsd,
           deadlineMs,
         });
@@ -80,6 +131,31 @@ export async function POST(req: Request) {
         const deadlineMs = typeof body.deadlineMs === 'number' ? body.deadlineMs : undefined;
         const run = await startExternalAgentRun(runId, { userId, externalRunId, budgetUsd, deadlineMs });
         if (!run) return NextResponse.json({ success: false, error: 'Run not found or not startable' }, { status: 409 });
+        return NextResponse.json({ success: true, run: { id: run.id, status: run.status } });
+      }
+
+      case 'begin': {
+        const runId = body.runId;
+        if (typeof runId !== 'string' || !runId.trim()) {
+          return NextResponse.json({ success: false, error: 'Missing runId' }, { status: 400 });
+        }
+        const run = await beginExternalAgentRun(runId, userId);
+        if (!run) return NextResponse.json({ success: false, error: 'Run not found or not startable' }, { status: 409 });
+        return NextResponse.json({ success: true, run: { id: run.id, status: run.status } });
+      }
+
+      case 'mark-uncertain': {
+        const runId = body.runId;
+        if (typeof runId !== 'string' || !runId.trim()) {
+          return NextResponse.json({ success: false, error: 'Missing runId' }, { status: 400 });
+        }
+        const status = body.status;
+        const error = typeof body.error === 'string' ? body.error : '';
+        if ((status !== 'CREATE_UNCERTAIN' && status !== 'UNKNOWN_EXTERNAL_STATE') || !error) {
+          return NextResponse.json({ success: false, error: 'Invalid uncertain run status' }, { status: 400 });
+        }
+        const run = await markExternalAgentRunUncertain(runId, status, error, userId);
+        if (!run) return NextResponse.json({ success: false, error: 'Run not found or already terminal' }, { status: 409 });
         return NextResponse.json({ success: true, run: { id: run.id, status: run.status } });
       }
 

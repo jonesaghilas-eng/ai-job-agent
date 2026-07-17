@@ -19,6 +19,19 @@ struct ContentView: View {
         )
         .transition(.opacity)
 
+      case .paused(let message):
+        RuntimePlaceholderView(
+          title: "Nexus är säkert pausad",
+          detail: message,
+          isLoading: false,
+          retry: { runtime.start() },
+          retryTitle: "Kontrollera pausstatus",
+          resume: { runtime.resume() },
+          resumeTitle: "Återuppta",
+          diagnostics: runtime.openDiagnostics
+        )
+        .transition(.opacity)
+
       case .ready:
         NexusWebView(
           url: runtime.currentURL,
@@ -122,6 +135,8 @@ struct ContentView: View {
     switch runtime.state {
     case .starting:
       return ("Startar lokalt", .secondary)
+    case .paused:
+      return ("Autonom drift pausad", .orange)
     case .ready:
       return ("Lokal tjänst redo", Color(red: 0.12, green: 0.55, blue: 0.48))
     case .unavailable:

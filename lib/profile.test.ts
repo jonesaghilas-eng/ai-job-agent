@@ -7,7 +7,16 @@ import { execSync } from 'node:child_process';
 import { prisma } from './db';
 import { runAsOperator, runWithTenant } from './tenant';
 import { getProfile, getApplyProfile, getProfileByUserId, setPersonal, setContact, setEducation, setWork, setSkills, setLanguages, setCoverLetters, setAnswers, nodeText, scoreRelevance } from './profile';
-import { upsertCandidateAnswer, upsertCandidateFact } from './profile-memory';
+import {
+  canonicalFactKey,
+  externalModelCandidateSnapshot,
+  syncCandidateMemory,
+  upsertCandidateAnswer,
+  upsertCandidateFact,
+  verifiedApplicationProfile,
+} from './profile-memory';
+import { mapVerifiedFormAnswers } from './forms';
+import { answerWaitpoint } from './apply/answer-waitpoint';
 import type { User } from '@prisma/client';
 
 let user: User;
@@ -39,6 +48,177 @@ test('scoreRelevance returns 0..1 based on lexical overlap', () => {
   assert.strictEqual(scoreRelevance('', 'java typescript'), 0);
   assert.strictEqual(scoreRelevance('java typescript', ''), 0);
   assert.ok(scoreRelevance('java utvecklare', 'söker java-utvecklare') > 0);
+});
+
+test('canonical fact keys do not collapse internal ids or partial field names', () => {
+  assert.equal(canonicalFactKey('education_node-123'), 'education_node-123');
+  assert.equal(canonicalFactKey('work_authorization'), 'work_authorization');
+  assert.equal(canonicalFactKey('Username'), 'username');
+  assert.equal(canonicalFactKey('Your email address'), 'email');
+});
+
+test('a stale task waitpoint cannot promote an answer to verified truth', async () => {
+  const waitpoint = await runWithTenant(user.id, async () => await prisma.waitpoint.create({
+    data: {
+      user_id: user.id,
+      job_key: 'stale-job',
+      kind: 'ANSWER_QUESTION',
+      status: 'EXPIRED',
+      prompt: { taskId: 'old-task', attemptCount: 1 },
+      expires_at: new Date(Date.now() - 1_000),
+    },
+  }));
+  const result = await runWithTenant(user.id, async () => await answerWaitpoint(user.id, waitpoint.id, [{
+    label: 'Stale unique legal answer',
+    value: 'Ja',
+  }]));
+  assert.equal(result.ok, false);
+  assert.equal(await runWithTenant(user.id, async () => await prisma.candidateAnswer.count({
+    where: { user_id: user.id, canonical_question: 'Stale unique legal answer' },
+  })), 0);
+});
+
+test('answering a bound waitpoint atomically persists truth and requeues only its exact task', async () => {
+  const fixture = await runWithTenant(user.id, async () => {
+    const job = await prisma.job.create({
+      data: {
+        user_id: user.id,
+        title: 'Atomic waitpoint fixture',
+        company: 'Fixture AB',
+        description: 'Test',
+        url: 'https://example.test/jobs/atomic-waitpoint',
+        status: 'FAILED',
+      },
+    });
+    const run = await prisma.applyRun.create({
+      data: { user_id: user.id, status: 'PAUSED', total: 1, blocked_count: 1 },
+    });
+    const task = await prisma.applyTask.create({
+      data: {
+        user_id: user.id,
+        apply_run_id: run.id,
+        job_id: job.id,
+        status: 'BLOCKED_HUMAN',
+        phase: 'WAITING_FOR_ANSWER',
+        attempt_count: 2,
+        cancel_epoch: 7,
+        worker_id: 'old-worker',
+        lease_until: new Date(Date.now() + 60_000),
+      },
+    });
+    const waitpoint = await prisma.waitpoint.create({
+      data: {
+        user_id: user.id,
+        job_key: job.id,
+        kind: 'ANSWER_QUESTION',
+        status: 'OPEN',
+        prompt: {
+          taskId: task.id,
+          attemptCount: 2,
+          cancelEpoch: 7,
+          attemptKey: `${task.id}:2:7`,
+        },
+        expires_at: new Date(Date.now() + 60_000),
+      },
+    });
+    return { job, run, task, waitpoint };
+  });
+
+  const result = await runWithTenant(user.id, async () => answerWaitpoint(
+    user.id,
+    fixture.waitpoint.id,
+    [{ label: 'Atomic unique availability answer', value: '2027-01-15' }],
+  ));
+  assert.deepEqual(
+    { ok: result.ok, saved: result.saved, requeued: result.requeued },
+    { ok: true, saved: 1, requeued: 1 },
+  );
+
+  await runWithTenant(user.id, async () => {
+    const [task, waitpoint, answer, job] = await Promise.all([
+      prisma.applyTask.findUniqueOrThrow({ where: { id: fixture.task.id } }),
+      prisma.waitpoint.findUniqueOrThrow({ where: { id: fixture.waitpoint.id } }),
+      prisma.candidateAnswer.findFirst({
+        where: {
+          user_id: user.id,
+          canonical_question: 'Atomic unique availability answer',
+          verified: true,
+        },
+      }),
+      prisma.job.findUniqueOrThrow({ where: { id: fixture.job.id } }),
+    ]);
+    assert.equal(task.status, 'QUEUED');
+    assert.equal(task.attempt_count, 0);
+    assert.equal(task.worker_id, null);
+    assert.equal(task.lease_until, null);
+    assert.equal(waitpoint.status, 'RESOLVED');
+    assert.ok(answer);
+    assert.equal(job.status, 'APPROVED');
+  });
+});
+
+test('a live waitpoint with a stale cancel epoch stays open and cannot promote truth', async () => {
+  const fixture = await runWithTenant(user.id, async () => {
+    const job = await prisma.job.create({
+      data: {
+        user_id: user.id,
+        title: 'Stale fence fixture',
+        company: 'Fixture AB',
+        description: 'Test',
+        url: 'https://example.test/jobs/stale-fence-waitpoint',
+        status: 'FAILED',
+      },
+    });
+    const run = await prisma.applyRun.create({
+      data: { user_id: user.id, status: 'PAUSED', total: 1, blocked_count: 1 },
+    });
+    const task = await prisma.applyTask.create({
+      data: {
+        user_id: user.id,
+        apply_run_id: run.id,
+        job_id: job.id,
+        status: 'BLOCKED_HUMAN',
+        attempt_count: 3,
+        cancel_epoch: 9,
+      },
+    });
+    const waitpoint = await prisma.waitpoint.create({
+      data: {
+        user_id: user.id,
+        job_key: job.id,
+        kind: 'ANSWER_QUESTION',
+        status: 'OPEN',
+        prompt: {
+          taskId: task.id,
+          attemptCount: 3,
+          cancelEpoch: 8,
+          attemptKey: `${task.id}:3:8`,
+        },
+        expires_at: new Date(Date.now() + 60_000),
+      },
+    });
+    return { task, waitpoint };
+  });
+
+  const result = await runWithTenant(user.id, async () => answerWaitpoint(
+    user.id,
+    fixture.waitpoint.id,
+    [{ label: 'Stale fenced legal answer', value: 'Ja' }],
+  ));
+  assert.equal(result.ok, false);
+
+  await runWithTenant(user.id, async () => {
+    const [task, waitpoint, answerCount] = await Promise.all([
+      prisma.applyTask.findUniqueOrThrow({ where: { id: fixture.task.id } }),
+      prisma.waitpoint.findUniqueOrThrow({ where: { id: fixture.waitpoint.id } }),
+      prisma.candidateAnswer.count({
+        where: { user_id: user.id, canonical_question: 'Stale fenced legal answer' },
+      }),
+    ]);
+    assert.equal(task.status, 'BLOCKED_HUMAN');
+    assert.equal(waitpoint.status, 'OPEN');
+    assert.equal(answerCount, 0);
+  });
 });
 
 test('getProfile and getApplyProfile read from ProfileNode and User', async () => {
@@ -137,6 +317,152 @@ test('getApplyProfile never mixes canonical memory between users in operator mod
   assert.strictEqual(apply.helgarbete, 'Ja, enligt överenskommelse');
   assert.strictEqual(apply.phone, '+46 70 123 45 67');
   assert.strictEqual(apply.har_du_truckkort, undefined);
+});
+
+test('only verified canonical facts reach form filling and external document prompts', async () => {
+  const candidate = await prisma.user.create({
+    data: {
+      name: 'Verifierad Person',
+      email: 'verified@example.com',
+      cv_text: 'RAW CV SENTINEL MUST NOT BECOME APPLICATION TRUTH',
+    },
+  });
+  await runWithTenant(candidate.id, async () => {
+    await upsertCandidateFact({
+      userId: candidate.id,
+      key: 'name',
+      value: candidate.name,
+      source: 'local_identity',
+      verified: true,
+    });
+    await upsertCandidateFact({
+      userId: candidate.id,
+      key: 'email',
+      value: candidate.email,
+      source: 'local_identity',
+      verified: true,
+    });
+    await upsertCandidateFact({
+      userId: candidate.id,
+      key: 'skills',
+      value: 'TypeScript',
+      source: 'profile_manual',
+      verified: true,
+    });
+    await upsertCandidateFact({
+      userId: candidate.id,
+      key: 'work_authorization',
+      value: 'Ja',
+      source: 'profile_manual',
+      verified: true,
+    });
+    const extracted = await upsertCandidateFact({
+      userId: candidate.id,
+      key: 'salary_expectation',
+      value: '75 000 kr',
+      source: 'cv_import',
+      verified: true,
+    });
+    assert.equal(extracted.verified, false, 'CV extraction cannot self-promote to verified');
+    await upsertCandidateAnswer({
+      userId: candidate.id,
+      question: 'Har du genomgått bakgrundskontroll?',
+      answer: 'Ja',
+      source: 'model_suggestion',
+      verified: true,
+    });
+
+    const profile = await verifiedApplicationProfile(candidate.id);
+    assert.equal(profile.skills, 'TypeScript');
+    assert.equal(profile.salary_expectation, undefined);
+
+    const mapped = await mapVerifiedFormAnswers({
+      userId: candidate.id,
+      fields: [
+        { name: 'auth', label: 'Har du rätt att arbeta i Sverige?', type: 'select', options: ['Välj', 'Ja', 'Nej'], required: true },
+        { name: 'salary', label: 'Löneanspråk', required: true },
+        { name: 'background', label: 'Godkänner du bakgrundskontroll?', required: true },
+        { name: 'terms', label: 'Jag accepterar villkoren', type: 'checkbox', required: true },
+        { name: 'username', label: 'Username', required: true },
+        { name: 'employer_email', label: 'Employer email', required: true },
+        { name: 'cover_letter', label: 'Personligt brev', type: 'textarea', required: true },
+      ],
+      groundedCoverLetter: {
+        id: 'application-grounded',
+        text: 'Verifierat och faktagrundat brev',
+      },
+    });
+    const byName = new Map(mapped.answers.map((answer) => [answer.name, answer]));
+    assert.equal(byName.get('auth')?.value, 'Ja');
+    assert.equal(byName.get('salary')?.value, '');
+    assert.match(byName.get('salary')?.reason ?? '', /verified_.*required/);
+    assert.equal(byName.get('background')?.value, '');
+    assert.equal(byName.get('terms')?.reason, 'terms_accept_grant_required');
+    assert.equal(byName.get('username')?.value, '');
+    assert.equal(byName.get('employer_email')?.value, '');
+    assert.equal(byName.get('employer_email')?.reason, 'verified_third_party_contact_fact_required');
+    assert.equal(byName.get('cover_letter')?.value, 'Verifierat och faktagrundat brev');
+    assert.equal(byName.get('cover_letter')?.sourceKind, 'GROUNDED_DOCUMENT');
+
+    const external = await externalModelCandidateSnapshot(candidate.id);
+    assert.deepEqual(external.map((entry) => entry.canonicalKey), ['skills']);
+    assert.ok(!JSON.stringify(external).includes('RAW CV SENTINEL'));
+    assert.ok(!JSON.stringify(external).includes('verified@example.com'));
+  });
+});
+
+test('removing a manual profile fact or answer revokes its canonical truth', async () => {
+  const candidate = await prisma.user.create({
+    data: {
+      name: 'Revocation Test',
+      email: 'revocation@example.com',
+      cv_text: '',
+    },
+  });
+  await runWithTenant(candidate.id, async () => {
+    const [contact, answer] = await Promise.all([
+      prisma.profileNode.create({
+        data: {
+          user_id: candidate.id,
+          kind: 'contact',
+          key: 'contact',
+          source: 'manual',
+          value: { city: 'Uppsala' },
+        },
+      }),
+      prisma.profileNode.create({
+        data: {
+          user_id: candidate.id,
+          kind: 'answer',
+          key: 'Kan du börja omgående?',
+          source: 'manual',
+          value: { text: 'Ja' },
+        },
+      }),
+    ]);
+    await syncCandidateMemory(candidate);
+    assert.equal(await prisma.candidateFact.count({
+      where: { user_id: candidate.id, key: 'city', verified: true },
+    }), 1);
+    assert.equal(await prisma.candidateAnswer.count({
+      where: { user_id: candidate.id, canonical_question: 'Kan du börja omgående?', verified: true },
+    }), 1);
+
+    await prisma.profileNode.deleteMany({ where: { id: { in: [contact.id, answer.id] } } });
+    await syncCandidateMemory(candidate);
+    const [fact, savedAnswer] = await Promise.all([
+      prisma.candidateFact.findUniqueOrThrow({
+        where: { user_id_key: { user_id: candidate.id, key: 'city' } },
+      }),
+      prisma.candidateAnswer.findFirstOrThrow({
+        where: { user_id: candidate.id, canonical_question: 'Kan du börja omgående?' },
+      }),
+    ]);
+    assert.equal(fact.verified, false);
+    assert.equal(fact.source, 'profile_manual_revoked');
+    assert.equal(savedAnswer.verified, false);
+    assert.equal(savedAnswer.source, 'profile_manual_revoked');
+  });
 });
 
 after(async () => {

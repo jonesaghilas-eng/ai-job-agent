@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { prisma } from './db';
 import { parsePreferences } from './preferences';
 import { macKeychainAvailable, readKeychainSecret, writeKeychainSecret } from './keychain';
+import { AUTONOMY_POLICY_VERSION } from './autonomy/policy';
 
 type ApplyAccountCredentials = {
   email: string | null;
@@ -22,7 +23,9 @@ function credentialsCacheKey(user: Pick<User, 'id' | 'email' | 'gmail_email' | '
 export const APPLY_ACCOUNT_PASSWORD_PROVIDER = 'apply_account_password';
 export const PORTAL_KEYCHAIN_SERVICE = 'com.nexus.desktop.portal';
 export const APPLY_ACCOUNT_KEYCHAIN_SERVICE = 'com.nexus.desktop.apply-account';
-export const PORTAL_ACCOUNT_CONSENT_VERSION = 'portal-account-v1';
+// Must match the effective autonomy policy version so every policy release
+// forces a fresh, explicit account-creation opt-in.
+export const PORTAL_ACCOUNT_CONSENT_VERSION = AUTONOMY_POLICY_VERSION;
 
 export function applyAccountKeychainAccount(userId: string, email: string): string {
   return `${userId}:${email.trim().toLowerCase()}`;

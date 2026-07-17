@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { evaluateReadiness, type ReadinessSnapshot } from './readiness';
+
+const now = Date.parse('2026-07-17T12:00:00.000Z');
+const hash = 'a'.repeat(64);
+
+function healthySnapshot(): ReadinessSnapshot {
+  const commitId = 'abcdef0123456789abcdef0123456789abcdef01';
+  const identity = {
+    releaseId: `nexus-0.1.0-${commitId}-015_test.sql`,
+    buildSha: commitId,
+    schemaVersion: '015_test.sql',
+    schemaHash: 'c'.repeat(64),
+    configHash: hash,
+    dependencyHash: 'b'.repeat(64),
+    budgets: { dailyUsd: 0.03, runUsd: 0.01, visionUsd: 0.005 },
+  };
+  return {
+    paused: false,
+    draining: false,
+    expected: identity,
+    actualSchemaVersion: identity.schemaVersion,
+    actualSchemaHash: identity.schemaHash,
+    heartbeats: ['api', 'worker', 'telegram'].map((service) => ({
+      service,
+      status: 'HEALTHY',
+      buildSha: identity.buildSha,
+      configHash: identity.configHash,
+      lastTickAt: new Date(now - 1_000),
+      details: {
+        releaseId: identity.releaseId,
+        schemaVersion: identity.schemaVersion,
+        schemaHash: identity.schemaHash,
+        dependencyHash: identity.dependencyHash,
+        ...(service === 'worker' ? { browserExecutableReady: true } : {}),
+      },
+    })),
+    queue: { queued: 2, inFlight: 0, stale: 0, uncertainSubmissions: 0 },
+    externalRuns: { uncertain: 0, stale: 0 },
+    browser: { activeLeases: 0, expiredActiveLeases: 0 },
+    budget: { activeReservedUsd: 0.005, expiredReservations: 0 },
+    backup: {
+      verified: true,
+      failureMarker: false,
+      ageSeconds: 60,
+      rpoTargetSeconds: 14_400,
+      releaseId: identity.releaseId,
+      buildSha: identity.buildSha,
+      schemaVersion: identity.schemaVersion,
+      schemaHash: identity.schemaHash,
+      configHash: identity.configHash,
+    },
+    unresolvedDeadLetters: 0,
+    storage: { freeBytes: 10 * 1024 * 1024 * 1024 },
+  };
+}
+
+test('readiness requires one matching release identity across every service', () => {
+  const result = evaluateReadiness(healthySnapshot(), now);
+  assert.equal(result.ready, true);
+  assert.ok(result.checks.every((check) => check.ok));
+
+  const mismatched = healthySnapshot();
+  mismatched.heartbeats[1].details!.schemaVersion = '014_old.sql';
+  const blocked = evaluateReadiness(mismatched, now);
+  assert.equal(blocked.ready, false);
+  assert.equal(blocked.checks.find((check) => check.name === 'worker_heartbeat')?.ok, false);
+});
+
+test('readiness fails closed for pause, uncertain work, stale leases, budgets, and dead letters', () => {
+  const healthy = healthySnapshot();
+  const snapshot: ReadinessSnapshot = {
+    ...healthy,
+    paused: true,
+    queue: { ...healthy.queue, uncertainSubmissions: 1 },
+    externalRuns: { ...healthy.externalRuns, uncertain: 1 },
+    browser: { ...healthy.browser, expiredActiveLeases: 1 },
+    budget: { ...healthy.budget, activeReservedUsd: 0.031 },
+    backup: { ...healthy.backup, failureMarker: true },
+    unresolvedDeadLetters: 1,
+    storage: { freeBytes: 1 },
+  };
+
+  const result = evaluateReadiness(snapshot, now);
+  assert.equal(result.ready, false);
+  for (const name of ['kill_switch', 'queue', 'external_runs', 'browser_engine', 'budget', 'dead_letters', 'backup', 'storage']) {
+    assert.equal(result.checks.find((check) => check.name === name)?.ok, false, name);
+  }
+});
+
+test('zero budgets mean disabled and stale heartbeats are not healthy', () => {
+  const healthy = healthySnapshot();
+  const snapshot: ReadinessSnapshot = {
+    ...healthy,
+    expected: {
+      ...healthy.expected,
+      budgets: { ...healthy.expected.budgets, dailyUsd: 0 },
+    },
+    heartbeats: healthy.heartbeats.map((heartbeat, index) => index === 2
+      ? { ...heartbeat, lastTickAt: new Date(now - 46_000) }
+      : heartbeat),
+  };
+  const result = evaluateReadiness(snapshot, now);
+  assert.equal(result.ready, false);
+  assert.equal(result.checks.find((check) => check.name === 'budget')?.reason, 'BUDGET_CAP_CONFIGURATION_UNSAFE');
+  assert.equal(result.checks.find((check) => check.name === 'telegram_heartbeat')?.reason, 'TELEGRAM_HEARTBEAT_STALE');
+});
+
+test('readiness fails closed when the verified recovery point exceeds its RPO', () => {
+  const healthy = healthySnapshot();
+  const result = evaluateReadiness({
+    ...healthy,
+    backup: { ...healthy.backup, ageSeconds: 14_401 },
+  }, now);
+  assert.equal(result.ready, false);
+  assert.equal(result.checks.find((check) => check.name === 'backup')?.reason, 'BACKUP_RPO_EXCEEDED');
+});

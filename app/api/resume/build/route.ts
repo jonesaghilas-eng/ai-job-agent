@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { withUser } from '@/lib/with-tenant';
 import { buildResume } from '@/lib/resume';
+import { persistGroundedResumeArtifact } from '@/lib/apply/cv-artifact';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -23,11 +24,17 @@ export async function POST(req: Request) {
         return NextResponse.json({ success: false, error: 'Job not found' }, { status: 404 });
       }
       const resume = await buildResume(user, job);
-      return NextResponse.json({ success: true, resume });
+      const artifactId = await persistGroundedResumeArtifact(
+        prisma,
+        user.id,
+        job,
+        resume,
+      );
+      return NextResponse.json({ success: true, resume, artifactId });
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to build résumé';
-    const status = message.includes('API key') ? 400 : 500;
+    const status = /API key|verified|Confirm profile facts|No verified/i.test(message) ? 400 : 500;
     if (status === 500) console.error('Résumé build failed:', error);
     return NextResponse.json({ success: false, error: message }, { status });
   }

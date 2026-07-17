@@ -22,6 +22,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Install worker dependencies
+        run: cd worker && npm ci
+
       - name: Generate Prisma client
         run: npx prisma generate
 
@@ -40,8 +43,11 @@ jobs:
           NEXT_PUBLIC_NEXUS_LOCAL_MODE: 'true'
         run: npm run build
 
-      - name: Run tests
+      - name: Run root tests
         run: npm test
+
+      - name: Run worker tests
+        run: npm run test:worker
 
       - name: Audit dependencies
         run: npm audit --audit-level=moderate
@@ -52,3 +58,48 @@ jobs:
             echo 'Suspicious file detected in tracked files.' >&2
             exit 1
           fi
+
+  macos-verify:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install worker dependencies
+        run: cd worker && npm ci
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      - name: Type-check root
+        run: npm run typecheck
+
+      - name: Type-check worker
+        run: npm run typecheck:worker
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build (local mode)
+        env:
+          NEXUS_LOCAL_MODE: 'true'
+          NEXT_PUBLIC_NEXUS_LOCAL_MODE: 'true'
+        run: npm run build
+
+      - name: Run root tests
+        run: npm test
+
+      - name: Run worker tests
+        run: npm run test:worker
+
+      - name: Swift build
+        run: swift build --package-path mac-app

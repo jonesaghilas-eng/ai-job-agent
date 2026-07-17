@@ -9,6 +9,7 @@ import {
   applyAccountKeychainAccount,
 } from '@/lib/apply-account';
 import { deleteKeychainSecret, readKeychainSecret, writeKeychainSecret } from '@/lib/keychain';
+import { AUTONOMY_POLICY_VERSION } from '@/lib/autonomy/policy';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -32,6 +33,9 @@ export async function GET() {
         && prefs.portal_account_consent_version === PORTAL_ACCOUNT_CONSENT_VERSION,
       passwordConfigured: password.configured,
       passwordMasked: password.masked,
+      cvUpload: prefs.cv_upload_consent_version === AUTONOMY_POLICY_VERSION,
+      termsAccept: prefs.terms_consent_version === AUTONOMY_POLICY_VERSION,
+      emailSend: prefs.email_send_consent_version === AUTONOMY_POLICY_VERSION,
     },
   });
 }
@@ -44,6 +48,10 @@ export async function PUT(req: Request) {
     autoCreate?: boolean;
     clearPassword?: boolean;
     portalAccountConsentVersion?: string;
+    cvUpload?: boolean;
+    termsAccept?: boolean;
+    emailSend?: boolean;
+    autonomyConsentVersion?: string;
   };
   try {
     body = await req.json();
@@ -58,6 +66,17 @@ export async function PUT(req: Request) {
   if (body.autoCreate === true && body.portalAccountConsentVersion !== PORTAL_ACCOUNT_CONSENT_VERSION) {
     return NextResponse.json({ success: false, error: 'Separat versionsbundet samtycke krävs för portalkonton.' }, { status: 409 });
   }
+  if ((body.cvUpload === true || body.termsAccept === true || body.emailSend === true)
+    && body.autonomyConsentVersion !== AUTONOMY_POLICY_VERSION) {
+    return NextResponse.json({ success: false, error: 'Exakt policyversion krävs för varje autonom behörighet.' }, { status: 409 });
+  }
+  if (typeof body.password === 'string' && body.password.trim()) {
+    const candidatePassword = body.password.trim();
+    if (candidatePassword.length < 10) {
+      return NextResponse.json({ success: false, error: 'Välj ett lösenord på minst 10 tecken.' }, { status: 400 });
+    }
+    if (!email) return NextResponse.json({ success: false, error: 'E-post krävs innan lösenord kan sparas.' }, { status: 400 });
+  }
 
   const current = parsePreferences(user.preferences_json);
   const preferences = sanitizePreferences({
@@ -65,25 +84,27 @@ export async function PUT(req: Request) {
     apply_account_email: email,
     apply_account_auto_create: body.autoCreate === true,
     portal_account_consent_version: body.autoCreate === true ? PORTAL_ACCOUNT_CONSENT_VERSION : '',
+    autonomy_policy_version: AUTONOMY_POLICY_VERSION,
+    cv_upload_consent_version: body.cvUpload === true ? AUTONOMY_POLICY_VERSION : '',
+    terms_consent_version: body.termsAccept === true ? AUTONOMY_POLICY_VERSION : '',
+    email_send_consent_version: body.emailSend === true ? AUTONOMY_POLICY_VERSION : '',
   }, current);
 
-  await prisma.user.update({
-    where: { id: user.id },
-    data: { preferences_json: JSON.stringify(preferences) },
-  });
-
+  // Keychain is the sole credential authority. Perform that fail-closed
+  // operation before enabling any database policy that could consume it.
   if (body.clearPassword) {
     if (email) {
       await deleteKeychainSecret(APPLY_ACCOUNT_KEYCHAIN_SERVICE, applyAccountKeychainAccount(user.id, email));
     }
   } else if (typeof body.password === 'string' && body.password.trim()) {
     const password = body.password.trim();
-    if (password.length < 10) {
-      return NextResponse.json({ success: false, error: 'Välj ett lösenord på minst 10 tecken.' }, { status: 400 });
-    }
-    if (!email) return NextResponse.json({ success: false, error: 'E-post krävs innan lösenord kan sparas.' }, { status: 400 });
     await writeKeychainSecret(APPLY_ACCOUNT_KEYCHAIN_SERVICE, applyAccountKeychainAccount(user.id, email), password);
   }
+
+  await prisma.user.update({
+    where: { id: user.id },
+    data: { preferences_json: JSON.stringify(preferences) },
+  });
 
   const password = await passwordMeta(user.id, email);
   return NextResponse.json({
@@ -93,6 +114,9 @@ export async function PUT(req: Request) {
       autoCreate: preferences.apply_account_auto_create,
       passwordConfigured: password.configured,
       passwordMasked: password.masked,
+      cvUpload: preferences.cv_upload_consent_version === AUTONOMY_POLICY_VERSION,
+      termsAccept: preferences.terms_consent_version === AUTONOMY_POLICY_VERSION,
+      emailSend: preferences.email_send_consent_version === AUTONOMY_POLICY_VERSION,
     },
   });
 }

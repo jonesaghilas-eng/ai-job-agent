@@ -1,11 +1,12 @@
 import path from 'node:path';
+import os from 'node:os';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaBetterSqlite3 } from '@prisma/adapter-better-sqlite3';
 import { PrismaClient as PostgresClient } from '../generated/postgres/index.js';
 import { PrismaClient as SqliteClient } from '../generated/sqlite/index.js';
 
 const postgresUrl = process.env.POSTGRES_SOURCE_URL ?? 'postgresql://nexus:nexus@127.0.0.1:54329/nexus';
-const sqlitePath = process.env.SQLITE_TARGET_PATH ?? path.resolve('.nexus-data/nexus-v3.db');
+const sqlitePath = process.env.SQLITE_TARGET_PATH ?? path.join(os.homedir(), '.nexus-data', 'nexus-v3.db');
 const sqliteUrl = `file:${sqlitePath}`;
 
 const source = new PostgresClient({ adapter: new PrismaPg({ connectionString: postgresUrl }) });

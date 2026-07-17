@@ -8,6 +8,7 @@
 import type { ElementHandle, Frame, Page } from 'playwright';
 import { pageRoots } from './browser-session.js';
 import type { RawField, PageClassification } from './types.js';
+import type { BrowserActionBroker } from './browser-action-broker.js';
 
 // ── Action label constants ─────────────────────────────────────────────────
 
@@ -169,9 +170,9 @@ export async function extractFields(
       }
       if (meta.type === 'file') {
         const label = meta.label.toLowerCase();
-        const looksCv = !label || /cv|resume|résumé|curriculum|attachment|bifoga|ladda upp|upload/.test(label);
-        const looksNonCv = /photo|foto|bild|image|video|motivation|cover letter|personligt brev|letter/.test(label);
-        if (looksCv && !looksNonCv) fileHandles.push(h);
+        // Never attach the CV to an unlabeled/generic file control: it may be a
+        // photo, portfolio or cover-letter slot. Ambiguity becomes a waitpoint.
+        if (isCvUploadLabel(label)) fileHandles.push(h);
         continue;
       } // CV upload, handled separately
       if (!meta.required && /^(andra svar|other answer|other response)$/i.test(meta.label.trim())) {
@@ -236,6 +237,12 @@ export async function extractFields(
   return { fields, handles: kept, fileHandles };
 }
 
+export function isCvUploadLabel(label: string): boolean {
+  const normalized = label.toLowerCase().replace(/\s+/g, ' ').trim();
+  return /\bcv\b|resume|résumé|curriculum vitae|meritförteckning/.test(normalized)
+    && !/photo|foto|bild|image|video|motivation|cover letter|personligt brev|letter/.test(normalized);
+}
+
 // ── Page classification ────────────────────────────────────────────────────
 
 export async function classifyPage(page: Page): Promise<PageClassification> {
@@ -287,13 +294,22 @@ export async function classifyPage(page: Page): Promise<PageClassification> {
 
 // ── Consent handling ───────────────────────────────────────────────────────
 
-export async function acceptConsent(page: Page): Promise<void> {
+export async function acceptConsent(page: Page, broker: BrowserActionBroker): Promise<void> {
   for (const root of pageRoots(page)) {
     // Cookie banners are not portal terms. Prefer the privacy-preserving choice
     // and never opt the candidate into marketing/tracking just to reach a form.
     for (const t of ['Endast nödvändiga', 'Bara nödvändiga', 'Avvisa alla', 'Neka alla', 'Only necessary', 'Necessary only', 'Reject all', 'Decline all']) {
       const b = root.locator(`button:has-text("${t}")`).first();
       if (await b.count().catch(() => 0)) {
+        const authorization = await broker.authorize({
+          kind: 'CLICK',
+          currentUrl: page.url(),
+          description: t,
+          isFormSubmit: false,
+          insideForm: false,
+          purpose: 'COOKIE_PREFERENCE',
+        });
+        if (authorization === 'DENY') continue;
         await b.click({ timeout: 4000 }).catch(() => {});
         return;
       }
@@ -305,7 +321,7 @@ export async function acceptConsent(page: Page): Promise<void> {
 
 export function includesAny(value: string, needles: string[]): boolean {
   const v = value.toLowerCase().replace(/\s+/g, ' ').trim();
-  return needles.some((needle) => v.includes(needle));
+  return needles.some((needle) => v.includes(needle.toLowerCase().replace(/\s+/g, ' ').trim()));
 }
 
 export function actionScore(meta: { label: string; href?: string | null }, labels: string[]): number {

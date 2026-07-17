@@ -3,6 +3,7 @@ import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
 import { openWaitpoint, WaitpointKind, type WaitpointKind as WaitpointKindValue } from '@/lib/waitpoint';
 import { recordEvent, JobEventType } from '@/lib/events';
+import { prisma } from '@/lib/db';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -35,6 +36,8 @@ export async function POST(req: Request) {
 
   let body: {
     jobKey?: string;
+    applyTaskId?: string | null;
+    attemptCount?: number | null;
     applyUrl?: string;
     summary?: string;
     filled?: { label: string; value: string }[];
@@ -62,7 +65,42 @@ export async function POST(req: Request) {
     return NextResponse.json({ success: false, error: 'Missing jobKey' }, { status: 400 });
   }
   const kind = body.kind && Object.values(WaitpointKind).includes(body.kind) ? body.kind : WaitpointKind.CONFIRM_SUBMIT;
+  if (
+    kind !== WaitpointKind.CONFIRM_SUBMIT &&
+    (!body.applyTaskId || !Number.isInteger(body.attemptCount) || (body.attemptCount ?? 0) < 1)
+  ) {
+    return NextResponse.json({
+      success: false,
+      error: 'Human waitpoints require an active task/attempt binding',
+    }, { status: 400 });
+  }
 
+  let activeTask: { id: string; cancel_epoch: number } | null = null;
+  if (body.applyTaskId) {
+    const foundTask = await withJobOwner(body.jobKey, () =>
+      // Tenant scoping is injected by withJobOwner.
+      prisma.applyTask.findFirst({
+        where: {
+          id: body.applyTaskId!,
+          job_id: body.jobKey!,
+          attempt_count: body.attemptCount ?? -1,
+          status: 'BROWSER_RUNNING',
+          lease_until: { gt: new Date() },
+          worker_id: { not: null },
+        },
+        select: { id: true, cancel_epoch: true },
+      }),
+    );
+    if (!foundTask) {
+      return NextResponse.json({
+        success: false,
+        error: 'Task/attempt binding is stale or not actively leased',
+      }, { status: 409 });
+    }
+    // Preserve a server-derived cancellation epoch in the waitpoint binding.
+    // A caller cannot choose or downgrade this value.
+    activeTask = foundTask;
+  }
   if (!hasConcreteHumanAction({ ...body, kind })) {
     await withJobOwner(body.jobKey, async () => {
       await recordEvent({
@@ -91,6 +129,16 @@ export async function POST(req: Request) {
       kind,
       prompt: {
         summary: body.summary ?? 'An application is filled and ready to submit. Review and confirm.',
+        taskId: body.applyTaskId ?? null,
+        attemptCount: body.attemptCount ?? null,
+        attemptKey: body.applyTaskId && body.attemptCount
+          ? `${body.applyTaskId}:${body.attemptCount}`
+          : null,
+        cancelEpoch: activeTask?.cancel_epoch ?? null,
+        // answerWaitpoint intentionally resets the retry counter after human
+        // input; the resumed lease is therefore logical attempt 1.
+        resumeAttemptCount: body.applyTaskId ? 1 : null,
+        resumeAttemptKey: body.applyTaskId ? `${body.applyTaskId}:1` : null,
         applyUrl: body.applyUrl ?? null,
         filled: body.filled ?? [],
         missing: body.missing ?? [],
@@ -99,7 +147,14 @@ export async function POST(req: Request) {
         browserSessionId: body.browserSessionId ?? null,
         stageReport: body.stageReport ?? [],
       },
-      expiresInMs: 24 * 60 * 60 * 1000,
+      expiresInMs:
+        kind === WaitpointKind.ANSWER_QUESTION &&
+        (body.missing ?? []).some((field) =>
+          /otp|one.?time|2fa|mfa|verification|verifiering|magic.?link|\bkod\b|\bcode\b/i
+            .test(`${field.label} ${field.reason}`),
+        )
+          ? 10 * 60 * 1000
+          : 24 * 60 * 60 * 1000,
     }),
   );
   if (wp === null) return NextResponse.json({ success: false, error: 'Unknown jobKey' }, { status: 404 });

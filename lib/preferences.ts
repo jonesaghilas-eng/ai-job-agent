@@ -482,6 +482,30 @@ export function preferenceSummary(p: Preferences): string {
 }
 
 /**
+ * Strictly data-reduced preferences for external model prompts.
+ *
+ * Candidate facts belong in `externalModelCandidateSnapshot`; this summary is
+ * deliberately limited to search-policy choices. It excludes identity,
+ * free-form notes/strategy, salary, languages, work authorization and every
+ * stored application answer so sensitive truth never crosses the model
+ * boundary merely because it also exists in Preferences.
+ */
+export function externalPreferenceSummary(p: Preferences): string {
+  const lines: string[] = [];
+  if (p.queries.length) lines.push(`Target roles: ${p.queries.join(', ')}`);
+  if (p.locations.length) lines.push(`Target job locations: ${p.locations.join(', ')}`);
+  if (p.remote !== 'any') lines.push(`Preferred work mode: ${p.remote}`);
+  if (p.employment_types.length) lines.push(`Preferred employment types: ${p.employment_types.join(', ')}`);
+  if (p.seniority.length) lines.push(`Target seniority: ${p.seniority.join(', ')}`);
+  if (p.industries.length) lines.push(`Preferred industries: ${p.industries.join(', ')}`);
+  if (p.must_have.length) lines.push(`Desired vacancy attributes: ${p.must_have.join(', ')}`);
+  if (p.exclude_keywords.length) lines.push(`Avoid vacancy attributes: ${p.exclude_keywords.join(', ')}`);
+  if (p.exclude_companies.length) lines.push(`Avoid employers: ${p.exclude_companies.join(', ')}`);
+  if (p.tone) lines.push(`Document tone: ${p.tone}`);
+  return lines.length ? lines.join('\n') : 'No non-sensitive search preferences provided.';
+}
+
+/**
  * Legacy heuristic retained for diagnostics. It must not be used as a universal
  * source-level ban: quality is judged by the AI from the complete vacancy.
  */

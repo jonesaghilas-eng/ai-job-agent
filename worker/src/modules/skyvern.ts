@@ -14,7 +14,11 @@ import { normalizeApplyUrl, providerForUrl } from './url-utils.js';
 import { logger } from './logger.js';
 import { loadWorkerState, saveWorkerState, registerHydration } from './worker-state.js';
 import { BrowserActionBroker } from './browser-action-broker.js';
-import { externalAgentRunLifecycle } from './external-agent-run.js';
+import {
+  externalAgentAttemptKey,
+  externalAgentRunBinding,
+  externalAgentRunLifecycle,
+} from './external-agent-run.js';
 import { startSkyvernActionAdapter, type SkyvernActionAdapter } from './skyvern-action-adapter.js';
 import { startSkyvernModelGateway, type SkyvernModelGateway } from './skyvern-model-gateway.js';
 import {
@@ -23,6 +27,7 @@ import {
   reserveVisionBudget,
   VISION_MAX_USD,
 } from './budget.js';
+import { runtimeGate } from './runtime-gate.js';
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 const log = logger('skyvern');
@@ -93,6 +98,19 @@ type SkyvernRunResponse = {
   step_count?: number | null;
   errors?: unknown[] | null;
 };
+type SkyvernRunListItem = {
+  run_id?: string;
+  status?: SkyvernRunStatus;
+  title?: string | null;
+};
+type SkyvernUncertainState = {
+  attemptKey?: string;
+  externalRunId?: string;
+  reservationId?: string;
+  providerRunId?: string;
+  at?: string;
+  reason?: string;
+};
 type SkyvernFallbackResult = {
   attempted: boolean;
   submitted: boolean;
@@ -117,6 +135,19 @@ type SkyvernPidMetadata = {
   parentPid: number;
   startedAt: string;
 };
+
+function skyvernAttemptTitle(attemptKey: string): string {
+  return `NEXUS_ATTEMPT_${attemptKey}`.slice(0, 180);
+}
+
+export function selectSkyvernAttemptRun(
+  runs: SkyvernRunListItem[],
+  attemptKey: string,
+): SkyvernRunListItem | null {
+  const expectedTitle = skyvernAttemptTitle(attemptKey);
+  const exact = runs.filter((run) => run.run_id && run.title === expectedTitle);
+  return exact.length === 1 ? exact[0] : null;
+}
 
 export async function skyvernFetch<T>(pathPart: string, init?: RequestInit): Promise<T> {
   if (!skyvernBaseUrl || !skyvernServerAuth) throw new Error('SKYVERN_LOCAL_NOT_READY');
@@ -254,8 +285,8 @@ export async function reconcileLocalSkyvernOrphans(): Promise<void> {
   let processTable = '';
   try {
     processTable = execFileSync('/bin/ps', ['-axo', 'pid=,command='], { encoding: 'utf8', timeout: 3000 });
-  } catch {
-    return;
+  } catch (error) {
+    throw new Error('SKYVERN_ORPHAN_RECONCILIATION_PS_FAILED', { cause: error });
   }
   const commandPrefix = `${SKYVERN_PYTHON} ${SKYVERN_WRAPPER} --port `;
   const managedPids = processTable.split(/\r?\n/).flatMap((line) => {
@@ -269,7 +300,9 @@ export async function reconcileLocalSkyvernOrphans(): Promise<void> {
     try { process.kill(pid, 'SIGTERM'); } catch { continue; }
     if (!(await waitForProcessExit(pid, 5000))) {
       try { process.kill(pid, 'SIGKILL'); } catch {}
-      await waitForProcessExit(pid, 2000);
+      if (!(await waitForProcessExit(pid, 2000))) {
+        throw new Error(`SKYVERN_ORPHAN_RECONCILIATION_FAILED:${pid}`);
+      }
     }
   }
   const stale = readPidMetadata();
@@ -314,7 +347,10 @@ export async function ensureLocalSkyvern(
   fs.mkdirSync(path.dirname(SKYVERN_DATABASE_FILE), { recursive: true });
   fs.mkdirSync(NEXUS_STATE_DIR, { recursive: true });
   const port = await pickLoopbackPort();
-  const nonce = randomBytes(24).toString('base64url');
+  // The Python interceptor must present the nonce expected by this run's
+  // adapter. A separately generated process nonce makes every real proposal
+  // fail with nonce_mismatch and leaves Skyvern operationally inert.
+  const nonce = actionAdapter.nonce;
   const serverAuth = randomBytes(32).toString('base64url');
   const metaBase = {
     port,
@@ -561,6 +597,7 @@ export async function runSkyvernFallback(args: {
   browserAddress?: string | null;
   broker?: BrowserActionBroker;
   sensitiveStatePresent?: boolean;
+  authoritySignal?: AbortSignal;
 }): Promise<SkyvernFallbackResult> {
   if (!SKYVERN_ENABLED) {
     return { attempted: false, submitted: false, reason: SKYVERN_DISABLED_REASON || 'skyvern_disabled' };
@@ -575,40 +612,33 @@ export async function runSkyvernFallback(args: {
   if (!args.browserAddress) {
     return { attempted: false, submitted: false, reason: 'skyvern_same_session_cdp_missing' };
   }
-  const uncertainKey = `skyvern:create-uncertain:${args.item.jobKey}`;
-  const priorUncertain = await loadWorkerState<{ attemptKey?: string } | null>(uncertainKey).catch(() => null);
-  if (priorUncertain?.attemptKey) {
-    return {
-      attempted: false,
-      submitted: false,
-      externalStateUnknown: true,
-      reason: `CREATE_UNCERTAIN:${priorUncertain.attemptKey}`,
-    };
+  if (args.authoritySignal?.aborted || runtimeGate().blocked) {
+    return { attempted: false, submitted: false, reason: 'skyvern_authority_not_active' };
   }
+  const uncertainKey = `skyvern:create-uncertain:${args.item.jobKey}`;
+  const priorUncertain = await loadWorkerState<SkyvernUncertainState | null>(uncertainKey).catch(() => null);
   const cooldownUntil = await getSkyvernGlobalCooldownUntil();
-  if (Date.now() < cooldownUntil) {
+  if (!priorUncertain?.attemptKey && Date.now() < cooldownUntil) {
     return { attempted: false, submitted: false, reason: `skyvern_rate_limit_cooldown_until_${new Date(cooldownUntil).toISOString()}` };
   }
   const persisted = args.item.skyvernLastRunAt ? Date.parse(args.item.skyvernLastRunAt) : 0;
   const lastRun = Math.max(skyvernRunsByJob.get(args.item.jobKey) ?? 0, Number.isFinite(persisted) ? persisted : 0);
-  if (lastRun && Date.now() - lastRun < SKYVERN_MIN_RERUN_MS) {
+  if (!priorUncertain?.attemptKey && lastRun && Date.now() - lastRun < SKYVERN_MIN_RERUN_MS) {
     return { attempted: false, submitted: false, reason: 'skyvern_recent_run_skipped' };
   }
 
   const provider = args.provider || providerForUrl(args.item.applyUrl);
-  const attemptKey = createHash('sha256').update([
-    args.item.userId ?? '',
-    args.item.applyTaskId ?? args.item.jobKey,
-    String(args.item.attemptCount ?? 0),
-    'SKYVERN_PREPARE_V1',
-  ].join(':')).digest('hex');
+  const attemptKey = externalAgentAttemptKey(args.item, 'skyvern');
+  if (!attemptKey) {
+    return { attempted: false, submitted: false, reason: 'external_agent_run_binding_missing' };
+  }
   let reservationId: string | null = null;
   let providerRequestStarted = false;
   let providerOutcomeUncertain = false;
   let createdRunId: string | null = null;
   let externalRunId: string | undefined;
-  let externalRunStarted = false;
   let externalRunStatus: 'COMPLETED' | 'FAILED' | 'CANCELLED' | undefined;
+  let externalRunUncertainStatus: 'CREATE_UNCERTAIN' | 'UNKNOWN_EXTERNAL_STATE' | undefined;
   let externalRunError: string | undefined;
   let lastExternalHeartbeat = 0;
   let actionAdapter: SkyvernActionAdapter | null = null;
@@ -618,12 +648,30 @@ export async function runSkyvernFallback(args: {
     if (!budgetRunId || !args.item.userId) {
       return { attempted: false, submitted: false, reason: 'vision_budget_tenant_missing' };
     }
-    try {
-      const reservation = await reserveVisionBudget(budgetRunId, args.item.userId);
-      reservationId = reservation.reservationId;
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      return { attempted: false, submitted: false, reason: `vision_budget_blocked:${reason}` };
+    if (priorUncertain?.attemptKey) {
+      providerOutcomeUncertain = true;
+      externalRunUncertainStatus = priorUncertain.providerRunId
+        ? 'UNKNOWN_EXTERNAL_STATE'
+        : 'CREATE_UNCERTAIN';
+      externalRunError = 'attempt recovery pending';
+      reservationId = priorUncertain.reservationId ?? null;
+      externalRunId = priorUncertain.externalRunId;
+      if (priorUncertain.attemptKey !== attemptKey || !reservationId || !externalRunId) {
+        return {
+          attempted: false,
+          submitted: false,
+          externalStateUnknown: true,
+          reason: `CREATE_UNCERTAIN_BINDING_MISMATCH:${priorUncertain.attemptKey}`,
+        };
+      }
+    } else {
+      try {
+        const reservation = await reserveVisionBudget(budgetRunId, args.item.userId);
+        reservationId = reservation.reservationId;
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        return { attempted: false, submitted: false, reason: `vision_budget_blocked:${reason}` };
+      }
     }
 
     actionAdapter = await startSkyvernActionAdapter({
@@ -639,85 +687,155 @@ export async function runSkyvernFallback(args: {
     await saveWorkerState('skyvern:runs', Object.fromEntries(skyvernRunsByJob)).catch(() => {});
     await report(args.item.jobKey, 'Skyvern prepare-only startar', `${provider} · samma leasade browser-session`);
 
-    try {
-      const externalRun = await externalAgentRunLifecycle.create({
-        jobKey: args.item.jobKey,
-        applyTaskId: args.item.applyTaskId,
-        engine: 'skyvern',
-        budgetUsd: VISION_MAX_USD,
-        deadlineMs: SKYVERN_TIMEOUT_MS,
-      });
-      externalRunId = externalRun.id;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      log.warn({ message: 'failed to create ExternalAgentRun for Skyvern', jobKey: args.item.jobKey, error: message });
-      return { attempted: false, submitted: false, reason: `external_agent_run_create_failed:${message}` };
-    }
-
-    providerRequestStarted = true;
     let run: SkyvernRunResponse;
-    try {
-      run = await skyvernFetch<SkyvernRunResponse>('/v1/run/tasks', {
-        method: 'POST',
-        body: JSON.stringify({
-          prompt: skyvernPrompt({ item: args.item, provider, reason: args.reason, attemptKey }),
-          url: normalizeApplyUrl(args.item.applyUrl),
-          engine: SKYVERN_ENGINE,
-          title: `NEXUS_ATTEMPT_${attemptKey}`.slice(0, 180),
-          max_steps: SKYVERN_MAX_STEPS,
-          run_with: 'agent',
-          include_action_history_in_verification: false,
-          max_screenshot_scrolls: 1,
-          browser_address: args.browserAddress,
-          data_extraction_schema: {
-            type: 'object',
-            properties: {
-              status: {
-                type: 'string',
-                enum: ['READY_FOR_COMMIT', 'BLOCKED_HUMAN', 'RETRYABLE', 'CLOSED', 'FAILED'],
+    if (priorUncertain?.attemptKey) {
+      try {
+        let recoveredRunId = priorUncertain.providerRunId;
+        if (!recoveredRunId) {
+          const runs = await skyvernFetch<SkyvernRunListItem[]>(
+            `/v1/runs?page=1&page_size=10&search_key=${encodeURIComponent(attemptKey)}`,
+            { method: 'GET', signal: AbortSignal.timeout(15_000) },
+          );
+          recoveredRunId = selectSkyvernAttemptRun(runs, attemptKey)?.run_id;
+        }
+        if (!recoveredRunId) throw new Error('SKYVERN_ATTEMPT_NOT_UNIQUELY_RECOVERABLE');
+        run = await skyvernFetch<SkyvernRunResponse>(
+          `/v1/runs/${encodeURIComponent(recoveredRunId)}`,
+          { method: 'GET', signal: AbortSignal.timeout(15_000) },
+        );
+        if (run.run_id && run.run_id !== recoveredRunId) {
+          throw new Error('SKYVERN_RECOVERY_RUN_ID_MISMATCH');
+        }
+        run.run_id = recoveredRunId;
+        const recovered = await externalAgentRunLifecycle.start({
+          jobKey: args.item.jobKey,
+          runId: externalRunId!,
+          externalRunId: recoveredRunId,
+          budgetUsd: VISION_MAX_USD,
+          deadlineMs: SKYVERN_TIMEOUT_MS,
+        });
+        if (recovered.status !== 'RUNNING') {
+          throw new Error('EXTERNAL_AGENT_RUN_RECOVERY_FAILED');
+        }
+        providerRequestStarted = true;
+        providerOutcomeUncertain = false;
+        externalRunUncertainStatus = undefined;
+        externalRunError = undefined;
+        await saveWorkerState(uncertainKey, null).catch(() => {});
+        await report(args.item.jobKey, 'Skyvern-run återbunden', recoveredRunId);
+      } catch (error) {
+        externalRunError = error instanceof Error ? error.message : String(error);
+        await reportTask(args.item, 'SUBMIT_UNVERIFIED', 'UNKNOWN_EXTERNAL_STATE', {
+          provider,
+          stageReport: args.stageReport,
+          lastError: `CREATE_UNCERTAIN:${attemptKey}:${externalRunError}`,
+        });
+        return {
+          attempted: false,
+          submitted: false,
+          externalStateUnknown: true,
+          reason: `CREATE_UNCERTAIN:${attemptKey}`,
+        };
+      }
+    } else {
+      try {
+        const binding = externalAgentRunBinding(args.item, 'skyvern', attemptKey, reservationId);
+        if (!binding) {
+          return { attempted: false, submitted: false, reason: 'external_agent_run_binding_missing' };
+        }
+        const externalRun = await externalAgentRunLifecycle.create({
+          jobKey: args.item.jobKey,
+          engine: 'skyvern',
+          ...binding,
+          budgetUsd: VISION_MAX_USD,
+          deadlineMs: SKYVERN_TIMEOUT_MS,
+        });
+        externalRunId = externalRun.id;
+        const beginning = await externalAgentRunLifecycle.begin({
+          jobKey: args.item.jobKey,
+          runId: externalRun.id,
+        });
+        if (beginning.status !== 'STARTING') {
+          throw new Error('EXTERNAL_AGENT_RUN_NOT_STARTING');
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        log.warn({ message: 'failed to create ExternalAgentRun for Skyvern', jobKey: args.item.jobKey, error: message });
+        return { attempted: false, submitted: false, reason: `external_agent_run_create_failed:${message}` };
+      }
+
+      providerRequestStarted = true;
+      try {
+        run = await skyvernFetch<SkyvernRunResponse>('/v1/run/tasks', {
+          method: 'POST',
+          body: JSON.stringify({
+            prompt: skyvernPrompt({ item: args.item, provider, reason: args.reason, attemptKey }),
+            url: normalizeApplyUrl(args.item.applyUrl),
+            engine: SKYVERN_ENGINE,
+            title: skyvernAttemptTitle(attemptKey),
+            max_steps: SKYVERN_MAX_STEPS,
+            run_with: 'agent',
+            include_action_history_in_verification: false,
+            max_screenshot_scrolls: 1,
+            browser_address: args.browserAddress,
+            data_extraction_schema: {
+              type: 'object',
+              properties: {
+                status: {
+                  type: 'string',
+                  enum: ['READY_FOR_COMMIT', 'BLOCKED_HUMAN', 'RETRYABLE', 'CLOSED', 'FAILED'],
+                },
+                blocker: { type: 'string' },
+                field_descriptions: { type: 'array', items: { type: 'string' } },
+                proposed_actions: { type: 'array', items: { type: 'string' } },
+                notes: { type: 'string' },
               },
-              blocker: { type: 'string' },
-              field_descriptions: { type: 'array', items: { type: 'string' } },
-              proposed_actions: { type: 'array', items: { type: 'string' } },
-              notes: { type: 'string' },
+              required: ['status', 'blocker'],
             },
-            required: ['status', 'blocker'],
-          },
-          error_code_mapping: {
-            captcha_blocked: 'BLOCKED_HUMAN',
-            bankid_required: 'BLOCKED_HUMAN',
-            verification_code_required: 'BLOCKED_HUMAN',
-            missing_truthful_info: 'BLOCKED_HUMAN',
-          },
-        }),
-      });
-    } catch (error) {
-      providerOutcomeUncertain = true;
-      externalRunStatus = 'CANCELLED';
-      externalRunError = error instanceof Error ? error.message : 'create_error';
-      await saveWorkerState(uncertainKey, {
-        attemptKey,
-        at: new Date().toISOString(),
-        reason: error instanceof Error ? error.name : 'create_error',
-      }).catch(() => {});
-      await reportTask(args.item, 'SUBMIT_UNVERIFIED', 'UNKNOWN_EXTERNAL_STATE', {
-        provider,
-        stageReport: args.stageReport,
-        lastError: `CREATE_UNCERTAIN:${attemptKey}`,
-      });
-      return {
-        attempted: true,
-        submitted: false,
-        externalStateUnknown: true,
-        reason: `CREATE_UNCERTAIN:${attemptKey}`,
-      };
+            error_code_mapping: {
+              captcha_blocked: 'BLOCKED_HUMAN',
+              bankid_required: 'BLOCKED_HUMAN',
+              verification_code_required: 'BLOCKED_HUMAN',
+              missing_truthful_info: 'BLOCKED_HUMAN',
+            },
+          }),
+        });
+      } catch (error) {
+        providerOutcomeUncertain = true;
+        externalRunUncertainStatus = 'CREATE_UNCERTAIN';
+        externalRunError = error instanceof Error ? error.message : 'create_error';
+        await saveWorkerState(uncertainKey, {
+          attemptKey,
+          externalRunId,
+          reservationId,
+          at: new Date().toISOString(),
+          reason: error instanceof Error ? error.name : 'create_error',
+        }).catch(() => {});
+        await reportTask(args.item, 'SUBMIT_UNVERIFIED', 'UNKNOWN_EXTERNAL_STATE', {
+          provider,
+          stageReport: args.stageReport,
+          lastError: `CREATE_UNCERTAIN:${attemptKey}`,
+        });
+        return {
+          attempted: true,
+          submitted: false,
+          externalStateUnknown: true,
+          reason: `CREATE_UNCERTAIN:${attemptKey}`,
+        };
+      }
     }
     const runId = run.run_id;
     if (!runId) {
       providerOutcomeUncertain = true;
-      externalRunStatus = 'FAILED';
+      externalRunUncertainStatus = 'CREATE_UNCERTAIN';
       externalRunError = 'missing_run_id';
-      await saveWorkerState(uncertainKey, { attemptKey, at: new Date().toISOString(), reason: 'missing_run_id' }).catch(() => {});
+      await saveWorkerState(uncertainKey, {
+        attemptKey,
+        externalRunId,
+        reservationId,
+        at: new Date().toISOString(),
+        reason: 'missing_run_id',
+      }).catch(() => {});
       return {
         attempted: true,
         submitted: false,
@@ -726,25 +844,152 @@ export async function runSkyvernFallback(args: {
       };
     }
     createdRunId = runId;
-    externalRunStarted = true;
     if (externalRunId) {
-      await externalAgentRunLifecycle.start({
-        jobKey: args.item.jobKey,
-        runId: externalRunId,
-        externalRunId: runId,
-        budgetUsd: VISION_MAX_USD,
-        deadlineMs: SKYVERN_TIMEOUT_MS,
-      }).catch(() => {});
+      try {
+        const started = await externalAgentRunLifecycle.start({
+          jobKey: args.item.jobKey,
+          runId: externalRunId,
+          externalRunId: runId,
+          budgetUsd: VISION_MAX_USD,
+          deadlineMs: SKYVERN_TIMEOUT_MS,
+        });
+        if (started.status !== 'RUNNING') throw new Error('EXTERNAL_AGENT_RUN_NOT_RUNNING');
+      } catch (error) {
+        providerOutcomeUncertain = true;
+        externalRunUncertainStatus = 'UNKNOWN_EXTERNAL_STATE';
+        externalRunError = error instanceof Error ? error.message : String(error);
+        await saveWorkerState(uncertainKey, {
+          attemptKey,
+          externalRunId,
+          reservationId,
+          providerRunId: runId,
+          at: new Date().toISOString(),
+          reason: 'provider_run_binding_failed',
+        }).catch(() => {});
+        await reportTask(args.item, 'SUBMIT_UNVERIFIED', 'UNKNOWN_EXTERNAL_STATE', {
+          provider,
+          stageReport: args.stageReport,
+          lastError: `UNKNOWN_EXTERNAL_STATE:${attemptKey}`,
+        });
+        return {
+          attempted: true,
+          submitted: false,
+          externalStateUnknown: true,
+          runId,
+          appUrl: run.app_url,
+          reason: `UNKNOWN_EXTERNAL_STATE:${attemptKey}`,
+        };
+      }
     }
     await saveWorkerState(uncertainKey, null).catch(() => {});
     await report(args.item.jobKey, 'Skyvern prepare-run skapad', runId);
 
     let current = run;
     const terminal = new Set<SkyvernRunStatus>(['completed', 'failed', 'terminated', 'timed_out', 'canceled']);
+    const cancelAndConfirm = async (why: string): Promise<boolean> => {
+      try {
+        await skyvernFetch(`/v1/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' });
+        for (let i = 0; i < 8; i++) {
+          await sleep(1000);
+          current = await skyvernFetch<SkyvernRunResponse>(
+            `/v1/runs/${encodeURIComponent(runId)}`,
+            { method: 'GET', signal: AbortSignal.timeout(15_000) },
+          );
+          if (current.status && terminal.has(current.status)) return true;
+        }
+      } catch (error) {
+        log.warn({
+          message: 'Skyvern cancellation confirmation failed',
+          jobKey: args.item.jobKey,
+          error,
+          metadata: { reason: why },
+        });
+      }
+      return false;
+    };
+    const markCancellationUncertain = async (why: string): Promise<SkyvernFallbackResult> => {
+      providerOutcomeUncertain = true;
+      externalRunUncertainStatus = 'UNKNOWN_EXTERNAL_STATE';
+      externalRunError = `Skyvern ${runId} cancellation could not be confirmed: ${why}`;
+      await saveWorkerState(uncertainKey, {
+        attemptKey,
+        externalRunId,
+        reservationId,
+        providerRunId: runId,
+        at: new Date().toISOString(),
+        reason: why,
+      }).catch(() => {});
+      await reportTask(args.item, 'SUBMIT_UNVERIFIED', 'UNKNOWN_EXTERNAL_STATE', {
+        provider,
+        stageReport: args.stageReport,
+        lastError: externalRunError,
+      });
+      return {
+        attempted: true,
+        submitted: false,
+        externalStateUnknown: true,
+        runId,
+        appUrl: current.app_url,
+        reason: 'UNKNOWN_EXTERNAL_STATE_SKYVERN_NOT_STOPPED',
+      };
+    };
+    const localAuthorityStopReason = (): string | null => {
+      if (args.authoritySignal?.aborted) return 'browser_lease_authority_lost';
+      const gate = runtimeGate();
+      return gate.blocked ? `runtime_${gate.mode.toLowerCase()}` : null;
+    };
+    const waitForPollOrLocalStop = async (ms: number): Promise<string | null> => {
+      const until = Date.now() + ms;
+      while (Date.now() < until) {
+        const reason = localAuthorityStopReason();
+        if (reason) return reason;
+        await sleep(Math.min(500, Math.max(1, until - Date.now())));
+      }
+      return localAuthorityStopReason();
+    };
     const deadline = Date.now() + SKYVERN_TIMEOUT_MS;
     let lastHeartbeat = 0;
     while (Date.now() < deadline && current.status && !terminal.has(current.status)) {
-      await sleep(SKYVERN_POLL_MS);
+      let authorityStop = localAuthorityStopReason();
+      if (!authorityStop && externalRunId) {
+        try {
+          if (await externalAgentRunLifecycle.shouldCancel({
+            jobKey: args.item.jobKey,
+            runId: externalRunId,
+          })) authorityStop = 'durable_cancel_or_deadline_requested';
+        } catch {
+          // Losing the durable authority service is a fail-closed event. The
+          // provider must be stopped before this worker can hand off engines.
+          authorityStop = 'durable_authority_check_unavailable';
+        }
+      }
+      if (authorityStop) {
+        if (!(await cancelAndConfirm(authorityStop))) return markCancellationUncertain(authorityStop);
+        externalRunStatus = 'CANCELLED';
+        externalRunError = authorityStop;
+        await saveWorkerState(uncertainKey, null).catch(() => {});
+        return {
+          attempted: true,
+          submitted: false,
+          runId,
+          appUrl: current.app_url,
+          reason: `skyvern_cancelled:${authorityStop}`,
+        };
+      }
+      authorityStop = await waitForPollOrLocalStop(SKYVERN_POLL_MS);
+      if (authorityStop) {
+        if (!(await cancelAndConfirm(authorityStop))) return markCancellationUncertain(authorityStop);
+        externalRunStatus = 'CANCELLED';
+        externalRunError = authorityStop;
+        await saveWorkerState(uncertainKey, null).catch(() => {});
+        return {
+          attempted: true,
+          submitted: false,
+          runId,
+          appUrl: current.app_url,
+          reason: `skyvern_cancelled:${authorityStop}`,
+        };
+      }
       try {
         current = await skyvernFetch<SkyvernRunResponse>(`/v1/runs/${encodeURIComponent(runId)}`, {
           method: 'GET',
@@ -766,43 +1011,32 @@ export async function runSkyvernFallback(args: {
       }
       if (externalRunId && Date.now() - lastExternalHeartbeat >= 45_000) {
         lastExternalHeartbeat = Date.now();
-        await externalAgentRunLifecycle.heartbeat({
-          jobKey: args.item.jobKey,
-          runId: externalRunId,
-          costUsd: 0,
-        }).catch(() => {});
+        try {
+          await externalAgentRunLifecycle.heartbeat({
+            jobKey: args.item.jobKey,
+            runId: externalRunId,
+            costUsd: 0,
+          });
+        } catch {
+          if (!(await cancelAndConfirm('external_run_heartbeat_rejected'))) {
+            return markCancellationUncertain('external_run_heartbeat_rejected');
+          }
+          externalRunStatus = 'CANCELLED';
+          externalRunError = 'external_run_heartbeat_rejected';
+          return {
+            attempted: true,
+            submitted: false,
+            runId,
+            appUrl: current.app_url,
+            reason: 'skyvern_cancelled:external_run_heartbeat_rejected',
+          };
+        }
       }
     }
 
     if (!current.status || !terminal.has(current.status)) {
-      let cancelConfirmed = false;
-      try {
-        await skyvernFetch(`/v1/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' });
-        for (let i = 0; i < 8 && !cancelConfirmed; i++) {
-          await sleep(1000);
-          current = await skyvernFetch<SkyvernRunResponse>(`/v1/runs/${encodeURIComponent(runId)}`, { method: 'GET' });
-          cancelConfirmed = Boolean(current.status && terminal.has(current.status));
-        }
-      } catch {
-        cancelConfirmed = false;
-      }
-      if (!cancelConfirmed) {
-        providerOutcomeUncertain = true;
-        externalRunStatus = 'CANCELLED';
-        externalRunError = `Skyvern ${runId} cancellation could not be confirmed`;
-        await reportTask(args.item, 'SUBMIT_UNVERIFIED', 'UNKNOWN_EXTERNAL_STATE', {
-          provider,
-          stageReport: args.stageReport,
-          lastError: `Skyvern ${runId} cancellation could not be confirmed`,
-        });
-        return {
-          attempted: true,
-          submitted: false,
-          externalStateUnknown: true,
-          runId,
-          appUrl: current.app_url,
-          reason: 'UNKNOWN_EXTERNAL_STATE_SKYVERN_NOT_STOPPED',
-        };
+      if (!(await cancelAndConfirm('skyvern_deadline_exceeded'))) {
+        return markCancellationUncertain('cancel_not_confirmed');
       }
       externalRunStatus = 'CANCELLED';
       externalRunError = 'skyvern_timeout_canceled';
@@ -886,12 +1120,19 @@ export async function runSkyvernFallback(args: {
         });
       }
     }
-    if (externalRunId && externalRunStarted) {
+    if (externalRunId && externalRunUncertainStatus) {
+      await externalAgentRunLifecycle.markUncertain({
+        jobKey: args.item.jobKey,
+        runId: externalRunId,
+        status: externalRunUncertainStatus,
+        error: externalRunError ?? externalRunUncertainStatus,
+      }).catch(() => {});
+    } else if (externalRunId) {
       const status = externalRunStatus ?? 'FAILED';
       const result = externalRunStatus
         ? { provider, reason: args.reason, skyvernRunId: createdRunId ?? undefined }
         : undefined;
-      externalAgentRunLifecycle.complete({
+      await externalAgentRunLifecycle.complete({
         jobKey: args.item.jobKey,
         runId: externalRunId,
         status,

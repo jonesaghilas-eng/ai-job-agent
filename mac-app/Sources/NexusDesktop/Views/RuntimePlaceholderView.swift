@@ -5,7 +5,30 @@ struct RuntimePlaceholderView: View {
   let detail: String
   let isLoading: Bool
   let retry: (() -> Void)?
+  var retryTitle = "Försök igen"
+  let resume: (() -> Void)?
+  var resumeTitle = "Återuppta"
   let diagnostics: () -> Void
+
+  init(
+    title: String,
+    detail: String,
+    isLoading: Bool,
+    retry: (() -> Void)? = nil,
+    retryTitle: String = "Försök igen",
+    resume: (() -> Void)? = nil,
+    resumeTitle: String = "Återuppta",
+    diagnostics: @escaping () -> Void
+  ) {
+    self.title = title
+    self.detail = detail
+    self.isLoading = isLoading
+    self.retry = retry
+    self.retryTitle = retryTitle
+    self.resume = resume
+    self.resumeTitle = resumeTitle
+    self.diagnostics = diagnostics
+  }
 
   var body: some View {
     ZStack {
@@ -58,11 +81,21 @@ struct RuntimePlaceholderView: View {
                 .font(.caption)
                 .foregroundStyle(.tertiary)
             }
-          } else if let retry {
+          } else {
             HStack(spacing: 10) {
-              Button("Försök igen", systemImage: "arrow.clockwise", action: retry)
-                .buttonStyle(.borderedProminent)
-                .tint(Color(red: 0.11, green: 0.13, blue: 0.16))
+              if let resume {
+                Button(resumeTitle, systemImage: "play.fill", action: resume)
+                  .buttonStyle(.borderedProminent)
+                  .tint(Color(red: 0.12, green: 0.55, blue: 0.48))
+              } else if let retry {
+                Button(retryTitle, systemImage: "arrow.clockwise", action: retry)
+                  .buttonStyle(.borderedProminent)
+                  .tint(Color(red: 0.11, green: 0.13, blue: 0.16))
+              }
+              if let retry, resume != nil {
+                Button(retryTitle, systemImage: "arrow.clockwise", action: retry)
+                  .buttonStyle(.bordered)
+              }
               Button("Öppna diagnostik", systemImage: "stethoscope", action: diagnostics)
                 .buttonStyle(.bordered)
             }

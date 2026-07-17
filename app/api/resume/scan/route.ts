@@ -30,7 +30,7 @@ export async function POST(req: Request) {
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to scan résumé';
-    const status = message.includes('API key') ? 400 : 500;
+    const status = /API key|Confirm profile facts|Raw CV text/i.test(message) ? 400 : 500;
     if (status === 500) console.error('Résumé scan failed:', error);
     return NextResponse.json({ success: false, error: message }, { status });
   }

@@ -32,7 +32,6 @@ export async function POST(req: Request) {
       const patch: Record<string, boolean | string> = {};
       if (typeof body.autoApply === 'boolean') {
         patch.auto_apply = body.autoApply;
-        patch.email_send_consent_version = body.autoApply ? AUTONOMY_POLICY_VERSION : '';
       }
       if (typeof body.autoSubmit === 'boolean') {
         patch.auto_submit = body.autoSubmit;

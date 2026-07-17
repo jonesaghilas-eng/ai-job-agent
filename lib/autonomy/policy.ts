@@ -108,9 +108,11 @@ function strArray(value: unknown): string[] {
 }
 
 function engineOrder(value: unknown): AutonomyPolicy['engineOrder'] {
-  const arr = strArray(value);
-  const filtered = arr.filter((e): e is AutonomyPolicy['engineOrder'][number] => VALID_ENGINES.has(e));
-  return filtered.length > 0 ? filtered : [...DEFAULT_AUTONOMY_POLICY.engineOrder];
+  // v1 has one reviewed escalation order. A stored preference must never put a
+  // generative engine ahead of deterministic Playwright.
+  void value;
+  void VALID_ENGINES;
+  return [...DEFAULT_AUTONOMY_POLICY.engineOrder];
 }
 
 function consentValue(value: unknown): string {
@@ -138,22 +140,15 @@ export function getAutonomyPolicy(input: AutonomyPolicyInput = {}): AutonomyPoli
     version: AUTONOMY_POLICY_VERSION,
     enabled: typeof input.autonomy_enabled === 'boolean' ? input.autonomy_enabled : DEFAULT_AUTONOMY_POLICY.enabled,
     paused: input.autonomy_paused === true,
-    maxDailySubmits: clampInt(input.max_daily_submits, 0, 10, DEFAULT_AUTONOMY_POLICY.maxDailySubmits),
-    maxConcurrentBrowsers: clampInt(input.max_concurrent_browsers, 0, 4, DEFAULT_AUTONOMY_POLICY.maxConcurrentBrowsers),
+    maxDailySubmits: clampInt(input.max_daily_submits, 0, DEFAULT_AUTONOMY_POLICY.maxDailySubmits, DEFAULT_AUTONOMY_POLICY.maxDailySubmits),
+    maxConcurrentBrowsers: clampInt(input.max_concurrent_browsers, 0, DEFAULT_AUTONOMY_POLICY.maxConcurrentBrowsers, DEFAULT_AUTONOMY_POLICY.maxConcurrentBrowsers),
     minScoreThreshold: clampInt(input.min_score_threshold, 0, 100, DEFAULT_AUTONOMY_POLICY.minScoreThreshold),
     budgets: {
-      dayUsd: clampFloat(input.budget_day_usd, 0, 1, DEFAULT_AUTONOMY_POLICY.budgets.dayUsd),
-      missionUsd: clampFloat(input.budget_mission_usd, 0, 1, DEFAULT_AUTONOMY_POLICY.budgets.missionUsd),
-      visionUsd: clampFloat(input.budget_vision_usd, 0, 1, DEFAULT_AUTONOMY_POLICY.budgets.visionUsd),
+      dayUsd: clampFloat(input.budget_day_usd, 0, DEFAULT_AUTONOMY_POLICY.budgets.dayUsd, DEFAULT_AUTONOMY_POLICY.budgets.dayUsd),
+      missionUsd: clampFloat(input.budget_mission_usd, 0, DEFAULT_AUTONOMY_POLICY.budgets.missionUsd, DEFAULT_AUTONOMY_POLICY.budgets.missionUsd),
+      visionUsd: clampFloat(input.budget_vision_usd, 0, DEFAULT_AUTONOMY_POLICY.budgets.visionUsd, DEFAULT_AUTONOMY_POLICY.budgets.visionUsd),
     },
-    models: {
-      text: typeof input.text_model === 'string' && input.text_model.trim()
-        ? input.text_model.trim()
-        : DEFAULT_AUTONOMY_POLICY.models.text,
-      vision: typeof input.vision_model === 'string' && input.vision_model.trim()
-        ? input.vision_model.trim()
-        : DEFAULT_AUTONOMY_POLICY.models.vision,
-    },
+    models: { ...DEFAULT_AUTONOMY_POLICY.models },
     engineOrder: engineOrder(input.engine_order),
     sourceAllowList: strArray(input.source_allow_list),
     sourceBlockList: strArray(input.source_block_list),

@@ -15,7 +15,11 @@ export const NEXUS_VISION_MODEL = 'qwen/qwen3-vl-8b-instruct';
 
 export type RuntimeConfig = Readonly<{
   mode: 'desktop' | 'development' | 'server';
+  releaseId: string;
   buildSha: string;
+  schemaVersion: string;
+  schemaHash: string;
+  dependencyHash: string;
   appUrl: string;
   userEmail: string | null;
   browser: {
@@ -47,6 +51,9 @@ export function runtimeConfig(): RuntimeConfig {
   const publicConfig = {
     mode,
     buildSha: process.env.NEXUS_BUILD_SHA || process.env.VERCEL_GIT_COMMIT_SHA || 'local',
+    schemaVersion: process.env.NEXUS_SCHEMA_VERSION || 'unversioned',
+    schemaHash: process.env.NEXUS_SCHEMA_HASH || 'UNLOCKED',
+    dependencyHash: process.env.NEXUS_DEPENDENCY_HASH || 'UNLOCKED',
     appUrl: process.env.APP_URL || 'http://127.0.0.1:3210',
     userEmail: process.env.NEXUS_LOCAL_USER_EMAIL || null,
     browser: {
@@ -61,13 +68,15 @@ export function runtimeConfig(): RuntimeConfig {
       vision: NEXUS_VISION_MODEL,
     },
     budgets: {
-      dailyUsd: number(process.env.NEXUS_DAILY_BUDGET_USD, 0.5),
-      runUsd: number(process.env.NEXUS_RUN_BUDGET_USD, 0.15),
-      visionUsd: number(process.env.NEXUS_VISION_BUDGET_USD, 0.03),
+      dailyUsd: Math.min(0.03, Math.max(0, number(process.env.NEXUS_DAILY_BUDGET_USD, 0.03))),
+      runUsd: Math.min(0.01, Math.max(0, number(process.env.NEXUS_RUN_BUDGET_USD, 0.01))),
+      visionUsd: Math.min(0.005, Math.max(0, number(process.env.NEXUS_VISION_BUDGET_USD, 0.005))),
     },
   };
-  const configHash = createHash('sha256').update(JSON.stringify(publicConfig)).digest('hex');
-  const resolved = Object.freeze({ ...publicConfig, configHash }) as RuntimeConfig;
+  const configHash = process.env.NEXUS_CONFIG_HASH
+    || createHash('sha256').update(JSON.stringify(publicConfig)).digest('hex');
+  const releaseId = process.env.NEXUS_RELEASE_ID || `nexus-local-${publicConfig.buildSha}-${publicConfig.schemaVersion}`;
+  const resolved = Object.freeze({ ...publicConfig, releaseId, configHash }) as RuntimeConfig;
   cached = resolved;
   return resolved;
 }

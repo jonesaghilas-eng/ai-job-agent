@@ -66,11 +66,12 @@ export function canAcceptTerms(policy: AutonomyPolicy | undefined): boolean {
 }
 
 export function effectiveEngineOrder(policy: AutonomyPolicy | undefined): AutonomyPolicy['engineOrder'] {
-  return policy?.engineOrder ?? ['playwright', 'stagehand', 'skyvern'];
+  if (!policy || policy.version !== AUTONOMY_POLICY_VERSION) return ['playwright'];
+  return ['playwright', 'stagehand', 'skyvern'];
 }
 
 export function isSourceAllowed(policy: AutonomyPolicy | undefined, source: string): boolean {
-  if (!policy) return true;
+  if (!policy || policy.version !== AUTONOMY_POLICY_VERSION || !policy.enabled || policy.paused) return false;
   if (policy.sourceBlockList.includes(source)) return false;
   if (policy.sourceAllowList.length === 0) return true;
   return policy.sourceAllowList.includes(source);

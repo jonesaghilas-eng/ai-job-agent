@@ -28,7 +28,7 @@ private enum NativeRequestAuthenticator {
   }
 
   static func isNexusLoopback(_ url: URL?) -> Bool {
-    guard let url, url.scheme == "http", url.port == 3210 else { return false }
+    guard let url, url.scheme == "http", url.port == RuntimeEnvironment.localPort else { return false }
     return url.host == "127.0.0.1" || url.host == "localhost" || url.host == "::1"
   }
 
@@ -52,7 +52,7 @@ private enum NativeRequestAuthenticator {
     request.setValue(nativeOrigin, forHTTPHeaderField: nativeOriginHeader)
     request.setValue(nativeOrigin, forHTTPHeaderField: "Origin")
     let host = url.host == "::1" ? "[::1]" : (url.host ?? "127.0.0.1")
-    request.setValue("\(host):\(url.port ?? 3210)", forHTTPHeaderField: "Host")
+    request.setValue("\(host):\(url.port ?? RuntimeEnvironment.localPort)", forHTTPHeaderField: "Host")
     return request
   }
 }
@@ -82,7 +82,7 @@ private final class SchemeTaskBox: @unchecked Sendable {
 /// when URLSession and the local service are healthy. Proxying only `nexus://`
 /// requests keeps the browser embedded while retaining a private local server.
 final class LocalServerSchemeHandler: NSObject, WKURLSchemeHandler {
-  private let localBaseURL = URL(string: "http://127.0.0.1:3210")!
+  private let localBaseURL = RuntimeEnvironment.localBaseURL
   private let redirectDelegate = BootstrapRedirectDelegate()
   private lazy var session: URLSession = {
     let configuration = URLSessionConfiguration.ephemeral
@@ -209,17 +209,13 @@ final class LocalServerSchemeHandler: NSObject, WKURLSchemeHandler {
   }
 
   private nonisolated func record(_ message: String) {
-    let repo: URL
-    if let configured = Bundle.main.object(forInfoDictionaryKey: "NexusRepositoryPath") as? String,
-       !configured.isEmpty {
-      repo = URL(fileURLWithPath: configured, isDirectory: true)
-    } else {
-      repo = Bundle.main.bundleURL
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-    }
-    let file = repo.appendingPathComponent(".nexus-local/scheme-handler.log")
+    let directory = RuntimeEnvironment.stateDirectoryURL
+    try? FileManager.default.createDirectory(
+      at: directory,
+      withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700]
+    )
+    let file = directory.appendingPathComponent("scheme-handler.log")
     guard let data = "[\(ISO8601DateFormatter().string(from: Date()))] \(message)\n".data(using: .utf8) else { return }
     // Serialize file writes through the same queue to avoid interleaved output.
     taskQueue.async {

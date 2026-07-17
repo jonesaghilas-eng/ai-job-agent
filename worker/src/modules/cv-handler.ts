@@ -11,8 +11,11 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Page, ElementHandle } from 'playwright';
 import { pageRoots } from './browser-session.js';
-import { findAction, acceptConsent, NEXT_ACTIONS } from './form-extractor.js';
+import { findAction, acceptConsent, isCvUploadLabel, NEXT_ACTIONS } from './form-extractor.js';
 import { canUploadCv, type AutonomyPolicy } from './autonomy-policy.js';
+import type { QueueItem } from './types.js';
+import type { BrowserActionBroker, LocalSideEffectGrant } from './browser-action-broker.js';
+import { acquireHostSideEffectGrant, completeHostSideEffectGrant } from './side-effect-grants.js';
 
 // ── Environment (same contract as index.ts) ────────────────────────────────
 
@@ -22,7 +25,7 @@ const WORKER_SECRET = process.env.WORKER_SECRET ?? '';
 // ── CV cache ───────────────────────────────────────────────────────────────
 
 const CV_CACHE_TTL_MS = 60_000;
-const cvCache = new Map<string, { cv: { filename: string; mime: string; buf: Buffer } | null; at: number }>();
+const cvCache = new Map<string, { cv: { filename: string; mime: string; buf: Buffer; documentHash: string } | null; at: number }>();
 
 // ── Fetch & prepare ────────────────────────────────────────────────────────
 
@@ -45,8 +48,8 @@ export function cleanupCvTempFiles(): void {
 export async function fetchCvFile(
   jobKey: string,
   userId?: string,
-): Promise<{ filename: string; mime: string; buf: Buffer } | null> {
-  const cacheKey = userId ?? jobKey;
+): Promise<{ filename: string; mime: string; buf: Buffer; documentHash: string } | null> {
+  const cacheKey = `${userId ?? 'unknown'}:${jobKey}`;
   const now = Date.now();
   const cached = cvCache.get(cacheKey);
   if (cached && now - cached.at < CV_CACHE_TTL_MS) return cached.cv;
@@ -60,8 +63,14 @@ export async function fetchCvFile(
   }
   const filename = (res.headers.get('x-filename') || 'CV.pdf').replace(/[^\w.-]+/g, '_');
   const mime = res.headers.get('content-type') || 'application/pdf';
+  const documentHash = res.headers.get('x-nexus-document-hash') ?? '';
+  if (!/^[a-f0-9]{64}$/.test(documentHash)) {
+    console.log(`[job ${jobKey}] CV response omitted its host document hash.`);
+    cvCache.set(cacheKey, { cv: null, at: now });
+    return null;
+  }
   const buf = Buffer.from(await res.arrayBuffer());
-  const cv = { filename, mime, buf };
+  const cv = { filename, mime, buf, documentHash };
   cvCache.set(cacheKey, { cv, at: now });
   return cv;
 }
@@ -78,7 +87,7 @@ export async function prepareCvForBrowserAgent(
   if (!cv) return null;
   const safeName = cv.filename.replace(/[^\w.-]+/g, '_') || 'CV.pdf';
   const tmp = path.join(os.tmpdir(), `nexus-stagehand-cv-${jobKey}-${Date.now()}-${safeName}`);
-  fs.writeFileSync(tmp, cv.buf);
+  fs.writeFileSync(tmp, cv.buf, { mode: 0o600 });
   cvTempFiles.add(tmp);
   return { path: tmp, filename: safeName };
 }
@@ -94,34 +103,56 @@ export async function prepareCvForBrowserAgent(
  *   3. Click an upload/attach button and feed the native file chooser.
  */
 export async function uploadCv(
-  jobKey: string,
-  userId: string | undefined,
+  item: QueueItem,
   fileHandles: ElementHandle[],
-  page?: Page,
-  autonomyPolicy?: AutonomyPolicy,
+  page: Page | undefined,
+  broker: BrowserActionBroker,
+  autonomyPolicy: AutonomyPolicy | undefined = item.autonomyPolicy,
 ): Promise<number> {
   if (!canUploadCv(autonomyPolicy)) {
-    console.log(`[job ${jobKey}] CV upload skipped: cv_upload not consented in autonomy policy.`);
+    console.log(`[job ${item.jobKey}] CV upload skipped: cv_upload not consented in autonomy policy.`);
     return 0;
   }
   if (fileHandles.length === 0 && !page) return 0;
-  const cv = await fetchCvFile(jobKey, userId);
+  const cv = await fetchCvFile(item.jobKey, item.userId);
   if (!cv) return 0;
   const tmp = path.join(os.tmpdir(), `nexus-cv-${Date.now()}-${cv.filename}`);
-  fs.writeFileSync(tmp, cv.buf);
+  fs.writeFileSync(tmp, cv.buf, { mode: 0o600 });
+  let grant: LocalSideEffectGrant | null = null;
+  if (page) {
+    grant = await acquireHostSideEffectGrant({
+      item,
+      broker,
+      currentUrl: page.url(),
+      target: { kind: 'CV_UPLOAD' },
+    });
+  }
+  if (!grant) {
+    cvTempFiles.add(tmp);
+    console.log(`[job ${item.jobKey}] CV upload skipped: a consumed CV_UPLOAD grant was not available.`);
+    return 0;
+  }
+  if (grant.documentHash !== cv.documentHash) {
+    await completeHostSideEffectGrant({ item, grant, succeeded: false });
+    cvCache.delete(`${item.userId ?? 'unknown'}:${item.jobKey}`);
+    cvTempFiles.add(tmp);
+    console.log(`[job ${item.jobKey}] CV upload skipped: cached document no longer matches the grant snapshot.`);
+    return 0;
+  }
 
   const verifyAttached = async (root: Page | import('playwright').Frame): Promise<boolean> =>
     root
       .evaluate((fname) => {
         const inputs = Array.from(document.querySelectorAll('input[type=file]')) as HTMLInputElement[];
-        if (inputs.some((i) => i.files && i.files.length > 0)) return true;
+        if (inputs.some((input) =>
+          Array.from(input.files ?? []).some((file) => file.name === fname),
+        )) return true;
         // Custom widgets clear the input after grabbing the file — accept the visible
         // filename (or an uploaded/attached marker next to a file area) as proof.
         const base = fname.replace(/\.[a-z0-9]+$/i, '').slice(0, 18);
         const text = document.body?.innerText || '';
         return (
-          text.includes(base) ||
-          /uppladdad|bifogad|har laddats upp|uploaded successfully|file attached/i.test(text)
+          base.length >= 4 && text.includes(base)
         );
       }, cv.filename)
       .catch(() => false);
@@ -137,8 +168,9 @@ export async function uploadCv(
         /* try the fresh sweep below */
       }
     }
-    // Layer 2: nothing verified yet → fresh sweep of every file input on every root
-    // (custom widgets hide theirs; setInputFiles works on hidden inputs too).
+    // Layer 2: nothing verified yet → fresh sweep, but only explicitly
+    // CV-labelled controls. Generic file inputs may be photo/portfolio/letter
+    // slots and are never safe fallbacks.
     if (page && uploaded > 0) await page.waitForTimeout(1200);
     if (
       page &&
@@ -147,6 +179,15 @@ export async function uploadCv(
       for (const root of pageRoots(page)) {
         const fresh = await root.$$('input[type=file]').catch(() => [] as ElementHandle[]);
         for (const h of fresh) {
+          const fileLabel = await (h as ElementHandle<HTMLInputElement>).evaluate((element) => {
+            const text = (node: Element | null) => node?.textContent?.replace(/\s+/g, ' ').trim() || '';
+            return [
+              element.getAttribute('aria-label'),
+              element.id ? text(document.querySelector(`label[for="${CSS.escape(element.id)}"]`)) : '',
+              text(element.closest('label, .field, .form-group, .form-field, div')),
+            ].filter(Boolean).join(' ').toLowerCase();
+          }).catch(() => '');
+          if (!isCvUploadLabel(fileLabel)) continue;
           try {
             await h.setInputFiles(tmp);
             uploaded++;
@@ -162,15 +203,14 @@ export async function uploadCv(
         !(await Promise.all(pageRoots(page).map(verifyAttached))).some(Boolean)
       ) {
         const trigger = await findAction(page, [
-          'ladda upp',
-          'bifoga',
-          'välj fil',
-          'upload',
-          'attach',
-          'browse',
-          'choose file',
-          'add file',
-          'lägg till fil',
+          'ladda upp cv',
+          'bifoga cv',
+          'välj cv',
+          'upload cv',
+          'upload resume',
+          'attach resume',
+          'choose resume',
+          'add resume',
         ]);
         if (trigger) {
           const chooser = page.waitForEvent('filechooser', { timeout: 8000 }).catch(() => null);
@@ -188,15 +228,15 @@ export async function uploadCv(
     if (page) {
       const proven = (await Promise.all(pageRoots(page).map(verifyAttached))).some(Boolean);
       if (!proven) {
-        console.log(
-          `[job ${jobKey}] CV attach not verifiable on page — reporting 0 so the required-CV gate holds.`,
-        );
+        console.log(`[job ${item.jobKey}] CV attach not verifiable on page — reporting 0 so the required-CV gate holds.`);
+        await completeHostSideEffectGrant({ item, grant, succeeded: false });
         return 0;
       }
     }
   } finally {
     cvTempFiles.add(tmp);
   }
+  await completeHostSideEffectGrant({ item, grant, succeeded: uploaded > 0 });
   return uploaded;
 }
 
@@ -208,11 +248,12 @@ export async function uploadCv(
  */
 export async function stabilizeAfterCvUpload(
   page: Page,
+  broker: BrowserActionBroker,
 ): Promise<{ radioChecked: number; nextReady: boolean }> {
   const radioChecked = 0;
   const deadline = Date.now() + 45_000;
   while (Date.now() < deadline) {
-    await acceptConsent(page).catch(() => {});
+    await acceptConsent(page, broker).catch(() => {});
     const next = await findAction(page, NEXT_ACTIONS);
     if (next) return { radioChecked, nextReady: true };
     const stillUploading = await page

@@ -299,15 +299,19 @@ model SubmissionEvidence {
 // FINAL_SUBMIT is issued and consumed atomically by claim-submit before control
 // returns to the browser worker. Only the hash of the bearer token is persisted.
 model SideEffectGrant {
-  id                   String                 @id @default(uuid())
+  id                   String                  @id @default(uuid())
   user_id              String
-  intent_id            String
-  intent               SubmissionIntent       @relation(fields: [intent_id], references: [id], onDelete: Cascade)
-  quota_reservation_id String                 @unique
-  quotaReservation     SubmitQuotaReservation @relation(fields: [quota_reservation_id], references: [id], onDelete: Restrict)
-  token_hash           String                 @unique
-  kind                 String                 @default("FINAL_SUBMIT")
-  status               String                 @default("CONSUMED") // CONSUMED | VERIFIED | POSSIBLY_COMMITTED | REVOKED
+  intent_id            String?
+  intent               SubmissionIntent?       @relation(fields: [intent_id], references: [id], onDelete: Cascade)
+  quota_reservation_id String?                 @unique
+  quotaReservation     SubmitQuotaReservation? @relation(fields: [quota_reservation_id], references: [id], onDelete: Restrict)
+  effect_key           String                  @unique
+  target_ref           String?
+  target_hash          String
+  consent_version      String
+  token_hash           String                  @unique
+  kind                 String                  @default("FINAL_SUBMIT")
+  status               String                  @default("ISSUED") // ISSUED | CONSUMED | COMPLETED | VERIFIED | POSSIBLY_COMMITTED | REVOKED
   job_key              String
   task_id              String?
   attempt              Int?
@@ -317,19 +321,21 @@ model SideEffectGrant {
   cancel_epoch         Int?
   policy_hash          String
   fact_hash            String?
+  job_hash             String?
   document_hash        String?
   origin               String
   snapshot_hash        String
-  ttl_ms               Int                    @default(45000)
-  issued_at            DateTime               @default(now())
+  ttl_ms               Int                     @default(45000)
+  issued_at            DateTime                @default(now())
   expires_at           DateTime
-  consumed_at          DateTime
+  consumed_at          DateTime?
   completed_at         DateTime?
   evidences            SubmissionEvidence[]
 
   @@index([user_id, job_key, status, expires_at])
   @@index([intent_id, status])
   @@index([task_id, status])
+  @@index([user_id, kind, target_hash, status])
 }
 
 // One durable row occupies one daily submit slot. A possibly committed submit
@@ -390,6 +396,7 @@ model ApplyTask {
   phase              String?
   provider           String?
   attempt_count      Int       @default(0)
+  cancel_epoch       Int       @default(0)
   attempt_phase      String?
   phase_attempt_count Int      @default(0)
   phase_started_at   DateTime?
@@ -405,11 +412,51 @@ model ApplyTask {
   created_at         DateTime  @default(now())
   updated_at         DateTime  @updatedAt
 
+  externalAgentRuns ExternalAgentRun[]
+
   @@index([user_id, status])
   @@index([status, next_attempt_at])
   @@index([status, phase_deadline_at])
   @@index([job_id])
   @@index([apply_run_id])
+}
+
+model ExternalAgentRun {
+  id                    String     @id @default(uuid())
+  user_id               String
+  apply_task_id         String?
+  applyTask             ApplyTask? @relation(fields: [apply_task_id], references: [id], onDelete: SetNull)
+  job_key               String
+  attempt_key           String
+  engine                String     @default("playwright")
+  external_run_id       String?
+  status                String     @default("PENDING")
+  worker_id             String?
+  lease_snapshot        String?
+  fence_snapshot        String?
+  fence_generation      Int?
+  cancel_epoch          Int        @default(0)
+  policy_hash           String?
+  fact_hash             String?
+  document_hash         String?
+  release_id            String?
+  config_hash           String?
+  budget_reservation_id String?
+  budget_usd            Float      @default(0)
+  cost_usd              Float      @default(0)
+  deadline_at           DateTime?
+  heartbeat_at          DateTime?
+  cancel_requested      Boolean    @default(false)
+  result_json           Json?
+  error                 String?
+  created_at            DateTime   @default(now())
+  completed_at          DateTime?
+  updated_at            DateTime   @updatedAt
+
+  @@unique([user_id, engine, attempt_key])
+  @@index([user_id, status])
+  @@index([apply_task_id, status])
+  @@index([job_key, status])
 }
 
 // The single user-visible, goal-oriented assignment. Search, evaluation and
@@ -422,9 +469,10 @@ model AutopilotRun {
   instructions         String?
   deadline_at          DateTime?
   selection_policy     Json?
-  daily_verified_limit Int              @default(20)
-  budget_usd           Float            @default(0.15)
-  vision_budget_usd    Float            @default(0.03)
+  daily_verified_limit Int              @default(3)
+  budget_usd           Float            @default(0.01)
+  vision_budget_usd    Float            @default(0.005)
+  cancel_epoch         Int              @default(0)
   spent_usd            Float            @default(0)
   strategy_hash        String?
   strategy_json        Json?

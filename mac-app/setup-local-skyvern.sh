@@ -13,11 +13,22 @@ VERSION_FILE="$VENV_DIR/.nexus-version"
 INSTALL_PROFILE="server-v1"
 LOCK_FILE="${SKYVERN_REQUIREMENTS_LOCK:-$REPO/mac-app/skyvern-requirements.lock}"
 WHEELHOUSE="${SKYVERN_WHEELHOUSE:-$REPO/mac-app/skyvern-wheelhouse}"
+SQLITE_BOOTSTRAP_ADAPTER="${SKYVERN_SQLITE_BOOTSTRAP_ADAPTER:-$REPO/mac-app/skyvern-sqlite-bootstrap.py}"
 DATABASE_FILE="$SKYVERN_HOME/.skyvern/data.db"
 DATABASE_STRING="sqlite+aiosqlite:///$DATABASE_FILE"
 BOOTSTRAP_LOG="$STATE_DIR/skyvern-bootstrap.log"
-UV_BIN="${UV_BIN:-$(command -v uv || true)}"
-PYTHON_BIN="${SKYVERN_PYTHON_BIN:-$(command -v python3.11 || command -v python3.12 || command -v python3.13 || true)}"
+if [ -x "$REPO/bin/uv" ]; then
+  DEFAULT_UV_BIN="$REPO/bin/uv"
+else
+  DEFAULT_UV_BIN="$(command -v uv || true)"
+fi
+if [ -x "$REPO/python/bin/python3.11" ]; then
+  DEFAULT_PYTHON_BIN="$REPO/python/bin/python3.11"
+else
+  DEFAULT_PYTHON_BIN="$(command -v python3.11 || command -v python3.12 || command -v python3.13 || true)"
+fi
+UV_BIN="${UV_BIN:-$DEFAULT_UV_BIN}"
+PYTHON_BIN="${SKYVERN_PYTHON_BIN:-$DEFAULT_PYTHON_BIN}"
 
 umask 077
 mkdir -p "$STATE_DIR" "$SKYVERN_HOME/.skyvern"
@@ -36,6 +47,11 @@ EXPECTED_VERSION="$SKYVERN_VERSION-$LITELLM_VERSION-$INSTALL_PROFILE"
 if [ -f "$LOCK_FILE" ]; then
   EXPECTED_VERSION="$EXPECTED_VERSION-$(shasum -a 256 "$LOCK_FILE" | awk '{print $1}')"
 fi
+if [ ! -f "$SQLITE_BOOTSTRAP_ADAPTER" ]; then
+  echo "Pinned Nexus Skyvern SQLite adapter is missing: $SQLITE_BOOTSTRAP_ADAPTER" >&2
+  exit 1
+fi
+EXPECTED_VERSION="$EXPECTED_VERSION-$(shasum -a 256 "$SQLITE_BOOTSTRAP_ADAPTER" | awk '{print $1}')"
 
 if [ ! -x "$VENV_DIR/bin/skyvern" ] || [ ! -f "$VERSION_FILE" ] || [ "$(cat "$VERSION_FILE" 2>/dev/null || true)" != "$EXPECTED_VERSION" ]; then
   if [ ! -f "$LOCK_FILE" ] || [ ! -d "$WHEELHOUSE" ]; then
@@ -45,24 +61,26 @@ if [ ! -x "$VENV_DIR/bin/skyvern" ] || [ ! -f "$VERSION_FILE" ] || [ "$(cat "$VE
     exit 1
   fi
 
-  TEMP_VENV="$STATE_DIR/.skyvern-venv-installing-$$"
   PREVIOUS_VENV="$STATE_DIR/.skyvern-venv-previous-$$"
+  INSTALL_IN_PROGRESS=true
   cleanup_install() {
-    [ ! -d "$TEMP_VENV" ] || rm -rf "$TEMP_VENV"
+    if [ "$INSTALL_IN_PROGRESS" = "true" ]; then
+      [ ! -d "$VENV_DIR" ] || rm -rf "$VENV_DIR"
+    fi
     if [ -d "$PREVIOUS_VENV" ] && [ ! -d "$VENV_DIR" ]; then
       mv "$PREVIOUS_VENV" "$VENV_DIR"
     fi
   }
   trap cleanup_install EXIT
-  "$UV_BIN" venv --seed --python "$PYTHON_BIN" "$TEMP_VENV"
-  "$UV_BIN" pip install \
-    --python "$TEMP_VENV/bin/python" \
-    --offline \
+  if [ -d "$VENV_DIR" ]; then mv "$VENV_DIR" "$PREVIOUS_VENV"; fi
+  "$UV_BIN" venv --seed --python "$PYTHON_BIN" "$VENV_DIR"
+  "$VENV_DIR/bin/python" -m pip install \
+    --no-index \
     --find-links "$WHEELHOUSE" \
     --require-hashes \
     --no-deps \
     -r "$LOCK_FILE"
-  "$TEMP_VENV/bin/python" - "$SKYVERN_VERSION" "$LITELLM_VERSION" <<'PY'
+  "$VENV_DIR/bin/python" - "$SKYVERN_VERSION" "$LITELLM_VERSION" <<'PY'
 import importlib.metadata
 import sys
 
@@ -74,9 +92,8 @@ actual = {
 if actual != {"skyvern": expected_skyvern, "litellm": expected_litellm}:
     raise SystemExit(f"Pinned package verification failed: {actual}")
 PY
-  printf '%s\n' "$EXPECTED_VERSION" > "$TEMP_VENV/.nexus-version"
-  if [ -d "$VENV_DIR" ]; then mv "$VENV_DIR" "$PREVIOUS_VENV"; fi
-  mv "$TEMP_VENV" "$VENV_DIR"
+  printf '%s\n' "$EXPECTED_VERSION" > "$VENV_DIR/.nexus-version"
+  INSTALL_IN_PROGRESS=false
   [ ! -d "$PREVIOUS_VENV" ] || rm -rf "$PREVIOUS_VENV"
   trap - EXIT
 fi
@@ -106,9 +123,17 @@ if [ ! -f "$SKYVERN_ENV_FILE" ]; then
   chmod 600 "$SKYVERN_ENV_FILE"
 fi
 
+: > "$BOOTSTRAP_LOG"
+chmod 600 "$BOOTSTRAP_LOG"
+HOME="$SKYVERN_HOME" \
+SKYVERN_ENV_FILE="$SKYVERN_ENV_FILE" \
+DATABASE_STRING="$DATABASE_STRING" \
+SKYVERN_TELEMETRY=false \
+"$VENV_DIR/bin/python" "$SQLITE_BOOTSTRAP_ADAPTER" \
+  --database "$DATABASE_FILE" \
+  --skyvern-version "$SKYVERN_VERSION" >> "$BOOTSTRAP_LOG" 2>&1
+
 if ! grep -q '^SKYVERN_API_KEY=.' "$SKYVERN_ENV_FILE"; then
-  : > "$BOOTSTRAP_LOG"
-  chmod 600 "$BOOTSTRAP_LOG"
   if [ -f "$DATABASE_FILE" ]; then
     backup="$DATABASE_FILE.pre-bootstrap-$(date -u +%Y%m%dT%H%M%SZ)"
     cp -p "$DATABASE_FILE" "$backup"

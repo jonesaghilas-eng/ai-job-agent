@@ -12,9 +12,11 @@ import { randomUUID } from 'node:crypto';
  *
  * Runtime caps are upper bounds. Durable Autopilot runs can choose lower caps,
  * but can never exceed the configured defaults:
- *   NEXUS_RUN_BUDGET_USD    (default 0.15) per assignment
- *   NEXUS_DAILY_BUDGET_USD  (default 0.50) per UTC calendar day
- *   NEXUS_VISION_BUDGET_USD (default 0.03) per assignment
+ *   NEXUS_RUN_BUDGET_USD    (hard maximum 0.01) per assignment
+ *   NEXUS_DAILY_BUDGET_USD  (hard maximum 0.03) per Stockholm day
+ *   NEXUS_VISION_BUDGET_USD (hard maximum 0.005) per assignment
+ *
+ * A cap of zero means disabled. It never means unlimited.
  */
 
 type Price = { in: number; out: number }; // USD per 1M tokens
@@ -77,13 +79,19 @@ export function costOf(model: string, usage: unknown): { usd: number; input: num
 
 // Tolerate malformed env values: fall back to the default rather than NaN
 // (a NaN cap would make every comparison false and silently halt every run).
-const capFromEnv = (raw: string | undefined, fallback: number): number => {
-  const v = Number(raw ?? String(fallback));
-  return Number.isFinite(v) ? v : fallback;
+export const PRODUCT_DAILY_BUDGET_USD = 0.03;
+export const PRODUCT_MISSION_BUDGET_USD = 0.01;
+export const PRODUCT_VISION_BUDGET_USD = 0.005;
+
+const capFromEnv = (raw: string | undefined, hardMaximum: number): number => {
+  const v = Number(raw ?? String(hardMaximum));
+  return Number.isFinite(v)
+    ? Math.min(hardMaximum, Math.max(0, v))
+    : hardMaximum;
 };
-const runCap = () => capFromEnv(process.env.NEXUS_RUN_BUDGET_USD ?? process.env.NEXUS_RUN_USD_CAP, 0.15);
-const dayCap = () => capFromEnv(process.env.NEXUS_DAILY_BUDGET_USD ?? process.env.NEXUS_DAY_USD_CAP, 0.5);
-const visionCap = () => capFromEnv(process.env.NEXUS_VISION_BUDGET_USD, 0.03);
+const runCap = () => capFromEnv(process.env.NEXUS_RUN_BUDGET_USD ?? process.env.NEXUS_RUN_USD_CAP, PRODUCT_MISSION_BUDGET_USD);
+const dayCap = () => capFromEnv(process.env.NEXUS_DAILY_BUDGET_USD ?? process.env.NEXUS_DAY_USD_CAP, PRODUCT_DAILY_BUDGET_USD);
+const visionCap = () => capFromEnv(process.env.NEXUS_VISION_BUDGET_USD, PRODUCT_VISION_BUDGET_USD);
 
 type BudgetScope = {
   canonicalRunId: string;
@@ -92,9 +100,10 @@ type BudgetScope = {
   visionCapUsd: number;
 };
 
-function tightestPositiveCap(...caps: Array<number | null | undefined>): number {
-  const positive = caps.filter((cap): cap is number => typeof cap === 'number' && Number.isFinite(cap) && cap > 0);
-  return positive.length ? Math.min(...positive) : 0;
+function tightestCap(...caps: Array<number | null | undefined>): number {
+  const configured = caps.filter((cap): cap is number => typeof cap === 'number' && Number.isFinite(cap) && cap >= 0);
+  if (configured.some((cap) => cap === 0)) return 0;
+  return configured.length ? Math.min(...configured) : 0;
 }
 
 /**
@@ -150,9 +159,61 @@ async function resolveBudgetScope(userId: string, runId: string): Promise<Budget
   return {
     canonicalRunId: autopilot.id,
     aliasRunIds: [...new Set([autopilot.id, runId, ...searchRuns.map((run) => run.id), ...applyRuns.map((run) => run.id)])],
-    runCapUsd: tightestPositiveCap(runCap(), autopilot.budget_usd),
-    visionCapUsd: tightestPositiveCap(visionCap(), autopilot.vision_budget_usd),
+    runCapUsd: tightestCap(runCap(), autopilot.budget_usd),
+    visionCapUsd: tightestCap(visionCap(), autopilot.vision_budget_usd),
   };
+}
+
+const STOCKHOLM_TIME_ZONE = 'Europe/Stockholm';
+
+function stockholmDayKey(date: Date): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: STOCKHOLM_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  const value = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value ?? '';
+  return `${value('year')}-${value('month')}-${value('day')}`;
+}
+
+function timeZoneOffsetMs(date: Date, timeZone: string): number {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(date);
+  const value = (type: Intl.DateTimeFormatPartTypes) => Number(parts.find((part) => part.type === type)?.value ?? 0);
+  const representedUtc = Date.UTC(
+    value('year'),
+    value('month') - 1,
+    value('day'),
+    value('hour'),
+    value('minute'),
+    value('second'),
+  );
+  return representedUtc - Math.trunc(date.getTime() / 1000) * 1000;
+}
+
+function stockholmMidnight(dayKey: string): Date {
+  const [year, month, day] = dayKey.split('-').map(Number);
+  const nominalUtc = Date.UTC(year, month - 1, day);
+  let instant = new Date(nominalUtc);
+  instant = new Date(nominalUtc - timeZoneOffsetMs(instant, STOCKHOLM_TIME_ZONE));
+  return new Date(nominalUtc - timeZoneOffsetMs(instant, STOCKHOLM_TIME_ZONE));
+}
+
+export function stockholmBudgetWindow(now = new Date()): { dayKey: string; start: Date; end: Date } {
+  const dayKey = stockholmDayKey(now);
+  const [year, month, day] = dayKey.split('-').map(Number);
+  const nextNominal = new Date(Date.UTC(year, month - 1, day + 1));
+  const nextKey = `${nextNominal.getUTCFullYear()}-${String(nextNominal.getUTCMonth() + 1).padStart(2, '0')}-${String(nextNominal.getUTCDate()).padStart(2, '0')}`;
+  return { dayKey, start: stockholmMidnight(dayKey), end: stockholmMidnight(nextKey) };
 }
 
 export class BudgetExceededError extends Error {
@@ -180,22 +241,48 @@ export async function reserveBudget(args: {
   const scope = await resolveBudgetScope(args.userId, args.runId);
   const now = new Date();
   const expiresAt = new Date(now.getTime() + 10 * 60_000);
+  if (scope.runCapUsd <= 0) throw new BudgetExceededError('run', scope.runCapUsd);
+  if (dayCap() <= 0) throw new BudgetExceededError('day', dayCap());
+  if (args.vision && scope.visionCapUsd <= 0) throw new BudgetExceededError('vision', scope.visionCapUsd);
   return prisma.$transaction(async (tx) => {
+    const protectedReservations = await tx.externalAgentRun.findMany({
+      where: {
+        user_id: args.userId,
+        budget_reservation_id: { not: null },
+        status: {
+          in: [
+            'PENDING',
+            'STARTING',
+            'RUNNING',
+            'CREATE_UNCERTAIN',
+            'UNKNOWN_EXTERNAL_STATE',
+          ],
+        },
+      },
+      select: { budget_reservation_id: true },
+    });
+    const protectedIds = protectedReservations
+      .map((run) => run.budget_reservation_id)
+      .filter((id): id is string => Boolean(id));
     await tx.budgetReservation.updateMany({
-      where: { user_id: args.userId, status: 'RESERVED', expires_at: { lt: now } },
+      where: {
+        user_id: args.userId,
+        status: 'RESERVED',
+        expires_at: { lt: now },
+        ...(protectedIds.length > 0 ? { id: { notIn: protectedIds } } : {}),
+      },
       data: { status: 'EXPIRED' },
     });
-    const dayStart = new Date(now);
-    dayStart.setUTCHours(0, 0, 0, 0);
+    const { start: dayStart, end: dayEnd } = stockholmBudgetWindow(now);
     const [runActual, dayActual, runReserved, dayReserved, visionReserved] = await Promise.all([
       tx.runCost.aggregate({ where: { user_id: args.userId, run_id: { in: scope.aliasRunIds } }, _sum: { usd: true } }),
-      tx.runCost.aggregate({ where: { user_id: args.userId, occurred_at: { gte: dayStart } }, _sum: { usd: true } }),
+      tx.runCost.aggregate({ where: { user_id: args.userId, occurred_at: { gte: dayStart, lt: dayEnd } }, _sum: { usd: true } }),
       tx.budgetReservation.aggregate({
         where: { user_id: args.userId, run_id: { in: scope.aliasRunIds }, status: 'RESERVED', expires_at: { gte: now } },
         _sum: { max_usd: true },
       }),
       tx.budgetReservation.aggregate({
-        where: { user_id: args.userId, status: 'RESERVED', expires_at: { gte: now }, created_at: { gte: dayStart } },
+        where: { user_id: args.userId, status: 'RESERVED', expires_at: { gte: now }, created_at: { gte: dayStart, lt: dayEnd } },
         _sum: { max_usd: true },
       }),
       tx.budgetReservation.aggregate({
@@ -206,9 +293,9 @@ export async function reserveBudget(args: {
     const nextRun = (runActual._sum.usd ?? 0) + (runReserved._sum.max_usd ?? 0) + args.maxUsd;
     const nextDay = (dayActual._sum.usd ?? 0) + (dayReserved._sum.max_usd ?? 0) + args.maxUsd;
     const nextVision = (visionReserved._sum.max_usd ?? 0) + (args.vision ? args.maxUsd : 0);
-    if (scope.runCapUsd > 0 && nextRun > scope.runCapUsd) throw new BudgetExceededError('run', scope.runCapUsd);
-    if (dayCap() > 0 && nextDay > dayCap()) throw new BudgetExceededError('day', dayCap());
-    if (args.vision && scope.visionCapUsd > 0 && nextVision > scope.visionCapUsd) throw new BudgetExceededError('vision', scope.visionCapUsd);
+    if (nextRun > scope.runCapUsd) throw new BudgetExceededError('run', scope.runCapUsd);
+    if (nextDay > dayCap()) throw new BudgetExceededError('day', dayCap());
+    if (args.vision && nextVision > scope.visionCapUsd) throw new BudgetExceededError('vision', scope.visionCapUsd);
     return tx.budgetReservation.create({
       data: {
         user_id: args.userId,
@@ -291,10 +378,27 @@ export async function reconcileBudgetAmount(
 }
 
 export async function releaseBudget(reservationId: string) {
+  const activeExternalRun = await prisma.externalAgentRun.findFirst({
+    where: {
+      budget_reservation_id: reservationId,
+      status: {
+        in: [
+          'PENDING',
+          'STARTING',
+          'RUNNING',
+          'CREATE_UNCERTAIN',
+          'UNKNOWN_EXTERNAL_STATE',
+        ],
+      },
+    },
+    select: { id: true },
+  });
+  if (activeExternalRun) return false;
   await prisma.budgetReservation.updateMany({
     where: { id: reservationId, status: 'RESERVED' },
     data: { status: 'RELEASED' },
   });
+  return true;
 }
 
 /** Record the real cost of one model call. Best-effort: never breaks the run. */
@@ -336,12 +440,10 @@ export async function spentOnRun(runId: string, userId?: string): Promise<number
   return agg._sum.usd ?? 0;
 }
 
-export async function spentToday(userId?: string): Promise<number> {
-  // UTC day boundary so the cap is deterministic regardless of server timezone.
-  const start = new Date();
-  start.setUTCHours(0, 0, 0, 0);
+export async function spentToday(userId?: string, now = new Date()): Promise<number> {
+  const { start, end } = stockholmBudgetWindow(now);
   const agg = await prisma.runCost.aggregate({
-    where: { ...(userId ? { user_id: userId } : {}), occurred_at: { gte: start } },
+    where: { ...(userId ? { user_id: userId } : {}), occurred_at: { gte: start, lt: end } },
     _sum: { usd: true },
   });
   return agg._sum.usd ?? 0;
@@ -360,8 +462,7 @@ export interface BudgetStatus {
 
 export async function budgetStatus(runId: string, userId?: string): Promise<BudgetStatus> {
   const now = new Date();
-  const dayStart = new Date(now);
-  dayStart.setUTCHours(0, 0, 0, 0);
+  const { start: dayStart, end: dayEnd } = stockholmBudgetWindow(now);
   const scope = userId
     ? await resolveBudgetScope(userId, runId)
     : { canonicalRunId: runId, aliasRunIds: [runId], runCapUsd: runCap(), visionCapUsd: visionCap() };
@@ -373,7 +474,7 @@ export async function budgetStatus(runId: string, userId?: string): Promise<Budg
       _sum: { max_usd: true },
     }),
     prisma.budgetReservation.aggregate({
-      where: { ...(userId ? { user_id: userId } : {}), status: 'RESERVED', expires_at: { gte: now }, created_at: { gte: dayStart } },
+      where: { ...(userId ? { user_id: userId } : {}), status: 'RESERVED', expires_at: { gte: now }, created_at: { gte: dayStart, lt: dayEnd } },
       _sum: { max_usd: true },
     }),
   ]);
@@ -381,7 +482,10 @@ export async function budgetStatus(runId: string, userId?: string): Promise<Budg
   const dayReservedUsd = dayReserved._sum.max_usd ?? 0;
   const rc = scope.runCapUsd;
   const dc = dayCap();
-  const withinBudget = (rc <= 0 || runUsd + runReservedUsd < rc) && (dc <= 0 || dayUsd + dayReservedUsd < dc);
+  const withinBudget = rc > 0
+    && dc > 0
+    && runUsd + runReservedUsd < rc
+    && dayUsd + dayReservedUsd < dc;
   return { runUsd, runReservedUsd, dayUsd, dayReservedUsd, runCap: rc, dayCap: dc, visionCap: scope.visionCapUsd, withinBudget };
 }
 

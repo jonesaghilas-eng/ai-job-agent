@@ -13,7 +13,7 @@ final class LocalRuntime: ObservableObject {
   // Health checks reach the local Next server directly. The UI itself uses the
   // private `nexus://` scheme handled by LocalServerSchemeHandler so WebKit does
   // not reject loopback HTTP navigation on this macOS installation.
-  private let healthBaseURL = URL(string: "http://127.0.0.1:3210")!
+  private let healthBaseURL = RuntimeEnvironment.localBaseURL
   private let browserBaseURL = URL(string: "nexus://app")!
   private var recoveryProcess: Process?
   private var healthTask: Task<Void, Never>?
@@ -39,6 +39,8 @@ final class LocalRuntime: ObservableObject {
 
     healthTask = Task { [weak self] in
       guard let self else { return }
+
+      guard await waitWhileOperatorPaused() else { return }
 
       if forceRestart {
         await runRecoveryCommand(launchAgentIsCurrent ? .kickstart : .bootstrap)
@@ -69,7 +71,14 @@ final class LocalRuntime: ObservableObject {
   }
 
   func openDiagnostics() {
-    NSWorkspace.shared.open(repositoryURL.appendingPathComponent(".nexus-local"))
+    NSWorkspace.shared.open(stateDirectoryURL)
+  }
+
+  func resume() {
+    Task { [weak self] in
+      guard let self else { return }
+      await self.performResume()
+    }
   }
 
   func updateBrowserState(_ newState: BrowserState) {
@@ -88,6 +97,7 @@ final class LocalRuntime: ObservableObject {
 
     while attempt < 90 {
       guard !Task.isCancelled else { return }
+      guard await waitWhileOperatorPaused() else { return }
       attempt += 1
 
       if await isHealthy() {
@@ -132,6 +142,19 @@ final class LocalRuntime: ObservableObject {
         try? await Task.sleep(for: .seconds(10))
         guard !Task.isCancelled else { return }
 
+        if isOperatorPaused {
+          guard await waitWhileOperatorPaused() else { return }
+          state = .starting(message: "Återansluter efter operatörens paus")
+          recoveryStartedAt = Date()
+          if !(await isHealthy()) {
+            await runRecoveryCommand(launchAgentIsCurrent ? .kickstart : .bootstrap)
+            await waitUntilHealthy()
+          } else {
+            state = .ready
+          }
+          continue
+        }
+
         if await isHealthy() {
           consecutiveHealthFailures = 0
           continue
@@ -174,7 +197,13 @@ final class LocalRuntime: ObservableObject {
 
   private func recordDiagnostic(_ message: String) {
     let timestamp = ISO8601DateFormatter().string(from: Date())
-    let file = repositoryURL.appendingPathComponent(".nexus-local/runtime.log")
+    let directory = stateDirectoryURL
+    try? FileManager.default.createDirectory(
+      at: directory,
+      withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700]
+    )
+    let file = directory.appendingPathComponent("runtime.log")
     let data = "[\(timestamp)] \(message)\n".data(using: .utf8)
     guard let data else { return }
     if FileManager.default.fileExists(atPath: file.path), let handle = try? FileHandle(forWritingTo: file) {
@@ -198,12 +227,13 @@ final class LocalRuntime: ObservableObject {
     switch command {
     case .kickstart:
       process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-      process.arguments = ["kickstart", "-k", "gui/\(getuid())/com.nexus.desktop.local"]
+      process.arguments = ["kickstart", "-k", "gui/\(getuid())/\(RuntimeEnvironment.launchLabel)"]
     case .bootstrap:
       process.executableURL = URL(fileURLWithPath: "/bin/bash")
       process.arguments = [repositoryURL.appendingPathComponent("mac-app/run-local-stack.sh").path]
     }
 
+    process.environment = RuntimeEnvironment.recoveryProcessEnvironment
     process.standardOutput = FileHandle.nullDevice
     process.standardError = FileHandle.nullDevice
 
@@ -231,10 +261,13 @@ final class LocalRuntime: ObservableObject {
 
   private var launchAgentIsCurrent: Bool {
     let plist = FileManager.default.homeDirectoryForCurrentUser
-      .appendingPathComponent("Library/LaunchAgents/com.nexus.desktop.local.plist")
+      .appendingPathComponent("Library/LaunchAgents/\(RuntimeEnvironment.launchLabel).plist")
     guard let contents = try? String(contentsOf: plist, encoding: .utf8) else { return false }
     let expectedService = repositoryURL.appendingPathComponent("mac-app/nexus-desktop-service.sh").path
     return contents.contains(expectedService)
+      && contents.contains(RuntimeEnvironment.stateDirectoryURL.path)
+      && contents.contains(RuntimeEnvironment.launchLabel)
+      && contents.contains(String(RuntimeEnvironment.localPort))
   }
 
   private var repositoryURL: URL {
@@ -242,6 +275,16 @@ final class LocalRuntime: ObservableObject {
       return URL(fileURLWithPath: configured, isDirectory: true)
     }
 
+    if let resources = Bundle.main.resourceURL {
+      let packagedRuntime = resources.appendingPathComponent("runtime", isDirectory: true)
+      let marker = packagedRuntime.appendingPathComponent(".nexus-packaged-runtime")
+      if FileManager.default.fileExists(atPath: marker.path) {
+        return packagedRuntime
+      }
+    }
+
+    // Development-only compatibility for old ad-hoc bundles. Release packages
+    // never contain an absolute repository path.
     if let bundled = Bundle.main.object(forInfoDictionaryKey: "NexusRepositoryPath") as? String,
        !bundled.isEmpty {
       return URL(fileURLWithPath: bundled, isDirectory: true)
@@ -251,5 +294,77 @@ final class LocalRuntime: ObservableObject {
       .deletingLastPathComponent()
       .deletingLastPathComponent()
       .deletingLastPathComponent()
+  }
+
+  private var stateDirectoryURL: URL {
+    RuntimeEnvironment.stateDirectoryURL
+  }
+
+  private var isOperatorPaused: Bool {
+    FileManager.default.fileExists(
+      atPath: stateDirectoryURL.appendingPathComponent("paused").path
+    )
+  }
+
+  /// The UI may observe a kill-switch, but it never removes it. Once an
+  /// operator explicitly removes the marker, the existing startup task may
+  /// continue without requiring the user to relaunch the app.
+  private func waitWhileOperatorPaused() async -> Bool {
+    guard isOperatorPaused else { return true }
+    log.notice("Runtime kill-switch is active; startup is waiting for an explicit operator resume")
+    state = .paused(
+      message: "Autonom drift är säkert pausad av operatörens kill-switch. Nexus skickar ingenting och ändrar inte pausen automatiskt."
+    )
+    while isOperatorPaused {
+      guard !Task.isCancelled else { return false }
+      try? await Task.sleep(for: .milliseconds(500))
+    }
+    state = .starting(message: "Operatörspausen är hävd — kontrollerar lokal tjänst")
+    recoveryStartedAt = Date()
+    return !Task.isCancelled
+  }
+
+  private func performResume() async {
+    let script = repositoryURL.appendingPathComponent("mac-app/resume-nexus.sh")
+    guard FileManager.default.fileExists(atPath: script.path) else {
+      log.error("Resume script is missing at \(script.path, privacy: .public)")
+      state = .paused(
+        message: "Återupptagningskommandot saknas. Ta bort \(stateDirectoryURL.path)/paused manuellt eller bygg om appen."
+      )
+      return
+    }
+
+    state = .starting(message: "Återupptar Nexus — tar bort operatörspaus")
+
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/bin/bash")
+    process.arguments = [script.path]
+    process.environment = RuntimeEnvironment.recoveryProcessEnvironment.merging(["NEXUS_RESUME_CONFIRMED": "YES"]) { _, new in new }
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+
+    await withCheckedContinuation { continuation in
+      process.terminationHandler = { [weak self] _ in
+        Task { @MainActor in
+          self?.recoveryProcess = nil
+          continuation.resume()
+        }
+      }
+
+      do {
+        try process.run()
+        recoveryProcess = process
+      } catch {
+        recoveryProcess = nil
+        log.error("Resume command failed: \(error.localizedDescription, privacy: .public)")
+        state = .paused(message: "Kunde inte starta återupptagning: \(error.localizedDescription)")
+        continuation.resume()
+      }
+    }
+
+    // Once the script has removed the pause and kickstarted the service,
+    // restart the local health watch so the UI becomes ready as soon as
+    // the server answers.
+    start()
   }
 }

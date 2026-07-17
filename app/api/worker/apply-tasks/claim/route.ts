@@ -4,15 +4,23 @@ import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { runAsOperator, setOperator } from '@/lib/tenant';
 import { parsePreferences } from '@/lib/preferences';
-import { getApplyProfile } from '@/lib/profile';
+import {
+  syncCandidateMemory,
+  verifiedApplicationProfile,
+  verifiedCandidateSnapshot,
+} from '@/lib/profile-memory';
 import { ensureApplyAccountCredentials, ensurePortalAccountCredentials } from '@/lib/apply-account';
 import { ApplyTaskStatus } from '@/lib/apply/run';
-import { getAutonomyPolicy } from '@/lib/autonomy/policy';
+import { getAutonomyPolicy, policyHash as autonomyPolicyHash } from '@/lib/autonomy/policy';
 import {
   APPLY_PHASE_TIMEOUT_MS,
   APPLY_TOTAL_MAX_ATTEMPTS,
   nextApplyPhaseAttempt,
 } from '@/lib/apply/retry-policy';
+import { openTaskBoundTransientAnswers } from '@/lib/apply/transient-answer';
+import { hashVerifiedCandidateSnapshot } from '@/lib/apply/snapshot-hashes';
+import { submissionDocumentHash } from '@/lib/apply/document-snapshot';
+import { resolveCurrentCvUpload } from '@/lib/apply/cv-artifact';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -242,6 +250,7 @@ export async function GET(req: Request) {
       id: true,
       title: true,
       company: true,
+      description: true,
       apply_target: true,
       url: true,
       user_id: true,
@@ -273,9 +282,10 @@ export async function GET(req: Request) {
         job_key: { in: jobs.map((j) => j.id) },
         status: 'RESOLVED',
         kind: 'ANSWER_QUESTION',
+        expires_at: { gt: now },
       },
       orderBy: { resolved_at: 'desc' },
-      select: { job_key: true, resolution: true },
+      select: { id: true, job_key: true, prompt: true, resolution: true },
       take: 100,
     }),
     prisma.waitpoint.findMany({
@@ -294,37 +304,55 @@ export async function GET(req: Request) {
   });
   const autopilotRunByApplyRun = new Map(applyRuns.map((run) => [run.id, run.autopilot_run_id]));
   const confirmed = new Set(confirmedSubmit.map((w) => w.job_key));
+  const claimedTaskByJob = new Map(claimed.map((task) => [task.job_id, task]));
   const transientAnswersByJob = new Map<string, Record<string, string>>();
   for (const wp of resolvedAnswers) {
     if (transientAnswersByJob.has(wp.job_key)) continue;
-    const resolution =
-      wp.resolution && typeof wp.resolution === 'object'
-        ? (wp.resolution as Record<string, unknown>)
-        : {};
-    const answers = Array.isArray(resolution.answers) ? resolution.answers : [];
-    const values: Record<string, string> = {};
-    for (const item of answers) {
-      if (!item || typeof item !== 'object') continue;
-      const answer = item as {
-        label?: unknown;
-        value?: unknown;
-        transient?: unknown;
-      };
-      if (
-        answer.transient !== true ||
-        typeof answer.label !== 'string' ||
-        typeof answer.value !== 'string'
-      )
-        continue;
-      const key = answer.label
-        .toLowerCase()
-        .replace(/[^a-z0-9åäö]+/g, '_')
-        .replace(/^_|_$/g, '')
-        .slice(0, 60);
-      if (key && answer.value.trim()) values[key] = answer.value.trim();
+    const task = claimedTaskByJob.get(wp.job_key);
+    if (!task) continue;
+    const opened = openTaskBoundTransientAnswers({
+      prompt: wp.prompt,
+      resolution: wp.resolution,
+      taskId: task.id,
+      attemptCount: task.attempt_count,
+    });
+    if (!opened) continue;
+    const consumed = await prisma.waitpoint.updateMany({
+      where: { id: wp.id, status: 'RESOLVED' },
+      data: {
+        status: 'EXPIRED',
+        resolution: {
+          confirmed: true,
+          consumed: true,
+          consumedAt: now.toISOString(),
+          taskId: task.id,
+          attemptCount: task.attempt_count,
+          answeredLabels: opened.labels,
+        } as Prisma.InputJsonValue,
+      },
+    });
+    if (consumed.count === 1 && Object.keys(opened.values).length > 0) {
+      transientAnswersByJob.set(wp.job_key, opened.values);
+      // Any older resolved answer for this task is stale once the newest
+      // one-use payload is consumed. Persistent facts have already been copied
+      // into CandidateAnswer.
+      await prisma.waitpoint.updateMany({
+        where: {
+          id: { not: wp.id },
+          job_key: wp.job_key,
+          kind: 'ANSWER_QUESTION',
+          status: 'RESOLVED',
+        },
+        data: {
+          status: 'EXPIRED',
+          resolution: {
+            consumed: false,
+            invalidated: true,
+            reason: 'superseded_by_newer_task_bound_answer',
+          } as Prisma.InputJsonValue,
+        },
+      });
     }
-    if (Object.keys(values).length > 0)
-      transientAnswersByJob.set(wp.job_key, values);
   }
   const jobById = new Map(jobs.map((job) => [job.id, job]));
   const owners = await prisma.user.findMany({
@@ -353,6 +381,24 @@ export async function GET(req: Request) {
     },
     select: { user_id: true },
   })).map((row) => row.user_id));
+  const applicationDocuments = await prisma.application.findMany({
+    where: {
+      user_id: { in: owners.map((owner) => owner.id) },
+      job_id: { in: jobs.map((job) => job.id) },
+    },
+    orderBy: { timestamp: 'desc' },
+    select: {
+      job_id: true,
+      cover_letter: true,
+      critique_json: true,
+    },
+  });
+  const applicationDocumentByJob = new Map<string, typeof applicationDocuments[number]>();
+  for (const document of applicationDocuments) {
+    if (!applicationDocumentByJob.has(document.job_id)) {
+      applicationDocumentByJob.set(document.job_id, document);
+    }
+  }
   const prefsEntries = await Promise.all(
     owners.map(async (u) => {
       const p = parsePreferences(u.preferences_json);
@@ -360,8 +406,17 @@ export async function GET(req: Request) {
       const credentials = await ensureApplyAccountCredentials(u).catch(
         () => null,
       );
-      // Source-of-truth profile: ProfileNode + User fields. apply_profile is fallback.
-      const applyProfile = await getApplyProfile(u as User);
+      // CandidateFact/CandidateAnswer are the sole application truth. Explicit
+      // local profile edits are converged first; CV/model extraction remains
+      // unverified and therefore absent.
+      await syncCandidateMemory(u as User);
+      const [applyProfile, factSnapshot] = await Promise.all([
+        verifiedApplicationProfile(u.id),
+        verifiedCandidateSnapshot(u.id),
+      ]);
+      const verifiedEmail = applyProfile.email || null;
+      const factHash = hashVerifiedCandidateSnapshot(factSnapshot);
+      const policyHash = autonomyPolicyHash(autonomyPolicy);
       return [
         u.id,
         {
@@ -373,18 +428,19 @@ export async function GET(req: Request) {
           modelGatewayAuthorized: modelKeyOwners.has(u.id)
             && p.external_model_consent_version === 'openrouter-redacted-v1',
           autonomyPolicy,
+          factHash,
+          policyHash,
           applyAccount: {
-            name: u.name || null,
-            email:
-              credentials?.email ||
-              applyProfile.email ||
-              p.apply_account_email ||
-              u.gmail_email ||
-              u.email ||
-              null,
-            phone: applyProfile.phone || p.apply_phone || null,
+            name: applyProfile.name || null,
+            email: verifiedEmail,
+            phone: applyProfile.phone || null,
             password: credentials?.password ?? null,
-            autoCreate: credentials?.autoCreate ?? p.apply_account_auto_create,
+            autoCreate: Boolean(
+              credentials?.autoCreate &&
+              credentials.email &&
+              verifiedEmail &&
+              credentials.email.toLowerCase() === verifiedEmail.toLowerCase()
+            ),
           },
         },
       ] as const;
@@ -392,6 +448,18 @@ export async function GET(req: Request) {
   );
   const prefsByUser = new Map(prefsEntries);
   const ownerById = new Map(owners.map((owner) => [owner.id, owner]));
+  const cvUploadByJob = new Map(await Promise.all(jobs.map(async (job) => {
+    const owner = ownerById.get(job.user_id);
+    const factHash = prefsByUser.get(job.user_id)?.factHash;
+    if (!owner || !factHash) return [job.id, null] as const;
+    const upload = await resolveCurrentCvUpload(
+      prisma,
+      owner,
+      job,
+      factHash,
+    );
+    return [job.id, upload] as const;
+  })));
   const portalCredentialsByJob = new Map(await Promise.all(jobs.map(async (job) => {
     const owner = ownerById.get(job.user_id);
     if (!owner) return [job.id, null] as const;
@@ -404,7 +472,24 @@ export async function GET(req: Request) {
       const job = jobById.get(task.job_id);
       if (!job) return null;
       const prefs = prefsByUser.get(job.user_id);
+      const owner = ownerById.get(job.user_id);
+      const applicationDocument = applicationDocumentByJob.get(job.id);
+      const cvUpload = cvUploadByJob.get(job.id);
+      const documentHash = owner
+        ? submissionDocumentHash({
+            cvFile: owner.cv_file,
+            cvText: owner.cv_text,
+            cvUploadDocumentHash: cvUpload?.documentHash,
+            coverLetter: applicationDocument?.cover_letter,
+            coverLetterAuditJson: applicationDocument?.critique_json,
+          })
+        : undefined;
       const portalCredentials = portalCredentialsByJob.get(job.id);
+      const portalCredentialMatchesVerifiedEmail = Boolean(
+        portalCredentials?.email &&
+        prefs?.applyAccount.email &&
+        portalCredentials.email.toLowerCase() === prefs.applyAccount.email.toLowerCase(),
+      );
       const autoSubmit = prefs?.autoSubmit ?? false;
       const readyToSubmit = confirmed.has(job.id) || autoSubmit;
       // If the user confirmed submit after a pause, keep the resume marker so the
@@ -412,6 +497,8 @@ export async function GET(req: Request) {
       const phase = readyToSubmit && !autoSubmit ? 'WAITPOINT_CONFIRM_SUBMIT_RESOLVED' : task.phase;
       return {
         applyTaskId: task.id,
+        workerId: task.worker_id,
+        cancelEpoch: task.cancel_epoch,
         applyRunId: task.apply_run_id,
         autopilotRunId: autopilotRunByApplyRun.get(task.apply_run_id) ?? null,
         attemptCount: task.attempt_count,
@@ -420,6 +507,15 @@ export async function GET(req: Request) {
         userId: job.user_id,
         jobKey: job.id,
         applyUrl: job.apply_target ?? job.url,
+        allowedOrigins: [...new Set([job.url, job.apply_target].flatMap((value) => {
+          if (!value) return [];
+          try {
+            const parsed = new URL(value);
+            return parsed.protocol === 'https:' ? [parsed.origin] : [];
+          } catch {
+            return [];
+          }
+        }))],
         title: job.title,
         company: job.company,
         contextId: prefs?.contextId ?? null,
@@ -432,11 +528,18 @@ export async function GET(req: Request) {
         engineStats: prefs?.engineStats ?? {},
         skyvernLastRunAt: null,
         autonomyPolicy: prefs?.autonomyPolicy,
+        factHash: prefs?.factHash,
+        policyHash: prefs?.policyHash,
+        documentHash,
         applyAccount: {
           ...(prefs?.applyAccount ?? { email: null, password: null, autoCreate: false }),
-          email: portalCredentials?.email ?? prefs?.applyAccount.email ?? null,
-          password: portalCredentials?.password ?? prefs?.applyAccount.password ?? null,
-          autoCreate: portalCredentials?.autoCreate ?? prefs?.applyAccount.autoCreate ?? false,
+          email: prefs?.applyAccount.email ?? null,
+          password: portalCredentialMatchesVerifiedEmail
+            ? portalCredentials?.password ?? prefs?.applyAccount.password ?? null
+            : null,
+          autoCreate: portalCredentialMatchesVerifiedEmail
+            ? portalCredentials?.autoCreate ?? prefs?.applyAccount.autoCreate ?? false
+            : false,
         },
       };
     })

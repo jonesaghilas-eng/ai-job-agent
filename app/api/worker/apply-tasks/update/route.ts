@@ -37,6 +37,9 @@ export async function POST(req: Request) {
   let body: {
     taskId?: string;
     jobKey?: string;
+    workerId?: string;
+    attempt?: number;
+    cancelEpoch?: number;
     status?: string;
     phase?: string;
     provider?: string;
@@ -51,28 +54,32 @@ export async function POST(req: Request) {
     return NextResponse.json({ success: false, error: 'Invalid JSON body' }, { status: 400 });
   }
 
-  const task = body.taskId
-    ? await prisma.applyTask.findUnique({ where: { id: body.taskId } })
-    : body.jobKey
-      ? await prisma.applyTask.findFirst({
-          where: {
-            job_id: body.jobKey,
-            status: {
-              in: [
-                ApplyTaskStatus.BROWSER_RUNNING,
-                ApplyTaskStatus.RETRY_SCHEDULED,
-                ApplyTaskStatus.QUEUED,
-                ApplyTaskStatus.BLOCKED_HUMAN,
-                ApplyTaskStatus.SUBMIT_UNVERIFIED,
-                ApplyTaskStatus.FAILED,
-                ApplyTaskStatus.SKIPPED,
-              ],
-            },
-          },
-          orderBy: { updated_at: 'desc' },
-        })
-      : null;
+  if (
+    !body.taskId
+    || typeof body.workerId !== 'string'
+    || !body.workerId
+    || !Number.isSafeInteger(body.attempt)
+    || Number(body.attempt) < 1
+    || !Number.isSafeInteger(body.cancelEpoch)
+    || Number(body.cancelEpoch) < 0
+  ) {
+    return NextResponse.json({ success: false, error: 'TASK_FENCE_REQUIRED' }, { status: 400 });
+  }
+
+  const task = await prisma.applyTask.findUnique({ where: { id: body.taskId } });
   if (!task) return NextResponse.json({ success: true, ignored: true });
+  if (body.jobKey && body.jobKey !== task.job_id) {
+    return NextResponse.json({ success: false, error: 'TASK_JOB_MISMATCH' }, { status: 409 });
+  }
+  if (
+    task.worker_id !== body.workerId
+    || task.attempt_count !== body.attempt
+    || task.cancel_epoch !== body.cancelEpoch
+    || !task.lease_until
+    || task.lease_until.getTime() <= Date.now()
+  ) {
+    return NextResponse.json({ success: false, error: 'STALE_TASK_FENCE' }, { status: 409 });
+  }
 
   const requested = body.status && Object.values(ApplyTaskStatus).includes(body.status as ApplyTaskStatus)
     ? body.status
@@ -80,6 +87,22 @@ export async function POST(req: Request) {
   // Once submit may have happened, only verification is safe. A fresh browser
   // retry could create a duplicate real application.
   const effectiveStatus = requested;
+  const immutable = new Set<ApplyTaskStatus>([
+    ApplyTaskStatus.POSSIBLY_COMMITTED,
+    ApplyTaskStatus.UNKNOWN_EXTERNAL_STATE,
+    ApplyTaskStatus.SUBMITTED_VERIFIED,
+    ApplyTaskStatus.SKIPPED,
+  ]);
+  if (immutable.has(task.status as ApplyTaskStatus)) {
+    if (requested === task.status) return NextResponse.json({ success: true, ignored: true });
+    return NextResponse.json({ success: false, error: 'TERMINAL_TASK_IMMUTABLE' }, { status: 409 });
+  }
+  if (
+    task.status === ApplyTaskStatus.SUBMIT_UNVERIFIED
+    && requested !== ApplyTaskStatus.SUBMIT_UNVERIFIED
+  ) {
+    return NextResponse.json({ success: false, error: 'UNCERTAIN_TASK_REQUIRES_VERIFIER' }, { status: 409 });
+  }
   const effectivePhase = requested === ApplyTaskStatus.SUBMIT_UNVERIFIED
     ? 'VERIFYING_SUBMISSION'
     : body.phase ?? task.phase;
@@ -135,7 +158,18 @@ export async function POST(req: Request) {
   }
 
   await runAsOperator(async () => {
-    await prisma.applyTask.update({ where: { id: task.id }, data });
+    const updated = await prisma.applyTask.updateMany({
+      where: {
+        id: task.id,
+        status: task.status,
+        worker_id: body.workerId,
+        attempt_count: body.attempt,
+        cancel_epoch: body.cancelEpoch,
+        lease_until: { gt: new Date() },
+      },
+      data,
+    });
+    if (updated.count !== 1) throw new Error('STALE_TASK_FENCE');
   });
   // Only recount the apply-run on terminal transitions; intermediate progress
   // updates (BROWSER_RUNNING, etc.) don't need the expensive aggregation.

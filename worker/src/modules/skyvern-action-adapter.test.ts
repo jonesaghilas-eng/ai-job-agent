@@ -33,6 +33,16 @@ describe('Skyvern action interception', () => {
         isFormSubmit: true,
       })).body.decision, 'DENY');
       assert.equal((await authorize({
+        actionType: 'CLICK',
+        currentUrl: 'https://jobs.example.com/apply',
+        description: 'Continue',
+        isFormSubmit: false,
+      })).body.decision, 'DENY', 'prepare-only Skyvern may never execute an ambiguously labelled click');
+      assert.equal((await authorize({
+        actionType: 'SCROLL',
+        currentUrl: 'https://jobs.example.com/apply',
+      })).body.decision, 'ALLOW');
+      assert.equal((await authorize({
         actionType: 'INPUT_TEXT',
         currentUrl: 'https://jobs.example.com/apply',
         fieldType: 'password',

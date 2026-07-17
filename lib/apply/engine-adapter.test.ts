@@ -4,12 +4,12 @@ import { getAutonomyPolicy } from '../autonomy/policy';
 import { selectEngine, prepareEngineDeadline, EngineNotAvailableError } from './engine-adapter';
 
 describe('Engine adapter selection', () => {
-  it('picks the first available engine in the user policy order', () => {
+  it('uses the reviewed Playwright-first order even when stored preferences try to reorder it', () => {
     const policy = getAutonomyPolicy({
       engine_order: ['stagehand', 'playwright', 'skyvern'],
     });
     const engine = selectEngine(policy, 'teamtailor', (name) => name === 'playwright' || name === 'stagehand');
-    assert.equal(engine, 'stagehand');
+    assert.equal(engine, 'playwright');
   });
 
   it('falls back to a later engine when the first is unavailable', () => {

@@ -467,6 +467,9 @@ export async function reportTask(
       body: JSON.stringify({
         taskId: item.applyTaskId,
         jobKey: item.jobKey,
+        workerId: item.workerId,
+        attempt: item.attemptCount,
+        cancelEpoch: item.cancelEpoch,
         status,
         phase,
         provider: safeProvider,
@@ -482,6 +485,10 @@ export async function reportTask(
     lastTaskUpdate.set(taskKey, { status, phase });
   } catch (e) {
     log.error({ message: 'apply task update failed', jobKey: item.jobKey, error: e });
+    const message = e instanceof Error ? e.message : String(e);
+    if (/STALE_TASK_FENCE|TASK_FENCE_REQUIRED|TERMINAL_TASK_IMMUTABLE|UNCERTAIN_TASK_REQUIRES_VERIFIER|409/.test(message)) {
+      throw new Error(`TASK_AUTHORITY_LOST:${message}`);
+    }
   }
   // Terminal state → publish the QUALITY REPORT: what was filled, which engine,
   // how it was verified, blockers and duration. This is the per-job receipt the

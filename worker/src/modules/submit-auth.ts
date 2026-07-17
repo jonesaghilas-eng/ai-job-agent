@@ -29,6 +29,9 @@ import { canCreatePortalAccount } from './autonomy-policy.js';
 import { providerForUrl, normalizeApplyUrl, isJobClosedText } from './url-utils.js';
 import { isHardVerificationBlockerText, continueWithInboxVerification, fillInboxCode } from './verification.js';
 import { runLocalStagehandOwnedPreparation } from './stagehand.js';
+import type { BrowserActionBroker, LocalSideEffectGrant } from './browser-action-broker.js';
+import { acquireHostSideEffectGrant, completeHostSideEffectGrant, issueHostSideEffectGrant } from './side-effect-grants.js';
+import { acceptRequiredPortalTerms } from './terms-handler.js';
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 export const MAX_RETRIES = Number(process.env.MAX_RETRIES ?? '3'); // fail-safe retries for transient errors
@@ -43,7 +46,7 @@ const LOGIN_ACTIONS = [
 ];
 const CREATE_ACCOUNT_ACTIONS = [
   'Skapa konto', 'Registrera', 'Create account', 'Sign up', 'Register',
-  'Bli medlem', 'New account', 'Ansök', 'Apply',
+  'Bli medlem', 'New account',
 ];
 const CREATE_ACCOUNT_LINKS = [
   'Skapa konto', 'Registrera', 'Create account', 'Sign up', 'Register',
@@ -56,6 +59,39 @@ const SUBMIT_ACTIONS = [
   'Ansök', 'Apply', 'Apply now',
 ];
 
+export function isAccountOnlyActionLabel(label: string): boolean {
+  return !/(submit|send|complete|skicka|slutför).*(application|ansökan)|\bansök\b|\bapply(?: now)?\b/i.test(label);
+}
+
+async function clickCreateAccountAction(page: Page): Promise<boolean> {
+  const action = await findAction(page, CREATE_ACCOUNT_ACTIONS);
+  if (!action) return false;
+  const metadata = await action.evaluate((element) => {
+    const htmlElement = element as HTMLElement;
+    const control = element as HTMLButtonElement | HTMLInputElement;
+    const form = control.form ?? htmlElement.closest('form');
+    const label = [
+      htmlElement.innerText,
+      htmlElement.textContent,
+      htmlElement.getAttribute('aria-label'),
+      htmlElement.getAttribute('title'),
+      control.value,
+    ].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+    return {
+      label,
+      hasPassword: Boolean(form?.querySelector('input[type="password"]')),
+      hasApplicationFields: Boolean(
+        form?.querySelector('input[type="file"], textarea[name*="cover" i], textarea[id*="cover" i]'),
+      ),
+    };
+  }).catch(() => null);
+  if (!metadata?.hasPassword
+    || metadata.hasApplicationFields
+    || !isAccountOnlyActionLabel(metadata.label)) return false;
+  await action.evaluate((element) => (element as HTMLElement).click()).catch(() => {});
+  return true;
+}
+
 // ── Mark submitted ─────────────────────────────────────────────────────────────
 
 export async function markSubmittedByWorker(item: QueueItem, provider: string, stageReport: StageReport[], phase: string, externalRef: string, step: string): Promise<void> {
@@ -65,8 +101,16 @@ export async function markSubmittedByWorker(item: QueueItem, provider: string, s
 
 // ── Submit auth form (login / create account) ──────────────────────────────────
 
-export async function submitAuthForm(page: Page, item: QueueItem, mode: 'login' | 'create'): Promise<{ ok: boolean; detail: string }> {
-  if (String(mode) === 'create') return { ok: false, detail: 'portal_account_create_grant_required' };
+export async function submitAuthForm(
+  page: Page,
+  item: QueueItem,
+  mode: 'login' | 'create',
+  broker?: BrowserActionBroker,
+): Promise<{ ok: boolean; detail: string }> {
+  if (mode === 'create' && (!broker || !canCreatePortalAccount(item.autonomyPolicy))) {
+    return { ok: false, detail: 'portal_account_create_grant_required' };
+  }
+  if (!broker) return { ok: false, detail: 'browser_action_broker_required' };
   const account = item.applyAccount;
   const email = account?.email?.trim() ?? '';
   const password = account?.password?.trim() ?? '';
@@ -75,6 +119,39 @@ export async function submitAuthForm(page: Page, item: QueueItem, mode: 'login' 
   const beforeUrl = page.url();
   const { fullName, firstName, lastName } = splitName(account?.name, email);
   const phone = account?.phone?.trim() || item.applyProfile?.phone?.trim() || '';
+  const fillAuthorizations = await Promise.all([
+    broker.authorize({
+      kind: 'FILL',
+      currentUrl: beforeUrl,
+      fieldType: 'email candidate email',
+      valueRef: 'FactRef:candidate.email',
+    }),
+    broker.authorize({
+      kind: 'FILL',
+      currentUrl: beforeUrl,
+      fieldType: 'password portal credential',
+      valueRef: 'CredentialRef:portal.account.password',
+    }),
+    ...(fullName
+      ? [broker.authorize({
+          kind: 'FILL',
+          currentUrl: beforeUrl,
+          fieldType: 'candidate full name',
+          valueRef: 'FactRef:apply_account.name',
+        })]
+      : []),
+    ...(phone
+      ? [broker.authorize({
+          kind: 'FILL',
+          currentUrl: beforeUrl,
+          fieldType: 'candidate phone',
+          valueRef: 'FactRef:apply_account.phone',
+        })]
+      : []),
+  ]);
+  if (fillAuthorizations.includes('DENY')) {
+    return { ok: false, detail: 'browser_action_broker_denied_auth_fill' };
+  }
   let lastDetail = 'auth_did_not_progress';
   let sawAnyField = false;
 
@@ -110,13 +187,14 @@ export async function submitAuthForm(page: Page, item: QueueItem, mode: 'login' 
       await forceFillRequiredAuthDom(page, { email, fullName, phone });
       await fillRequiredAuthByLocator(page, { email, fullName, phone });
       for (const root of pageRoots(page)) await checkRequiredAccountBoxes(root);
+      await acceptRequiredPortalTerms({ page, item, broker: broker! });
     }
 
     const filledSomething = emailFilled + passwordFilled + semanticFilled + remainingFilled > 0;
     if (!filledSomething && snapshot.total === 0) {
       const opened = mode === 'create'
-        ? await clickAction(page, CREATE_ACCOUNT_LINKS)
-        : await clickAction(page, LOGIN_ACTIONS);
+        ? await clickAction(page, CREATE_ACCOUNT_LINKS, broker, 'OPEN_PORTAL_ACCOUNT')
+        : await clickAction(page, LOGIN_ACTIONS, broker, 'PORTAL_LOGIN');
       if (opened) {
         await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
         await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => {});
@@ -126,19 +204,27 @@ export async function submitAuthForm(page: Page, item: QueueItem, mode: 'login' 
       return { ok: false, detail: 'auth_fields_not_found' };
     }
 
-    const clicked = await clickAction(page, mode === 'create' ? CREATE_ACCOUNT_ACTIONS : LOGIN_ACTIONS);
+    let accountGrant: LocalSideEffectGrant | null = null;
+    if (mode === 'create') {
+      accountGrant = await acquireHostSideEffectGrant({
+        item,
+        broker: broker!,
+        currentUrl: page.url(),
+        target: { kind: 'PORTAL_ACCOUNT_CREATE' },
+      });
+      if (!accountGrant) return { ok: false, detail: 'portal_account_create_grant_required' };
+    }
+    const clicked = mode === 'create'
+      ? await clickCreateAccountAction(page)
+      : await clickAction(page, LOGIN_ACTIONS, broker, 'PORTAL_LOGIN');
     if (!clicked) {
-      const submit = page.locator('form button[type=submit], form input[type=submit], button[type=submit], input[type=submit]').first();
-      if ((await submit.count().catch(() => 0)) > 0) {
-        await submit.click({ timeout: 8000 }).catch(async () => {
-          await submit.evaluate((el) => (el as HTMLElement).click()).catch(() => {});
-        });
-      } else if (pass < 4) {
-        lastDetail = 'auth_submit_not_found';
-        continue;
-      } else {
-        return { ok: false, detail: 'auth_submit_not_found' };
-      }
+      // Never fall back to form.submit(), requestSubmit() or a page-global
+      // password-form selector. If a concrete brokered auth/account control
+      // cannot be identified, the action is ambiguous and must wait.
+      if (accountGrant) await completeHostSideEffectGrant({ item, grant: accountGrant, succeeded: false });
+      return { ok: false, detail: 'auth_submit_not_found' };
+    } else if (accountGrant) {
+      await completeHostSideEffectGrant({ item, grant: accountGrant, succeeded: true });
     }
     await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
     await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => {});
@@ -147,7 +233,13 @@ export async function submitAuthForm(page: Page, item: QueueItem, mode: 'login' 
     const text = `${page.url()} ${await bodyText(page)}`;
     if (/captcha|robot|verify you are human/i.test(text)) return { ok: false, detail: 'captcha_or_robot_check' };
     if (/verify|verification|confirm.*email|bekräfta.*e-?post|kod|code|two.?factor|2fa|bankid|magic link/i.test(text)) {
-      const continued = await continueWithInboxVerification(page, item, beforeUrl, providerForUrl(item.applyUrl));
+      const continued = await continueWithInboxVerification(
+        page,
+        item,
+        beforeUrl,
+        providerForUrl(item.applyUrl),
+        broker,
+      );
       if (continued) return { ok: true, detail: 'inbox_verification_completed_native_submit' };
       return { ok: false, detail: 'email_or_2fa_verification_required' };
     }
@@ -165,34 +257,22 @@ export async function submitAuthForm(page: Page, item: QueueItem, mode: 'login' 
     }
   }
 
-  const requested = await page.evaluate(() => {
-    const visible = (el: Element) => {
-      const rect = el.getBoundingClientRect();
-      const style = window.getComputedStyle(el);
-      return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-    };
-    const form = Array.from(document.querySelectorAll('form')).find((candidate) =>
-      visible(candidate) && candidate.querySelector('input[type="password"], input[type="email"], input[name*="mail" i]'),
-    ) as HTMLFormElement | undefined;
-    if (!form) return false;
-    if (typeof form.requestSubmit === 'function') form.requestSubmit();
-    else form.submit();
-    return true;
-  }).catch(() => false);
-  if (requested) {
-    await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
-    await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => {});
-    await page.waitForTimeout(1000);
-    if ((await visiblePasswordCount(page)) === 0 && page.url() !== beforeUrl) return { ok: true, detail: `${mode}_submitted_native` };
-  }
+  if (mode === 'create') return { ok: false, detail: 'portal_account_create_grant_required' };
+  // Never synthesize form.submit()/requestSubmit(). A combined account/apply
+  // form can otherwise bypass the central final-submit executor.
   return { ok: false, detail: sawAnyField ? lastDetail : 'auth_fields_not_found' };
 }
 
 // ── Account automation (orchestrator) ──────────────────────────────────────────
 
-export async function attemptAccountAutomation(page: Page, item: QueueItem): Promise<{ status: 'continued' | 'needs_human' | 'failed'; reason: string }> {
+export async function attemptAccountAutomation(
+  page: Page,
+  item: QueueItem,
+  broker?: BrowserActionBroker,
+): Promise<{ status: 'continued' | 'needs_human' | 'failed'; reason: string }> {
   const account = item.applyAccount;
   if (!account?.email || !account.password) return { status: 'needs_human', reason: 'apply_account_credentials_missing' };
+  if (!broker) return { status: 'needs_human', reason: 'browser_action_broker_required' };
 
   const text = `${page.url()} ${await bodyText(page)}`.toLowerCase();
   if (/captcha|robot|verify you are human/.test(text)) {
@@ -214,9 +294,14 @@ export async function attemptAccountAutomation(page: Page, item: QueueItem): Pro
           return { status: 'continued', reason: 'user_pasted_magic_link' };
         }
       } else {
-        const filled = await fillInboxCode(page, value);
+        const filled = await fillInboxCode(page, value, broker);
         if (filled) {
-          await clickAction(page, ['Verifiera', 'Bekräfta', 'Fortsätt', 'Skicka', 'Logga in', 'Verify', 'Confirm', 'Continue', 'Submit']);
+          await clickAction(
+            page,
+            ['Verifiera', 'Bekräfta', 'Fortsätt', 'Skicka', 'Logga in', 'Verify', 'Confirm', 'Continue', 'Submit'],
+            broker,
+            'VERIFICATION',
+          );
           await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {});
           await page.waitForTimeout(1500);
           if (!isHardVerificationBlockerText(await bodyText(page))) {
@@ -227,7 +312,13 @@ export async function attemptAccountAutomation(page: Page, item: QueueItem): Pro
       }
     }
     // 2. Then the automated inbox route (requires Gmail read consent — optional).
-    const continued = await continueWithInboxVerification(page, item, page.url(), providerForUrl(item.applyUrl));
+    const continued = await continueWithInboxVerification(
+      page,
+      item,
+      page.url(),
+      providerForUrl(item.applyUrl),
+      broker,
+    );
     if (continued) return { status: 'continued', reason: 'inbox_verification_completed' };
     return { status: 'needs_human', reason: 'email_or_2fa_verification_required' };
   }
@@ -235,10 +326,10 @@ export async function attemptAccountAutomation(page: Page, item: QueueItem): Pro
   const mayCreateAccount = account.autoCreate && canCreatePortalAccount(item.autonomyPolicy);
   const looksCreate = /create account|sign up|register|skapa konto|registrera|new account|candidate account/.test(text) || await looksLikeCreateAccountForm(page);
   if (looksCreate && mayCreateAccount) {
-    const created = await submitAuthForm(page, item, 'create');
+    const created = await submitAuthForm(page, item, 'create', broker);
     if (created.ok) return { status: 'continued', reason: created.detail };
     if (created.detail === 'account_already_exists') {
-      const loggedIn = await submitAuthForm(page, item, 'login');
+      const loggedIn = await submitAuthForm(page, item, 'login', broker);
       if (loggedIn.ok) return { status: 'continued', reason: 'existing_account_login_submitted' };
       return { status: 'needs_human', reason: loggedIn.detail };
     }
@@ -252,15 +343,15 @@ export async function attemptAccountAutomation(page: Page, item: QueueItem): Pro
   const authProvider = providerForUrl(item.applyUrl);
   const knownGoodLogin = (item.browserHealth ?? []).some((h) => h.provider === authProvider && h.status === 'logged_in');
   if (mayCreateAccount && !knownGoodLogin) {
-    const openedCreateFirst = await clickAction(page, CREATE_ACCOUNT_LINKS);
+    const openedCreateFirst = await clickAction(page, CREATE_ACCOUNT_LINKS, broker, 'OPEN_PORTAL_ACCOUNT');
     if (openedCreateFirst) {
       await report(item.jobKey, 'Skapar konto först', `${authProvider} · ingen tidigare inloggning känd på portalen`);
       await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
       await page.waitForTimeout(1200);
-      const createdFirst = await submitAuthForm(page, item, 'create');
+      const createdFirst = await submitAuthForm(page, item, 'create', broker);
       if (createdFirst.ok) return { status: 'continued', reason: createdFirst.detail };
       if (createdFirst.detail === 'account_already_exists') {
-        const relogged = await submitAuthForm(page, item, 'login');
+        const relogged = await submitAuthForm(page, item, 'login', broker);
         if (relogged.ok) return { status: 'continued', reason: 'existing_account_login_submitted' };
         return { status: 'needs_human', reason: relogged.detail };
       }
@@ -269,7 +360,7 @@ export async function attemptAccountAutomation(page: Page, item: QueueItem): Pro
     }
   }
 
-  const loggedIn = await submitAuthForm(page, item, 'login');
+  const loggedIn = await submitAuthForm(page, item, 'login', broker);
   if (loggedIn.ok) return { status: 'continued', reason: loggedIn.detail };
   if (loggedIn.detail === 'email_or_2fa_verification_required') return { status: 'needs_human', reason: loggedIn.detail };
 
@@ -282,36 +373,73 @@ export async function attemptAccountAutomation(page: Page, item: QueueItem): Pro
 
 // ── Click submit ───────────────────────────────────────────────────────────────
 
-export async function clickSubmit(page: Page): Promise<{ clicked: boolean; strategy: string }> {
-  // Prefer an actual form submit control. Many SPAs use the same visible label
-  // for the CTA that merely opens a drawer and for the final submit button.
-  for (const root of pageRoots(page)) {
-    const submit = root.locator('form button[type=submit], form input[type=submit], button[type=submit], input[type=submit]').first();
-    if ((await submit.count().catch(() => 0)) > 0) {
-      await submit.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
-      // Dispatch exactly once. Retrying another click after a navigation timeout
-      // can duplicate an application even though the first event reached the ATS.
-      const clicked = await submit.evaluate((el) => {
-        (el as HTMLElement).click();
-        return true;
-      }).catch(() => false);
-      if (clicked) return { clicked: true, strategy: 'type_submit' };
-    }
-  }
-
-  const labelled = await findAction(page, SUBMIT_ACTIONS);
-  if (labelled) {
-    const clicked = await labelled.evaluate((el) => {
-      (el as HTMLElement).click();
-      return true;
-    }).catch(() => false);
-    return { clicked, strategy: clicked ? 'label' : 'label_dispatch_failed' };
+export async function clickSubmit(
+  page: Page,
+  authorizeDispatch?: () => Promise<boolean>,
+): Promise<{ clicked: boolean; strategy: string }> {
+  // Select exactly one explicitly application-looking candidate. Never click
+  // the first generic type=submit on the page: newsletter/login widgets often
+  // precede the real application form.
+  const candidate = await findAction(page, SUBMIT_ACTIONS);
+  if (!candidate) return { clicked: false, strategy: 'none' };
+  const metadata = await candidate.evaluate((element) => {
+    const html = element as HTMLElement;
+    const input = element as HTMLInputElement;
+    const form = input.form ?? html.closest('form');
+    const label = [
+      html.innerText,
+      html.textContent,
+      html.getAttribute('aria-label'),
+      html.getAttribute('title'),
+      input.value,
+    ].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+    const formText = (form?.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 2_000);
+    const fields = form
+      ? Array.from(form.querySelectorAll('input, textarea, select')).filter((field) => {
+          const type = ((field as HTMLInputElement).type || field.tagName).toLowerCase();
+          return !['hidden', 'submit', 'button', 'image', 'reset', 'password'].includes(type);
+        })
+      : [];
+    return {
+      label,
+      formText,
+      fieldCount: fields.length,
+      hasPassword: Boolean(form?.querySelector('input[type="password"]')),
+      hasApplicationControl: Boolean(form?.querySelector(
+        'input[type="file"], textarea, [name*="cover" i], [id*="cover" i], [name*="resume" i], [name*="cv" i]',
+      )),
+      hasEmail: Boolean(form?.querySelector('input[type="email"], input[name*="mail" i]')),
+    };
+  }).catch(() => null);
+  if (!metadata) return { clicked: false, strategy: 'candidate_metadata_unavailable' };
+  const strongApplicationLabel =
+    /(submit|send|complete|finish|skicka|slutför|lämna in).*(application|ansökan)|\bansök(?: nu)?\b|\bapply(?: now)?\b/i.test(metadata.label);
+  const marketingLike = /(newsletter|nyhetsbrev|subscribe|prenumerera|job alert|jobbevakning|marketing)/i.test(
+    `${metadata.label} ${metadata.formText}`,
+  );
+  const applicationFormLike = metadata.hasApplicationControl || metadata.fieldCount >= 2;
+  if (marketingLike
+    || (metadata.hasPassword && !metadata.hasApplicationControl)
+    || (!strongApplicationLabel && !applicationFormLike)
+    || (metadata.hasEmail && metadata.fieldCount <= 1 && !strongApplicationLabel)) {
+    return { clicked: false, strategy: 'unsafe_or_ambiguous_submit_candidate' };
   }
 
   // Never fall back to form.submit()/requestSubmit(). The commit contract is
   // one host-observed click on a concrete final control, not a synthetic form
   // dispatch that can bypass validation or target the wrong form.
-  return { clicked: false, strategy: 'none' };
+  await candidate.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
+  if (authorizeDispatch && !(await authorizeDispatch().catch(() => false))) {
+    return { clicked: false, strategy: 'authority_lost_before_dispatch' };
+  }
+  // This is the sole dispatch attempt. A navigation can destroy the execution
+  // context before Playwright acknowledges the return value; do not interpret
+  // that as permission to try a second element.
+  await candidate.evaluate((element) => {
+    (element as HTMLElement).click();
+    return true;
+  }).catch(() => {});
+  return { clicked: true, strategy: 'single_application_control_dispatch' };
 }
 
 // ── Waitpoint parking ──────────────────────────────────────────────────────────
@@ -331,6 +459,8 @@ export async function parkWaitpoint(args: {
     method: 'POST',
     body: JSON.stringify({
       jobKey: args.item.jobKey,
+      applyTaskId: args.item.applyTaskId ?? null,
+      attemptCount: args.item.attemptCount ?? null,
       applyUrl: args.item.applyUrl,
       kind: args.kind,
       summary: args.summary,
@@ -605,21 +735,56 @@ export async function softEscalate(args: {
 
 // ── Email discovery & fallback ─────────────────────────────────────────────────
 
-export async function applyDiscoveredEmail(item: QueueItem, emailOrMailto: string, provider: string, stageReport: StageReport[]) {
-  void emailOrMailto;
+export async function applyDiscoveredEmail(
+  item: QueueItem,
+  emailOrMailto: string,
+  provider: string,
+  stageReport: StageReport[],
+  broker: BrowserActionBroker,
+  currentUrl: string,
+) {
+  const recipient = emailOrMailto.replace(/^mailto:/i, '').split('?')[0]?.trim().toLowerCase() ?? '';
+  const grant = await issueHostSideEffectGrant({
+    item,
+    broker,
+    currentUrl,
+    target: { kind: 'EMAIL_SEND', recipient },
+  });
+  if (grant) {
+    const sent = await api<{ status: string; reason?: string }>('/api/worker/email-apply', {
+      method: 'POST',
+      body: JSON.stringify({
+        jobKey: item.jobKey,
+        email: recipient,
+        sourceUrl: currentUrl,
+        grantId: grant.grantId,
+        grantToken: grant.token,
+        taskId: item.applyTaskId,
+        attempt: item.attemptCount,
+        workerId: item.workerId,
+        leaseToken: item.browserFenceToken,
+        browserFence: item.browserLeaseId,
+        browserLeaseGeneration: item.browserLeaseGeneration,
+        cancelEpoch: item.cancelEpoch,
+        origin: grant.origin,
+      }),
+      timeoutMs: 120_000,
+    }).catch(() => null);
+    if (sent?.status === 'sent' || sent?.status === 'sent_unverified') return true;
+  }
   await parkWaitpoint({
     item,
     kind: 'ANSWER_QUESTION',
-    summary: 'En e-postadress hittades i sidinnehåll men är inte en verifierad strukturerad ansökningsmottagare. Bekräfta mottagaren innan ett EMAIL_SEND-grant kan utfärdas.',
+    summary: 'E-postadressen kunde inte verifieras mot annonsens strukturerade mottagare och inget EMAIL_SEND-grant användes.',
     filled: [],
-    missing: [{ label: 'Verifierad ansökningsmottagare', reason: 'unverified_address_from_free_page_text', required: true }],
+    missing: [{ label: 'Verifierad ansökningsmottagare', reason: 'structured_or_domain_verified_recipient_required', required: true }],
     provider,
     stageReport,
   }).catch(() => null);
   await reportTask(item, 'BLOCKED_HUMAN', 'VERIFIED_EMAIL_RECIPIENT_REQUIRED', {
     provider,
     stageReport,
-    lastError: 'email recipient came from untrusted free page text',
+    lastError: 'email recipient was not server-verified or grant consumption failed',
   });
   await report(item.jobKey, 'E-postmottagare måste verifieras', 'Ingen e-post skickades.');
   return true;
@@ -646,13 +811,16 @@ export async function scrapePageEmail(page: Page): Promise<string | null> {
  */
 export async function tryEmailFallback(item: QueueItem, page: Page, provider: string, stageReport: StageReport[]): Promise<boolean> {
   const pageEmail = await scrapePageEmail(page);
-  if (pageEmail) return applyDiscoveredEmail(item, pageEmail, provider, stageReport);
   await parkWaitpoint({
     item,
     kind: 'ANSWER_QUESTION',
     summary: 'Formulärvägen kunde inte slutföras och ingen verifierad e-postmottagare finns. Nexus gissar eller skrapar aldrig fram en mottagare för autonom sändning.',
     filled: [],
-    missing: [{ label: 'Verifierad ansökningsmottagare', reason: 'structured_or_domain_verified_recipient_required', required: true }],
+    missing: [{
+      label: 'Verifierad ansökningsmottagare',
+      reason: pageEmail ? 'unverified_address_from_free_page_text' : 'structured_or_domain_verified_recipient_required',
+      required: true,
+    }],
     provider,
     stageReport,
   }).catch(() => null);

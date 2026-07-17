@@ -1,5 +1,8 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
+import { runtimeConfig } from '@/lib/runtime-config';
+import { runWithTenant } from '@/lib/tenant';
+import { upsertHeartbeat } from '@/lib/ops/heartbeats';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -13,7 +16,43 @@ export const dynamic = 'force-dynamic';
 export async function GET() {
   try {
     await prisma.$queryRaw`SELECT 1`;
-    return NextResponse.json({ ok: true, db: 'connected' });
+    const config = runtimeConfig();
+    let apiHeartbeat = false;
+    const email = process.env.NEXUS_LOCAL_USER_EMAIL;
+    if (email) {
+      const user = await prisma.user.findFirst({ where: { email: email.toLowerCase() }, select: { id: true } });
+      if (user) {
+        try {
+          await runWithTenant(user.id, () => upsertHeartbeat(user.id, {
+            service: 'api',
+            instanceId: process.env.NEXUS_API_INSTANCE_ID || `api-${process.pid}`,
+            status: 'HEALTHY',
+            buildSha: config.buildSha,
+            configHash: config.configHash,
+            success: true,
+            details: {
+              releaseId: config.releaseId,
+            schemaVersion: config.schemaVersion,
+            schemaHash: config.schemaHash,
+              dependencyHash: config.dependencyHash,
+            },
+          }));
+          apiHeartbeat = true;
+        } catch (heartbeatError) {
+          console.error('API heartbeat write failed:', heartbeatError instanceof Error ? heartbeatError.message : heartbeatError);
+        }
+      }
+    }
+    return NextResponse.json({
+      ok: true,
+      db: 'connected',
+      apiHeartbeat,
+      releaseId: config.releaseId,
+      commitId: config.buildSha,
+      schemaVersion: config.schemaVersion,
+      schemaHash: config.schemaHash,
+      configHash: config.configHash,
+    });
   } catch (error) {
     console.error('Health check failed:', error);
     const reason = error instanceof Error ? error.message.split('\n')[0] : String(error);

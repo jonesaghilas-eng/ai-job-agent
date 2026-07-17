@@ -83,17 +83,17 @@ describe('AutonomyPolicy', () => {
       max_concurrent_browsers: -3,
       min_score_threshold: 150,
     });
-    assert.equal(policy.budgets.dayUsd, 1);
+    assert.equal(policy.budgets.dayUsd, 0.03);
     assert.equal(policy.budgets.missionUsd, 0);
-    assert.equal(policy.budgets.visionUsd, 0.5);
-    assert.equal(policy.maxDailySubmits, 10);
+    assert.equal(policy.budgets.visionUsd, 0.005);
+    assert.equal(policy.maxDailySubmits, 3);
     assert.equal(policy.maxConcurrentBrowsers, 0);
     assert.equal(policy.minScoreThreshold, 100);
   });
 
-  it('normalizes and validates the engine order', () => {
+  it('pins the reviewed engine order when stored preferences try to reorder it', () => {
     const policy = getAutonomyPolicy({ engine_order: ['skyvern', 'bad-engine', 'playwright', 'stagehand'] });
-    assert.deepEqual(effectiveEngineOrder(policy), ['skyvern', 'playwright', 'stagehand']);
+    assert.deepEqual(effectiveEngineOrder(policy), ['playwright', 'stagehand', 'skyvern']);
   });
 
   it('falls back to the default engine order when input is invalid', () => {

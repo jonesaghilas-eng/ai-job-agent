@@ -8,7 +8,7 @@
 import { api } from './api-client.js';
 
 export const VISION_MODEL = 'qwen/qwen3-vl-8b-instruct';
-export const VISION_MAX_USD = 0.03;
+export const VISION_MAX_USD = 0.005;
 
 export interface BudgetStatus {
   withinBudget: boolean;
@@ -30,7 +30,7 @@ export async function reserveVisionBudget(runId: string, userId: string): Promis
       action: 'reserve',
       runId,
       userId,
-      node: 'SKYVERN',
+      node: 'VISION_SKYVERN',
       model: VISION_MODEL,
       maxUsd: VISION_MAX_USD,
       vision: true,

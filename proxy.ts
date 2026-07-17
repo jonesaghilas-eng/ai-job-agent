@@ -22,7 +22,6 @@ const PUBLIC_PATHS = [
 // desktop-owner identity merely because they arrived on loopback.
 const MACHINE_CAPABILITY_PATHS = [
   '/api/apply/connector-import',
-  '/api/cv-public',
   '/api/outcomes/inbound',
   '/api/telegram/webhook',
 ];
@@ -55,6 +54,14 @@ async function hasActiveDeviceCookie(request: NextRequest): Promise<boolean> {
  */
 export async function proxy(request: NextRequest) {
   const pathname = request.nextUrl.pathname;
+
+  // Readiness is consumed both by the authenticated native shell and by the
+  // local service supervisor. The latter owns the independent worker
+  // capability; an exact valid bearer may read this one endpoint, while an
+  // invalid/missing bearer falls through to normal owner authentication.
+  if (pathname === '/api/readiness' && workerBearerStatus(request.headers) === 'VALID') {
+    return NextResponse.next();
+  }
 
   if (pathname.startsWith('/api/worker/')) {
     const worker = workerBearerStatus(request.headers);
@@ -92,4 +99,3 @@ export async function proxy(request: NextRequest) {
 export const config = {
   matcher: ['/((?!_next/static|_next/image|favicon.ico).*)'],
 };
-

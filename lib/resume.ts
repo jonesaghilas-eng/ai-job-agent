@@ -1,8 +1,9 @@
 import { z } from 'zod';
 import type { User, Job } from '@prisma/client';
-import { runObject, runText } from './ai';
+import { runObject } from './ai';
 import { resolveLlmForUser } from './ai-tasks';
-import { selectRelevant, ProfileKind } from './profile';
+import { buildGroundedResume, type GroundedResumeDoc } from './grounded-documents';
+import { externalModelCandidateSnapshot, syncCandidateMemory } from './profile-memory';
 
 /**
  * Document tools — résumé builder, ATS scanner, translator.
@@ -13,49 +14,13 @@ import { selectRelevant, ProfileKind } from './profile';
  * accounts for it.
  */
 
-const resumeSchema = z.object({
-  name: z.string(),
-  headline: z.string().describe('Short professional headline tailored to the target'),
-  location: z.string().nullable(),
-  email: z.string().nullable(),
-  phone: z.string().nullable(),
-  links: z.array(z.string()),
-  summary: z.string(),
-  experience: z.array(
-    z.object({
-      role: z.string(),
-      company: z.string(),
-      period: z.string(),
-      bullets: z.array(z.string()).describe('Achievement-focused, ATS-friendly, grounded in real experience'),
-    }),
-  ),
-  skills: z.array(z.string()),
-  education: z.array(z.object({ school: z.string(), detail: z.string(), period: z.string() })),
-});
-export type ResumeDoc = z.infer<typeof resumeSchema>;
+export type ResumeDoc = GroundedResumeDoc;
 
 export async function buildResume(user: User, job: Job | null): Promise<ResumeDoc> {
   const llm = await resolveLlmForUser(user);
   if (!llm) throw new Error('No active API key — add one in Settings to build a résumé.');
 
-  const jobText = job ? `${job.title} ${job.company} ${job.description}` : '';
-  const relevant = job
-    ? await selectRelevant({ userId: user.id, jobText, kind: ProfileKind.EXPERIENCE, limit: 10 })
-    : [];
-  const focus = relevant.map((r) => `- ${(r.node.value as { text?: string })?.text ?? ''}`).join('\n');
-
-  const { object } = await runObject(llm.cover, {
-    schema: resumeSchema,
-    system:
-      'You are an expert résumé writer. Produce a clean, ATS-friendly résumé from the candidate\'s real experience — never invent roles, employers, dates, or achievements. Use strong, quantified, achievement-oriented bullets.' +
-      (job ? ' Tailor emphasis and keywords to the target role without fabricating anything.' : ''),
-    prompt:
-      (job ? `Target role:\n${job.title} @ ${job.company}\n${job.description}\n\nMost relevant experience:\n${focus}\n\n` : '') +
-      `Candidate CV / profile:\n${user.cv_text}`,
-    tags: ['resume_build'],
-    budget: { runId: 'adhoc-resume', node: 'RESUME_BUILD' },
-  });
-  return object;
+  return buildGroundedResume(user, job, llm.cover);
 }
 
 const scanSchema = z.object({
@@ -69,12 +34,21 @@ export type ResumeScan = z.infer<typeof scanSchema>;
 export async function scanResume(user: User, job: Job): Promise<ResumeScan> {
   const llm = await resolveLlmForUser(user);
   if (!llm) throw new Error('No active API key — add one in Settings to scan your résumé.');
+  await syncCandidateMemory(user);
+  const facts = await externalModelCandidateSnapshot(user.id);
+  if (facts.length === 0) {
+    throw new Error('Confirm profile facts before scanning. Raw CV text is never sent to an external model.');
+  }
 
   const { object } = await runObject(llm.score, {
     schema: scanSchema,
     system:
       'You are an ATS screening simulator. Compare the CV to the job, score the match 0–100, list present vs missing important keywords, and give concrete honest improvement suggestions. Never suggest fabricating experience.',
-    prompt: `Job: ${job.title} @ ${job.company}\n${job.description}\n\nCV:\n${user.cv_text}`,
+    prompt:
+      `Job: ${job.title} @ ${job.company}\n${job.description}\n\n` +
+      `Verified candidate fact refs:\n${facts.map((fact) =>
+        `[FACT ${fact.sourceId}] ${fact.canonicalKey}: ${fact.value}`,
+      ).join('\n')}`,
     tags: ['resume_scan'],
     budget: { runId: 'adhoc-resume', node: 'RESUME_SCAN' },
   });
@@ -82,15 +56,10 @@ export async function scanResume(user: User, job: Job): Promise<ResumeScan> {
 }
 
 export async function translateResume(user: User, text: string, language: string): Promise<string> {
-  const llm = await resolveLlmForUser(user);
-  if (!llm) throw new Error('No active API key — add one in Settings to translate.');
-
-  const { text: out } = await runText(llm.cover, {
-    system:
-      `Translate the résumé/cover-letter text into ${language}. Preserve structure, formatting, and professional tone. Do not add, remove, or invent content. Return only the translation.`,
-    prompt: text,
-    tags: ['resume_translate'],
-    budget: { runId: 'adhoc-resume', node: 'RESUME_TRANSLATE' },
-  });
-  return out;
+  void user;
+  void text;
+  void language;
+  throw new Error(
+    'Free-text translation is disabled because ungrounded CV/letter text must never be sent externally. Generate a grounded document instead.',
+  );
 }

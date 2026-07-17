@@ -36,14 +36,17 @@ async function authorizeProposal(broker: BrowserActionBroker, proposal: SkyvernA
   if (type === 'GOTO_URL' || type === 'NAVIGATE') {
     return broker.authorize({ kind: 'NAVIGATE', url: proposal.targetUrl });
   }
-  if (type === 'SCROLL' || type === 'WAIT' || type === 'EXTRACT' || type === 'COMPLETE' || type === 'TERMINATE') return 'ALLOW';
+  if (type === 'SCROLL') {
+    return broker.authorize({ kind: 'SCROLL', currentUrl: proposal.currentUrl });
+  }
+  if (type === 'WAIT' || type === 'EXTRACT' || type === 'COMPLETE' || type === 'TERMINATE') return 'ALLOW';
   if (type === 'CLICK') {
-    return broker.authorize({
-      kind: 'CLICK',
-      currentUrl: proposal.currentUrl,
-      description: proposal.description,
-      isFormSubmit: proposal.isFormSubmit,
-    });
+    // A JavaScript button labelled "Continue" can still dispatch the final
+    // application request. Upstream metadata cannot prove otherwise, so the
+    // prepare-only Skyvern engine never executes clicks in production. It may
+    // navigate by an explicitly brokered URL and return click proposals for the
+    // deterministic host to inspect.
+    return 'DENY';
   }
   if (type === 'INPUT_TEXT') {
     // Skyvern never receives candidate values or credentials. A separately

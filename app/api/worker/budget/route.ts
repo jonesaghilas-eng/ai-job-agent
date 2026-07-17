@@ -109,9 +109,9 @@ export async function POST(req: Request) {
           !body.model ||
           !Number.isFinite(body.maxUsd) ||
           body.maxUsd <= 0 ||
-          body.maxUsd > 0.03 ||
+          body.maxUsd > 0.005 ||
           body.vision !== true ||
-          body.node !== 'SKYVERN' ||
+          body.node !== 'VISION_SKYVERN' ||
           body.model !== NEXUS_VISION_MODEL
         ) {
           return NextResponse.json({ success: false, error: 'INVALID_VISION_RESERVATION' }, { status: 400 });
@@ -135,7 +135,7 @@ export async function POST(req: Request) {
       }
       const reservation = await prisma.budgetReservation.findFirst({
         where: { id: body.reservationId, user_id: body.userId },
-        select: { id: true, model: true, node: true },
+        select: { id: true, model: true, node: true, max_usd: true, status: true },
       });
       if (!reservation) {
         return NextResponse.json({ success: false, error: 'BUDGET_RESERVATION_NOT_OWNED' }, { status: 403 });
@@ -151,9 +151,10 @@ export async function POST(req: Request) {
         body.model !== reservation.model ||
         reservation.model !== NEXUS_VISION_MODEL ||
         reservation.node !== 'VISION_SKYVERN' ||
+        !['RESERVED', 'RECONCILED'].includes(reservation.status) ||
         !Number.isFinite(body.actualUsd) ||
         body.actualUsd < 0 ||
-        body.actualUsd > 10
+        body.actualUsd > reservation.max_usd
       ) {
         return NextResponse.json({ success: false, error: 'INVALID_BUDGET_RECONCILIATION' }, { status: 400 });
       }

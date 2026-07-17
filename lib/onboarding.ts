@@ -5,6 +5,11 @@ import { resolveLlmForUser } from './ai-tasks';
 import { prisma } from './db';
 import { parsePreferences, sanitizePreferences } from './preferences';
 import { createNode, deleteNode, getProfileNodes, ProfileKind } from './profile';
+import {
+  externalModelCandidateSnapshot,
+  syncCandidateMemory,
+  upsertCandidateFact,
+} from './profile-memory';
 import { INTAKE_FIELDS, type IntakeField } from './intake-fields';
 
 export { INTAKE_FIELDS, type IntakeField };
@@ -97,6 +102,38 @@ export async function saveIntake(user: User, answers: IntakeAnswers): Promise<vo
       await createNode({ userId: user.id, kind: s.kind, key: s.key, text: clean(s.text), source: ONBOARDING_SOURCE });
     }
   }
+
+  // The intake form is an explicit user confirmation, so its factual fields
+  // may enter canonical memory as verified truth. Preference-only answers stay
+  // in Preferences and free-form context never becomes an application fact.
+  // Sensitivity is enforced centrally by upsertCandidateFact, which keeps
+  // work authorization, availability, salary and languages host-only.
+  const confirmedFacts: Array<{ key: string; value?: string }> = [
+    { key: 'current_role', value: answers.current_role },
+    { key: 'experience_years', value: answers.seniority },
+    { key: 'industries_background', value: answers.industries_background },
+    { key: 'education_summary', value: answers.education },
+    { key: 'strengths', value: answers.strengths },
+    { key: 'achievements', value: answers.achievements },
+    { key: 'skills', value: answers.skills },
+    { key: 'soft_skills', value: answers.soft_skills },
+    { key: 'work_authorization', value: answers.work_authorization },
+    { key: 'availability', value: answers.availability },
+    { key: 'salary_expectation', value: answers.salary },
+    { key: 'languages', value: answers.languages },
+  ];
+  await Promise.all(
+    confirmedFacts
+      .filter((fact) => clean(fact.value))
+      .map((fact) => upsertCandidateFact({
+        userId: user.id,
+        key: fact.key,
+        value: clean(fact.value),
+        source: 'onboarding_manual',
+        verified: true,
+        confidence: 1,
+      })),
+  );
 }
 
 const strategySchema = z.object({
@@ -108,35 +145,37 @@ const strategySchema = z.object({
   positioning: z
     .string()
     .describe(
-      'A grounded positioning summary (3-5 sentences): how to truthfully present this candidate for these roles and what to emphasize — using ONLY their real CV and answers.',
+      'A grounded positioning summary (3-5 sentences) using only the supplied verified fact references.',
     ),
 });
 export type Strategy = z.infer<typeof strategySchema>;
 
 /**
- * Synthesize a grounded search & application strategy from the candidate's real
- * CV + intake answers. Sets the search queries the agent runs AND a positioning
- * summary injected into scoring + every cover letter. Strictly grounded: the
- * prompt forbids inventing anything not present in the inputs.
+ * Synthesize a grounded search strategy from verified, data-reduced fact refs.
+ * Raw CV text, free-form intake, identity and sensitive facts never cross the
+ * external model boundary.
  */
 export async function synthesizeStrategy(user: User): Promise<Strategy> {
   const llm = await resolveLlmForUser(user);
   if (!llm) throw new Error('No active API key — add one in Settings first.');
 
   const prefs = parsePreferences(user.preferences_json);
-  const nodes = await getProfileNodes(user.id);
-  const intake = nodes
-    .filter((n) => n.source === ONBOARDING_SOURCE)
-    .map((n) => `${n.key}: ${(n.value as { text?: string } | null)?.text ?? ''}`)
+  await syncCandidateMemory(user);
+  const candidateFacts = await externalModelCandidateSnapshot(user.id);
+  if (candidateFacts.length === 0) {
+    throw new Error('VERIFIED_CANDIDATE_FACTS_REQUIRED');
+  }
+  const factRefs = candidateFacts
+    .map((fact) => `[FACT ${fact.sourceId}] ${fact.canonicalKey}: ${fact.value}`)
     .join('\n');
 
   const { object } = await runObject(llm.cover, {
     schema: strategySchema,
     system:
-      "You are an expert Swedish career strategist. From the candidate's real CV and their own intake answers, decide (1) the best generic job-title search queries to find matching roles on a Swedish job board, and (2) a truthful positioning strategy. " +
-      'CRITICAL: ground everything ONLY in the provided CV and answers. Never invent skills, titles, or experience the candidate did not state. If they are changing careers, base the queries on their DESIRED roles but position them honestly using their real, transferable experience. Strictly respect anything they said must NOT be claimed about them.',
-    prompt: `CV:\n${user.cv_text || '(none provided)'}\n\nIntake answers:\n${intake || '(none)'}\n\nStated desired roles: ${prefs.queries.join(', ') || '(none)'}`,
-    tags: ['strategy'],
+      "You are an expert Swedish career strategist. From verified, data-reduced candidate fact references and explicit target roles, decide (1) the best generic job-title search queries for a Swedish job board and (2) a truthful positioning strategy. " +
+      'Ground every candidate statement only in a supplied FACT reference. Never infer or invent skills, titles, experience, credentials, traits, dates, legal status or achievements.',
+    prompt: `VERIFIED CANDIDATE FACT REFS:\n${factRefs.slice(0, 14_000)}\n\nSTATED TARGET ROLES:\n${prefs.queries.join(', ') || '(none)'}`,
+    tags: ['strategy_verified_facts_v2'],
     budget: { runId: 'adhoc-onboarding', node: 'STRATEGY' },
   });
 

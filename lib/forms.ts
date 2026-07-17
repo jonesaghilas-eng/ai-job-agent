@@ -1,250 +1,234 @@
-import { z } from 'zod';
 import type { User, Job } from '@prisma/client';
-import { runObject } from './ai';
-import { resolveLlmForUser } from './ai-tasks';
-import { selectRelevant, ProfileKind, getApplyProfile, nodeText, type ApplyProfile } from './profile';
-import { parsePreferences } from './preferences';
-import { resolveCandidateValue } from './profile-memory';
+import { prisma } from './db';
+import {
+  canonicalFactKey,
+  resolveVerifiedCandidateValue,
+  syncCandidateMemory,
+  verifiedCandidateSnapshot,
+  type VerifiedCandidateReference,
+  type VerifiedCandidateValue,
+} from './profile-memory';
+import {
+  assertCurrentGroundedDocument,
+  type DocumentProvenance,
+} from './grounded-documents';
 
 /**
- * AI form-field mapping for the browser worker.
+ * Host-side form mapping.
  *
- * The Railway worker extracts the raw fields off an application page and sends
- * them here; we map each to an answer grounded in the candidate's profile graph
- * + CV + the job. Keys and CV stay server-side — the worker only gets back
- * {name → value}. Unknown/uncertain fields are returned with an empty value so
- * the human fills them at the commit step.
+ * CandidateFact/CandidateAnswer are the only reusable application truth. The
+ * mapper is intentionally deterministic: models may help engines understand a
+ * page, but they never receive candidate values and never manufacture an
+ * answer. Missing facts are returned empty so the worker can create a
+ * task-bound waitpoint before any DOM write.
  */
 
 export interface FormField {
-  name: string; // selector or field name the worker can target
+  name: string;
   label?: string;
-  type?: string; // text | textarea | select | radio | checkbox | email | tel | ...
-  options?: string[]; // for select/radio
+  type?: string;
+  options?: string[];
   required?: boolean;
-  value?: string; // current value captured by the worker for resume without re-LLM
+  value?: string;
 }
 
-const answerSchema = z.object({
-  answers: z.array(
-    z.object({
-      name: z.string(),
-      value: z.string().describe('The answer; "" if unknown or it needs a human'),
-      confident: z.boolean(),
-      reason: z.string().optional().describe('Short reason when value is empty or uncertain'),
-    }),
-  ),
-});
-export type FormAnswers = z.infer<typeof answerSchema>;
+export interface GroundedFormAnswer {
+  name: string;
+  value: string;
+  confident: boolean;
+  reason?: string;
+  sourceKind?:
+    | VerifiedCandidateValue['sourceKind']
+    | 'GROUNDED_DOCUMENT'
+    | 'HOST_CREDENTIAL'
+    | 'HOST_POLICY';
+  sourceId?: string;
+  canonicalKey?: string;
+}
+
+export type FormAnswers = { answers: GroundedFormAnswer[] };
 
 function includesAny(haystack: string, needles: RegExp[]): boolean {
   return needles.some((needle) => needle.test(haystack));
 }
 
-function chooseOption(options: string[] | undefined, patterns: RegExp[]): string {
-  if (!options?.length) return '';
+function chooseMatchingOption(options: string[] | undefined, value: string): string {
+  const wanted = value.trim().toLocaleLowerCase('sv-SE');
+  if (!wanted || !options?.length) return '';
   const usable = options.filter((option) => option && !/^(choose|select|välj|--)/i.test(option.trim()));
-  return usable.find((option) => patterns.some((pattern) => pattern.test(option))) ?? '';
+  return usable.find((option) => option.trim().toLocaleLowerCase('sv-SE') === wanted)
+    ?? usable.find((option) => {
+      const candidate = option.trim().toLocaleLowerCase('sv-SE');
+      return candidate.includes(wanted) || wanted.includes(candidate);
+    })
+    ?? '';
 }
 
-const APPLY_PROFILE_ALIASES: Array<{ key: string; patterns: RegExp[]; reason: string }> = [
-  { key: 'email', patterns: [/e-?post/i, /e-?mail/i, /email/i, /mailadress/i], reason: 'apply_profile_email' },
-  { key: 'phone', patterns: [/telefon/i, /\btel\b/i, /phone/i, /mobile/i, /mobil/i, /contact number/i], reason: 'apply_profile_phone' },
-  { key: 'address', patterns: [/adress/i, /gatuadress/i, /\bstreet\b/i, /address/i], reason: 'apply_profile_address' },
-  { key: 'postal_code', patterns: [/postnummer/i, /postnr/i, /postal/i, /\bzip\b/i, /post\s*code/i], reason: 'apply_profile_postal_code' },
-  { key: 'city', patterns: [/\bort\b/i, /\bstad\b/i, /\bcity\b/i, /\btown\b/i, /hemort/i], reason: 'apply_profile_city' },
-  { key: 'municipality', patterns: [/kommun/i, /municipality/i], reason: 'apply_profile_municipality' },
-  { key: 'county', patterns: [/\blän\b/i, /region/i, /county/i], reason: 'apply_profile_county' },
-  { key: 'country', patterns: [/\bland\b/i, /\bcountry\b/i], reason: 'apply_profile_country' },
-  { key: 'date_of_birth', patterns: [/födelsedatum/i, /fodelsedatum/i, /birth\s*date/i, /date of birth/i, /\bdob\b/i], reason: 'apply_profile_date_of_birth' },
-  { key: 'personal_number', patterns: [/personnummer/i, /personal identity/i, /national id/i, /\bssn\b/i], reason: 'apply_profile_personal_number' },
-  { key: 'citizenship', patterns: [/medborgarskap/i, /citizenship/i], reason: 'apply_profile_citizenship' },
-  { key: 'work_authorization', patterns: [/arbetstillstånd/i, /arbetstillstand/i, /rätt att arbeta/i, /right to work/i, /eligible to work/i, /work permit/i], reason: 'apply_profile_work_authorization' },
-  { key: 'salary_expectation', patterns: [/löneanspråk/i, /\blön\b/i, /\blon\b/i, /\bsalary\b/i, /ersättning/i, /compensation/i, /pay expectation/i], reason: 'apply_profile_salary' },
-  { key: 'availability', patterns: [/tillgänglig/i, /tillganglig/i, /startdatum/i, /start\s*date/i, /available/i, /börja/i, /borja/i], reason: 'apply_profile_availability' },
-  { key: 'notice_period', patterns: [/uppsägningstid/i, /uppsagningstid/i, /notice period/i], reason: 'apply_profile_notice_period' },
-  { key: 'linkedin', patterns: [/linkedin/i], reason: 'apply_profile_linkedin' },
-  { key: 'portfolio', patterns: [/portfolio/i, /hemsida/i, /website/i, /webbsida/i], reason: 'apply_profile_portfolio' },
-  { key: 'github', patterns: [/github/i], reason: 'apply_profile_github' },
-  { key: 'driving_license', patterns: [/körkort/i, /korkort/i, /driving licen/i, /driver.?s licen/i], reason: 'apply_profile_driving_license' },
-  { key: 'education_level', patterns: [/utbildningsnivå/i, /education level/i, /highest education/i], reason: 'apply_profile_education_level' },
-  { key: 'degree', patterns: [/examen/i, /\bdegree\b/i, /program/i], reason: 'apply_profile_degree' },
-  { key: 'school', patterns: [/skola/i, /universitet/i, /university/i, /school/i], reason: 'apply_profile_school' },
-  { key: 'graduation_year', patterns: [/examensår/i, /graduation year/i, /year graduated/i], reason: 'apply_profile_graduation_year' },
-  { key: 'experience_years', patterns: [/år.*erfarenhet/i, /years.*experience/i, /experience.*years/i], reason: 'apply_profile_experience_years' },
-  { key: 'reference', patterns: [/referens/i, /\breference\b/i], reason: 'apply_profile_reference' },
-];
-
-function applyProfileAnswer(applyProfile: ApplyProfile, label: string): { value: string; reason: string } | null {
-  for (const alias of APPLY_PROFILE_ALIASES) {
-    const value = applyProfile[alias.key]?.trim();
-    if (value && includesAny(label, alias.patterns)) return { value, reason: alias.reason };
-  }
-  for (const [key, raw] of Object.entries(applyProfile)) {
-    const value = raw.trim();
-    const words = key.replace(/_/g, ' ').trim().toLowerCase();
-    if (value && words.length > 2 && label.includes(words)) return { value, reason: `apply_profile_${key}` };
-  }
-  return null;
-}
-
-function splitCandidateName(name?: string | null, email?: string | null): { fullName: string; firstName: string; lastName: string } {
-  const fallback = email?.split('@')[0]?.replace(/[._-]+/g, ' ') ?? '';
-  let parts = (name || '').trim().split(/\s+/).filter(Boolean);
-  const fallbackParts = fallback.split(/\s+/).filter(Boolean);
-  if (parts.length < 2 && fallbackParts.length >= 2) parts = fallbackParts;
-  const title = (value: string) => value ? value[0].toUpperCase() + value.slice(1) : value;
-  parts = parts.map((part) => /^[a-zåäö]+$/i.test(part) ? title(part.toLowerCase()) : part);
-  return { fullName: parts.join(' '), firstName: parts[0] ?? '', lastName: parts.slice(1).join(' ') };
-}
-
-function deterministicFormAnswers(
-  user: User,
-  fields: FormField[],
-  applyProfile: ApplyProfile,
-  opts: { applyAccountPassword?: string | null; failureReason?: string; memoryAnswers?: Record<string, string> } = {},
-): FormAnswers {
-  const prefs = parsePreferences(user.preferences_json);
-  const contactEmail = applyProfile.email || prefs.apply_account_email || user.gmail_email || user.email || '';
-  const { fullName, firstName, lastName } = splitCandidateName(user.name, contactEmail);
-  const cvPhone = user.cv_text.match(/(?:\+46|0046|0)\s?(?:\d[\s-]?){7,12}\d/)?.[0]?.replace(/\s+/g, ' ').trim() ?? '';
-  const phone = applyProfile.phone || prefs.apply_phone || cvPhone;
-  const links = user.cv_text.match(/https?:\/\/[^\s)]+/gi) ?? [];
-  const linkedin = applyProfile.linkedin || (links.find((link) => /linkedin/i.test(link)) ?? '');
-
+function splitName(value: string): { fullName: string; firstName: string; lastName: string } {
+  const parts = value.trim().split(/\s+/).filter(Boolean);
   return {
-    answers: fields.map((field) => {
-      const label = `${field.label ?? ''} ${field.name ?? ''}`.toLowerCase();
-      const type = (field.type ?? '').toLowerCase();
-      const optionsText = (field.options ?? []).join(' ');
-      const baseReason = opts.failureReason ?? 'needs_human';
-      const isMarketing = includesAny(label, [/newsletter/i, /nyhetsbrev/i, /marketing/i, /erbjudanden/i, /kampanj/i]);
-      const isConsent = includesAny(label, [/terms/i, /privacy/i, /gdpr/i, /consent/i, /villkor/i, /integritet/i, /personuppgift/i, /samtycke/i, /policy/i]);
-
-      const memoryAnswer = opts.memoryAnswers?.[field.name]?.trim();
-      if (memoryAnswer) {
-        if (field.options?.length) {
-          const option = field.options.find((candidate) => {
-            const normalizedCandidate = candidate.trim().toLowerCase();
-            const normalizedAnswer = memoryAnswer.toLowerCase();
-            return normalizedCandidate === normalizedAnswer || normalizedCandidate.includes(normalizedAnswer) || normalizedAnswer.includes(normalizedCandidate);
-          });
-          if (option) return { name: field.name, value: option, confident: true, reason: 'candidate_memory' };
-        } else {
-          return { name: field.name, value: memoryAnswer, confident: true, reason: 'candidate_memory' };
-        }
-      }
-
-      if (contactEmail && (type === 'email' || includesAny(label, [/e-?post/i, /e-?mail/i, /email/i, /mailadress/i]))) {
-        return { name: field.name, value: contactEmail, confident: true, reason: 'contact_email' };
-      }
-
-      const profileAnswer = applyProfileAnswer(applyProfile, label);
-      if (profileAnswer) {
-        if (field.options?.length) {
-          const exact = chooseOption(field.options, [new RegExp(`^${profileAnswer.value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i')]);
-          if (exact) return { name: field.name, value: exact, confident: true, reason: profileAnswer.reason };
-          const partial = field.options.find((option) => {
-            const opt = option.toLowerCase();
-            const val = profileAnswer.value.toLowerCase();
-            return opt.includes(val) || val.includes(opt);
-          });
-          if (partial) return { name: field.name, value: partial, confident: true, reason: profileAnswer.reason };
-        } else {
-          return { name: field.name, value: profileAnswer.value, confident: true, reason: profileAnswer.reason };
-        }
-      }
-
-      if (
-        opts.applyAccountPassword &&
-        (type === 'password' || includesAny(label, [/password/i, /lösenord/i, /bekräfta lösenord/i, /confirm password/i]))
-      ) {
-        return { name: field.name, value: opts.applyAccountPassword, confident: true, reason: 'apply_account_password' };
-      }
-
-      if (phone && (type === 'tel' || includesAny(label, [/telefon/i, /phone/i, /mobile/i, /mobil/i]))) {
-        return { name: field.name, value: phone, confident: true, reason: 'profile_phone' };
-      }
-
-      if (linkedin && includesAny(label, [/linkedin/i])) {
-        return { name: field.name, value: linkedin, confident: true, reason: 'profile_linkedin' };
-      }
-
-      if (firstName && includesAny(label, [/förnamn/i, /first\s*name/i, /given\s*name/i])) {
-        return { name: field.name, value: firstName, confident: true, reason: 'profile_name' };
-      }
-
-      if (lastName && includesAny(label, [/efternamn/i, /last\s*name/i, /surname/i, /family\s*name/i])) {
-        return { name: field.name, value: lastName, confident: true, reason: 'profile_name' };
-      }
-
-      if (
-        fullName &&
-        includesAny(label, [/namn/i, /\bname\b/i, /full\s*name/i, /fullständigt\s*namn/i]) &&
-        !includesAny(label, [/förnamn/i, /efternamn/i, /first/i, /last/i, /surname/i])
-      ) {
-        return { name: field.name, value: fullName, confident: true, reason: 'profile_name' };
-      }
-
-      if ((type === 'checkbox' || type === 'radio') && isConsent && !isMarketing) {
-        return { name: field.name, value: 'true', confident: true, reason: 'required_consent' };
-      }
-
-      if (field.options?.length && includesAny(label, [/source/i, /heard/i, /hittade/i, /kanal/i, /referrer/i, /where did you/i])) {
-        const value = chooseOption(field.options, [/Arbetsförmedlingen/i, /Arbetsformedlingen/i, /Platsbanken/i, /job board/i, /jobbportal/i, /other/i, /annat/i]);
-        if (value) return { name: field.name, value, confident: true, reason: 'application_source' };
-      }
-
-      if (includesAny(label, [/salary/i, /lön/i, /lon/i, /ersättning/i, /compensation/i, /pay expectation/i])) {
-        return { name: field.name, value: 'Enligt kollektivavtal eller enligt överenskommelse', confident: true, reason: 'standard_salary_expectation' };
-      }
-
-      if (includesAny(label, [/source/i, /heard/i, /hittade/i, /kanal/i, /referrer/i, /where did you/i, /var såg/i, /var sag/i])) {
-        return { name: field.name, value: 'Arbetsförmedlingen / Platsbanken', confident: true, reason: 'application_source' };
-      }
-
-      if (includesAny(label, [/work authorization/i, /right to work/i, /arbetstillstånd/i, /arbetstillstand/i, /rätt att arbeta/i, /ratt att arbeta/i])) {
-        return { name: field.name, value: '', confident: false, reason: 'unknown_work_authorization' };
-      }
-
-      if (includesAny(label, [/language/i, /språk/i, /sprak/i])) {
-        return { name: field.name, value: '', confident: false, reason: 'unknown_language' };
-      }
-
-      if (type === 'textarea' && includesAny(label, [/motivation/i, /cover letter/i, /personligt brev/i, /why/i, /varför/i, /varfor/i, /beskriv/i, /describe/i, /summary/i])) {
-        return { name: field.name, value: '', confident: false, reason: 'grounded_motivation_required' };
-      }
-
-      if (field.options?.length && isConsent && !isMarketing) {
-        const value = chooseOption(field.options, [/^yes$/i, /^ja$/i, /accept/i, /agree/i, /godkänner/i, /samtycker/i]);
-        if (value) return { name: field.name, value, confident: true, reason: 'required_consent_option' };
-      }
-
-      if (field.options?.length && includesAny(`${label} ${optionsText}`, [/newsletter/i, /nyhetsbrev/i, /marketing/i])) {
-        const value = chooseOption(field.options, [/^no$/i, /^nej$/i, /not/i, /inte/i]);
-        if (value) return { name: field.name, value, confident: true, reason: 'decline_marketing' };
-      }
-
-      return { name: field.name, value: '', confident: false, reason: baseReason };
-    }),
+    fullName: parts.join(' '),
+    firstName: parts[0] ?? '',
+    lastName: parts.slice(1).join(' '),
   };
 }
 
-function mergeDeterministicAnswers(aiAnswers: FormAnswers, deterministic: FormAnswers): FormAnswers {
-  const byName = new Map(aiAnswers.answers.map((answer) => [answer.name, answer]));
-  for (const fallback of deterministic.answers) {
-    const existing = byName.get(fallback.name);
-    if (!existing) {
-      aiAnswers.answers.push(fallback);
-      continue;
-    }
-    if (!existing.value && fallback.value) {
-      existing.value = fallback.value;
-      existing.confident = true;
-      existing.reason = fallback.reason;
-    }
+function answerFromReference(field: FormField, ref: VerifiedCandidateValue): GroundedFormAnswer {
+  const value = field.options?.length ? chooseMatchingOption(field.options, ref.value) : ref.value;
+  if (!value) {
+    return {
+      name: field.name,
+      value: '',
+      confident: false,
+      reason: 'verified_value_does_not_match_available_options',
+      sourceKind: ref.sourceKind,
+      sourceId: ref.sourceId,
+      canonicalKey: ref.canonicalKey,
+    };
   }
-  return aiAnswers;
+  return {
+    name: field.name,
+    value,
+    confident: true,
+    reason: 'verified_candidate_value',
+    sourceKind: ref.sourceKind,
+    sourceId: ref.sourceId,
+    canonicalKey: ref.canonicalKey,
+  };
+}
+
+function exactFact(snapshot: VerifiedCandidateReference[], key: string): VerifiedCandidateReference | null {
+  return snapshot.find((entry) =>
+    entry.sourceKind === 'VERIFIED_FACT' && entry.canonicalKey === key,
+  ) ?? null;
+}
+
+export function isSensitiveOrLegalField(field: FormField): boolean {
+  const text = `${field.label ?? ''} ${field.name ?? ''}`.toLocaleLowerCase('sv-SE');
+  return includesAny(text, [
+    /personnummer|national id|social security|\bssn\b|passport|passnummer/,
+    /date of birth|birth date|födelsedatum|fodelsedatum|\bage\b|ålder|alder|over 18|över 18/,
+    /work authorization|right to work|work permit|arbetstillstånd|arbetstillstand|rätt att arbeta|ratt att arbeta/,
+    /background check|criminal record|bakgrundskontroll|belastningsregister/,
+    /salary|compensation|pay expectation|löneanspråk|\blön\b|\blon\b/,
+    /availability|start date|notice period|tillgänglig|tillganglig|börja|borja|uppsägningstid|uppsagningstid/,
+    /language|språk|sprak/,
+    /citizenship|nationality|medborgarskap/,
+    /gender|sex|\bkön\b|\bkon\b|ethnicity|race|etnicitet|disability|funktionsnedsättning|funktionsnedsattning|veteran/,
+    /certify|attest|declare|juridiskt intyg|legal attestation/,
+  ]);
+}
+
+export async function mapVerifiedFormAnswers(args: {
+  userId: string;
+  fields: FormField[];
+  applyAccountPassword?: string | null;
+  groundedCoverLetter?: { id: string; text: string } | null;
+}): Promise<FormAnswers> {
+  const snapshot = await verifiedCandidateSnapshot(args.userId);
+  const name = exactFact(snapshot, 'name');
+  const names = splitName(name?.value ?? '');
+
+  const answers = await Promise.all(args.fields.map(async (field): Promise<GroundedFormAnswer> => {
+    const label = `${field.label ?? ''} ${field.name ?? ''}`.trim();
+    const lower = label.toLocaleLowerCase('sv-SE');
+    const type = (field.type ?? '').toLowerCase();
+    const empty = (reason: string): GroundedFormAnswer => ({
+      name: field.name,
+      value: '',
+      confident: false,
+      reason,
+    });
+
+    // Marketing is never accepted. Returning false is a policy action, not a
+    // factual assertion about the candidate.
+    if (includesAny(lower, [/newsletter|nyhetsbrev|marketing|erbjudanden|kampanj/])) {
+      return {
+        name: field.name,
+        value: 'false',
+        confident: true,
+        reason: 'decline_marketing',
+        sourceKind: 'HOST_POLICY',
+      };
+    }
+
+    // Terms/legal acceptance requires a separate versions-bound grant and is
+    // therefore never inferred by the truth mapper.
+    if (includesAny(lower, [/terms|privacy|gdpr|consent|villkor|integritet|personuppgift|samtycke|policy/])) {
+      return empty('terms_accept_grant_required');
+    }
+
+    if (
+      args.applyAccountPassword &&
+      (type === 'password' || includesAny(lower, [/password|lösenord|losenord/]))
+    ) {
+      return {
+        name: field.name,
+        value: args.applyAccountPassword,
+        confident: true,
+        reason: 'host_credential_ref',
+        sourceKind: 'HOST_CREDENTIAL',
+      };
+    }
+
+    if (
+      args.groundedCoverLetter &&
+      (type === 'textarea' || type === 'text') &&
+      includesAny(lower, [
+        /cover\s*letter/,
+        /application\s*letter/,
+        /motivation\s*letter/,
+        /personligt\s*brev/,
+        /ansökningsbrev|ansokningsbrev/,
+        /motivationsbrev/,
+      ])
+    ) {
+      return {
+        name: field.name,
+        value: args.groundedCoverLetter.text,
+        confident: true,
+        reason: 'current_grounded_cover_letter',
+        sourceKind: 'GROUNDED_DOCUMENT',
+        sourceId: args.groundedCoverLetter.id,
+        canonicalKey: 'cover_letter',
+      };
+    }
+
+    if (name && includesAny(lower, [/förnamn|fornamn|first\s*name|given\s*name/])) {
+      return answerFromReference(field, { ...name, value: names.firstName });
+    }
+    if (name && includesAny(lower, [/efternamn|last\s*name|surname|family\s*name/])) {
+      return answerFromReference(field, { ...name, value: names.lastName });
+    }
+    if (
+      name &&
+      includesAny(lower, [/full\s*name|fullständigt\s*namn|fullstandigt\s*namn|^namn\b|^name\b/]) &&
+      !includesAny(lower, [/förnamn|fornamn|efternamn|first|last|surname|company|företag|foretag|organization|organisation|reference|referens|manager|chef|contact person|kontaktperson/])
+    ) {
+      return answerFromReference(field, { ...name, value: names.fullName });
+    }
+
+    if (includesAny(lower, [
+      /reference|referens|manager|chef|supervisor|emergency|nödkontakt|nodkontakt/,
+      /(company|employer|arbetsgivare|school|university|skola|universitet|organization|organisation)\s*(name|email|e-?mail|phone|contact|namn|epost|telefon|kontakt)/,
+      /företagsnamn|foretagsnamn|organisationens namn/,
+      /recruiter|rekryterare|contact person|kontaktperson/,
+    ])) {
+      return empty('verified_third_party_contact_fact_required');
+    }
+
+    const resolved = await resolveVerifiedCandidateValue(args.userId, label);
+    if (resolved) return answerFromReference(field, resolved);
+
+    const canonical = canonicalFactKey(label);
+    return empty(
+      isSensitiveOrLegalField(field)
+        ? `verified_${canonical || 'sensitive'}_fact_required`
+        : `verified_${canonical || 'candidate'}_answer_required`,
+    );
+  }));
+
+  return { answers };
 }
 
 export async function mapFormFields(
@@ -255,60 +239,41 @@ export async function mapFormFields(
   secrets?: { applyAccountPassword?: string | null },
   runId?: string | null,
 ): Promise<FormAnswers> {
-  const llm = await resolveLlmForUser(user);
-  const applyProfile = await getApplyProfile(user);
-  const memoryEntries = await Promise.all(fields.map(async (field) => [
-    field.name,
-    await resolveCandidateValue(user.id, `${field.label ?? ''} ${field.name}`),
-  ] as const));
-  const memoryAnswers = Object.fromEntries(
-    memoryEntries.filter((entry): entry is readonly [string, string] => typeof entry[1] === 'string' && Boolean(entry[1])),
-  );
-  const deterministic = deterministicFormAnswers(user, fields, applyProfile, { applyAccountPassword: secrets?.applyAccountPassword, memoryAnswers });
-  const prefs = parsePreferences(user.preferences_json);
-  const contactEmail = applyProfile.email || prefs.apply_account_email || user.gmail_email || user.email || '(unknown)';
-  if (!llm) return deterministicFormAnswers(user, fields, applyProfile, {
-    applyAccountPassword: secrets?.applyAccountPassword,
-    failureReason: 'no_active_api_key',
-    memoryAnswers,
+  // Pull explicit local profile edits into CandidateFact first. CV/model
+  // extraction remains unverified and therefore cannot enter the snapshot.
+  await syncCandidateMemory(user);
+  const latestApplication = await prisma.application.findFirst({
+    where: { user_id: user.id, job_id: job.id },
+    orderBy: { timestamp: 'desc' },
+    select: { id: true, cover_letter: true, critique_json: true },
   });
-
-  const relevant = await selectRelevant({
-    userId: user.id,
-    jobText: `${job.title} ${job.company} ${job.description}`,
-    kind: ProfileKind.EXPERIENCE,
-    limit: 8,
-  });
-  const profile = relevant.map((r) => `- ${nodeText(r.node)}`).join('\n');
-
-  // Form mapping is a high-volume structured task. Use the fast/default model
-  // (e.g. DeepSeek V3) instead of the premium/reasoning lane; unknown answers are
-  // parked as waitpoints rather than guessed. Keep it under the worker API timeout
-  // and fall back to deterministic answers if the model is slow or unavailable.
-  const mapFieldsSignal = AbortSignal.timeout(55_000);
-  try {
-    const { object } = await runObject(llm.score, {
-      schema: answerSchema,
-      system:
-        'You fill job application forms from the candidate\'s real data. For each field, return the best answer grounded in provided CV/profile/contact data or conservative non-factual application defaults. Never invent credentials, licenses, degrees, employers, dates, availability, work authorization, identity, national IDs, references, or legal facts. For salary use “Enligt kollektivavtal eller enligt överenskommelse” when no exact expectation is known. For application source prefer Arbetsförmedlingen/Platsbanken when applicable. For custom screening you cannot truthfully infer, return an empty value, confident=false, and a short reason. Match select/radio answers to the given options exactly. For checkboxes, answer only when the label clearly describes consent/acknowledgement, marketing opt-out, or a fact present in the data.',
-      prompt:
-        `Job: ${job.title} @ ${job.company}\n${job.description}\n\n` +
-        `Application page context: ${JSON.stringify(pageContext ?? {})}\n\n` +
-        `Candidate contact — name: ${user.name || '(unknown)'}, email: ${contactEmail}\n\n` +
-        `Candidate reusable application info (authoritative when relevant):\n${JSON.stringify(applyProfile)}\n\n` +
-        `Candidate profile:\n${profile || user.cv_text}\n\nCV:\n${user.cv_text}\n\n` +
-        `Form fields (JSON):\n${JSON.stringify(fields)}`,
-      tags: ['form_map'],
-      signal: mapFieldsSignal,
-      budget: { runId: runId ?? 'adhoc-worker', node: 'FORM_MAP' },
-    });
-    return mergeDeterministicAnswers(object, deterministic);
-  } catch (error) {
-    console.warn('form_map structured output failed; using deterministic fallback:', error instanceof Error ? error.message : error);
-    return deterministicFormAnswers(user, fields, applyProfile, {
-      applyAccountPassword: secrets?.applyAccountPassword,
-      failureReason: 'ai_mapping_failed',
-      memoryAnswers,
-    });
+  let groundedCoverLetter: { id: string; text: string } | null = null;
+  if (latestApplication?.cover_letter && latestApplication.critique_json) {
+    try {
+      const audit = JSON.parse(latestApplication.critique_json) as {
+        provenance?: DocumentProvenance | null;
+      };
+      await assertCurrentGroundedDocument({
+        user,
+        job,
+        text: latestApplication.cover_letter,
+        provenance: audit.provenance,
+        artifactType: 'COVER_LETTER',
+      });
+      groundedCoverLetter = {
+        id: latestApplication.id,
+        text: latestApplication.cover_letter,
+      };
+    } catch {
+      // Manual/stale/ungrounded text is never copied into a browser form.
+    }
   }
+  void pageContext;
+  void runId;
+  return mapVerifiedFormAnswers({
+    userId: user.id,
+    fields,
+    applyAccountPassword: secrets?.applyAccountPassword,
+    groundedCoverLetter,
+  });
 }

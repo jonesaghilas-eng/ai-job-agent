@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.nexus.desktop.local</string>
+  <string>__NEXUS_LAUNCH_LABEL__</string>
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
@@ -15,6 +15,20 @@
     <string>true</string>
     <key>NEXT_PUBLIC_NEXUS_LOCAL_MODE</key>
     <string>true</string>
+    <key>NEXUS_STATE_DIR</key>
+    <string>__NEXUS_STATE_DIR__</string>
+    <key>NEXUS_LOCAL_PORT</key>
+    <string>__NEXUS_LOCAL_PORT__</string>
+    <key>NEXUS_LAUNCH_LABEL</key>
+    <string>__NEXUS_LAUNCH_LABEL__</string>
+    <key>NEXUS_AGENT_CRON_LABEL</key>
+    <string>__NEXUS_AGENT_CRON_LABEL__</string>
+    <key>NEXUS_ISOLATED_RUNTIME</key>
+    <string>__NEXUS_ISOLATED_RUNTIME__</string>
+    <key>AUTO_SOURCE_ENABLED</key>
+    <string>__AUTO_SOURCE_ENABLED__</string>
+    <key>AUTO_TRIGGER_EVERY_MS</key>
+    <string>__AUTO_TRIGGER_EVERY_MS__</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -25,8 +39,8 @@
   <key>ProcessType</key>
   <string>Background</string>
   <key>StandardOutPath</key>
-  <string>~/.nexus-data/desktop-service.out.log</string>
+  <string>__NEXUS_STATE_DIR__/desktop-service.out.log</string>
   <key>StandardErrorPath</key>
-  <string>~/.nexus-data/desktop-service.err.log</string>
+  <string>__NEXUS_STATE_DIR__/desktop-service.err.log</string>
 </dict>
 </plist>

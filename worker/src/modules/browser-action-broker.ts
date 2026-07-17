@@ -11,7 +11,8 @@ export type BrowserActionKind =
   | 'CV_UPLOAD'
   | 'PORTAL_ACCOUNT_CREATE'
   | 'TERMS_ACCEPT'
-  | 'FINAL_SUBMIT';
+  | 'FINAL_SUBMIT'
+  | 'EMAIL_SEND';
 
 export type SideEffectKind =
   | 'CV_UPLOAD'
@@ -31,13 +32,26 @@ export interface ProposedBrowserAction {
   grantToken?: string;
   description?: string;
   isFormSubmit?: boolean;
+  insideForm?: boolean;
+  hasPassword?: boolean;
+  hasEmail?: boolean;
+  hasApplicationControl?: boolean;
+  hasVerificationControl?: boolean;
+  hasStepIndicator?: boolean;
+  purpose?:
+    | 'OPEN_APPLICATION'
+    | 'NEXT_STEP'
+    | 'COOKIE_PREFERENCE'
+    | 'PORTAL_LOGIN'
+    | 'OPEN_PORTAL_ACCOUNT'
+    | 'VERIFICATION';
 }
 
 export interface LocalSideEffectGrant {
   token: string;
   kind: SideEffectKind;
   grantId: string;
-  intentId: string;
+  intentId?: string;
   userId: string;
   jobKey: string;
   taskId?: string;
@@ -51,10 +65,13 @@ export interface LocalSideEffectGrant {
   factHash: string | null;
   documentHash: string | null;
   snapshotHash: string;
-  quotaReservationId: string;
-  dayKey: string;
-  slot: number;
-  cap: number;
+  effectKey?: string;
+  targetHash?: string;
+  consentVersion?: string;
+  quotaReservationId?: string;
+  dayKey?: string;
+  slot?: number;
+  cap?: number;
   origin: string;
   ttlMs: number;
   issuedAt: number;
@@ -64,21 +81,6 @@ export interface LocalSideEffectGrant {
 type Resolver = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
 
 const BLOCKED_PORTS = new Set(['3210', '3000', '8000', '9222', '9223', '9515']);
-const KNOWN_ATS_SUFFIXES = [
-  'greenhouse.io',
-  'lever.co',
-  'teamtailor.com',
-  'myworkdayjobs.com',
-  'workday.com',
-  'smartrecruiters.com',
-  'successfactors.com',
-  'oraclecloud.com',
-  'jobylon.com',
-  'varbi.com',
-  'reachmee.com',
-  'talentech.io',
-];
-
 function normalizedHostname(value: string): string {
   return value.toLowerCase().replace(/\.$/, '');
 }
@@ -108,10 +110,6 @@ function stockholmDayKey(date: Date): string {
   }).formatToParts(date);
   const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((entry) => entry.type === type)?.value ?? '';
   return `${part('year')}-${part('month')}-${part('day')}`;
-}
-
-function matchesHostnameSuffix(hostname: string, suffix: string): boolean {
-  return hostname === suffix || hostname.endsWith(`.${suffix}`);
 }
 
 function isBlockedIpv4(address: string): boolean {
@@ -158,8 +156,11 @@ function parsePublicHttpUrl(raw: string): URL | null {
     if (url.username || url.password) return null;
     if (BLOCKED_PORTS.has(url.port)) return null;
     const hostname = normalizedHostname(url.hostname);
+    const ipHostname = hostname.startsWith('[') && hostname.endsWith(']')
+      ? hostname.slice(1, -1)
+      : hostname;
     if (!hostname || hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local')) return null;
-    if (net.isIP(hostname) && isBlockedIp(hostname)) return null;
+    if (net.isIP(ipHostname) && isBlockedIp(ipHostname)) return null;
     return url;
   } catch {
     return null;
@@ -180,8 +181,8 @@ export class BrowserActionBroker {
   private readonly taskId?: string;
   private readonly attempt?: number;
   private readonly workerId?: string;
-  private readonly initialHost: string;
-  private readonly allowedHosts = new Set<string>();
+  private readonly cancelEpoch?: number;
+  private readonly allowedOrigins = new Set<string>();
   private readonly resolver: Resolver;
   private readonly resolvedAddresses = new Map<string, { addresses: string[]; checkedAt: number }>();
   private readonly grants = new Map<SideEffectKind, LocalSideEffectGrant>();
@@ -193,39 +194,52 @@ export class BrowserActionBroker {
     taskId?: string;
     attempt?: number;
     workerId?: string;
+    cancelEpoch?: number;
     allowedOrigins?: string[];
     resolver?: Resolver;
   }) {
     const initial = parsePublicHttpUrl(args.applyUrl);
     if (!initial) throw new Error('UNSAFE_APPLY_ORIGIN');
-    this.initialHost = normalizedHostname(initial.hostname);
-    this.allowedHosts.add(this.initialHost);
+    this.allowedOrigins.add(initial.origin);
     for (const raw of args.allowedOrigins ?? []) {
       const parsed = parsePublicHttpUrl(raw);
-      if (parsed) this.allowedHosts.add(normalizedHostname(parsed.hostname));
+      if (parsed) this.allowedOrigins.add(parsed.origin);
     }
     this.userId = args.userId;
     this.jobKey = args.jobKey;
     this.taskId = args.taskId;
     this.attempt = args.attempt;
     this.workerId = args.workerId;
+    this.cancelEpoch = args.cancelEpoch;
     this.resolver = args.resolver ?? defaultResolver;
   }
 
   registerGrant(grant: LocalSideEffectGrant): void {
     const now = Date.now();
     const hash = /^[a-f0-9]{64}$/;
-    if (!grant.grantId || !grant.intentId || !grant.quotaReservationId) throw new Error('GRANT_IDENTITY_MISSING');
+    if (!grant.grantId) throw new Error('GRANT_IDENTITY_MISSING');
+    if (grant.kind === 'FINAL_SUBMIT' && (!grant.intentId || !grant.quotaReservationId)) {
+      throw new Error('GRANT_IDENTITY_MISSING');
+    }
     if (this.userId && grant.userId !== this.userId) throw new Error('GRANT_USER_MISMATCH');
     if (grant.jobKey !== this.jobKey) throw new Error('GRANT_JOB_MISMATCH');
     if (this.taskId && grant.taskId !== this.taskId) throw new Error('GRANT_TASK_MISMATCH');
     if (this.attempt !== undefined && grant.attempt !== this.attempt) throw new Error('GRANT_ATTEMPT_MISMATCH');
     if (this.workerId && grant.workerId !== this.workerId) throw new Error('GRANT_WORKER_MISMATCH');
+    if (this.cancelEpoch !== undefined && grant.cancelEpoch !== this.cancelEpoch) throw new Error('GRANT_CANCEL_EPOCH_MISMATCH');
     if (grant.ttlMs !== 45_000 || grant.expiresAt - grant.issuedAt !== grant.ttlMs) throw new Error('GRANT_TTL_INVALID');
     if (grant.issuedAt > now + 5_000 || grant.issuedAt < now - grant.ttlMs || grant.expiresAt <= now) throw new Error('GRANT_EXPIRY_INVALID');
-    if (!Number.isSafeInteger(grant.cap) || grant.cap < 1 || grant.cap > 3) throw new Error('GRANT_QUOTA_CAP_INVALID');
-    if (!Number.isSafeInteger(grant.slot) || grant.slot < 1 || grant.slot > grant.cap) throw new Error('GRANT_QUOTA_SLOT_INVALID');
-    if (grant.dayKey !== stockholmDayKey(new Date(grant.issuedAt))) throw new Error('GRANT_QUOTA_DAY_INVALID');
+    if (grant.kind === 'FINAL_SUBMIT') {
+      if (!Number.isSafeInteger(grant.cap) || Number(grant.cap) < 1 || Number(grant.cap) > 3) throw new Error('GRANT_QUOTA_CAP_INVALID');
+      if (!Number.isSafeInteger(grant.slot) || Number(grant.slot) < 1 || Number(grant.slot) > Number(grant.cap)) throw new Error('GRANT_QUOTA_SLOT_INVALID');
+      if (grant.dayKey !== stockholmDayKey(new Date(grant.issuedAt))) throw new Error('GRANT_QUOTA_DAY_INVALID');
+    } else if (!grant.effectKey
+      || !grant.targetHash
+      || !grant.consentVersion
+      || !hash.test(grant.effectKey)
+      || !hash.test(grant.targetHash)) {
+      throw new Error('GRANT_EFFECT_BINDING_INVALID');
+    }
     if (!hash.test(grant.policyHash)
       || (grant.factHash !== null && !hash.test(grant.factHash))
       || (grant.documentHash !== null && !hash.test(grant.documentHash))
@@ -239,7 +253,8 @@ export class BrowserActionBroker {
     }
     const origin = parsePublicHttpUrl(grant.origin);
     if (!origin || origin.protocol !== 'https:' || origin.origin !== grant.origin) throw new Error('GRANT_ORIGIN_INVALID');
-    const expectedSnapshotHash = hashSnapshot({
+    if (!this.allowedOrigins.has(grant.origin)) throw new Error('GRANT_ORIGIN_OUTSIDE_GRAPH');
+    const baseSnapshot = {
       userId: grant.userId,
       jobKey: grant.jobKey,
       taskId: grant.taskId ?? null,
@@ -253,22 +268,32 @@ export class BrowserActionBroker {
       factHash: grant.factHash,
       documentHash: grant.documentHash,
       origin: grant.origin,
-      quota: {
-        reservationId: grant.quotaReservationId,
-        dayKey: grant.dayKey,
-        slot: grant.slot,
-        cap: grant.cap,
-      },
-    });
+    };
+    const expectedSnapshotHash = grant.kind === 'FINAL_SUBMIT'
+      ? hashSnapshot({
+          ...baseSnapshot,
+          quota: {
+            reservationId: grant.quotaReservationId,
+            dayKey: grant.dayKey,
+            slot: grant.slot,
+            cap: grant.cap,
+          },
+        })
+      : hashSnapshot({
+          ...baseSnapshot,
+          effect: {
+            kind: grant.kind,
+            effectKey: grant.effectKey,
+            targetHash: grant.targetHash,
+            consentVersion: grant.consentVersion,
+          },
+        });
     if (expectedSnapshotHash !== grant.snapshotHash) throw new Error('GRANT_SNAPSHOT_HASH_MISMATCH');
     this.grants.set(grant.kind, grant);
   }
 
-  private hostAllowed(hostname: string): boolean {
-    if (this.allowedHosts.has(hostname)) return true;
-    // A transition into a known ATS is allowed, but it is pinned into this
-    // broker's graph only after DNS validation succeeds.
-    return KNOWN_ATS_SUFFIXES.some((suffix) => matchesHostnameSuffix(hostname, suffix));
+  private originAllowed(url: URL): boolean {
+    return this.allowedOrigins.has(url.origin);
   }
 
   private async validatePublicResolution(hostname: string): Promise<boolean> {
@@ -290,9 +315,8 @@ export class BrowserActionBroker {
     const url = parsePublicHttpUrl(rawUrl);
     if (!url) return 'DENY';
     const hostname = normalizedHostname(url.hostname);
-    if (!this.hostAllowed(hostname)) return 'DENY';
+    if (!this.originAllowed(url)) return 'DENY';
     if (!(await this.validatePublicResolution(hostname))) return 'DENY';
-    this.allowedHosts.add(hostname);
     return 'ALLOW';
   }
 
@@ -300,17 +324,44 @@ export class BrowserActionBroker {
     const url = parsePublicHttpUrl(rawUrl);
     if (!url) return 'DENY';
     const hostname = normalizedHostname(url.hostname);
-    if (!this.hostAllowed(hostname)) return 'DENY';
+    if (!this.originAllowed(url)) return 'DENY';
     return (await this.validatePublicResolution(hostname)) ? 'ALLOW' : 'DENY';
   }
 
   async authorize(action: ProposedBrowserAction): Promise<BrowserActionDecision> {
     if (action.kind === 'NAVIGATE') return action.url ? this.authorizeNavigation(action.url) : 'DENY';
+    const current = parsePublicHttpUrl(action.currentUrl ?? '');
+    if ((action.kind === 'SCROLL' || action.kind === 'CLICK' || action.kind === 'FILL')
+      && (!current || !this.originAllowed(current))) return 'DENY';
     if (action.kind === 'SCROLL') return 'ALLOW';
     if (action.kind === 'CLICK') {
       const description = (action.description ?? '').toLowerCase();
       if (!description) return 'DENY';
-      if (action.isFormSubmit) return 'DENY';
+      if (action.purpose === 'PORTAL_LOGIN') {
+        if (action.hasApplicationControl
+          || !action.hasPassword
+          || !/(log in|login|sign in|logga in|fortsätt|continue)/i.test(description)) return 'DENY';
+        return 'HOST_HANDLED';
+      }
+      if (action.purpose === 'VERIFICATION') {
+        if (!action.hasVerificationControl
+          || !/(verify|confirm|continue|submit|verifiera|bekräfta|fortsätt|skicka|logga in)/i.test(description)) return 'DENY';
+        return 'HOST_HANDLED';
+      }
+      if (action.purpose === 'NEXT_STEP') {
+        if (!/(next|continue|fortsätt|nästa|proceed|save and continue|spara och fortsätt|vidare)/i.test(description)) return 'DENY';
+        if (action.isFormSubmit && !action.hasStepIndicator) return 'DENY';
+      } else if (action.isFormSubmit) {
+        return 'DENY';
+      }
+      if (action.purpose === 'OPEN_APPLICATION') {
+        if (action.insideForm || !/(apply|application|ansök|sök tjänsten|start application|ladda upp cv|submit cv|send cv)/i.test(description)) return 'DENY';
+      }
+      if (action.purpose === 'COOKIE_PREFERENCE'
+        && !/(necessary|nödvändig|nödvändiga|avvisa|neka|reject|decline)/i.test(description)) return 'DENY';
+      if (action.purpose === 'OPEN_PORTAL_ACCOUNT') {
+        if (action.insideForm || !/(create account|sign up|register|registrera|skapa konto|skapa profil|new account|nytt konto)/i.test(description)) return 'DENY';
+      }
       if (/(submit|send application|skicka (in )?ansökan|slutför ansökan|complete application|final|confirm application)/i.test(description)) return 'DENY';
       if (/(captcha|robot|bankid|two.?factor|2fa|mfa|verification code|verifieringskod)/i.test(description)) return 'DENY';
       if (/(newsletter|marketing|nyhetsbrev|erbjudanden|kampanj)/i.test(description)) return 'DENY';
@@ -319,8 +370,13 @@ export class BrowserActionBroker {
     }
     if (action.kind === 'FILL') {
       const type = (action.fieldType ?? '').toLowerCase();
-      if (/password|otp|one.?time|personnummer|national.?id|bankid|secret|credential/.test(type)) return 'HOST_HANDLED';
-      return action.valueRef ? 'ALLOW' : 'DENY';
+      const valueRef = action.valueRef ?? '';
+      const factRef = /^FactRef(?::[A-Za-z0-9_.:-]{1,240}|\([A-Za-z0-9_.:-]{1,240}\))$/.test(valueRef);
+      const credentialRef = /^CredentialRef(?::[A-Za-z0-9_.:-]{1,240}|\([A-Za-z0-9_.:-]{1,240}\))$/.test(valueRef);
+      if (/password|otp|one.?time|personnummer|national.?id|bankid|secret|credential|verification|verifieringskod/.test(type)) {
+        return factRef || credentialRef ? 'HOST_HANDLED' : 'DENY';
+      }
+      return factRef ? 'ALLOW' : 'DENY';
     }
     const grantKind = action.kind as SideEffectKind;
     const grant = this.grants.get(grantKind);

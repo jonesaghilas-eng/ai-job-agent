@@ -14,10 +14,25 @@ process.env.STAGEHAND_LOCAL_OWNED = 'true';
 process.env.STAGEHAND_PREPARE_DEADLINE_MS = '25';
 process.env.STAGEHAND_ABORT_GRACE_MS = '25';
 process.env.OPENROUTER_API_KEY = 'openrouter-host-test-key';
+process.env.NEXUS_RELEASE_ID = 'nexus-stagehand-security-test';
+process.env.NEXUS_CONFIG_HASH = 'c'.repeat(64);
 const TEST_PROFILE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-stagehand-security-'));
 process.env.USER_DATA_DIR = TEST_PROFILE_DIR;
 
-globalThis.fetch = (async () => Response.json({ success: true })) as typeof fetch;
+globalThis.fetch = (async (input, init) => {
+  if (String(input).includes('/api/worker/external-agent-runs')) {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { action?: string };
+    const status = body.action === 'create'
+      ? 'PENDING'
+      : body.action === 'start'
+        ? 'RUNNING'
+        : body.action === 'complete'
+          ? 'COMPLETED'
+          : 'RUNNING';
+    return Response.json({ success: true, run: { id: 'external-stagehand-test', status } });
+  }
+  return Response.json({ success: true });
+}) as typeof fetch;
 
 const stagehandModule = await import('./stagehand.js');
 const { flushReports } = await import('./reporter.js');
@@ -44,6 +59,9 @@ function item(): QueueItem {
   return {
     applyTaskId: 'task-stagehand-security',
     applyRunId: 'run-stagehand-security',
+    workerId: 'worker-stagehand-security',
+    attemptCount: 1,
+    cancelEpoch: 0,
     userId: 'user-stagehand-security',
     jobKey: 'job-stagehand-security',
     applyUrl: 'https://jobs.example.test/apply',
@@ -65,6 +83,12 @@ function item(): QueueItem {
       magic_link: 'https://auth.example.test/callback?token=SENTINEL-TOKEN',
     },
     modelGatewayAuthorized: true,
+    browserLeaseId: 'lease-stagehand-security',
+    browserFenceToken: 'fence-stagehand-security',
+    browserLeaseGeneration: 1,
+    policyHash: 'a'.repeat(64),
+    factHash: 'b'.repeat(64),
+    documentHash: null,
   };
 }
 

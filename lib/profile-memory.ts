@@ -55,11 +55,20 @@ for (const [key, aliases] of Object.entries(ALIASES)) {
 }
 
 export function canonicalFactKey(label: string): string {
+  const raw = label.trim().toLowerCase();
+  // Internal canonical keys must remain stable. Running identifiers such as
+  // `education_<node-id>` through natural-language alias matching could
+  // collapse them into the generic `degree` fact and destroy provenance.
+  if (/^[a-z0-9]+(?:_[a-z0-9-]+)+$/.test(raw)) return raw.slice(0, 120);
   const clean = normalize(label);
   const exact = aliasToKey.get(clean);
   if (exact) return exact;
-  for (const [alias, key] of aliasToKey) {
-    if (clean.includes(alias) || alias.includes(clean)) return key;
+  const padded = ` ${clean} `;
+  const containedAliases = [...aliasToKey.entries()]
+    .filter(([alias]) => alias.length >= 3 && padded.includes(` ${alias} `))
+    .sort(([left], [right]) => right.length - left.length);
+  if (containedAliases[0]) {
+    return containedAliases[0][1];
   }
   return clean.replace(/\s+/g, '_').slice(0, 120);
 }
@@ -68,7 +77,7 @@ export function canonicalAnswerKey(question: string): string {
   return crypto.createHash('sha256').update(normalize(question)).digest('hex').slice(0, 24);
 }
 
-function textValue(value: unknown): string | null {
+export function candidateTextValue(value: unknown): string | null {
   if (typeof value === 'string') return value.trim() || null;
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
@@ -147,7 +156,7 @@ export async function upsertCandidateAnswer(args: {
   verified?: boolean;
   confidence?: number;
   sensitivity?: string;
-}) {
+}, db: Pick<Prisma.TransactionClient, 'candidateAnswer'> = prisma) {
   const key = canonicalAnswerKey(args.question);
   const answer = typeof args.answer === 'string' ? { text: args.answer.trim() } : args.answer;
   const verified = effectiveVerified(args.source, args.verified);
@@ -155,11 +164,11 @@ export async function upsertCandidateAnswer(args: {
   const sensitivity = protectedSensitivity === 'NORMAL'
     ? (args.sensitivity ?? 'NORMAL')
     : protectedSensitivity;
-  const existing = await prisma.candidateAnswer.findUnique({
+  const existing = await db.candidateAnswer.findUnique({
     where: { user_id_key: { user_id: args.userId, key } },
   });
   if (existing?.verified && !verified) return existing;
-  return prisma.candidateAnswer.upsert({
+  return db.candidateAnswer.upsert({
     where: { user_id_key: { user_id: args.userId, key } },
     update: {
       canonical_question: args.question.trim(),
@@ -196,7 +205,7 @@ export async function syncCandidateMemory(user: User) {
   });
   const facts = new Map<string, { value: string; source: string; verified: boolean }>();
   const add = (key: string, value: unknown, source: string, verified: boolean) => {
-    const text = textValue(value);
+    const text = candidateTextValue(value);
     if (!text) return;
     const canonical = canonicalFactKey(key);
     const previous = facts.get(canonical);
@@ -217,20 +226,36 @@ export async function syncCandidateMemory(user: User) {
       add('degree', value.degree, 'profile_manual', true);
       add('graduation_year', value.graduation_year, 'profile_manual', true);
       add('education_level', value.level, 'profile_manual', true);
+      add(
+        `education_${node.id}`,
+        [value.degree, value.school, value.graduation_year, value.level]
+          .filter((part) => typeof part === 'string' && part.trim())
+          .join(' — '),
+        'profile_manual',
+        true,
+      );
     } else if (node.kind === 'work') {
       add('employer', value.employer, 'profile_manual', true);
       add('role', value.role, 'profile_manual', true);
       add('experience_years', value.years, 'profile_manual', true);
       add('work_description', value.description, 'profile_manual', true);
+      add(
+        `experience_${node.id}`,
+        [value.role, value.employer, value.years, value.description]
+          .filter((part) => typeof part === 'string' && part.trim())
+          .join(' — '),
+        'profile_manual',
+        true,
+      );
     }
   }
   const manualSkills = manual
     .filter((node) => node.kind === 'skill')
-    .map((node) => textValue(node.value && typeof node.value === 'object' ? (node.value as Record<string, unknown>).name : null))
+    .map((node) => candidateTextValue(node.value && typeof node.value === 'object' ? (node.value as Record<string, unknown>).name : null))
     .filter((value): value is string => Boolean(value));
   const manualLanguages = manual
     .filter((node) => node.kind === 'language')
-    .map((node) => textValue(node.value && typeof node.value === 'object' ? (node.value as Record<string, unknown>).name : null))
+    .map((node) => candidateTextValue(node.value && typeof node.value === 'object' ? (node.value as Record<string, unknown>).name : null))
     .filter((value): value is string => Boolean(value));
   if (manualSkills.length) add('skills', manualSkills.join(', '), 'profile_manual', true);
   if (manualLanguages.length) add('languages', manualLanguages.join(', '), 'profile_manual', true);
@@ -240,6 +265,26 @@ export async function syncCandidateMemory(user: User) {
   for (const [key, value] of Object.entries(prefs.apply_profile)) {
     add(key, value, 'profile_proposal', false);
   }
+
+  // Synchronization is authoritative for profile-section facts. If the user
+  // clears or deletes a formerly confirmed field, keeping the old canonical
+  // row verified would silently resurrect stale truth in later applications.
+  const currentManualFactKeys = [...facts.entries()]
+    .filter(([, fact]) => fact.source === 'profile_manual')
+    .map(([key]) => key);
+  await prisma.candidateFact.updateMany({
+    where: {
+      user_id: user.id,
+      source: 'profile_manual',
+      verified: true,
+      ...(currentManualFactKeys.length ? { key: { notIn: currentManualFactKeys } } : {}),
+    },
+    data: {
+      verified: false,
+      confidence: 0,
+      source: 'profile_manual_revoked',
+    },
+  });
 
   for (const [key, fact] of facts) {
     await upsertCandidateFact({
@@ -252,12 +297,33 @@ export async function syncCandidateMemory(user: User) {
     });
   }
   const manualAnswers = manual.filter((node) => node.kind === 'answer');
+  const currentManualAnswerKeys = manualAnswers.flatMap((node) => {
+    const value = node.value && typeof node.value === 'object' && !Array.isArray(node.value)
+      ? node.value as Record<string, unknown>
+      : {};
+    const question = String(node.key ?? value.question ?? '').trim();
+    const answer = candidateTextValue(value);
+    return question && answer ? [canonicalAnswerKey(question)] : [];
+  });
+  await prisma.candidateAnswer.updateMany({
+    where: {
+      user_id: user.id,
+      source: 'profile_manual',
+      verified: true,
+      ...(currentManualAnswerKeys.length ? { key: { notIn: currentManualAnswerKeys } } : {}),
+    },
+    data: {
+      verified: false,
+      confidence: 0,
+      source: 'profile_manual_revoked',
+    },
+  });
   for (const node of manualAnswers) {
     const value = node.value && typeof node.value === 'object' && !Array.isArray(node.value)
       ? node.value as Record<string, unknown>
       : {};
     const question = String(node.key ?? value.question ?? '').trim();
-    const answer = textValue(value);
+    const answer = candidateTextValue(value);
     if (!question || !answer) continue;
     await upsertCandidateAnswer({ userId: user.id, question, answer, source: 'profile_manual', verified: true, confidence: 1 });
   }
@@ -271,10 +337,133 @@ export type VerifiedCandidateValue = {
   canonicalKey: string;
 };
 
+export type VerifiedCandidateReference = VerifiedCandidateValue & {
+  sensitivity: string;
+  source: string;
+  aliases: string[];
+};
+
+/**
+ * Return the only application-ready candidate values. Legacy profile JSON,
+ * CV extraction and model proposals are deliberately absent. Values remain
+ * local to the host; callers that build external prompts must additionally use
+ * `externalModelCandidateSnapshot`, which excludes identity/contact and
+ * sensitive facts.
+ */
+export async function verifiedCandidateSnapshot(userId: string): Promise<VerifiedCandidateReference[]> {
+  const [facts, answers] = await Promise.all([
+    prisma.candidateFact.findMany({
+      where: { user_id: userId, verified: true },
+      orderBy: [{ sensitivity: 'asc' }, { key: 'asc' }],
+    }),
+    prisma.candidateAnswer.findMany({
+      where: { user_id: userId, verified: true },
+      orderBy: [{ use_count: 'desc' }, { key: 'asc' }],
+    }),
+  ]);
+
+  const result: VerifiedCandidateReference[] = [];
+  for (const fact of facts) {
+    const value = candidateTextValue(fact.value);
+    if (!value) continue;
+    result.push({
+      value,
+      sourceKind: 'VERIFIED_FACT',
+      sourceId: fact.id,
+      canonicalKey: fact.key,
+      sensitivity: fact.sensitivity,
+      source: fact.source,
+      aliases: Array.isArray(fact.aliases)
+        ? fact.aliases.filter((alias): alias is string => typeof alias === 'string')
+        : [],
+    });
+  }
+  for (const answer of answers) {
+    const value = candidateTextValue(answer.answer);
+    if (!value) continue;
+    result.push({
+      value,
+      sourceKind: 'VERIFIED_ANSWER',
+      sourceId: answer.id,
+      canonicalKey: answer.key,
+      sensitivity: answer.sensitivity,
+      source: answer.source,
+      aliases: [
+        answer.canonical_question,
+        ...(Array.isArray(answer.aliases)
+          ? answer.aliases.filter((alias): alias is string => typeof alias === 'string')
+          : []),
+      ],
+    });
+  }
+  return result;
+}
+
+export async function verifiedApplicationProfile(userId: string): Promise<Record<string, string>> {
+  const snapshot = await verifiedCandidateSnapshot(userId);
+  const profile: Record<string, string> = {};
+  for (const ref of snapshot) {
+    if (ref.sourceKind === 'VERIFIED_FACT') {
+      profile[ref.canonicalKey] = ref.value;
+      continue;
+    }
+    for (const alias of ref.aliases) {
+      const key = canonicalFactKey(alias);
+      if (key && !profile[key]) profile[key] = ref.value;
+    }
+  }
+  return profile;
+}
+
+const EXTERNAL_IDENTITY_KEYS = new Set([
+  'name',
+  'email',
+  'phone',
+  'address',
+  'postal_code',
+  'date_of_birth',
+  'personal_number',
+  'citizenship',
+]);
+
+function containsExternalModelRestrictedData(ref: VerifiedCandidateReference): boolean {
+  const key = ref.canonicalKey.toLowerCase();
+  const value = ref.value;
+  return (
+    /name|namn|email|mail|phone|telefon|mobile|mobil|address|adress|postal|postnummer|birth|fodelse|födelse|person|national.?id|passport|passnummer|citizen|medborg|authorization|arbetstill|salary|lön|lon|availability|tillgang|tillgäng|notice|uppsag|uppsäg|gender|kön|kon|ethnic|race|disab|funktions|veteran|legal|attest|background|bakgrund|language|språk|sprak/.test(key) ||
+    /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i.test(value) ||
+    /\b(?:19|20)?\d{6}[-+]?\d{4}\b/.test(value) ||
+    /\b(?:\+?\d[\s().-]?){8,}\d\b/.test(value) ||
+    /\b(?:otp|2fa|mfa|bankid|magic link|verifieringskod|engångskod)\b/i.test(value)
+  );
+}
+
+/**
+ * Data-reduced fact refs for document generation. No raw CV, identity/contact,
+ * HIGH/SENSITIVE value, OTP or legal/demographic answer crosses the model
+ * boundary. Identity/contact is injected locally after generation.
+ */
+export async function externalModelCandidateSnapshot(userId: string): Promise<VerifiedCandidateReference[]> {
+  const snapshot = await verifiedCandidateSnapshot(userId);
+  const identityValues = snapshot
+    .filter((ref) =>
+      ref.sourceKind === 'VERIFIED_FACT' && EXTERNAL_IDENTITY_KEYS.has(ref.canonicalKey),
+    )
+    .map((ref) => ref.value.trim().toLowerCase())
+    .filter((value) => value.length >= 4);
+  return snapshot.filter((ref) =>
+    ref.sourceKind === 'VERIFIED_FACT' &&
+    ref.sensitivity === 'NORMAL' &&
+    !EXTERNAL_IDENTITY_KEYS.has(ref.canonicalKey) &&
+    !containsExternalModelRestrictedData(ref) &&
+    !identityValues.some((identity) => ref.value.toLowerCase().includes(identity)),
+  );
+}
+
 export async function resolveVerifiedCandidateValue(userId: string, label: string): Promise<VerifiedCandidateValue | null> {
   const canonical = canonicalFactKey(label);
   const fact = await prisma.candidateFact.findUnique({ where: { user_id_key: { user_id: userId, key: canonical } } });
-  const factText = fact?.verified ? textValue(fact.value) : null;
+  const factText = fact?.verified ? candidateTextValue(fact.value) : null;
   if (factText && fact) return { value: factText, sourceKind: 'VERIFIED_FACT', sourceId: fact.id, canonicalKey: fact.key };
   const normalized = normalize(label);
   const answers = await prisma.candidateAnswer.findMany({
@@ -286,12 +475,15 @@ export async function resolveVerifiedCandidateValue(userId: string, label: strin
     const aliases = Array.isArray(answer.aliases) ? answer.aliases.filter((value): value is string => typeof value === 'string') : [];
     return [answer.canonical_question, ...aliases].some((question) => {
       const candidate = normalize(question);
-      return candidate === normalized || candidate.includes(normalized) || normalized.includes(candidate);
+      if (!candidate || !normalized) return false;
+      return candidate === normalized ||
+        ` ${candidate} `.includes(` ${normalized} `) ||
+        ` ${normalized} `.includes(` ${candidate} `);
     });
   });
   if (!match) return null;
   await prisma.candidateAnswer.update({ where: { id: match.id }, data: { use_count: { increment: 1 }, last_used_at: new Date() } });
-  const answer = textValue(match.answer);
+  const answer = candidateTextValue(match.answer);
   return answer ? { value: answer, sourceKind: 'VERIFIED_ANSWER', sourceId: match.id, canonicalKey: match.key } : null;
 }
 

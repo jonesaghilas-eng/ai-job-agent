@@ -268,7 +268,9 @@ model SubmissionIntent {
   in_flight_at    DateTime?
   verified_at     DateTime?
 
-  evidences SubmissionEvidence[]
+  evidences         SubmissionEvidence[]
+  sideEffectGrants  SideEffectGrant[]
+  quotaReservations SubmitQuotaReservation[]
 
   @@index([job_key])
   @@index([status])
@@ -280,19 +282,87 @@ model SubmissionIntent {
 // SubmissionIntent and provides structured proof that a submission was (or
 // wasn't) sent. Confidence and collection time allow weighted verification.
 model SubmissionEvidence {
-  id            String           @id @default(uuid())
-  user_id       String           @default("") // tenant owner
-  intent_id     String
-  intent        SubmissionIntent @relation(fields: [intent_id], references: [id], onDelete: Cascade)
-  evidence_type String // PORTAL_REF | THANK_YOU_PAGE | PORTAL_STATUS | GMAIL_MESSAGE | MANUAL
-  reference     String? // portal reference number, Gmail message-id, URL, etc.
-  confidence    Float            @default(0.0) // 0.0-1.0
-  raw_snapshot  String? // JSON: captured page text, headers, etc.
-  collected_at  DateTime         @default(now())
-  created_at    DateTime         @default(now())
+  id              String           @id @default(uuid())
+  user_id         String           @default("")
+  intent_id       String
+  intent          SubmissionIntent @relation(fields: [intent_id], references: [id], onDelete: Cascade)
+  grant_id        String?
+  grant           SideEffectGrant? @relation(fields: [grant_id], references: [id], onDelete: SetNull)
+  evidence_type   String
+  source          String           @default("UNKNOWN")
+  strength        String           @default("WEAK")
+  correlation_key String?
+  evidence_hash   String?
+  host_observed   Boolean          @default(false)
+  reference       String?
+  confidence      Float            @default(0.0)
+  raw_snapshot    String?
+  collected_at    DateTime         @default(now())
+  created_at      DateTime         @default(now())
 
   @@index([intent_id])
+  @@index([grant_id, strength])
   @@index([user_id])
+  @@unique([user_id, intent_id, evidence_hash])
+}
+
+model SideEffectGrant {
+  id                   String                  @id @default(uuid())
+  user_id              String
+  intent_id            String?
+  intent               SubmissionIntent?       @relation(fields: [intent_id], references: [id], onDelete: Cascade)
+  quota_reservation_id String?                 @unique
+  quotaReservation     SubmitQuotaReservation? @relation(fields: [quota_reservation_id], references: [id], onDelete: Restrict)
+  effect_key           String                  @unique
+  target_ref           String?
+  target_hash          String
+  consent_version      String
+  token_hash           String                  @unique
+  kind                 String                  @default("FINAL_SUBMIT")
+  status               String                  @default("ISSUED")
+  job_key              String
+  task_id              String?
+  attempt              Int?
+  worker_id            String?
+  lease_snapshot       String?
+  fence_snapshot       String?
+  cancel_epoch         Int?
+  policy_hash          String
+  fact_hash            String?
+  job_hash             String?
+  document_hash        String?
+  origin               String
+  snapshot_hash        String
+  ttl_ms               Int                     @default(45000)
+  issued_at            DateTime                @default(now())
+  expires_at           DateTime
+  consumed_at          DateTime?
+  completed_at         DateTime?
+  evidences            SubmissionEvidence[]
+
+  @@index([user_id, job_key, status, expires_at])
+  @@index([intent_id, status])
+  @@index([task_id, status])
+  @@index([user_id, kind, target_hash, status])
+}
+
+model SubmitQuotaReservation {
+  id           String           @id @default(uuid())
+  user_id      String
+  intent_id    String
+  intent       SubmissionIntent @relation(fields: [intent_id], references: [id], onDelete: Cascade)
+  day_key      String
+  slot         Int
+  daily_cap    Int
+  status       String           @default("RESERVED")
+  reserved_at  DateTime         @default(now())
+  committed_at DateTime?
+  grant        SideEffectGrant?
+
+  @@unique([user_id, intent_id])
+  @@unique([user_id, day_key, slot])
+  @@index([user_id, day_key, status])
+  @@index([intent_id, status])
 }
 
 // Durable autopilot layer for browser-based applications. One ApplyRun is the
@@ -332,6 +402,7 @@ model ApplyTask {
   phase              String?
   provider           String?
   attempt_count      Int       @default(0)
+  cancel_epoch       Int       @default(0)
   attempt_phase      String?
   phase_attempt_count Int      @default(0)
   phase_started_at   DateTime?
@@ -347,11 +418,51 @@ model ApplyTask {
   created_at         DateTime  @default(now())
   updated_at         DateTime  @updatedAt
 
+  externalAgentRuns ExternalAgentRun[]
+
   @@index([user_id, status])
   @@index([status, next_attempt_at])
   @@index([status, phase_deadline_at])
   @@index([job_id])
   @@index([apply_run_id])
+}
+
+model ExternalAgentRun {
+  id                    String     @id @default(uuid())
+  user_id               String
+  apply_task_id         String?
+  applyTask             ApplyTask? @relation(fields: [apply_task_id], references: [id], onDelete: SetNull)
+  job_key               String
+  attempt_key           String
+  engine                String     @default("playwright")
+  external_run_id       String?
+  status                String     @default("PENDING")
+  worker_id             String?
+  lease_snapshot        String?
+  fence_snapshot        String?
+  fence_generation      Int?
+  cancel_epoch          Int        @default(0)
+  policy_hash           String?
+  fact_hash             String?
+  document_hash         String?
+  release_id            String?
+  config_hash           String?
+  budget_reservation_id String?
+  budget_usd            Float      @default(0)
+  cost_usd              Float      @default(0)
+  deadline_at           DateTime?
+  heartbeat_at          DateTime?
+  cancel_requested      Boolean    @default(false)
+  result_json           Json?
+  error                 String?
+  created_at            DateTime   @default(now())
+  completed_at          DateTime?
+  updated_at            DateTime   @updatedAt
+
+  @@unique([user_id, engine, attempt_key])
+  @@index([user_id, status])
+  @@index([apply_task_id, status])
+  @@index([job_key, status])
 }
 
 // The single user-visible, goal-oriented assignment. Search, evaluation and
@@ -364,9 +475,10 @@ model AutopilotRun {
   instructions         String?
   deadline_at          DateTime?
   selection_policy     Json?
-  daily_verified_limit Int              @default(20)
-  budget_usd           Float            @default(0.15)
-  vision_budget_usd    Float            @default(0.03)
+  daily_verified_limit Int              @default(3)
+  budget_usd           Float            @default(0.01)
+  vision_budget_usd    Float            @default(0.005)
+  cancel_epoch         Int              @default(0)
   spent_usd            Float            @default(0)
   strategy_hash        String?
   strategy_json        Json?
@@ -500,6 +612,8 @@ model BrowserLease {
   user_id          String
   profile_key      String
   owner_task_id    String
+  fence_token      String   @unique
+  generation       Int      @default(0)
   engine           String   @default("STAGEHAND")
   status           String   @default("ACTIVE")
   cdp_url          String?
@@ -622,12 +736,53 @@ model SourceRun {
   id          String    @id @default(uuid())
   user_id     String    @default("") // tenant owner
   source      String
-  status      String // OK | FAILED
+  status      String // RUNNING | OK | FAILED | PROCESSING_FAILED
   fetched     Int       @default(0)
   error       String?
+  health      String    @default("HEALTHY")
+  error_code  String?
+  retry_at    DateTime?
+  query_key   String?
+  cursor      String?
+  next_cursor String?
   started_at  DateTime  @default(now())
   finished_at DateTime?
 
   @@index([source, started_at])
+  @@index([user_id])
+}
+
+model SourceCursorState {
+  id              String   @id @default(uuid())
+  user_id         String   @default("")
+  source          String
+  scope_id        String
+  query_key       String
+  cursor          String?
+  exhausted       Boolean  @default(false)
+  last_success_at DateTime?
+  created_at      DateTime @default(now())
+  updated_at      DateTime @updatedAt
+
+  @@unique([user_id, source, scope_id, query_key])
+  @@index([user_id, source, exhausted])
+}
+
+model SourceCircuitState {
+  id                   String   @id @default(uuid())
+  user_id              String   @default("")
+  source               String
+  state                String   @default("CLOSED")
+  consecutive_failures Int      @default(0)
+  retry_at             DateTime?
+  probe_lease_until    DateTime?
+  last_error_code      String?
+  last_success_at      DateTime?
+  last_failure_at      DateTime?
+  created_at           DateTime @default(now())
+  updated_at           DateTime @updatedAt
+
+  @@unique([user_id, source])
+  @@index([state, retry_at])
   @@index([user_id])
 }

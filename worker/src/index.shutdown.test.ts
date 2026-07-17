@@ -10,7 +10,7 @@ process.env.MAX_RETRIES = '0';
 process.env.STAGEHAND_ENABLED = 'false';
 process.env.MAINTENANCE_SWEEP_MS = '0';
 
-const { processJob, tick, shutdown } = await import('./index.js');
+const { WORKER_ID, processJob, tick, shutdown } = await import('./index.js');
 
 let fetchCalls: string[] = [];
 
@@ -77,6 +77,13 @@ describe('shutdown', () => {
     const fakeItem: QueueItem = {
       userId: 'user-shutdown',
       applyTaskId: 'task-shutdown',
+      applyRunId: 'run-shutdown',
+      workerId: WORKER_ID,
+      attemptCount: 1,
+      cancelEpoch: 0,
+      policyHash: 'a'.repeat(64),
+      factHash: 'b'.repeat(64),
+      documentHash: null,
       jobKey: 'test-job',
       applyUrl: 'https://example.com/job',
       title: 'Test',

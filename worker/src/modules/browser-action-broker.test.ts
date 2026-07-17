@@ -76,6 +76,59 @@ function makeGrant(overrides: Partial<LocalSideEffectGrant> = {}): LocalSideEffe
   return grant;
 }
 
+function makeGenericGrant(
+  kind: 'CV_UPLOAD' | 'PORTAL_ACCOUNT_CREATE' | 'TERMS_ACCEPT' | 'EMAIL_SEND',
+): LocalSideEffectGrant {
+  const issuedAt = Date.now();
+  const grant: LocalSideEffectGrant = {
+    token: `token-${kind}`,
+    kind,
+    grantId: `grant-${kind}`,
+    userId: 'user-1',
+    jobKey: 'job-1',
+    taskId: 'task-1',
+    attempt: 2,
+    workerId: 'worker-1',
+    leaseSnapshot: `v1:4:${'d'.repeat(64)}`,
+    fenceSnapshot: 'fence-1',
+    fenceGeneration: 4,
+    cancelEpoch: 0,
+    policyHash: 'a'.repeat(64),
+    factHash: 'b'.repeat(64),
+    documentHash: 'c'.repeat(64),
+    snapshotHash: '',
+    effectKey: 'e'.repeat(64),
+    targetHash: 'f'.repeat(64),
+    consentVersion: 'nexus-autonomy-v1',
+    origin: 'https://jobs.example.com',
+    ttlMs: 45_000,
+    issuedAt,
+    expiresAt: issuedAt + 45_000,
+  };
+  grant.snapshotHash = snapshotHash({
+    userId: grant.userId,
+    jobKey: grant.jobKey,
+    taskId: grant.taskId ?? null,
+    attempt: grant.attempt ?? null,
+    workerId: grant.workerId,
+    leaseSnapshot: grant.leaseSnapshot,
+    fenceSnapshot: grant.fenceSnapshot,
+    fenceGeneration: grant.fenceGeneration,
+    cancelEpoch: grant.cancelEpoch,
+    policyHash: grant.policyHash,
+    factHash: grant.factHash,
+    documentHash: grant.documentHash,
+    origin: grant.origin,
+    effect: {
+      kind: grant.kind,
+      effectKey: grant.effectKey,
+      targetHash: grant.targetHash,
+      consentVersion: grant.consentVersion,
+    },
+  });
+  return grant;
+}
+
 describe('BrowserActionBroker', () => {
   it('blocks local schemes, metadata and private/loopback destinations', async () => {
     const broker = new BrowserActionBroker({
@@ -96,22 +149,77 @@ describe('BrowserActionBroker', () => {
     }
   });
 
-  it('allows the initial origin and a public known ATS after DNS validation', async () => {
+  it('allows only explicit host-verified origins after DNS validation', async () => {
     const broker = new BrowserActionBroker({
       applyUrl: 'https://jobs.example.com/opening/1',
       jobKey: 'job-1',
+      allowedOrigins: ['https://company.teamtailor.com/jobs/1'],
       resolver: publicResolver,
     });
     assert.equal(await broker.authorize({ kind: 'NAVIGATE', url: 'https://jobs.example.com/opening/1' }), 'ALLOW');
     assert.equal(await broker.authorize({ kind: 'NAVIGATE', url: 'https://company.teamtailor.com/jobs/1' }), 'ALLOW');
+    assert.equal(await broker.authorize({ kind: 'NAVIGATE', url: 'https://attacker.teamtailor.com/jobs/1' }), 'DENY');
     assert.equal(await broker.authorizeNetworkRequest('https://collector.evil.example/steal'), 'DENY');
   });
 
   it('host-handles secret fields and denies raw values without a FactRef', async () => {
     const broker = new BrowserActionBroker({ applyUrl: 'https://jobs.example.com', jobKey: 'job-1', resolver: publicResolver });
-    assert.equal(await broker.authorize({ kind: 'FILL', fieldType: 'password', valueRef: 'CredentialRef:portal' }), 'HOST_HANDLED');
-    assert.equal(await broker.authorize({ kind: 'FILL', fieldType: 'text' }), 'DENY');
-    assert.equal(await broker.authorize({ kind: 'FILL', fieldType: 'text', valueRef: 'FactRef:fact-1' }), 'ALLOW');
+    const currentUrl = 'https://jobs.example.com/form';
+    assert.equal(await broker.authorize({ kind: 'FILL', currentUrl, fieldType: 'password', valueRef: 'CredentialRef:portal' }), 'HOST_HANDLED');
+    assert.equal(await broker.authorize({ kind: 'FILL', currentUrl, fieldType: 'text' }), 'DENY');
+    assert.equal(await broker.authorize({ kind: 'FILL', currentUrl, fieldType: 'text', valueRef: 'raw-value' }), 'DENY');
+    assert.equal(await broker.authorize({ kind: 'FILL', currentUrl, fieldType: 'text', valueRef: 'FactRef:fact-1' }), 'ALLOW');
+  });
+
+  it('permits only structurally bounded auth, verification and next-step form clicks', async () => {
+    const broker = new BrowserActionBroker({ applyUrl: 'https://jobs.example.com', jobKey: 'job-1', resolver: publicResolver });
+    const currentUrl = 'https://jobs.example.com/form';
+    assert.equal(await broker.authorize({
+      kind: 'CLICK',
+      currentUrl,
+      description: 'Log in',
+      insideForm: true,
+      isFormSubmit: true,
+      hasPassword: true,
+      hasApplicationControl: false,
+      purpose: 'PORTAL_LOGIN',
+    }), 'HOST_HANDLED');
+    assert.equal(await broker.authorize({
+      kind: 'CLICK',
+      currentUrl,
+      description: 'Continue',
+      insideForm: true,
+      isFormSubmit: true,
+      hasPassword: false,
+      purpose: 'PORTAL_LOGIN',
+    }), 'DENY');
+    assert.equal(await broker.authorize({
+      kind: 'CLICK',
+      currentUrl,
+      description: 'Verify',
+      insideForm: true,
+      isFormSubmit: true,
+      hasVerificationControl: true,
+      purpose: 'VERIFICATION',
+    }), 'HOST_HANDLED');
+    assert.equal(await broker.authorize({
+      kind: 'CLICK',
+      currentUrl,
+      description: 'Continue',
+      insideForm: true,
+      isFormSubmit: true,
+      hasStepIndicator: false,
+      purpose: 'NEXT_STEP',
+    }), 'DENY');
+    assert.equal(await broker.authorize({
+      kind: 'CLICK',
+      currentUrl,
+      description: 'Continue',
+      insideForm: true,
+      isFormSubmit: true,
+      hasStepIndicator: true,
+      purpose: 'NEXT_STEP',
+    }), 'ALLOW');
   });
 
   it('consumes a final-submit grant once and binds it to origin/task/attempt', async () => {
@@ -130,6 +238,40 @@ describe('BrowserActionBroker', () => {
     const action = { kind: 'FINAL_SUBMIT' as const, currentUrl: 'https://jobs.example.com/form', grantToken: grant.token };
     assert.equal(await broker.authorize(action), 'ALLOW');
     assert.equal(await broker.authorize(action), 'DENY');
+  });
+
+  it('host-handles every prepare-side effect exactly once with a bound grant', async () => {
+    for (const kind of ['CV_UPLOAD', 'PORTAL_ACCOUNT_CREATE', 'TERMS_ACCEPT', 'EMAIL_SEND'] as const) {
+      const broker = new BrowserActionBroker({
+        applyUrl: 'https://jobs.example.com/opening/1',
+        userId: 'user-1',
+        jobKey: 'job-1',
+        taskId: 'task-1',
+        attempt: 2,
+        workerId: 'worker-1',
+        cancelEpoch: 0,
+        resolver: publicResolver,
+      });
+      const action = { kind, currentUrl: 'https://jobs.example.com/form', grantToken: `token-${kind}` };
+      assert.equal(await broker.authorize(action), 'DENY');
+      broker.registerGrant(makeGenericGrant(kind));
+      assert.equal(await broker.authorize(action), 'HOST_HANDLED');
+      assert.equal(await broker.authorize(action), 'DENY');
+    }
+  });
+
+  it('invalidates a generic grant when the cancellation epoch changes', () => {
+    const broker = new BrowserActionBroker({
+      applyUrl: 'https://jobs.example.com/opening/1',
+      userId: 'user-1',
+      jobKey: 'job-1',
+      taskId: 'task-1',
+      attempt: 2,
+      workerId: 'worker-1',
+      cancelEpoch: 1,
+      resolver: publicResolver,
+    });
+    assert.throws(() => broker.registerGrant(makeGenericGrant('CV_UPLOAD')), /GRANT_CANCEL_EPOCH_MISMATCH/);
   });
 
   it('rejects a tampered capability snapshot and quota above the product cap', () => {
@@ -158,6 +300,14 @@ describe('BrowserActionBroker', () => {
     assert.equal(browserActionPolicyInternals.isBlockedIp('203.0.113.3'), true);
     assert.equal(browserActionPolicyInternals.isBlockedIp('2001:db8::1'), true);
     assert.equal(browserActionPolicyInternals.isBlockedIp('2606:4700:4700::1111'), false);
+    assert.throws(
+      () => new BrowserActionBroker({ applyUrl: 'https://[::1]/', jobKey: 'job-ipv6' }),
+      /UNSAFE_APPLY_ORIGIN/,
+    );
+    assert.throws(
+      () => new BrowserActionBroker({ applyUrl: 'https://[fc00::1]/', jobKey: 'job-ipv6' }),
+      /UNSAFE_APPLY_ORIGIN/,
+    );
   });
 
   it('pins a hostname to a stable public DNS answer and denies rebinding', async () => {

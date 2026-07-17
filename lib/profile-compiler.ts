@@ -3,8 +3,9 @@ import type { User } from '@prisma/client';
 import { runObject } from './ai';
 import { resolveLlmForUser } from './ai-tasks';
 import { prisma } from './db';
-import { parsePreferences, sanitizePreferences } from './preferences';
+import { externalPreferenceSummary, parsePreferences, sanitizePreferences } from './preferences';
 import { getProfileNodes, nodeText, getApplyProfile, type ApplyProfile } from './profile';
+import { externalModelCandidateSnapshot, syncCandidateMemory } from './profile-memory';
 
 const compiledProfileSchema = z.object({
   summary: z.string(),
@@ -32,6 +33,14 @@ export async function compileProfile(user: CompilableUser): Promise<CompiledProf
   const llm = await resolveLlmForUser(user);
   const applyProfile = await getApplyProfile(user as User);
   if (!llm) return compileProfileHeuristic(user, applyProfile, nodes.map(nodeText));
+  await syncCandidateMemory(user as User);
+  const candidateFacts = await externalModelCandidateSnapshot(user.id);
+  if (candidateFacts.length === 0) {
+    return compileProfileHeuristic(user, applyProfile, nodes.map(nodeText));
+  }
+  const factRefs = candidateFacts
+    .map((fact) => `[FACT ${fact.sourceId}] ${fact.canonicalKey}: ${fact.value}`)
+    .join('\n');
 
   try {
     // Profile compilation is a high-volume structured text task. Keep the
@@ -40,21 +49,13 @@ export async function compileProfile(user: CompilableUser): Promise<CompiledProf
     const { object } = await runObject(llm.search, {
       schema: compiledProfileSchema,
       system:
-        'Du är en svensk karriärstrateg. Bygg en kort, strukturerad kandidatprofil som förbättrar jobbsökning, scoring och personliga brev. ' +
-        'Var strikt sanningsenlig: använd bara CV, besvarade frågor och sparade profilfakta. Hitta aldrig på titlar, färdigheter, examen eller resultat. Skriv på svenska.',
+        'Du är en svensk karriärstrateg. Bygg en kort, strukturerad kandidatprofil som förbättrar jobbsökning och poängsättning. ' +
+        'Använd endast de verifierade, datareducerade kandidatreferenserna och de uttryckliga sökpreferenserna. Hitta aldrig på titlar, färdigheter, examen, egenskaper eller resultat. Skriv på svenska.',
       prompt: [
-        `CV:\n${(user.cv_text ?? '').slice(0, 7000) || '(saknas)'}`,
-        `SPARADE PROFILFAKTA:\n${nodes.map(nodeText).filter(Boolean).slice(0, 80).join('\n') || '(saknas)'}`,
-        `MÅLROLLER: ${prefs.queries.join(', ') || '(inte angivet)'}`,
-        `PLATSER: ${prefs.locations.join(', ') || '(inte angivet)'}`,
-        `SPRÅK: ${prefs.languages.join(', ') || '(inte angivet)'}`,
-        `DEALBREAKERS: ${prefs.exclude_keywords.join(', ') || '(inga)'}`,
-        `MÅSTE FINNAS: ${prefs.must_have.join(', ') || '(inga)'}`,
-        `POSITIONERING: ${prefs.strategy || '(saknas)'}`,
-        `FÅR INTE PÅSTÅS: ${prefs.must_not_claim || '(inget angivet)'}`,
-        `TON: ${prefs.tone || 'professionell och mänsklig'}`,
+        `VERIFIERADE KANDIDATREFERENSER:\n${factRefs.slice(0, 14_000)}`,
+        `ICKE-KÄNSLIGA SÖKPREFERENSER:\n${externalPreferenceSummary(prefs).slice(0, 8_000)}`,
       ].join('\n\n'),
-      tags: ['profile_compile_restored'],
+      tags: ['profile_compile_verified_facts_v2'],
       budget: { runId: 'adhoc-profile', node: 'PROFILE_COMPILE' },
     });
     return object;

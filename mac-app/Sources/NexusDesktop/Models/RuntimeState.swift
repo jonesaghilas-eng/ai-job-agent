@@ -2,6 +2,7 @@ import Foundation
 
 enum RuntimeState: Equatable {
   case starting(message: String)
+  case paused(message: String)
   case ready
   case unavailable(message: String)
 

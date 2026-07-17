@@ -3,19 +3,26 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.nexus.agent-cron</string>
+  <string>__NEXUS_AGENT_CRON_LABEL__</string>
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
     <string>__NEXUS_REPO__/mac-app/nexus-agent-cron.sh</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>NEXUS_STATE_DIR</key>
+    <string>__NEXUS_STATE_DIR__</string>
+    <key>NEXUS_LOCAL_PORT</key>
+    <string>__NEXUS_LOCAL_PORT__</string>
+  </dict>
   <key>StartInterval</key>
   <integer>14400</integer>
   <key>RunAtLoad</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>~/.nexus-data/cron-stdout.log</string>
+  <string>__NEXUS_STATE_DIR__/cron-stdout.log</string>
   <key>StandardErrorPath</key>
-  <string>~/.nexus-data/cron-stderr.log</string>
+  <string>__NEXUS_STATE_DIR__/cron-stderr.log</string>
 </dict>
 </plist>

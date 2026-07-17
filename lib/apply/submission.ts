@@ -5,6 +5,12 @@ import { recordEvent, JobEventType } from '../events';
 import { hasResolvedWaitpoint, WaitpointKind } from '../waitpoint';
 import { parsePreferences } from '../preferences';
 import { getAutonomyPolicy, canPerformRight, policyHash as autonomyPolicyHash } from '../autonomy/policy';
+import {
+  jobSnapshotHash,
+  verifiedCandidateSnapshotHash,
+} from './snapshot-hashes';
+import { submissionDocumentHash } from './document-snapshot';
+import { resolveCurrentCvUpload } from './cv-artifact';
 
 /**
  * Irreversible submission boundary.
@@ -60,6 +66,7 @@ export type FinalSubmitGrant = {
   cancelEpoch: number | null;
   policyHash: string;
   factHash: string | null;
+  jobHash: string;
   documentHash: string | null;
   snapshotHash: string;
   quotaReservationId: string;
@@ -146,6 +153,7 @@ type GrantRow = {
   cancel_epoch: number | bigint | null;
   policy_hash: string;
   fact_hash: string | null;
+  job_hash: string | null;
   document_hash: string | null;
   origin: string;
   snapshot_hash: string;
@@ -178,6 +186,7 @@ type Snapshot = {
   cancelEpoch: number | null;
   policyHash: string;
   factHash: string | null;
+  jobHash: string;
   documentHash: string | null;
   origin: string;
 };
@@ -206,6 +215,27 @@ function sha256(value: string): string {
 
 function hashSnapshot(value: unknown): string {
   return sha256(JSON.stringify(canonical(value)));
+}
+
+function recordValue(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+export function isExactSubmitWaitpointBinding(
+  promptValue: unknown,
+  resolutionValue: unknown,
+  snapshot: Pick<Snapshot, 'taskId' | 'attempt' | 'cancelEpoch'>,
+): boolean {
+  if (!snapshot.taskId || snapshot.attempt === null || snapshot.cancelEpoch === null) return false;
+  const prompt = recordValue(promptValue);
+  const resolution = recordValue(resolutionValue);
+  return resolution.confirmed === true
+    && prompt.taskId === snapshot.taskId
+    && prompt.attemptCount === snapshot.attempt
+    && prompt.cancelEpoch === snapshot.cancelEpoch
+    && prompt.attemptKey === `${snapshot.taskId}:${snapshot.attempt}:${snapshot.cancelEpoch}`;
 }
 
 function encodeLeaseSnapshot(fenceToken: string, generation: number): string {
@@ -394,7 +424,7 @@ export function classifySubmissionEvidence(
       ? sha256(safeValue)
       : '';
   const jobBound = correlationKey === jobKey || correlationKey === sha256(jobKey);
-  const hostObserved = ['HOST_NETWORK', 'HOST_DOM', 'PORTAL_APPLICATION_LIST', 'GMAIL_API', 'HUMAN'].includes(source);
+  const hostObserved = ['HOST_NETWORK', 'HOST_DOM', 'PORTAL_APPLICATION_LIST', 'GMAIL_API'].includes(source);
 
   let strength: EvidenceStrength = 'WEAK';
   if (hostObserved && jobBound && contentDigest && !WEAK_EVIDENCE_TYPES.has(type)) {
@@ -402,7 +432,6 @@ export function classifySubmissionEvidence(
       (source === 'HOST_NETWORK' && type === 'SUBMISSION_RECEIPT')
       || (source === 'PORTAL_APPLICATION_LIST' && type === 'PORTAL_APPLICATION_ID')
       || (source === 'GMAIL_API' && type === 'GMAIL_RECEIPT')
-      || (source === 'HUMAN' && type === 'MANUAL_CONFIRMATION')
     ) {
       strength = 'STRONG';
     } else if (
@@ -444,10 +473,21 @@ export function submissionEvidenceQualification(
 
 async function ensureIntent(jobKey: string, mode: SubmissionMode): Promise<SubmissionIntent> {
   const idempotency_key = submissionKey(jobKey);
+  const job = await prisma.job.findUnique({
+    where: { id: jobKey },
+    select: { user_id: true },
+  });
+  if (!job?.user_id) throw new Error('SUBMISSION_JOB_OWNER_REQUIRED');
   return prisma.submissionIntent.upsert({
     where: { idempotency_key },
     update: {},
-    create: { job_key: jobKey, idempotency_key, mode, status: 'PREPARED' },
+    create: {
+      user_id: job.user_id,
+      job_key: jobKey,
+      idempotency_key,
+      mode,
+      status: 'PREPARED',
+    },
   });
 }
 
@@ -511,6 +551,13 @@ async function finalizeVerified(intent: SubmissionIntent, externalRef?: string):
           WHERE "id" = ${grant.quota_reservation_id}
         `);
       }
+      await tx.$executeRaw(Prisma.sql`
+        UPDATE "SubmitQuotaReservation"
+        SET "status" = 'COMMITTED', "committed_at" = ${new Date()}
+        WHERE "user_id" = ${intent.user_id}
+          AND "intent_id" = ${intent.id}
+          AND "status" IN ('RESERVED', 'POSSIBLY_COMMITTED')
+      `);
       await tx.jobEvent.create({
         data: {
           job_key: intent.job_key,
@@ -539,7 +586,7 @@ export async function submitWithBoundary(args: {
 
   if (intent.status === 'VERIFIED') return { status: 'ALREADY_VERIFIED', intent };
 
-  if (intent.status === 'IN_FLIGHT' || intent.status === 'SUBMIT_UNVERIFIED') {
+  if (['IN_FLIGHT', 'RECOVERING', 'SUBMIT_UNVERIFIED'].includes(intent.status)) {
     if (!args.verify) return { status: 'NEEDS_VERIFICATION', intent };
     const check = await args.verify();
     if (check.landed && check.externalRef) {
@@ -547,15 +594,9 @@ export async function submitWithBoundary(args: {
       return { status: 'VERIFIED', intent: done, externalRef: done.external_ref ?? undefined };
     }
     if (check.landed) return { status: 'NEEDS_VERIFICATION', intent };
-    const reclaim = await prisma.submissionIntent.updateMany({
-      where: { id: intent.id, status: 'IN_FLIGHT' },
-      data: { status: 'RECOVERING' },
-    });
-    if (reclaim.count === 0) {
-      const fresh = await prisma.submissionIntent.findUniqueOrThrow({ where: { id: intent.id } });
-      if (fresh.status === 'VERIFIED') return { status: 'ALREADY_VERIFIED', intent: fresh };
-      return { status: 'NEEDS_VERIFICATION', intent: fresh };
-    }
+    // A negative/empty verifier is not proof that an earlier external send did
+    // not land. Never convert uncertainty into authority to send again.
+    return { status: 'NEEDS_VERIFICATION', intent };
   }
 
   if (args.mode === 'BROWSER_ASSISTED') {
@@ -563,28 +604,47 @@ export async function submitWithBoundary(args: {
     if (!committed) return { status: 'BLOCKED_NO_COMMIT', intent };
   }
 
-  if (intent.status !== 'IN_FLIGHT') {
-    const claim = await prisma.submissionIntent.updateMany({
+  const quota = await prisma.$transaction(async (tx) => {
+    const claim = await tx.submissionIntent.updateMany({
       where: { id: intent.id, status: { in: ['PREPARED', 'FAILED'] } },
-      data: { status: 'IN_FLIGHT', in_flight_at: new Date() },
+      data: { status: 'IN_FLIGHT', in_flight_at: new Date(), last_error: null },
     });
-    if (claim.count === 0) {
-      const fresh = await prisma.submissionIntent.findUniqueOrThrow({ where: { id: intent.id } });
-      if (fresh.status === 'VERIFIED') return { status: 'ALREADY_VERIFIED', intent: fresh };
-      return { status: 'NEEDS_VERIFICATION', intent: fresh };
-    }
+    if (claim.count !== 1) return null;
+    const user = await tx.user.findUnique({
+      where: { id: intent.user_id },
+      select: { preferences_json: true },
+    });
+    if (!user) throw new Error('SUBMISSION_USER_REQUIRED');
+    return reserveDailySubmitQuota(tx, {
+      userId: intent.user_id,
+      intentId: intent.id,
+      preferencesJson: user.preferences_json,
+    });
+  });
+  if (!quota) {
+    const fresh = await prisma.submissionIntent.findUniqueOrThrow({ where: { id: intent.id } });
+    if (fresh.status === 'VERIFIED') return { status: 'ALREADY_VERIFIED', intent: fresh };
+    return { status: 'NEEDS_VERIFICATION', intent: fresh };
   }
 
   try {
     const result = await args.perform();
     if (args.deferExternalVerification || !result.externalRef) {
-      const pending = await prisma.submissionIntent.update({
-        where: { id: intent.id },
-        data: {
-          status: 'SUBMIT_UNVERIFIED',
-          external_ref: result.externalRef?.slice(0, 180) ?? intent.external_ref,
-          last_error: result.externalRef ? null : 'No qualifying provider acknowledgement',
-        },
+      const pending = await prisma.$transaction(async (tx) => {
+        const updated = await tx.submissionIntent.update({
+          where: { id: intent.id },
+          data: {
+            status: 'SUBMIT_UNVERIFIED',
+            external_ref: result.externalRef?.slice(0, 180) ?? intent.external_ref,
+            last_error: result.externalRef ? null : 'No qualifying provider acknowledgement',
+          },
+        });
+        await tx.$executeRaw(Prisma.sql`
+          UPDATE "SubmitQuotaReservation"
+          SET "status" = 'POSSIBLY_COMMITTED', "committed_at" = ${new Date()}
+          WHERE "id" = ${quota.reservationId} AND "status" = 'RESERVED'
+        `);
+        return updated;
       });
       await recordEvent({
         jobKey: args.jobKey,
@@ -603,9 +663,16 @@ export async function submitWithBoundary(args: {
     return { status: 'VERIFIED', intent: done, externalRef: done.external_ref ?? undefined };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    await prisma.submissionIntent.update({
-      where: { id: intent.id },
-      data: { status: 'RECOVERING', last_error: message },
+    await prisma.$transaction(async (tx) => {
+      await tx.submissionIntent.updateMany({
+        where: { id: intent.id, status: 'IN_FLIGHT' },
+        data: { status: 'SUBMIT_UNVERIFIED', last_error: message },
+      });
+      await tx.$executeRaw(Prisma.sql`
+        UPDATE "SubmitQuotaReservation"
+        SET "status" = 'POSSIBLY_COMMITTED', "committed_at" = ${new Date()}
+        WHERE "id" = ${quota.reservationId} AND "status" = 'RESERVED'
+      `);
     });
     await recordEvent({
       jobKey: args.jobKey,
@@ -631,7 +698,16 @@ async function buildSnapshot(
 }> {
   const job = await tx.job.findUnique({
     where: { id: jobKey },
-    select: { id: true, user_id: true, url: true, apply_target: true },
+    select: {
+      id: true,
+      user_id: true,
+      title: true,
+      company: true,
+      description: true,
+      url: true,
+      apply_target: true,
+      content_hash: true,
+    },
   });
   if (!job || (binding.userId && binding.userId !== job.user_id)) throw new ClaimAbort('stale_snapshot');
 
@@ -639,15 +715,20 @@ async function buildSnapshot(
     where: { id: job.user_id },
     select: {
       preferences_json: true,
-      profile_settings_json: true,
-      profile_facts_json: true,
-      profile_answers_json: true,
+      name: true,
+      email: true,
       cv_text: true,
-      cv_filename: true,
       cv_file: true,
+      cv_filename: true,
+      cv_mime: true,
     },
   });
   if (!user) throw new ClaimAbort('stale_snapshot');
+  const applicationDocument = await tx.application.findFirst({
+    where: { user_id: job.user_id, job_id: jobKey },
+    orderBy: { timestamp: 'desc' },
+    select: { cover_letter: true, critique_json: true },
+  });
 
   const task = binding.taskId
     ? await tx.applyTask.findFirst({
@@ -663,6 +744,9 @@ async function buildSnapshot(
   if (task?.lease_until && task.lease_until.getTime() <= Date.now()) throw new ClaimAbort('stale_snapshot');
   if (binding.attempt !== undefined && task?.attempt_count !== binding.attempt) throw new ClaimAbort('stale_snapshot');
   if (binding.workerId && task?.worker_id !== binding.workerId) throw new ClaimAbort('stale_snapshot');
+  if (binding.cancelEpoch !== undefined && task?.cancel_epoch !== binding.cancelEpoch) {
+    throw new ClaimAbort('stale_snapshot');
+  }
 
   if (!task
     || !binding.leaseToken
@@ -693,16 +777,30 @@ async function buildSnapshot(
   const prefs = parsePreferences(user.preferences_json);
   const autoSubmit = prefs.auto_submit === true;
   const autonomyPolicy = getAutonomyPolicy(prefs);
-  const policyHash = hashSnapshot({
-    autoSubmit,
-    mode,
-    applyRunMode: task?.applyRun.mode ?? null,
-    applyRunSettings: task?.applyRun.settings_json ?? null,
-    profileSettings: user.profile_settings_json ?? null,
-    autonomyPolicyHash: autonomyPolicyHash(autonomyPolicy),
+  const policyHash = autonomyPolicyHash(autonomyPolicy);
+  const factHash = await verifiedCandidateSnapshotHash(tx, job.user_id);
+  const jobHash = jobSnapshotHash({
+    id: job.id,
+    title: job.title,
+    company: job.company,
+    description: job.description,
+    url: job.url,
+    applyTarget: job.apply_target,
+    contentHash: job.content_hash,
   });
-  const factHash = hashSnapshot({ facts: user.profile_facts_json, answers: user.profile_answers_json });
-  const documentHash = hashSnapshot({ cv: user.cv_file ?? user.cv_text, filename: user.cv_filename });
+  const currentCv = await resolveCurrentCvUpload(
+    tx,
+    { ...user, id: job.user_id },
+    job,
+    factHash,
+  );
+  const documentHash = submissionDocumentHash({
+    cvFile: user.cv_file,
+    cvText: user.cv_text,
+    cvUploadDocumentHash: currentCv?.documentHash,
+    coverLetter: applicationDocument?.cover_letter,
+    coverLetterAuditJson: applicationDocument?.critique_json,
+  });
   if (binding.policyHash && binding.policyHash !== policyHash) throw new ClaimAbort('stale_snapshot');
   if (binding.factHash && binding.factHash !== factHash) throw new ClaimAbort('stale_snapshot');
   if (binding.documentHash && binding.documentHash !== documentHash) throw new ClaimAbort('stale_snapshot');
@@ -733,10 +831,10 @@ async function buildSnapshot(
       leaseSnapshot: encodeLeaseSnapshot(browserLease.fence_token, browserLease.generation),
       fenceSnapshot,
       fenceGeneration,
-      // ApplyTask has no durable cancel epoch yet; do not trust a caller-only value.
-      cancelEpoch: null,
+      cancelEpoch: task.cancel_epoch,
       policyHash,
       factHash,
+      jobHash,
       documentHash,
       origin: derivedOrigin,
     },
@@ -768,13 +866,24 @@ export async function claimSubmit(
         return { ok: false, reason: 'autonomy_submit_not_consented' } as const;
       }
 
-      const humanCommit = await tx.waitpoint.count({
-        where: { job_key: jobKey, kind: WaitpointKind.CONFIRM_SUBMIT, status: 'RESOLVED' },
+      const submitWaitpoints = await tx.waitpoint.findMany({
+        where: {
+          user_id: snapshot.userId,
+          job_key: jobKey,
+          kind: WaitpointKind.CONFIRM_SUBMIT,
+          status: 'RESOLVED',
+        },
+        orderBy: { resolved_at: 'desc' },
+        take: 20,
+        select: { prompt: true, resolution: true },
       });
-      if (mode === 'HUMAN_ONLY' || (mode === 'BROWSER_ASSISTED' && humanCommit === 0)) {
+      const humanCommit = submitWaitpoints.some((waitpoint) =>
+        isExactSubmitWaitpointBinding(waitpoint.prompt, waitpoint.resolution, snapshot),
+      );
+      if (mode === 'HUMAN_ONLY' || (mode === 'BROWSER_ASSISTED' && !humanCommit)) {
         return { ok: false, reason: 'no_commit' } as const;
       }
-      if (mode === 'API_AUTO' && !built.autoSubmit && humanCommit === 0) {
+      if (mode === 'API_AUTO' && !built.autoSubmit && !humanCommit) {
         return { ok: false, reason: 'no_commit' } as const;
       }
 
@@ -808,18 +917,22 @@ export async function claimSubmit(
       }
       const { reservationId, dayKey, slot } = quota;
       const snapshotHash = hashSnapshot({ ...snapshot, quota: { reservationId, dayKey, slot, cap } });
+      const effectKey = hashSnapshot({ kind: 'FINAL_SUBMIT', grantId, intentId: intent.id });
+      const targetHash = snapshot.documentHash ?? snapshotHash;
       await tx.$executeRaw(Prisma.sql`
         INSERT INTO "SideEffectGrant" (
-          "id", "user_id", "intent_id", "quota_reservation_id", "token_hash",
+          "id", "user_id", "intent_id", "quota_reservation_id", "effect_key",
+          "target_ref", "target_hash", "consent_version", "token_hash",
           "kind", "status", "job_key", "task_id", "attempt", "worker_id",
           "lease_snapshot", "fence_snapshot", "cancel_epoch", "policy_hash",
-          "fact_hash", "document_hash", "origin", "snapshot_hash", "ttl_ms",
+          "fact_hash", "job_hash", "document_hash", "origin", "snapshot_hash", "ttl_ms",
           "issued_at", "expires_at", "consumed_at", "completed_at"
         ) VALUES (
-          ${grantId}, ${snapshot.userId}, ${intent.id}, ${reservationId}, ${tokenHash},
+          ${grantId}, ${snapshot.userId}, ${intent.id}, ${reservationId}, ${effectKey},
+          ${snapshot.origin}, ${targetHash}, 'nexus-autonomy-v1', ${tokenHash},
           'FINAL_SUBMIT', 'CONSUMED', ${jobKey}, ${snapshot.taskId}, ${snapshot.attempt}, ${snapshot.workerId},
           ${snapshot.leaseSnapshot}, ${snapshot.fenceSnapshot}, ${snapshot.cancelEpoch}, ${snapshot.policyHash},
-          ${snapshot.factHash}, ${snapshot.documentHash}, ${snapshot.origin}, ${snapshotHash}, ${FINAL_SUBMIT_GRANT_TTL_MS},
+          ${snapshot.factHash}, ${snapshot.jobHash}, ${snapshot.documentHash}, ${snapshot.origin}, ${snapshotHash}, ${FINAL_SUBMIT_GRANT_TTL_MS},
           ${issuedAt}, ${expiresAt}, ${issuedAt}, NULL
         )
       `);
@@ -845,6 +958,7 @@ export async function claimSubmit(
           cancelEpoch: snapshot.cancelEpoch,
           policyHash: snapshot.policyHash,
           factHash: snapshot.factHash,
+          jobHash: snapshot.jobHash,
           documentHash: snapshot.documentHash,
           snapshotHash,
           quotaReservationId: reservationId,
@@ -954,6 +1068,7 @@ async function validateGrantSnapshot(
     cancelEpoch: numberValue(grant.cancel_epoch),
     policyHash: grant.policy_hash,
     factHash: grant.fact_hash,
+    jobHash: grant.job_hash ?? '',
     documentHash: grant.document_hash,
     origin: grant.origin,
     quota: {
@@ -965,19 +1080,50 @@ async function validateGrantSnapshot(
   });
   if (reconstructedSnapshotHash !== grant.snapshot_hash) return false;
 
+  const job = await tx.job.findFirst({
+    where: { id: grant.job_key, user_id: grant.user_id },
+    select: {
+      id: true,
+      user_id: true,
+      title: true,
+      company: true,
+      description: true,
+      url: true,
+      apply_target: true,
+      content_hash: true,
+    },
+  });
+  if (!job) return false;
+  if (
+    !grant.job_hash
+    || grant.job_hash !== jobSnapshotHash({
+      id: job.id,
+      title: job.title,
+      company: job.company,
+      description: job.description,
+      url: job.url,
+      applyTarget: job.apply_target,
+      contentHash: job.content_hash,
+    })
+  ) return false;
   const user = await tx.user.findUnique({
     where: { id: grant.user_id },
     select: {
       preferences_json: true,
-      profile_settings_json: true,
-      profile_facts_json: true,
-      profile_answers_json: true,
+      name: true,
+      email: true,
       cv_text: true,
-      cv_filename: true,
       cv_file: true,
+      cv_filename: true,
+      cv_mime: true,
     },
   });
   if (!user) return false;
+  const applicationDocument = await tx.application.findFirst({
+    where: { user_id: grant.user_id, job_id: grant.job_key },
+    orderBy: { timestamp: 'desc' },
+    select: { cover_letter: true, critique_json: true },
+  });
 
   const task = grant.task_id
     ? await tx.applyTask.findFirst({
@@ -987,6 +1133,7 @@ async function validateGrantSnapshot(
     : null;
   if (grant.task_id && !task) return false;
   if (task && grant.attempt !== null && task.attempt_count !== numberValue(grant.attempt)) return false;
+  if (task && task.cancel_epoch !== numberValue(grant.cancel_epoch)) return false;
   if (task && grant.worker_id && task.worker_id !== grant.worker_id && task.status !== 'SUBMITTED_VERIFIED') return false;
   if (task?.lease_until && grant.status === 'CONSUMED' && task.lease_until.getTime() <= Date.now()) return false;
 
@@ -1007,19 +1154,24 @@ async function validateGrantSnapshot(
     || encodeLeaseSnapshot(browserLease.fence_token, browserLease.generation) !== grant.lease_snapshot) return false;
 
   const prefs = parsePreferences(user.preferences_json);
-  const autoSubmit = prefs.auto_submit === true;
   const autonomyPolicy = getAutonomyPolicy(prefs);
-  const policyHash = hashSnapshot({
-    autoSubmit,
-    mode: (await tx.submissionIntent.findUnique({ where: { id: grant.intent_id }, select: { mode: true } }))?.mode,
-    applyRunMode: task?.applyRun.mode ?? null,
-    applyRunSettings: task?.applyRun.settings_json ?? null,
-    profileSettings: user.profile_settings_json ?? null,
-    autonomyPolicyHash: autonomyPolicyHash(autonomyPolicy),
-  });
+  const policyHash = autonomyPolicyHash(autonomyPolicy);
   if (policyHash !== grant.policy_hash) return false;
-  if (hashSnapshot({ facts: user.profile_facts_json, answers: user.profile_answers_json }) !== grant.fact_hash) return false;
-  if (hashSnapshot({ cv: user.cv_file ?? user.cv_text, filename: user.cv_filename }) !== grant.document_hash) return false;
+  const factHash = await verifiedCandidateSnapshotHash(tx, grant.user_id);
+  if (factHash !== grant.fact_hash) return false;
+  const currentCv = await resolveCurrentCvUpload(
+    tx,
+    { ...user, id: grant.user_id },
+    job,
+    factHash,
+  );
+  if (submissionDocumentHash({
+    cvFile: user.cv_file,
+    cvText: user.cv_text,
+    cvUploadDocumentHash: currentCv?.documentHash,
+    coverLetter: applicationDocument?.cover_letter,
+    coverLetterAuditJson: applicationDocument?.critique_json,
+  }) !== grant.document_hash) return false;
 
   const externalOrigin = normalizeOrigin(externalRef);
   if (externalOrigin && externalOrigin !== grant.origin) return false;

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
 import { execSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -40,6 +40,9 @@ test('apply-local-migrations creates a deterministic schema on a fresh database'
     assert.ok(migrations.includes('005_apply_task_user_job_unique.sql'));
     assert.ok(migrations.includes('010_final_submit_grants.sql'));
     assert.ok(migrations.includes('011_browser_lease_fencing.sql'));
+    assert.ok(migrations.includes('015_generic_side_effect_grants.sql'));
+    assert.ok(migrations.includes('016_require_explicit_side_effect_consent.sql'));
+    assert.ok(migrations.includes('017_tenant_contracts_and_job_snapshots.sql'));
 
     const indexes = sqlite(dbPath, 'SELECT name FROM sqlite_master WHERE type="index" AND tbl_name="ApplyTask";');
     assert.ok(indexes.includes('ApplyTask_one_active_per_user_job'));
@@ -49,10 +52,64 @@ test('apply-local-migrations creates a deterministic schema on a fresh database'
     assert.ok(evidenceColumns.includes('grant_id'));
     assert.ok(evidenceColumns.includes('strength'));
     assert.ok(evidenceColumns.includes('evidence_hash'));
+    const grantColumns = sqlite(dbPath, 'SELECT name FROM pragma_table_info("SideEffectGrant") ORDER BY cid;');
+    assert.ok(grantColumns.includes('job_hash'));
 
     const browserLeaseColumns = sqlite(dbPath, 'SELECT name FROM pragma_table_info("BrowserLease") ORDER BY cid;');
     assert.ok(browserLeaseColumns.includes('fence_token'));
     assert.ok(browserLeaseColumns.includes('generation'));
+    assert.equal(
+      sqlite(dbPath, 'SELECT dflt_value FROM pragma_table_info("SideEffectGrant") WHERE name="status";'),
+      "'ISSUED'",
+    );
+    assert.equal(sqlite(dbPath, 'PRAGMA foreign_key_check;'), '');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('critical side-effect graph rejects cross-tenant ownership at the database boundary', () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'nexus-mig-tenant-guards-'));
+  const dbPath = path.join(tmp, 'nexus-v3.db');
+  try {
+    runMigrations(dbPath);
+    sqlite(dbPath, `INSERT INTO "User" (id, email, name, created_at, updated_at) VALUES
+      ('u1', 'one@example.com', 'One', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+      ('u2', 'two@example.com', 'Two', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);`);
+    sqlite(dbPath, `INSERT INTO "Job" (
+      id, user_id, title, company, description, url, status, created_at, updated_at
+    ) VALUES
+      ('j1', 'u1', 'One', 'One AB', 'One', 'https://one.example/jobs/1', 'DRAFTED', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+      ('j2', 'u2', 'Two', 'Two AB', 'Two', 'https://two.example/jobs/2', 'DRAFTED', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);`);
+    sqlite(dbPath, `INSERT INTO "ApplyRun" (id, user_id, started_at, updated_at) VALUES
+      ('r1', 'u1', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+      ('r2', 'u2', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);`);
+
+    assert.throws(
+      () => sqlite(dbPath, `INSERT INTO "SubmissionIntent" (
+        id, user_id, job_key, idempotency_key, mode, status, created_at
+      ) VALUES ('bad-intent', 'u1', 'j2', 'submit:bad', 'API_AUTO', 'PREPARED', CURRENT_TIMESTAMP);`),
+      /SubmissionIntent tenant mismatch/,
+    );
+    assert.throws(
+      () => sqlite(dbPath, `INSERT INTO "ApplyTask" (
+        id, user_id, apply_run_id, job_id, status, created_at, updated_at
+      ) VALUES ('bad-task', 'u1', 'r2', 'j1', 'QUEUED', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);`),
+      /ApplyTask tenant mismatch/,
+    );
+    assert.throws(
+      () => sqlite(dbPath, `INSERT INTO "SideEffectGrant" (
+        id, user_id, effect_key, target_hash, consent_version, token_hash,
+        kind, status, job_key, policy_hash, origin, snapshot_hash, ttl_ms,
+        issued_at, expires_at
+      ) VALUES (
+        'bad-grant', 'u1', '${'e'.repeat(64)}', '${'f'.repeat(64)}',
+        'nexus-autonomy-v1', '${'a'.repeat(64)}', 'EMAIL_SEND', 'ISSUED',
+        'j2', '${'b'.repeat(64)}', 'https://two.example', '${'c'.repeat(64)}',
+        45000, '2026-07-15T10:00:00.000Z', '2026-07-15T10:00:45.000Z'
+      );`),
+      /SideEffectGrant tenant mismatch/,
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -168,15 +225,88 @@ test('FINAL_SUBMIT grants enforce one quota slot and a maximum 45 second TTL', (
     sqlite(dbPath, 'INSERT INTO "SubmitQuotaReservation" (id, user_id, intent_id, day_key, slot, daily_cap, status) VALUES (\'q2\', \'u1\', \'i2\', \'2026-07-15\', 2, 3, \'RESERVED\');');
     assert.throws(
       () => sqlite(dbPath, `INSERT INTO "SideEffectGrant" (
-        id, user_id, intent_id, quota_reservation_id, token_hash, kind, status,
+        id, user_id, intent_id, quota_reservation_id, effect_key, target_hash,
+        consent_version, token_hash, kind, status,
         job_key, policy_hash, origin, snapshot_hash, ttl_ms, issued_at, expires_at, consumed_at
       ) VALUES (
-        'g2', 'u1', 'i2', 'q2', '${'a'.repeat(64)}', 'FINAL_SUBMIT', 'CONSUMED',
+        'g2', 'u1', 'i2', 'q2', '${'e'.repeat(64)}', '${'f'.repeat(64)}',
+        'nexus-autonomy-v1', '${'a'.repeat(64)}', 'FINAL_SUBMIT', 'CONSUMED',
         'j2', '${'b'.repeat(64)}', 'https://example.com', '${'c'.repeat(64)}', 45000,
         '2026-07-15T10:00:00.000Z', '2026-07-15T10:00:46.000Z', '2026-07-15T10:00:00.000Z'
       );`),
       /CHECK constraint failed/,
     );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('generic side-effect grants are tenant-scoped, typed, one-key and bounded to 45 seconds', () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'nexus-mig-generic-grant-'));
+  const dbPath = path.join(tmp, 'nexus-v3.db');
+  try {
+    runMigrations(dbPath);
+    const insert = (id: string, effectKey: string, kind = 'CV_UPLOAD', expiry = '2026-07-15T10:00:45.000Z') =>
+      sqlite(dbPath, `INSERT INTO "SideEffectGrant" (
+        id, user_id, effect_key, target_hash, consent_version, token_hash,
+        kind, status, job_key, policy_hash, origin, snapshot_hash, ttl_ms,
+        issued_at, expires_at, consumed_at
+      ) VALUES (
+        '${id}', 'u1', '${effectKey}', '${'a'.repeat(64)}', 'nexus-autonomy-v1', '${id.padEnd(64, 'b').slice(0, 64)}',
+        '${kind}', 'ISSUED', 'j1', '${'c'.repeat(64)}', 'https://jobs.example.com', '${'d'.repeat(64)}', 45000,
+        '2026-07-15T10:00:00.000Z', '${expiry}', NULL
+      );`);
+
+    insert('g1', 'e'.repeat(64));
+    assert.equal(sqlite(dbPath, `UPDATE "SideEffectGrant"
+      SET status='CONSUMED', consumed_at='2026-07-15T10:00:01.000Z'
+      WHERE id='g1' AND status='ISSUED';
+      SELECT changes();`), '1');
+    assert.equal(sqlite(dbPath, `UPDATE "SideEffectGrant"
+      SET status='CONSUMED', consumed_at='2026-07-15T10:00:02.000Z'
+      WHERE id='g1' AND status='ISSUED';
+      SELECT changes();`), '0');
+    assert.throws(() => insert('g2', 'e'.repeat(64)), /UNIQUE constraint failed/);
+    assert.throws(() => insert('g3', 'f'.repeat(64), 'ARBITRARY_EFFECT'), /CHECK constraint failed/);
+    assert.throws(
+      () => insert('g4', '1'.repeat(64), 'EMAIL_SEND', '2026-07-15T10:00:46.000Z'),
+      /CHECK constraint failed/,
+    );
+    assert.equal(
+      sqlite(dbPath, 'SELECT intent_id IS NULL AND quota_reservation_id IS NULL FROM "SideEffectGrant" WHERE id="g1";'),
+      '1',
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('upgrade revokes implicit side-effect consents and requires explicit re-opt-in', () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'nexus-mig-revoke-consent-'));
+  const dbPath = path.join(tmp, 'nexus-v3.db');
+  try {
+    runMigrations(dbPath);
+    const legacy = JSON.stringify({
+      auto_apply: true,
+      apply_account_auto_create: true,
+      email_send_consent_version: 'nexus-autonomy-v1',
+      cv_upload_consent_version: 'nexus-autonomy-v1',
+      terms_consent_version: 'nexus-autonomy-v1',
+      portal_account_consent_version: 'portal-account-v1',
+    });
+    sqlite(dbPath, `INSERT INTO "User" (id, email, name, preferences_json, created_at, updated_at)
+      VALUES ('legacy-consent', 'legacy@example.com', 'Legacy', '${legacy}', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);`);
+    execSync(`sqlite3 "${dbPath}"`, {
+      input: readFileSync(path.join(REPO, 'prisma', 'sqlite-migrations', '016_require_explicit_side_effect_consent.sql')),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const result = JSON.parse(sqlite(dbPath, `SELECT "preferences_json" FROM "User" WHERE "id"='legacy-consent';`));
+    assert.equal(result.auto_apply, true);
+    assert.equal(result.apply_account_auto_create, false);
+    assert.equal(result.email_send_consent_version, '');
+    assert.equal(result.cv_upload_consent_version, '');
+    assert.equal(result.terms_consent_version, '');
+    assert.equal(result.portal_account_consent_version, '');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

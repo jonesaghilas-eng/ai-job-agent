@@ -12,6 +12,7 @@ import { report } from './reporter.js';
 import { sleep, pageRoots } from './browser-session.js';
 import { bodyText, clickAction, fillVisibleEverywhere } from './form-filler.js';
 import { findAction } from './form-extractor.js';
+import type { BrowserActionBroker } from './browser-action-broker.js';
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 const INBOX_VERIFICATION_TIMEOUT_MS = Number(process.env.INBOX_VERIFICATION_TIMEOUT_MS ?? String(90 * 1000));
@@ -94,7 +95,18 @@ async function fillSplitCodeInputs(page: Page, code: string): Promise<boolean> {
   return false;
 }
 
-export async function fillInboxCode(page: Page, code: string): Promise<boolean> {
+export async function fillInboxCode(
+  page: Page,
+  code: string,
+  broker: BrowserActionBroker,
+): Promise<boolean> {
+  const authorization = await broker.authorize({
+    kind: 'FILL',
+    currentUrl: page.url(),
+    fieldType: 'otp verification code',
+    valueRef: 'FactRef:task.transient.verification_code',
+  });
+  if (authorization !== 'HOST_HANDLED') return false;
   const filled = await fillVisibleEverywhere(page, [
     'input[autocomplete="one-time-code"]',
     'input[name*="code" i]',
@@ -111,7 +123,13 @@ export async function fillInboxCode(page: Page, code: string): Promise<boolean> 
   return await fillSplitCodeInputs(page, code);
 }
 
-export async function continueWithInboxVerification(page: Page, item: QueueItem, beforeUrl: string, provider: string): Promise<boolean> {
+export async function continueWithInboxVerification(
+  page: Page,
+  item: QueueItem,
+  beforeUrl: string,
+  provider: string,
+  broker: BrowserActionBroker,
+): Promise<boolean> {
   const deadline = Date.now() + INBOX_VERIFICATION_TIMEOUT_MS;
   let lastReason = 'no_code_yet';
   // ONE event at start — the per-poll countdown ("7s kvar", "15s kvar", …) flooded
@@ -131,11 +149,16 @@ export async function continueWithInboxVerification(page: Page, item: QueueItem,
     }
     if (verification.found && verification.kind === 'code' && verification.code) {
       await report(item.jobKey, 'Fyller verifieringskod från Gmail', verification.subject ?? verification.from ?? 'inbox');
-      const filled = await fillInboxCode(page, verification.code);
+      const filled = await fillInboxCode(page, verification.code, broker);
       if (!filled) {
         lastReason = 'code_found_but_field_not_found';
       } else {
-        await clickAction(page, ['Verifiera', 'Bekräfta', 'Fortsätt', 'Skicka', 'Logga in', 'Verify', 'Confirm', 'Continue', 'Submit']);
+        await clickAction(
+          page,
+          ['Verifiera', 'Bekräfta', 'Fortsätt', 'Skicka', 'Logga in', 'Verify', 'Confirm', 'Continue', 'Submit'],
+          broker,
+          'VERIFICATION',
+        );
         await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
         await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {});
         await page.waitForTimeout(1500);

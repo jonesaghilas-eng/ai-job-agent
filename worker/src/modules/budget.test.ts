@@ -39,7 +39,7 @@ describe('vision reservations', () => {
       action: 'reserve',
       runId: 'autopilot-1',
       userId: 'user-1',
-      node: 'SKYVERN',
+      node: 'VISION_SKYVERN',
       model: VISION_MODEL,
       maxUsd: VISION_MAX_USD,
       vision: true,

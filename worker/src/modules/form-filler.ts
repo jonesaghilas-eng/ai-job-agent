@@ -7,14 +7,34 @@
  */
 
 import type { ElementHandle, Frame, Page } from 'playwright';
-import { humanType, pageRoots, sleep } from './browser-session.js';
+import { humanType, pageRoots } from './browser-session.js';
 import { findAction } from './form-extractor.js';
-import { canAcceptTerms } from './autonomy-policy.js';
 import type { QueueItem, RawField, FieldAnswer, FilledField, MissingField } from './types.js';
+import type { BrowserActionBroker, ProposedBrowserAction } from './browser-action-broker.js';
 
 // ── Core fill ──────────────────────────────────────────────────────────────
 
-export async function fill(handles: ElementHandle[], fields: RawField[], answers: FieldAnswer[]) {
+function opaqueValueRef(answer: FieldAnswer): string | null {
+  const clean = (value: string) => value.replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 200);
+  if (answer.sourceKind === 'HOST_CREDENTIAL' || answer.reason === 'apply_account_password' || answer.reason === 'host_credential_ref') {
+    return `CredentialRef:${clean(answer.sourceId || answer.canonicalKey || 'portal.account.password')}`;
+  }
+  if (answer.sourceId || answer.sourceKind) {
+    return `FactRef:${clean(`${answer.sourceKind ?? 'HOST'}:${answer.sourceId || answer.canonicalKey || answer.reason || 'value'}`)}`;
+  }
+  if (/^(candidate_|waitpoint_transient_|decline_marketing|current_grounded_)/.test(answer.reason ?? '')) {
+    return `FactRef:${clean(`host:${answer.reason}`)}`;
+  }
+  return null;
+}
+
+export async function fill(
+  handles: ElementHandle[],
+  fields: RawField[],
+  answers: FieldAnswer[],
+  broker: BrowserActionBroker,
+  currentUrl: string,
+) {
   const filled: FilledField[] = [];
   const missing: MissingField[] = [];
   const byName = new Map(answers.map((a) => [a.name, a]));
@@ -29,6 +49,24 @@ export async function fill(handles: ElementHandle[], fields: RawField[], answers
     const h = handles[idx];
     if (!h) {
       if (field.required) missing.push({ label, name: field.name, reason: 'field_handle_missing', required: true });
+      continue;
+    }
+    const valueRef = opaqueValueRef(a);
+    const authorization = await broker.authorize({
+      kind: 'FILL',
+      currentUrl,
+      fieldType: `${field.type ?? 'text'} ${label}`,
+      valueRef: valueRef ?? undefined,
+    });
+    if (authorization === 'DENY') {
+      if (field.required) {
+        missing.push({
+          label,
+          name: field.name,
+          reason: valueRef ? 'browser_action_broker_denied_fill' : 'opaque_fact_reference_required',
+          required: true,
+        });
+      }
       continue;
     }
     try {
@@ -118,13 +156,68 @@ export async function fill(handles: ElementHandle[], fields: RawField[], answers
 
 // ── Action clicking ────────────────────────────────────────────────────────
 
-export async function clickAction(page: Page, labels: string[]): Promise<boolean> {
+export async function clickAction(
+  page: Page,
+  labels: string[],
+  broker: BrowserActionBroker,
+  purpose: NonNullable<ProposedBrowserAction['purpose']>,
+): Promise<boolean> {
   const h = await findAction(page, labels);
   if (!h) return false;
-  await h.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
-  await h.click({ timeout: 8000 }).catch(async () => {
-    await h.evaluate((el) => (el as HTMLElement).click()).catch(() => {});
+  const metadata = await h.evaluate((element) => {
+    const html = element as HTMLElement;
+    const input = element as HTMLInputElement;
+    const tag = html.tagName.toLowerCase();
+    const type = (input.type || html.getAttribute('type') || '').toLowerCase();
+    const form = input.form ?? html.closest('form');
+    const scope = form ?? document.body;
+    const label = [
+      html.innerText,
+      html.textContent,
+      html.getAttribute('aria-label'),
+      html.getAttribute('title'),
+      input.value,
+    ].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim().slice(0, 500);
+    return {
+      label,
+      insideForm: Boolean(form),
+      isFormSubmit: Boolean(form && (
+        (tag === 'button' && (!type || type === 'submit'))
+        || (tag === 'input' && (type === 'submit' || type === 'image'))
+      )),
+      hasPassword: Boolean(scope?.querySelector('input[type="password"]')),
+      hasEmail: Boolean(scope?.querySelector('input[type="email"], input[name*="mail" i]')),
+      hasApplicationControl: Boolean(scope?.querySelector(
+        'input[type="file"], textarea, [name*="cover" i], [id*="cover" i], [name*="resume" i], [name*="cv" i]',
+      )),
+      hasVerificationControl: Boolean(scope?.querySelector(
+        'input[autocomplete="one-time-code"], input[name*="otp" i], input[id*="otp" i], input[name*="code" i], input[id*="code" i], input[name*="verif" i], input[id*="verif" i]',
+      )),
+      hasStepIndicator: Boolean(scope?.querySelector(
+        '[role="progressbar"], [aria-current="step"], [data-step], [data-testid*="step" i], ol[class*="step" i], ul[class*="step" i]',
+      )),
+    };
+  }).catch(() => null);
+  if (!metadata) return false;
+  const authorization = await broker.authorize({
+    kind: 'CLICK',
+    currentUrl: page.url(),
+    description: metadata.label,
+    insideForm: metadata.insideForm,
+    isFormSubmit: metadata.isFormSubmit,
+    hasPassword: metadata.hasPassword,
+    hasEmail: metadata.hasEmail,
+    hasApplicationControl: metadata.hasApplicationControl,
+    hasVerificationControl: metadata.hasVerificationControl,
+    hasStepIndicator: metadata.hasStepIndicator,
+    purpose,
   });
+  if (authorization === 'DENY') return false;
+  await h.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
+  // One dispatch attempt only. If navigation destroys the execution context,
+  // the action is still treated as dispatched so callers never retry a
+  // potentially state-changing control in the same phase.
+  await h.evaluate((el) => (el as HTMLElement).click()).catch(() => {});
   return true;
 }
 
@@ -304,7 +397,6 @@ export async function looksLikeCreateAccountForm(page: Page): Promise<boolean> {
 
 export async function fillRemainingAuthFields(page: Page, args: { email: string; fullName: string; phone: string }): Promise<number> {
   let filled = 0;
-  let genericText = 0;
   for (const root of pageRoots(page)) {
     const fields = await root.$$('input, textarea');
     for (const field of fields) {
@@ -336,18 +428,10 @@ export async function fillRemainingAuthFields(page: Page, args: { email: string;
       }).catch(() => null);
       if (!meta || !meta.visible || meta.disabled) continue;
       if (meta.type === 'checkbox') {
-        const required = meta.required || /villkor|terms|privacy|integritet|gdpr|samtycke|consent/.test(meta.label);
         const marketing = /newsletter|nyhetsbrev|marketing|erbjudanden|kampanj/.test(meta.label);
-        if (required && !marketing && !meta.checked) {
-          await field.check({ timeout: 3000 }).catch(async () => {
-            await field.evaluate((el) => {
-              (el as HTMLInputElement).checked = true;
-              el.dispatchEvent(new Event('input', { bubbles: true }));
-              el.dispatchEvent(new Event('change', { bubbles: true }));
-            }).catch(() => {});
-          });
-          filled++;
-        }
+        // This generic helper never performs affirmative legal consent.
+        // TERMS_ACCEPT owns that one-use side effect; marketing is always off.
+        if (marketing && meta.checked) await field.uncheck({ timeout: 3000 }).catch(() => {});
         continue;
       }
       if (['hidden', 'submit', 'button', 'image', 'reset', 'file', 'radio', 'password'].includes(meta.type)) continue;
@@ -358,9 +442,8 @@ export async function fillRemainingAuthFields(page: Page, args: { email: string;
           ? args.phone
         : /namn|name/.test(meta.label)
           ? args.fullName
-          : genericText++ === 0
-            ? args.fullName
-            : args.email;
+          : '';
+      if (!value) continue;
       await field.fill(value, { timeout: 3000 }).catch(async () => {
         await field.evaluate((el, v) => {
           (el as HTMLInputElement | HTMLTextAreaElement).value = v;
@@ -377,7 +460,6 @@ export async function fillRemainingAuthFields(page: Page, args: { email: string;
 export async function forceFillRequiredAuthDom(page: Page, args: { email: string; fullName: string; phone: string }): Promise<number> {
   const all = await Promise.all(pageRoots(page).map((root) => root.evaluate((data) => {
     let filled = 0;
-    let textIndex = 0;
     const fire = (el: Element) => {
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -387,12 +469,7 @@ export async function forceFillRequiredAuthDom(page: Page, args: { email: string
       const type = ((el as HTMLInputElement).type || el.tagName).toLowerCase();
       if (['hidden', 'submit', 'button', 'image', 'reset', 'file', 'radio', 'password'].includes(type)) continue;
       if (type === 'checkbox') {
-        const box = el as HTMLInputElement;
-        if ((box.required || box.getAttribute('aria-required') === 'true') && !box.checked) {
-          box.checked = true;
-          fire(box);
-          filled++;
-        }
+        // Terms/consent are side effects and require their own grant.
         continue;
       }
       if (!(el.required || el.getAttribute('aria-required') === 'true') || String(el.value || '').trim()) continue;
@@ -403,13 +480,15 @@ export async function forceFillRequiredAuthDom(page: Page, args: { email: string
         el.id || '',
         el.getAttribute('autocomplete') || '',
       ].join(' ').toLowerCase();
-      el.value = /e-?post|email|mail/.test(label)
+      const value = /e-?post|email|mail/.test(label)
         ? data.email
         : /telefon|\bmobil|phone|mobile|\btel\b|contact number|mobilnummer/.test(label)
           ? data.phone
           : /namn|name/.test(label)
             ? data.fullName
-            : textIndex++ === 0 ? data.fullName : data.email;
+            : '';
+      if (!value) continue;
+      el.value = value;
       fire(el);
       filled++;
     }
@@ -420,7 +499,6 @@ export async function forceFillRequiredAuthDom(page: Page, args: { email: string
 
 export async function fillRequiredAuthByLocator(page: Page, args: { email: string; fullName: string; phone: string }): Promise<number> {
   let filled = 0;
-  let textIndex = 0;
   for (const root of pageRoots(page)) {
     const fields = root.locator('input:visible:required:not([type="password"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]), textarea:visible:required');
     const count = await fields.count().catch(() => 0);
@@ -447,29 +525,14 @@ export async function fillRequiredAuthByLocator(page: Page, args: { email: strin
           ? args.phone
         : /namn|name/.test(meta)
           ? args.fullName
-          : textIndex++ === 0
-            ? args.fullName
-            : args.email;
+          : '';
+      if (!value) continue;
       await field.fill(value, { timeout: 3000 }).catch(async () => {
         await field.evaluate((el, v) => {
           (el as HTMLInputElement | HTMLTextAreaElement).value = v;
           el.dispatchEvent(new Event('input', { bubbles: true }));
           el.dispatchEvent(new Event('change', { bubbles: true }));
         }, value).catch(() => {});
-      });
-      filled++;
-    }
-    const boxes = root.locator('input:visible:required[type="checkbox"]');
-    const boxCount = await boxes.count().catch(() => 0);
-    for (let i = 0; i < boxCount; i++) {
-      const box = boxes.nth(i);
-      if (await box.isChecked().catch(() => true)) continue;
-      await box.check({ timeout: 3000 }).catch(async () => {
-        await box.evaluate((el) => {
-          (el as HTMLInputElement).checked = true;
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true }));
-        }).catch(() => {});
       });
       filled++;
     }
@@ -480,138 +543,18 @@ export async function fillRequiredAuthByLocator(page: Page, args: { email: strin
 // ── Autonomous option selection ────────────────────────────────────────────
 
 export async function selectAutonomousOptions(root: Page | Frame): Promise<number> {
-  return root.evaluate(() => {
-    const norm = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim();
-    const text = (node: Element | null) => node?.textContent?.replace(/\s+/g, ' ').trim() || '';
-    let selected = 0;
-    for (const select of Array.from(document.querySelectorAll('select')) as HTMLSelectElement[]) {
-      const rect = select.getBoundingClientRect();
-      const style = window.getComputedStyle(select);
-      if (select.disabled || rect.width <= 0 || rect.height <= 0 || style.visibility === 'hidden' || style.display === 'none') continue;
-      if (select.value && !/^(choose|select|välj|--)/i.test(select.selectedOptions[0]?.textContent || '')) continue;
-      const label = norm([
-        select.getAttribute('aria-label') || '',
-        select.id ? text(document.querySelector(`label[for="${CSS.escape(select.id)}"]`)) : '',
-        text(select.closest('label')),
-        text(select.closest('.field, .form-group, .form-field, .form-row, div')),
-      ].join(' '));
-      const options = Array.from(select.options).filter((option) => option.value && !option.disabled);
-      const pick = (patterns: RegExp[]) => options.find((option) => patterns.some((pattern) => pattern.test(norm(`${option.text} ${option.value}`))));
-      let option: HTMLOptionElement | undefined;
-      if (/source|heard|hittade|kanal|referrer|where did you/.test(label)) {
-        option = pick([/arbetsförmedlingen|arbetsformedlingen|platsbanken|job board|jobbportal|other|annat/]);
-      }
-      if (!option) continue;
-      select.value = option.value;
-      select.dispatchEvent(new Event('input', { bubbles: true }));
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-      selected++;
-    }
-    return selected;
-  }).catch(() => 0);
+  void root;
+  return 0;
 }
 
 export async function checkAutonomousRadios(root: Page | Frame): Promise<number> {
-  return root.evaluate(() => {
-    const norm = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim();
-    const text = (node: Element | null) => node?.textContent?.replace(/\s+/g, ' ').trim() || '';
-    const radios = Array.from(document.querySelectorAll('input[type=radio]')) as HTMLInputElement[];
-    const groups = new Map<string, HTMLInputElement[]>();
-    for (const radio of radios) {
-      const rect = radio.getBoundingClientRect();
-      const style = window.getComputedStyle(radio);
-      if (radio.disabled || rect.width <= 0 || rect.height <= 0 || style.visibility === 'hidden' || style.display === 'none') continue;
-      const key = radio.name || radio.id || String(groups.size);
-      groups.set(key, [...(groups.get(key) || []), radio]);
-    }
-    let checked = 0;
-    for (const group of groups.values()) {
-      if (group.some((radio) => radio.checked)) continue;
-      const groupLabel = norm(group.map((radio) => [
-        radio.getAttribute('aria-label') || '',
-        radio.id ? text(document.querySelector(`label[for="${CSS.escape(radio.id)}"]`)) : '',
-        text(radio.closest('label')),
-        text(radio.closest('.field, .form-group, .form-field, fieldset, div')),
-      ].join(' ')).join(' '));
-      const optionMeta = group.map((radio) => ({
-        radio,
-        label: norm([
-          radio.value,
-          radio.getAttribute('aria-label') || '',
-          radio.id ? text(document.querySelector(`label[for="${CSS.escape(radio.id)}"]`)) : '',
-          text(radio.closest('label')),
-        ].join(' ')),
-      }));
-      const pick = (patterns: RegExp[]) => optionMeta.find((option) => patterns.some((pattern) => pattern.test(option.label)))?.radio;
-      let choice: HTMLInputElement | undefined;
-      if (/terms|privacy|gdpr|consent|villkor|integritet|samtycke/.test(groupLabel)) choice = pick([/yes|ja|accept|agree|godkänner|samtycker/]);
-      else if (/source|heard|hittade|kanal|referrer/.test(groupLabel)) choice = pick([/arbetsförmedlingen|arbetsformedlingen|platsbanken|job board|other|annat/]);
-      else if (/newsletter|marketing|nyhetsbrev|erbjudanden|kampanj/.test(groupLabel)) choice = pick([/no|nej|not|inte/]);
-      // Grounded "Ja" for standard eligibility/acknowledgement questions on job
-      // forms (a job applicant is an adult; profile carries work authorization;
-      // schedule/terms acknowledgements are affirmations). Only these known-safe
-      // affirmatives are auto-answered — any other Yes/No is left for the human.
-      else if (/fyllt 18|18 ?år|18 ?ar|över 18|minst 18|myndig|18 ?years|over 18|at least 18|är du 18/.test(groupLabel)) choice = pick([/^ja$|yes|\bja\b/]);
-      else if (/arbetstillstånd|arbetstillstand|rätt att arbeta|ratt att arbeta|right to work|eligible to work|legally.*work|arbeta i sverige/.test(groupLabel)) choice = pick([/^ja$|yes|\bja\b/]);
-      else if (/införstådd|inforstadd|medveten|aware|acknowledge|förstår du|forstar du|accepterar|kan du arbeta|schemat är förlagt|schemat ar forlagt|dag,? kväll|dag,? kvall/.test(groupLabel)) choice = pick([/^ja$|yes|accept|agree|\bja\b/]);
-      else if (/automatiskt.*(tolka|parse).*cv|tolka.*cv|parse.*resume|information från ditt cv|information from your (cv|resume)/.test(groupLabel)) choice = pick([/^true$|^ja$|yes|\bja\b/]);
-      if (!choice) continue;
-      choice.checked = true;
-      choice.dispatchEvent(new Event('input', { bubbles: true }));
-      choice.dispatchEvent(new Event('change', { bubbles: true }));
-      checked++;
-    }
-    return checked;
-  }).catch(() => 0);
+  void root;
+  return 0;
 }
 
 export async function fillCommonApplicationAnswers(root: Page | Frame): Promise<number> {
-  return root.evaluate(() => {
-    const norm = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim();
-    const text = (node: Element | null) => node?.textContent?.replace(/\s+/g, ' ').trim() || '';
-    const visible = (el: Element) => {
-      const rect = el.getBoundingClientRect();
-      const style = window.getComputedStyle(el);
-      return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-    };
-    const labelFor = (el: Element) => norm([
-      el.getAttribute('aria-label') || '',
-      el.getAttribute('placeholder') || '',
-      el.getAttribute('title') || '',
-      (el as HTMLInputElement).name || '',
-      el.id || '',
-      el.id ? text(document.querySelector(`label[for="${CSS.escape(el.id)}"]`)) : '',
-      text(el.closest('label')),
-      text(el.closest('.field, .form-group, .form-field, .form-row, fieldset, div')),
-    ].join(' '));
-    const answerFor = (label: string, tag: string) => {
-      if (/salary|lön|lon|ersättning|pay expectation|compensation/.test(label)) return 'Enligt kollektivavtal eller enligt överenskommelse';
-      if (/start|available|availability|tillgänglig|tillganglig|börja|borja|notice|uppsägning|uppsagning/.test(label)) return 'Omgående eller enligt överenskommelse';
-      if (/work authorization|right to work|arbetstillstånd|arbetstillstand|rätt att arbeta|ratt att arbeta/.test(label)) return 'Ja';
-      if (/source|heard|hittade|kanal|referrer|var såg|var sag/.test(label)) return 'Arbetsförmedlingen / Platsbanken';
-      if (/linkedin|portfolio|website|hemsida|github/.test(label)) return '';
-      if (tag === 'textarea' && /motivation|cover letter|personligt brev|why|varför|varfor/.test(label)) {
-        return 'Se bifogat CV och personligt brev. Jag är intresserad av rollen och kan bidra med relevant service, ansvarstagande och snabb inlärning.';
-      }
-      return '';
-    };
-
-    let filled = 0;
-    const nodes = Array.from(document.querySelectorAll('input:not([type=hidden]):not([type=file]):not([type=submit]):not([type=button]), textarea')) as Array<HTMLInputElement | HTMLTextAreaElement>;
-    for (const el of nodes) {
-      if (!visible(el) || el.disabled || String(el.value || '').trim()) continue;
-      const type = ((el as HTMLInputElement).type || el.tagName).toLowerCase();
-      if (['checkbox', 'radio', 'password', 'email', 'tel'].includes(type)) continue;
-      const label = labelFor(el);
-      const value = answerFor(label, el.tagName.toLowerCase());
-      if (!value) continue;
-      el.value = value;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-      filled++;
-    }
-    return filled;
-  }).catch(() => 0);
+  void root;
+  return 0;
 }
 
 // ── Label-based filling ────────────────────────────────────────────────────
@@ -712,52 +655,11 @@ export async function fillLabeledText(
 
 // ── Eligibility choices ────────────────────────────────────────────────────
 
-/**
- * Answer eligibility Yes/No questions rendered as CUSTOM widgets (Teamtailor et al
- * render "Ja/Nej" as buttons/labels, not native radios — that's why the radio pass
- * misses "Har du fyllt 18 år?" and submit is blocked by "Boolean måste anges").
- * Finds a question container with an eligibility keyword and clicks its "Ja"/"Yes"
- * clickable. Grounded, known-safe affirmatives only.
- */
+/** Compatibility export. Eligibility is candidate truth, never a safe default. */
 export async function clickEligibilityChoices(root: Page | Frame, profile: Record<string, string>): Promise<number> {
-  return root
-    .evaluate((profileMap) => {
-      const norm = (v: string) => (v || '').toLowerCase().replace(/\s+/g, ' ').trim();
-      const visible = (el: Element) => {
-        const r = el.getBoundingClientRect();
-        const s = window.getComputedStyle(el);
-        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
-      };
-      const ELIGIBLE = /fyllt 18|18 ?år|över 18|minst 18|myndig|arbetstillstånd|rätt att arbeta|right to work|18 ?years|införstådd|schemat är förlagd|schemat är förlagt|dag,? kväll|kan du arbeta (dag|kväll|helg)|talar du.*svenska|flytande svenska|fluent.*swedish/;
-      const yes = /^(ja|yes)$/;
-      const knownLanguages = norm(profileMap.languages || profileMap.language || '');
-      let clicked = 0;
-      // Look at plausible question groups (fieldset / .field / form-row).
-      const groups = Array.from(document.querySelectorAll('fieldset, .field, .form-group, .form-field, .form-row, [role="group"], li, div'));
-      const seen = new Set<Element>();
-      for (const g of groups) {
-        const gtext = norm(g.textContent || '');
-        if (!ELIGIBLE.test(gtext) || gtext.length > 400) continue;
-        if (/talar du.*svenska|flytande svenska|fluent.*swedish/.test(gtext) && !/svenska|swedish/.test(knownLanguages)) continue;
-        // Already answered? (a checked radio or aria-pressed/aria-checked yes)
-        const answered = g.querySelector('input[type=radio]:checked, [aria-checked="true"], [aria-pressed="true"]');
-        if (answered) continue;
-        // Find the "Ja"/"Yes" clickable inside this group.
-        const candidates = Array.from(g.querySelectorAll('button, [role="radio"], [role="button"], label, a, input[type=radio]'));
-        const yesEl = candidates.find((c) => {
-          if (!visible(c)) return false;
-          const t = norm(c.getAttribute('aria-label') || c.getAttribute('value') || c.textContent || '');
-          return yes.test(t);
-        });
-        if (yesEl && !seen.has(yesEl)) {
-          seen.add(yesEl);
-          (yesEl as HTMLElement).click();
-          clicked++;
-        }
-      }
-      return clicked;
-    }, profile)
-    .catch(() => 0);
+  void root;
+  void profile;
+  return 0;
 }
 
 // ── Profile-based select options ───────────────────────────────────────────
@@ -828,86 +730,13 @@ export async function selectProfileOptions(root: Page | Frame, profile: Record<s
 // ── Autonomous DOM sweep ───────────────────────────────────────────────────
 
 export async function autonomousDomSweep(page: Page, item: QueueItem): Promise<number> {
-  const account = item.applyAccount;
-  const phone = account?.phone?.trim() ?? '';
-  const email = account?.email?.trim() ?? '';
-  const { fullName, firstName, lastName } = splitName(account?.name, email);
-  const transient = item.transientAnswers ?? {};
-  const verificationAnswer = Object.values(transient).find((value) => /\d{4,8}|https?:\/\//i.test(value)) ?? '';
-  let changed = 0;
-  for (const root of pageRoots(page)) {
-    changed += await fillVisible(root, [
-      'input[type=email]',
-      'input[autocomplete=email]',
-      'input[name*="email" i]',
-      'input[id*="email" i]',
-      'input[placeholder*="email" i]',
-      'input[placeholder*="e-post" i]',
-    ], email, { all: true });
-    if (verificationAnswer) {
-      changed += await fillVisible(root, [
-        'input[autocomplete=one-time-code]',
-        'input[name*="code" i]',
-        'input[id*="code" i]',
-        'input[name*="kod" i]',
-        'input[id*="kod" i]',
-        'input[placeholder*="code" i]',
-        'input[placeholder*="kod" i]',
-        'input[placeholder*="verifier" i]',
-      ], verificationAnswer, { all: true });
-    }
-    changed += await fillVisible(root, [
-      'input[autocomplete=name]',
-      'input[name*="full" i][name*="name" i]',
-      'input[id*="full" i][id*="name" i]',
-      'input[placeholder*="full name" i]',
-      'input[placeholder*="namn" i]',
-    ], fullName, { all: true });
-    changed += await fillVisible(root, [
-      'input[autocomplete=given-name]',
-      'input[name*="first" i]',
-      'input[id*="first" i]',
-      'input[placeholder*="förnamn" i]',
-      'input[placeholder*="first" i]',
-    ], firstName, { all: true });
-    changed += await fillVisible(root, [
-      'input[autocomplete=family-name]',
-      'input[name*="last" i]',
-      'input[id*="last" i]',
-      'input[placeholder*="efternamn" i]',
-      'input[placeholder*="last" i]',
-    ], lastName, { all: true });
-    // Phone by attribute (many forms mark it required).
-    if (phone) {
-      changed += await fillVisible(root, [
-        'input[type=tel]',
-        'input[autocomplete=tel]',
-        'input[name*="phone" i]',
-        'input[id*="phone" i]',
-        'input[name*="telefon" i]',
-        'input[id*="telefon" i]',
-        'input[name*="mobil" i]',
-        'input[placeholder*="telefon" i]',
-        'input[placeholder*="phone" i]',
-      ], phone, { all: true });
-    }
-    // Label-based rescue for fields whose attributes don't match (e.g. Oniverse's
-    // "EFTERNAMN" with a non-English input name) — grounded in the real candidate.
-    changed += await fillLabeledText(root, { firstName, lastName, fullName, email, phone, profile: item.applyProfile ?? {} });
-    changed += await selectProfileOptions(root, item.applyProfile ?? {});
-    changed += await selectAutonomousOptions(root);
-  }
-  // Cascading dropdowns (Hemort: land -> stad -> kommun) populate their dependent
-  // options only AFTER the parent changes. Give them a beat, then run the select
-  // pass again so the now-populated dependents get filled where we can match them
-  // (Sweden/Swedish); genuinely unknown required selects are left for the human
-  // rather than fabricated.
-  await sleep(1200);
-  for (const root of pageRoots(page)) {
-    changed += await selectProfileOptions(root, item.applyProfile ?? {});
-    changed += await selectAutonomousOptions(root);
-  }
-  return changed;
+  // Broad selector sweeps cannot prove which semantic field they are touching
+  // (for example, `*email*` may be an employer or reference address). All
+  // candidate writes must instead use the extracted handle + freshly grounded
+  // FieldAnswer path in fill(). Keep this compatibility hook inert.
+  void page;
+  void item;
+  return 0;
 }
 
 // ── Safe option / best-effort answers ──────────────────────────────────────
@@ -927,13 +756,32 @@ export function localBestEffortAnswers(item: QueueItem, fields: RawField[]): Fie
     const label = `${field.label ?? ''} ${field.name ?? ''}`.toLowerCase();
     const type = (field.type ?? '').toLowerCase();
     const optionsText = (field.options ?? []).join(' ').toLowerCase();
-    const answer = (value: string, confident = true, reason = 'local_best_effort'): FieldAnswer => ({
-      name: field.name,
-      value,
-      confident,
-      reason,
-    });
+    const answer = (value: string, confident = true, reason = 'local_best_effort'): FieldAnswer => {
+      const sourceKind: FieldAnswer['sourceKind'] | undefined =
+        reason === 'apply_account_password'
+          ? 'HOST_CREDENTIAL'
+          : reason === 'decline_marketing'
+            ? 'HOST_POLICY'
+            : reason.startsWith('waitpoint_transient_')
+              ? 'TASK_TRANSIENT'
+              : reason.startsWith('candidate_')
+                ? 'VERIFIED_FACT'
+                : undefined;
+      return {
+        name: field.name,
+        value,
+        confident,
+        reason,
+        ...(sourceKind ? { sourceKind, canonicalKey: reason } : {}),
+      };
+    };
 
+    if (
+      /reference|referens|manager|chef|supervisor|emergency|nödkontakt|nodkontakt|recruiter|rekryterare|contact person|kontaktperson/.test(label) ||
+      /(company|employer|arbetsgivare|school|university|skola|universitet|organization|organisation)[ _-]*(name|email|e-?mail|phone|contact|namn|epost|telefon|kontakt)/.test(label)
+    ) {
+      return answer('', false, 'verified_third_party_contact_fact_required');
+    }
     if (email && (type === 'email' || /e-?post|e-?mail|email|mailadress/.test(label))) return answer(email, true, 'candidate_email');
     if (verificationAnswer && /verification|verifiering|bekräftelse|engångs|one.?time|2fa|mfa|\bkod\b|\bcode\b/.test(label)) {
       return answer(verificationAnswer, true, 'waitpoint_transient_verification_answer');
@@ -945,9 +793,6 @@ export function localBestEffortAnswers(item: QueueItem, fields: RawField[]): Fie
       return answer(fullName, true, 'candidate_full_name');
     }
     if ((type === 'checkbox' || type === 'radio') && /terms|privacy|gdpr|consent|villkor|integritet|personuppgift|samtycke|policy/.test(label)) {
-      if (canAcceptTerms(item.autonomyPolicy)) {
-        return answer('true', true, 'terms_accept_consented');
-      }
       return answer('', false, 'terms_grant_required');
     }
     if ((type === 'checkbox' || type === 'radio') && /newsletter|nyhetsbrev|marketing|erbjudanden|kampanj/.test(label)) {
@@ -960,8 +805,7 @@ export function localBestEffortAnswers(item: QueueItem, fields: RawField[]): Fie
       return answer('', false, 'verified_availability_fact_required');
     }
     if (/source|heard|hittade|kanal|referrer|var såg|var sag/.test(label)) {
-      const option = safeOption(field.options, [/arbetsförmedlingen/i, /arbetsformedlingen/i, /platsbanken/i, /job board/i, /jobbportal/i, /other/i, /annat/i]);
-      return answer(option || 'Arbetsförmedlingen / Platsbanken', true, 'application_source');
+      return answer('', false, 'verified_application_source_required');
     }
     if (/work authorization|right to work|arbetstillstånd|arbetstillstand|rätt att arbeta|ratt att arbeta/.test(label)) {
       return answer('', false, 'verified_work_authorization_fact_required');
@@ -969,22 +813,52 @@ export function localBestEffortAnswers(item: QueueItem, fields: RawField[]): Fie
     if (/language|språk|sprak/.test(label)) {
       return answer('', false, 'verified_language_fact_required');
     }
-    if (field.options?.length) {
-      const option =
-        safeOption(field.options, [/^ja$/i, /^yes$/i, /accept/i, /agree/i, /godkänner/i]) ||
-        safeOption(field.options, [/other/i, /annat/i, /övrigt/i]);
-      if (option && !/körkort|kor?kort|driver|license|certifikat|certificate|personnummer|ssn|national id/.test(`${label} ${optionsText}`)) {
-        return answer(option, true, 'safe_neutral_option');
-      }
-    }
+    void optionsText;
     if (type === 'textarea' && /motivation|cover letter|personligt brev|why|varför|varfor|beskriv|describe|summary/.test(label)) {
-      return answer(
-        'Jag är intresserad av rollen och kan bidra med servicekänsla, ansvarstagande och snabb inlärning. Se även bifogat CV och personligt brev.',
-        true,
-        'standard_motivation',
-      );
+      return answer('', false, 'grounded_document_or_verified_answer_required');
     }
     return answer('', false, 'unknown_truthful_answer');
+  });
+}
+
+export function mergeGroundedAnswers(
+  primary: FieldAnswer[],
+  hostLocal: FieldAnswer[],
+): FieldAnswer[] {
+  const localByName = new Map(hostLocal.map((answer) => [answer.name, answer]));
+  return primary.map((answer) => {
+    if (answer.confident && answer.value !== '') return answer;
+    const local = localByName.get(answer.name);
+    return local?.confident && local.value !== '' ? local : answer;
+  });
+}
+
+/**
+ * Gate used immediately after mapping and before fill()/sweep/Stagehand. A
+ * required field without a grounded host answer must become a task-bound
+ * waitpoint; no partial DOM write is allowed first. An existing page value is
+ * never authority because portals may preselect defaults or retain stale state.
+ */
+export function missingRequiredBeforeDom(
+  fields: RawField[],
+  answers: FieldAnswer[],
+): MissingField[] {
+  const byName = new Map(answers.map((answer) => [answer.name, answer]));
+  return fields.flatMap((field) => {
+    const answer = byName.get(field.name);
+    if (answer?.confident && answer.value !== '') return [];
+    const current = String(field.value ?? '').trim();
+    const meaningfulCurrent = current !== '' &&
+      !/^(false|0|choose|select|välj|valj|--|none|not selected)$/i.test(current);
+    if (!field.required && !meaningfulCurrent) return [];
+    return [{
+      label: field.label || field.name,
+      name: field.name,
+      reason: meaningfulCurrent
+        ? 'untrusted_prefilled_value_requires_verified_answer'
+        : answer?.reason || 'verified_candidate_fact_required',
+      required: Boolean(field.required),
+    }];
   });
 }
 
@@ -1000,123 +874,10 @@ export function summarizeFilled(fields: FilledField[]): string | undefined {
 // ── Aggressive autofill ────────────────────────────────────────────────────
 
 export async function aggressiveAutofillRequired(page: Page): Promise<FilledField[]> {
-  const all = await Promise.all(pageRoots(page).map((root) => root.evaluate(() => {
-    const text = (node: Element | null) => node?.textContent?.replace(/\s+/g, ' ').trim() || '';
-    const visible = (el: Element) => {
-      const rect = el.getBoundingClientRect();
-      const style = window.getComputedStyle(el);
-      return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-    };
-    const norm = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim();
-    const labelFor = (el: Element) => {
-      const e = el as HTMLInputElement;
-      return [
-        e.getAttribute('aria-label') || '',
-        e.getAttribute('placeholder') || '',
-        e.getAttribute('title') || '',
-        e.id ? text(document.querySelector(`label[for="${CSS.escape(e.id)}"]`)) : '',
-        text(e.closest('label')),
-        text(e.closest('.field, .form-group, .form-field, .form-row, fieldset, div')),
-        e.name || e.id || '',
-      ].filter(Boolean).join(' ').slice(0, 180);
-    };
-    const hard = (label: string) => /captcha|bankid|2fa|mfa|verification|verifiering|kod|code|personnummer|social security|ssn|national id|passnummer|passport|referens|reference/.test(norm(label));
-    const genericAnswer = (label: string, tag: string) => {
-      const l = norm(label);
-      if (/salary|lön|lon|ersättning|compensation|pay expectation/.test(l)) return 'Enligt kollektivavtal eller enligt överenskommelse';
-      if (/start|available|availability|tillgänglig|tillganglig|börja|borja|notice|uppsägning|uppsagning/.test(l)) return 'Omgående eller enligt överenskommelse';
-      if (/source|heard|hittade|kanal|referrer|var såg|var sag/.test(l)) return 'Arbetsförmedlingen / Platsbanken';
-      if (/bakgrundskontroll|background check/.test(l)) return 'Ja';
-      if (/language|språk|sprak/.test(l)) return 'Svenska och engelska';
-      if (/work authorization|right to work|arbetstillstånd|arbetstillstand|rätt att arbeta|ratt att arbeta/.test(l)) return 'Ja';
-      if (/city|stad|ort|location|plats/.test(l)) return 'Stockholm';
-      if (tag === 'textarea') return 'Se bifogat CV och personligt brev. Jag är intresserad av rollen och kan bidra med servicekänsla, ansvarstagande och snabb inlärning.';
-      // Unknown question → NO junk answer ('Ej angivet' looked sloppy to employers
-      // and hid the gap). Leave empty: it surfaces as required-missing, the worker
-      // posts it to the user's Application Info tab, and the next attempt has a
-      // real answer. Honest gap > fabricated filler.
-      return '';
-    };
-    const filled: Array<{ label: string; value: string }> = [];
-
-    const elements = Array.from(document.querySelectorAll('input, textarea, select, [contenteditable="true"]')) as Array<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>;
-    const radioGroups = new Map<string, HTMLInputElement[]>();
-    for (const el of elements) {
-      if (!visible(el) || el.disabled) continue;
-      const type = ((el as HTMLInputElement).type || el.tagName).toLowerCase();
-      if (['hidden', 'submit', 'button', 'image', 'reset', 'file', 'password', 'email', 'tel'].includes(type)) continue;
-      const label = labelFor(el);
-      const required = el.required || el.getAttribute('aria-required') === 'true' || /\*/.test(label);
-      if (!required || hard(label)) continue;
-      if (type === 'radio') {
-        const key = (el as HTMLInputElement).name || el.id || label;
-        radioGroups.set(key, [...(radioGroups.get(key) || []), el as HTMLInputElement]);
-        continue;
-      }
-      if (type === 'checkbox') {
-        const input = el as HTMLInputElement;
-        if (!input.checked) {
-          input.checked = true;
-          input.dispatchEvent(new Event('input', { bubbles: true }));
-          input.dispatchEvent(new Event('change', { bubbles: true }));
-          filled.push({ label, value: 'true' });
-        }
-        continue;
-      }
-      if (el.tagName.toLowerCase() === 'select') {
-        const select = el as HTMLSelectElement;
-        if (select.value && !/^(choose|select|välj|--)/i.test(select.selectedOptions[0]?.textContent || '')) continue;
-        const options = Array.from(select.options).filter((option) => option.value && !option.disabled && !/^(choose|select|välj|--)/i.test(option.text || option.value));
-        const l = norm(label);
-        const option =
-          options.find((o) => /arbetsförmedlingen|arbetsformedlingen|platsbanken|job board|jobbportal/i.test(`${o.text} ${o.value}`)) ||
-          options.find((o) => /other|annat|övrigt/i.test(`${o.text} ${o.value}`)) ||
-          (/(körkort|korkort|driver|license|certifikat|certificate)/.test(l)
-            ? options.find((o) => /nej|no|not|saknar/i.test(`${o.text} ${o.value}`))
-            : options.find((o) => /ja|yes|accept|agree|godkänner/i.test(`${o.text} ${o.value}`))) ||
-          options[0];
-        if (!option) continue;
-        select.value = option.value;
-        select.dispatchEvent(new Event('input', { bubbles: true }));
-        select.dispatchEvent(new Event('change', { bubbles: true }));
-        filled.push({ label, value: option.text || option.value });
-        continue;
-      }
-      const value = String((el as HTMLInputElement | HTMLTextAreaElement).value || '').trim();
-      if (value) continue;
-      const answer = genericAnswer(label, el.tagName.toLowerCase());
-      if (!answer) continue; // unknown question — leave honestly empty (grows the profile)
-      if ((el as HTMLElement).getAttribute('contenteditable') === 'true') {
-        (el as HTMLElement).textContent = answer;
-      } else {
-        (el as HTMLInputElement | HTMLTextAreaElement).value = answer;
-      }
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-      filled.push({ label, value: answer });
-    }
-
-    for (const [key, radios] of radioGroups.entries()) {
-      if (radios.some((radio) => radio.checked)) continue;
-      const groupLabel = radios.map((radio) => labelFor(radio)).join(' ');
-      if (hard(groupLabel)) continue;
-      const meta = radios.map((radio) => ({ radio, label: norm(`${radio.value} ${labelFor(radio)}`) }));
-      const l = norm(groupLabel);
-      const choice =
-        meta.find((option) => /other|annat|övrigt/.test(option.label)) ||
-        (/(körkort|korkort|driver|license|certifikat|certificate)/.test(l)
-          ? meta.find((option) => /nej|no|not|saknar/.test(option.label))
-          : meta.find((option) => /ja|yes|accept|agree|godkänner/.test(option.label))) ||
-        meta[0];
-      if (!choice) continue;
-      choice.radio.checked = true;
-      choice.radio.dispatchEvent(new Event('input', { bubbles: true }));
-      choice.radio.dispatchEvent(new Event('change', { bubbles: true }));
-      filled.push({ label: key, value: choice.label || 'selected' });
-    }
-    return filled;
-  }).catch(() => [] as FilledField[])));
-  return all.flat() as FilledField[];
+  // Kept as a compatibility export for callers/tests. Blind required-field
+  // autofill is forbidden: only verified mapped values may reach the DOM.
+  void page;
+  return [];
 }
 
 // ── Missing required fields ────────────────────────────────────────────────
@@ -1247,7 +1008,6 @@ export async function requiredStillMissing(page: Page): Promise<MissingField[]> 
 
 export async function checkRequiredAccountBoxes(root: Page | Frame): Promise<number> {
   const boxes = await root.$$('input[type=checkbox]');
-  let checked = 0;
   for (const box of boxes) {
     const meta = await box.evaluate((el) => {
       const e = el as HTMLInputElement;
@@ -1261,34 +1021,24 @@ export async function checkRequiredAccountBoxes(root: Page | Frame): Promise<num
       ].filter(Boolean).join(' ');
       return { checked: e.checked, disabled: e.disabled, required: e.required || e.getAttribute('aria-required') === 'true', label };
     }).catch(() => null);
-    if (!meta || meta.checked || meta.disabled) continue;
+    if (!meta || meta.disabled) continue;
     const label = meta.label.toLowerCase();
-    const necessary = meta.required || /terms|privacy|gdpr|consent|villkor|integritet|personuppgift|samtycke|policy/.test(label);
     const marketing = /newsletter|nyhetsbrev|marketing|erbjudanden|kampanj/.test(label);
-    if (!necessary || marketing) continue;
-    await box.check({ timeout: 3000 }).catch(async () => {
-      await box.evaluate((el) => {
-        (el as HTMLInputElement).checked = true;
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-      }).catch(() => {});
-    });
-    checked++;
+    // Marketing is always declined. Required portal terms are intentionally
+    // left untouched here; terms-handler owns their one-use TERMS_ACCEPT grant.
+    if (marketing && meta.checked) await box.uncheck({ timeout: 3000 }).catch(() => {});
   }
-  return checked;
+  return 0;
 }
 
 // ── Name splitting ─────────────────────────────────────────────────────────
 
 export function splitName(name?: string | null, email?: string | null): { fullName: string; firstName: string; lastName: string } {
-  const fallback = email?.split('@')[0]?.replace(/[._-]+/g, ' ') ?? '';
+  // An email local-part only resembles a name; it is not a verified candidate
+  // fact and must never be promoted into application data.
+  void email;
   const supplied = (name || '').trim();
   let parts = supplied.split(/\s+/).filter(Boolean);
-  const fallbackParts = fallback.split(/\s+/).filter(Boolean);
-  // If the profile only contains one token ("Alex") but the apply email carries a
-  // clear first/last pattern ("alex.smith@…"), use that as a truthful fallback.
-  // This fixes portals that require last name without inventing an unrelated value.
-  if (parts.length < 2 && fallbackParts.length >= 2) parts = fallbackParts;
   const title = (value: string) => value ? value[0].toUpperCase() + value.slice(1) : value;
   parts = parts.map((part) => /^[a-zåäö]+$/i.test(part) ? title(part.toLowerCase()) : part);
   const fullName = parts.join(' ');

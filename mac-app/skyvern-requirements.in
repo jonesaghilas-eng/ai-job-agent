@@ -1,0 +1,5 @@
+# Nexus local Skyvern runtime. Resolve this file only for the release target
+# (CPython 3.11, macOS 14+, Apple Silicon) and commit the generated
+# skyvern-requirements.lock together with the matching offline wheelhouse.
+skyvern[server]==1.0.46
+litellm==1.89.1

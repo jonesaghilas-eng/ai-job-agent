@@ -14,6 +14,7 @@ import {
   visibleValidationErrors,
   type HostSubmissionEvidence,
 } from './verification.js';
+import { runtimeGate } from './runtime-gate.js';
 
 type ClaimResponse = {
   ok: boolean;
@@ -155,6 +156,7 @@ export async function executeSubmissionCommit(args: {
   provider: string;
   stageReport: StageReport[];
   workerId: string;
+  assertAuthority?: () => void | Promise<void>;
 }): Promise<SubmitExecutorResult> {
   const leaseExpiresAt = Date.parse(String(args.item.browserLeaseUntil ?? ''));
   if (
@@ -188,6 +190,10 @@ export async function executeSubmissionCommit(args: {
       leaseToken: args.item.browserFenceToken,
       browserFence: args.item.browserLeaseId,
       browserLeaseGeneration: args.item.browserLeaseGeneration,
+      cancelEpoch: args.item.cancelEpoch,
+      policyHash: args.item.policyHash,
+      factHash: args.item.factHash,
+      documentHash: args.item.documentHash ?? undefined,
       origin,
       auto,
     }),
@@ -210,22 +216,23 @@ export async function executeSubmissionCommit(args: {
     await report(args.item.jobKey, 'Submit stoppades: grant-bindning matchar inte', reason);
     return { status: 'DENIED', reason };
   }
-  const authorized = await args.broker.authorize({
-    kind: 'FINAL_SUBMIT',
-    currentUrl: args.page.url(),
-    grantToken: grant.token,
-  });
-  if (authorized !== 'ALLOW') {
-    await report(args.item.jobKey, 'Submit stoppades lokalt', `BrowserActionBroker: ${authorized}`);
-    return { status: 'DENIED', reason: `browser_action_broker_${authorized.toLowerCase()}` };
-  }
-
   const answers = await snapshotFormAnswers(args.page);
   if (answers.length) answerSnapshots.set(args.item.jobKey, answers);
   const beforeUrl = args.page.url();
   const network = observeSubmissionNetworkEvidence(args.page, args.item.jobKey);
   await report(args.item.jobKey, auto ? 'Skickar ansökan (autopilot)' : 'Skickar ansökan');
-  const submit = await clickSubmit(args.page);
+  const submit = await clickSubmit(args.page, async () => {
+    const gateBefore = runtimeGate();
+    if (gateBefore.blocked || Date.now() >= grant.expiresAt) return false;
+    await args.assertAuthority?.();
+    const gateAfter = runtimeGate();
+    if (gateAfter.blocked || Date.now() >= grant.expiresAt) return false;
+    return await args.broker.authorize({
+      kind: 'FINAL_SUBMIT',
+      currentUrl: args.page.url(),
+      grantToken: grant.token,
+    }) === 'ALLOW';
+  });
   if (!submit.clicked) {
     const networkEvidence = await network.stop();
     return markPossiblyCommitted({
@@ -261,16 +268,28 @@ export async function executeSubmissionCommit(args: {
     });
   }
 
-  await api('/api/worker/submitted', {
-    method: 'POST',
-    body: JSON.stringify({
-      jobKey: args.item.jobKey,
+  try {
+    await api('/api/worker/submitted', {
+      method: 'POST',
+      body: JSON.stringify({
+        jobKey: args.item.jobKey,
+        intentId: claim.intentId,
+        grantToken: grant.token,
+        externalRef: args.page.url(),
+        evidence,
+      }),
+    });
+  } catch {
+    // The callback may have committed even when its response was lost. Preserve
+    // the qualified evidence through the unverified path and never retry-click.
+    return markPossiblyCommitted({
+      ...args,
+      reason: 'qualified_evidence_persist_callback_uncertain',
       intentId: claim.intentId,
       grantToken: grant.token,
-      externalRef: args.page.url(),
       evidence,
-    }),
-  });
+    });
+  }
   await reportTask(args.item, 'SUBMITTED_VERIFIED', 'SUBMITTED_VERIFIED_HOST_EVIDENCE', {
     provider: args.provider,
     stageReport: args.stageReport,

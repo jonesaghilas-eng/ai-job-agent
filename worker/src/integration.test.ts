@@ -31,6 +31,7 @@ process.env.WORKER_CONCURRENCY = '1';
 
 const index = await import('./index.js');
 const {
+  WORKER_ID,
   tick,
   runSkyvernFallback,
   runLocalStagehandOwnedPreparation,
@@ -280,7 +281,9 @@ after(async () => {
 
 function makeQueueItem(overrides: Partial<QueueItem> & { applyTaskId: string; applyRunId: string; jobKey: string }): QueueItem {
   return {
-    attemptCount: 0,
+    workerId: WORKER_ID,
+    attemptCount: 1,
+    cancelEpoch: 0,
     phase: 'CLAIMED',
     userId: 'user-1',
     applyUrl: 'https://example.com/job',
@@ -294,6 +297,9 @@ function makeQueueItem(overrides: Partial<QueueItem> & { applyTaskId: string; ap
     transientAnswers: {},
     engineStats: {},
     skyvernLastRunAt: null,
+    policyHash: 'a'.repeat(64),
+    factHash: 'b'.repeat(64),
+    documentHash: null,
     applyAccount: { email: null, password: null, autoCreate: false },
     ...overrides,
   };

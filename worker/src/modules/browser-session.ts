@@ -158,6 +158,15 @@ export function ensureStagehandChromePath(): void {
   }
 }
 
+export function browserExecutableReady(): boolean {
+  try {
+    const executablePath = process.env.CHROME_PATH || chromium.executablePath();
+    return Boolean(executablePath && fs.existsSync(executablePath));
+  } catch {
+    return false;
+  }
+}
+
 // ── Page roots utility ─────────────────────────────────────────────────────
 
 /**
