@@ -60,11 +60,22 @@ export function RuntimeStatus() {
   const gmailReady = status.services.gmail?.connected === true
     && status.services.gmail.status === 'HEALTHY'
     && status.services.gmail.fresh === true;
+  const workerError = status.services.worker?.lastError;
+  const statusLabel = ready
+    ? 'System redo'
+    : !databaseReady
+      ? 'Databasen svarar inte'
+      : !workerReady
+        ? 'Worker svarar inte'
+        : 'Kontroll krävs';
   return (
     <div className="hidden min-w-48 items-center justify-end gap-3 lg:flex">
-      <span className={ready ? 'inline-flex items-center gap-1.5 text-xs text-emerald-700' : 'inline-flex items-center gap-1.5 text-xs text-amber-700'}>
+      <span
+        className={ready ? 'inline-flex items-center gap-1.5 text-xs text-emerald-700' : 'inline-flex items-center gap-1.5 text-xs text-amber-700'}
+        title={workerError || undefined}
+      >
         {ready ? <CircleCheck className="size-3.5" /> : <CircleAlert className="size-3.5" />}
-        {ready ? 'System redo' : 'Kontroll krävs'}
+        {statusLabel}
       </span>
       {!gmailReady && (
         <Link href="/profile" className="text-xs font-medium text-amber-700 hover:text-amber-900">Koppla Gmail</Link>

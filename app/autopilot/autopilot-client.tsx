@@ -39,6 +39,7 @@ type RunRow = {
   budget_usd: number;
   spent_usd: number;
   strategy_json: unknown;
+  paused_reason: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -111,6 +112,7 @@ type RecentJob = RunJob & { created_at: string; submission_verification?: string
 const ACTIVE_RUN_STATES = new Set(['PLANNING', 'RUNNING', 'PAUSED']);
 const ACTIVE_TASK_STATES = new Set(['QUEUED', 'PREPARING', 'BROWSER_RUNNING', 'RETRY_SCHEDULED']);
 const DURATION_OPTIONS = [
+  { value: 1, label: '1 min' },
   { value: 10, label: '10 min' },
   { value: 60, label: '1 tim' },
   { value: 240, label: '4 tim' },
@@ -135,6 +137,36 @@ function percentage(value: unknown): string {
 
 function runStatus(status: string): string {
   return ({ PLANNING: 'Planerar', RUNNING: 'Arbetar', PAUSED: 'Pausad', COMPLETED: 'Slutförd', CANCELLED: 'Avslutad', FAILED_SYSTEM: 'Systemfel' } as Record<string, string>)[status] ?? status;
+}
+
+function liveRunError(run: RunDetail | null): { title: string; message: string } | null {
+  if (!run) return null;
+  const errors = [
+    ...run.evaluationTasks.map((t) => t.last_error),
+    ...run.applyRuns.flatMap((ar) => ar.tasks.map((t) => t.last_error)),
+  ].filter((e): e is string => Boolean(e));
+  const credit = errors.find((e) => /credits?|afford/i.test(e));
+  if (credit) {
+    return {
+      title: 'OpenRouter har slut på credits',
+      message: 'Agenten kan inte poängsätta eller skriva brev just nu. Ladda på credits på https://openrouter.ai/settings/credits, stoppa sedan det pågående uppdraget och starta ett nytt.'
+    };
+  }
+  const paused = errors.find((e) => /temporarily paused|provider.*paused/i.test(e));
+  if (paused) {
+    return {
+      title: 'OpenRouter är tillfälligt pausad',
+      message: 'Providern pausades efter ett fel (t.ex. slut på credits). Vänta några minuter eller ladda på credits och starta om uppdraget.',
+    };
+  }
+  const budget = errors.find((e) => /BUDGET_EXCEEDED/i.test(e));
+  if (budget) {
+    return {
+      title: 'Budgettaket blockerar fortsättning',
+      message: 'Uppdraget har nått eller överskridit det konfigurerade kostnadstaket. Avsluta uppdraget och starta ett nytt, eller justera budgettaket i konfigurationen.',
+    };
+  }
+  return null;
 }
 
 function taskStatus(status: string): string {
@@ -234,9 +266,10 @@ export function AutopilotClient() {
   const [goal, setGoal] = useState('Hitta och slutför relevanta jobbansökningar');
   const [instructions, setInstructions] = useState('');
   const [duration, setDuration] = useState(60);
-  const [dailyLimit, setDailyLimit] = useState(3);
   const [selectedJobs, setSelectedJobs] = useState<Set<string>>(new Set());
   const [reportJobId, setReportJobId] = useState<string | null>(null);
+  const [jobSearch, setJobSearch] = useState('');
+  const [visibleCount, setVisibleCount] = useState(30);
   const [now, setNow] = useState<number | null>(null);
 
   const runsQuery = useQuery({
@@ -260,6 +293,17 @@ export function AutopilotClient() {
   const run = runQuery.data?.run ?? null;
   const { events, connected } = useRunEvents(runId);
 
+  const allDiscoveredJobs = jobsQuery.data?.jobs ?? [];
+  const discoveredSearchNeedle = jobSearch.trim().toLocaleLowerCase('sv');
+  const filteredDiscoveredJobs = useMemo(() => {
+    if (!discoveredSearchNeedle) return allDiscoveredJobs;
+    return allDiscoveredJobs.filter((job) =>
+      `${job.title} ${job.company} ${job.location ?? ''} ${job.source ?? ''}`.toLocaleLowerCase('sv').includes(discoveredSearchNeedle)
+    );
+  }, [allDiscoveredJobs, discoveredSearchNeedle]);
+  const visibleDiscoveredJobs = filteredDiscoveredJobs.slice(0, visibleCount);
+  const canLoadMoreDiscovered = visibleDiscoveredJobs.length < filteredDiscoveredJobs.length;
+
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1_000);
     return () => window.clearInterval(timer);
@@ -277,7 +321,7 @@ export function AutopilotClient() {
     mutationFn: (jobIds?: string[]) => json<{ run: RunDetail }>('/api/v1/autopilot-runs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ goal, instructions: instructions || undefined, durationMinutes: duration, dailyVerifiedLimit: dailyLimit, jobIds }),
+      body: JSON.stringify({ goal, instructions: instructions || undefined, durationMinutes: duration, jobIds }),
     }),
     onSuccess: async (data) => {
       setPinnedRunId(data.run.id);
@@ -324,20 +368,28 @@ export function AutopilotClient() {
   }));
   const currentApplyTask = applyTasks.find((task) => ['PREPARING', 'BROWSER_RUNNING'].includes(task.status)) ?? null;
   const currentEvaluation = run?.evaluationTasks.find((task) => task.status === 'RUNNING') ?? null;
-  const currentJob = currentApplyTask?.job ?? currentEvaluation?.job ?? null;
+  const nextInQueue = run?.evaluationTasks.find((task) => ['QUEUED', 'RETRY_SCHEDULED'].includes(task.status))?.job
+    ?? applyTasks.find((task) => ['QUEUED', 'RETRY_SCHEDULED'].includes(task.status))?.job
+    ?? null;
+  const currentJob = currentApplyTask?.job ?? currentEvaluation?.job ?? nextInQueue;
   const currentEvent = events.at(-1) ?? null;
   const queued = applyTasks.filter((task) => ['QUEUED', 'RETRY_SCHEDULED', 'PREPARING', 'BROWSER_RUNNING'].includes(task.status)).length
     + (run?.evaluationTasks.filter((task) => ['QUEUED', 'RETRY_SCHEDULED', 'RUNNING'].includes(task.status)).length ?? 0);
   const verified = applyTasks.filter((task) => task.status === 'SUBMITTED_VERIFIED').length;
   const blockers = applyTasks.filter((task) => task.status === 'BLOCKED_HUMAN').length;
   const unverified = applyTasks.filter((task) => task.status === 'SUBMIT_UNVERIFIED').length;
-  const remainingMs = run?.deadline_at && now !== null
-    ? Math.max(0, new Date(run.deadline_at).getTime() - now)
-    : null;
-  const remainingLabel = remainingMs == null ? 'Ingen deadline' : remainingMs === 0 ? 'Tiden är slut' : `${Math.floor(remainingMs / 3_600_000)}t ${Math.floor((remainingMs % 3_600_000) / 60_000)}m`;
+  const remainingLabel = !run?.deadline_at
+    ? 'Ingen deadline'
+    : now === null
+      ? 'Beräknar…'
+      : (() => {
+          const ms = Math.max(0, new Date(run.deadline_at).getTime() - now);
+          return ms === 0 ? 'Tiden är slut' : `${Math.floor(ms / 3_600_000)}t ${Math.floor((ms % 3_600_000) / 60_000)}m`;
+        })();
   const latestStrategy = object(run?.strategy_json);
   const searchQueries = Array.isArray(latestStrategy.queries) ? latestStrategy.queries.filter((value): value is string => typeof value === 'string') : [];
   const isActive = Boolean(run && ACTIVE_RUN_STATES.has(run.status));
+  const liveError = liveRunError(run);
 
   return (
     <div className="mx-auto w-full max-w-[1600px] px-4 py-5 md:px-6 lg:px-8">
@@ -358,6 +410,29 @@ export function AutopilotClient() {
           <Button variant="ghost" size="icon" aria-label="Uppdatera" title="Uppdatera" onClick={refresh}><RefreshCw /></Button>
         </div>
       </header>
+
+      {run?.paused_reason && (
+        <div className="mb-4 rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
+          <p className="font-medium">Uppdraget behöver åtgärdas</p>
+          <p className="mt-0.5">{run.paused_reason}</p>
+        </div>
+      )}
+
+      {isActive && liveError && (
+        <div className="mb-4 rounded-md border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">
+          <p className="font-medium flex items-center gap-1.5"><AlertTriangle className="size-4" /> {liveError.title}</p>
+          <p className="mt-0.5">{liveError.message}</p>
+        </div>
+      )}
+
+      {!run && !runsQuery.isLoading && (
+        <div className="mb-4 rounded-md border border-sky-200 bg-sky-50 p-3 text-sm text-sky-800">
+          <p className="font-medium">Inget aktivt uppdrag</p>
+          <p className="mt-0.5">
+            Fyll i målet nedan och klicka på <span className="font-medium">Starta Autopilot</span> så söker agenten automatiskt efter jobb, poängsätter dem och förbereder ansökningar åt dig.
+          </p>
+        </div>
+      )}
 
       <section aria-label="Uppdragsstatus" className="grid border-b border-border sm:grid-cols-2 lg:grid-cols-6">
         {[
@@ -384,26 +459,36 @@ export function AutopilotClient() {
         </TabsList>
 
         <TabsContent value="discover" className="space-y-7">
+          <div className="rounded-lg border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-800">
+            <p className="font-medium">Jobb läggs till automatiskt</p>
+            <p className="mt-1 text-sky-900/80">
+              Agenten söker löpande på svenska jobbsajter utifrån din profil och strategi. Du behöver inte lägga till jobb för hand här. Vill du ändra roller, platser eller annan strategi? Gå till{' '}
+              <a href="/profile" className="font-medium underline">Profil</a>.
+            </p>
+          </div>
+
           <div className="grid gap-8 lg:grid-cols-[minmax(0,1.1fr)_minmax(22rem,0.9fr)]">
             <section className="space-y-4">
               <div>
                 <h2 className="text-base font-semibold">Nytt uppdrag</h2>
-                <p className="mt-1 text-sm text-muted-foreground">Nexus fortsätter i bakgrunden till deadline, dagsgräns eller budgettak.</p>
+                <p className="mt-1 text-sm text-muted-foreground">Nexus fortsätter i bakgrunden till deadline, dagsgräns eller budgettak. När uppdraget startar söker agenten automatiskt efter passande jobb.</p>
               </div>
               <label className="block space-y-1.5 text-sm font-medium">Mål<Input value={goal} onChange={(event) => setGoal(event.target.value)} disabled={isActive} /></label>
               <label className="block space-y-1.5 text-sm font-medium">Extra instruktion, valfri<Textarea value={instructions} onChange={(event) => setInstructions(event.target.value)} disabled={isActive} rows={4} placeholder="Exempel: prioritera butikschef och kundservice i Stockholm denna körning." /></label>
-              <div className="grid gap-4 sm:grid-cols-2">
+              <div className="grid gap-4">
                 <div>
-                  <p className="mb-1.5 text-sm font-medium">Körtid</p>
-                  <div className="grid grid-cols-4 overflow-hidden rounded-lg border border-border">
+                  <p className="mb-1.5 text-sm font-medium">Körtid <span className="font-normal text-muted-foreground">— välj 1 min för en snabb testkörning</span></p>
+                  <div className="grid grid-cols-5 overflow-hidden rounded-lg border border-border">
                     {DURATION_OPTIONS.map((option) => <button key={option.value} type="button" onClick={() => setDuration(option.value)} disabled={isActive} className={cn('h-9 border-r border-border px-2 text-xs font-medium last:border-r-0', duration === option.value ? 'bg-primary text-primary-foreground' : 'bg-background hover:bg-muted')}>{option.label}</button>)}
                   </div>
                 </div>
-                <label className="block space-y-1.5 text-sm font-medium">Verifierade per dag<Input type="number" min={0} max={3} value={dailyLimit} onChange={(event) => setDailyLimit(Math.min(3, Math.max(0, Number(event.target.value) || 0)))} disabled={isActive} /></label>
               </div>
               <Button size="lg" onClick={() => startMutation.mutate(undefined)} disabled={isActive || startMutation.isPending || !goal.trim()}>
                 {startMutation.isPending ? <Loader2 className="animate-spin" /> : <Play />} Starta Autopilot
               </Button>
+              {isActive && (
+                <p className="text-xs text-muted-foreground">Stoppa det pågående uppdraget om du vill starta ett nytt.</p>
+              )}
             </section>
 
             <section className="border-l-0 border-border lg:border-l lg:pl-8">
@@ -420,17 +505,39 @@ export function AutopilotClient() {
           </div>
 
           <section>
-            <div className="mb-3 flex items-center justify-between gap-3"><div><h2 className="text-base font-semibold">Manuellt prioriterade jobb</h2><p className="mt-1 text-sm text-muted-foreground">Valda jobb går före den automatiska kön men använder samma verifieringsregler.</p></div><Button variant="outline" disabled={!selectedJobs.size || addSelectedMutation.isPending} onClick={() => addSelectedMutation.mutate()}>{addSelectedMutation.isPending ? <Loader2 className="animate-spin" /> : <Plus />} Lägg i uppdrag ({selectedJobs.size})</Button></div>
+            <div className="mb-3 flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+              <div>
+                <h2 className="text-base font-semibold">Hittade jobb</h2>
+                <p className="mt-1 max-w-2xl text-sm text-muted-foreground">Här visas jobb som agenten redan hittat. Markera de du vill prioritera och klicka på <span className="font-medium">Lägg i uppdrag</span>. Nya jobb hämtas automatiskt medan ett uppdrag är igång.</p>
+              </div>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <label className="relative min-w-56">
+                  <span className="sr-only">Sök bland hittade jobb</span>
+                  <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                  <Input value={jobSearch} onChange={(event) => setJobSearch(event.target.value)} placeholder="Sök roll, företag eller plats" className="pl-9" />
+                </label>
+                <Button variant="outline" disabled={!selectedJobs.size || addSelectedMutation.isPending} onClick={() => addSelectedMutation.mutate()}>{addSelectedMutation.isPending ? <Loader2 className="animate-spin" /> : <Plus />} Lägg i uppdrag ({selectedJobs.size})</Button>
+              </div>
+            </div>
             <div className="overflow-x-auto rounded-lg border border-border">
               <table className="w-full min-w-[760px] text-left text-sm">
                 <thead className="bg-muted/60 text-xs text-muted-foreground"><tr><th className="w-10 px-3 py-2"><span className="sr-only">Välj</span></th><th className="px-3 py-2 font-medium">Roll</th><th className="px-3 py-2 font-medium">Plats</th><th className="px-3 py-2 font-medium">Källa</th><th className="px-3 py-2 font-medium">Matchning</th><th className="px-3 py-2 font-medium">Status</th></tr></thead>
                 <tbody className="divide-y divide-border">
-                  {(jobsQuery.data?.jobs ?? []).slice(0, 30).map((job) => {
+                  {!jobsQuery.isLoading && visibleDiscoveredJobs.length === 0 && (
+                    <tr><td colSpan={6} className="px-4 py-10 text-center text-muted-foreground">{discoveredSearchNeedle ? 'Inga jobb matchar sökningen.' : 'Inga jobb ännu. Starta ett uppdrag för att agenten ska börja leta.'}</td></tr>
+                  )}
+                  {visibleDiscoveredJobs.map((job) => {
                     const disabled = ['APPLIED', 'REJECTED', 'DISCARDED'].includes(job.status);
-                    return <tr key={job.id} className="hover:bg-muted/30"><td className="px-3 py-2"><input type="checkbox" aria-label={`Välj ${job.title}`} disabled={disabled} checked={selectedJobs.has(job.id)} onChange={() => setSelectedJobs((current) => { const next = new Set(current); if (next.has(job.id)) next.delete(job.id); else next.add(job.id); return next; })} className="size-4 accent-[var(--brand)]" /></td><td className="px-3 py-2"><p className="font-medium">{job.title}</p><p className="text-xs text-muted-foreground">{job.company}</p></td><td className="px-3 py-2 text-muted-foreground">{job.location ?? '—'}</td><td className="px-3 py-2 text-muted-foreground">{job.source ?? 'Historik'}</td><td className="px-3 py-2 font-mono">{job.score == null ? '—' : Math.round(job.score * 100)}</td><td className="px-3 py-2"><Badge variant="outline">{taskStatus(job.status)}</Badge></td></tr>;
+                    return <tr key={job.id} className="hover:bg-muted/30"><td className="px-3 py-2"><input type="checkbox" aria-label={`Välj ${job.title}`} disabled={disabled} checked={selectedJobs.has(job.id)} onChange={() => setSelectedJobs((current) => { const next = new Set(current); if (next.has(job.id)) next.delete(job.id); else next.add(job.id); return next; })} className="size-4 accent-[var(--brand)]" /></td><td className="px-3 py-2"><p className="font-medium">{job.title}</p><p className="text-xs text-muted-foreground">{job.company}</p></td><td className="px-3 py-2 text-muted-foreground">{job.location ?? '—'}</td><td className="px-3 py-2 text-muted-foreground">{job.source ?? 'Tidigare'}</td><td className="px-3 py-2 font-mono">{job.score == null ? '—' : Math.round(job.score * 100)}</td><td className="px-3 py-2"><Badge variant="outline">{taskStatus(job.status)}</Badge></td></tr>;
                   })}
                 </tbody>
               </table>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm text-muted-foreground">
+              <p>Visar {visibleDiscoveredJobs.length} av {filteredDiscoveredJobs.length} hittade jobb{jobsQuery.isFetching ? ' · uppdaterar…' : ''}.</p>
+              {canLoadMoreDiscovered && (
+                <Button variant="outline" size="sm" onClick={() => setVisibleCount((current) => current + 30)}>Visa fler</Button>
+              )}
             </div>
           </section>
         </TabsContent>
