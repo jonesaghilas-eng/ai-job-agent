@@ -10,11 +10,9 @@ import {
   Clock3,
   Cpu,
   FileCheck2,
-  Info,
   ListChecks,
   Loader2,
   Pause,
-  PauseCircle,
   Play,
   Plus,
   RefreshCw,
@@ -25,6 +23,7 @@ import {
 import { toast } from 'sonner';
 import { JobReportDialog } from '@/components/autopilot/job-report-dialog';
 import { StatusPill } from '@/app/applications/status-pill';
+import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
@@ -268,7 +267,7 @@ export function AutopilotClient() {
   const [selectedJobs, setSelectedJobs] = useState<Set<string>>(new Set());
   const [reportJobId, setReportJobId] = useState<string | null>(null);
   const [jobSearch, setJobSearch] = useState('');
-  const [visibleCount, setVisibleCount] = useState(30);
+  const [visibleCount, setVisibleCount] = useState(10);
   const [now, setNow] = useState<number | null>(null);
 
   const runsQuery = useQuery({
@@ -390,8 +389,9 @@ export function AutopilotClient() {
   const isActive = Boolean(run && ACTIVE_RUN_STATES.has(run.status));
   const liveError = liveRunError(run);
 return (
-    <div className="mx-auto w-full max-w-[1600px] px-4 py-5 md:px-6 lg:px-8">
+    <div className="mx-auto w-full max-w-[1600px] px-3 py-4 md:px-5 lg:px-6">
       <PageHeader
+        className="mb-4"
         title="Autopilot"
         description={run?.goal ?? 'Ett sammanhängande uppdrag från jobbsökning till verifierad ansökan.'}
         actions={
@@ -419,40 +419,31 @@ return (
       />
 
       {run?.paused_reason && (
-        <div className="mb-6 flex gap-3 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
-          <PauseCircle className="mt-0.5 size-5 shrink-0" />
-          <div>
-            <p className="font-semibold">Uppdraget behöver åtgärdas</p>
-            <p className="mt-0.5">{run.paused_reason}</p>
-          </div>
-        </div>
+        <Alert variant="warning" className="mb-4 p-3">
+          <AlertTitle>Uppdraget behöver åtgärdas</AlertTitle>
+          <AlertDescription>{run.paused_reason}</AlertDescription>
+        </Alert>
       )}
 
       {isActive && liveError && (
-        <div className="mb-6 flex gap-3 rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
-          <AlertTriangle className="mt-0.5 size-5 shrink-0" />
-          <div>
-            <p className="font-semibold">{liveError.title}</p>
-            <p className="mt-0.5">{liveError.message}</p>
-          </div>
-        </div>
+        <Alert variant="destructive" className="mb-4 p-3">
+          <AlertTitle>{liveError.title}</AlertTitle>
+          <AlertDescription>{liveError.message}</AlertDescription>
+        </Alert>
       )}
 
       {!run && !runsQuery.isLoading && (
-        <div className="mb-6 flex gap-3 rounded-lg border border-sky-200 bg-sky-50 p-4 text-sm text-sky-800">
-          <Info className="mt-0.5 size-5 shrink-0" />
-          <div>
-            <p className="font-semibold">Inget aktivt uppdrag</p>
-            <p className="mt-0.5">
-              Fyll i målet nedan och klicka på <span className="font-semibold">Starta Autopilot</span> så söker agenten automatiskt efter jobb, poängsätter dem och förbereder ansökningar åt dig.
-            </p>
-          </div>
-        </div>
+        <Alert variant="info" className="mb-4 p-3">
+          <AlertTitle>Inget aktivt uppdrag</AlertTitle>
+          <AlertDescription>
+            Fyll i målet nedan och klicka på <span className="font-semibold">Starta Autopilot</span> så söker agenten automatiskt efter jobb, poängsätter dem och förbereder ansökningar åt dig.
+          </AlertDescription>
+        </Alert>
       )}
 
-      <Card className="mb-6">
-        <CardContent className="p-0">
-          <section aria-label="Uppdragsstatus" className="grid divide-x divide-border border-y border-border sm:grid-cols-2 lg:grid-cols-6">
+      <Card size="sm" className="mb-4 py-0">
+        <CardContent className="px-3 py-2">
+          <section aria-label="Uppdragsstatus" className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
             {[
               { label: 'Återstående', value: remainingLabel, icon: Clock3 },
               { label: 'Kostnad', value: `$${Number(run?.spent_usd ?? 0).toFixed(3)} / $${Number(run?.budget_usd ?? 0.15).toFixed(2)}`, icon: WalletCards },
@@ -461,19 +452,19 @@ return (
               { label: 'Verifierade', value: String(verified), icon: ShieldCheck },
               { label: 'Blockers', value: `${blockers} · ${unverified} osäkra`, icon: AlertTriangle },
             ].map(({ label, value, icon: Icon }) => (
-              <div key={label} className="flex min-h-[5.5rem] flex-col gap-1 px-4 py-4 first:rounded-l-xl last:rounded-r-xl">
-                <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                  <Icon className="size-3.5" />
+              <div key={label} className="flex min-w-0 flex-col gap-1 rounded-lg border bg-background px-2.5 py-2">
+                <p className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                  <Icon className="size-3" />
                   {label}
                 </p>
-                <p className="line-clamp-2 text-sm font-semibold">{value}</p>
+                <p className="line-clamp-2 text-sm font-semibold leading-snug">{value}</p>
               </div>
             ))}
           </section>
         </CardContent>
       </Card>
 
-      <Tabs value={tab} onValueChange={setTab} className="gap-5">
+      <Tabs value={tab} onValueChange={setTab} className="gap-3">
         <TabsList variant="line" className="w-full justify-start">
           <TabsTrigger value="discover"><Search className="size-4" /> Upptäck</TabsTrigger>
           <TabsTrigger value="selection"><ListChecks className="size-4" /> Urval</TabsTrigger>
@@ -481,38 +472,36 @@ return (
           <TabsTrigger value="results"><FileCheck2 className="size-4" /> Resultat</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="discover" className="space-y-6">
-          <div className="flex gap-3 rounded-lg border border-sky-200 bg-sky-50 p-4 text-sm text-sky-800">
-            <Info className="mt-0.5 size-5 shrink-0" />
-            <div>
-              <p className="font-semibold">Jobb läggs till automatiskt</p>
-              <p className="mt-0.5 text-sky-900/80">
-                Agenten söker löpande på svenska jobbsajter utifrån din profil och strategi. Du behöver inte lägga till jobb för hand här. Vill du ändra roller, platser eller annan strategi? Gå till{' '}
-                <a href="/profile" className="font-semibold underline">Profil</a>.
-              </p>
-            </div>
-          </div>
+        <TabsContent value="discover" className="space-y-3">
+          <Alert variant="info" className="p-3">
+            <AlertTitle>Jobb läggs till automatiskt</AlertTitle>
+            <AlertDescription>
+              Agenten söker löpande på svenska jobbsajter utifrån din profil och strategi. Du behöver inte lägga till jobb för hand här. Vill du ändra roller, platser eller annan strategi? Gå till{' '}
+              <a href="/profile" className="font-semibold underline">Profil</a>.
+            </AlertDescription>
+          </Alert>
 
-          <div className="grid gap-6 lg:grid-cols-[minmax(0,1.2fr)_minmax(20rem,1fr)]">
-            <Card>
-              <CardHeader>
+          <div className="grid items-start gap-3 lg:grid-cols-[minmax(0,1.2fr)_minmax(20rem,1fr)]">
+            <Card size="sm">
+              <CardHeader className="pb-2">
                 <CardTitle>Nytt uppdrag</CardTitle>
                 <CardDescription>
-                  Nexus fortsätter i bakgrunden till deadline, dagsgräns eller budgettak. När uppdraget startar söker agenten automatiskt efter passande jobb.
+                  Nexus fortsätter i bakgrunden till deadline, dagsgräns eller budgettak.
                 </CardDescription>
               </CardHeader>
-              <CardContent className="space-y-4">
-                <label className="block space-y-1.5 text-sm font-medium">
+              <CardContent className="space-y-3">
+                <label className="block space-y-1 text-sm font-medium">
                   Mål
                   <Input value={goal} onChange={(event) => setGoal(event.target.value)} disabled={isActive} />
                 </label>
-                <label className="block space-y-1.5 text-sm font-medium">
+                <label className="block space-y-1 text-sm font-medium">
                   Extra instruktion, valfri
                   <Textarea
                     value={instructions}
                     onChange={(event) => setInstructions(event.target.value)}
                     disabled={isActive}
-                    rows={4}
+                    rows={2}
+                    className="min-h-12"
                     placeholder="Exempel: prioritera butikschef och kundservice i Stockholm denna körning."
                   />
                 </label>
@@ -528,7 +517,7 @@ return (
                         onClick={() => setDuration(option.value)}
                         disabled={isActive}
                         className={cn(
-                          'h-10 border-r border-border px-2 text-xs font-medium transition-colors last:border-r-0',
+                          'h-8 border-r border-border px-2 text-xs font-medium transition-colors last:border-r-0',
                           duration === option.value ? 'bg-primary text-primary-foreground' : 'bg-background hover:bg-muted'
                         )}
                       >
@@ -537,18 +526,18 @@ return (
                     ))}
                   </div>
                 </div>
-                <Button size="lg" onClick={() => startMutation.mutate(undefined)} disabled={isActive || startMutation.isPending || !goal.trim()}>
+                <Button onClick={() => startMutation.mutate(undefined)} disabled={isActive || startMutation.isPending || !goal.trim()}>
                   {startMutation.isPending ? <Loader2 className="animate-spin" /> : <Play />} Starta Autopilot
                 </Button>
                 {isActive && <p className="text-xs text-muted-foreground">Stoppa det pågående uppdraget om du vill starta ett nytt.</p>}
               </CardContent>
             </Card>
 
-            <Card>
-              <CardHeader className="flex flex-col gap-1 sm:flex-row sm:items-start sm:justify-between">
+            <Card size="sm">
+              <CardHeader className="pb-2 flex flex-col gap-1 sm:flex-row sm:items-start sm:justify-between">
                 <div>
                   <CardTitle>Sökstrategi</CardTitle>
-                  <CardDescription>Kompilerad från CV, onboarding, profilfakta och uppdragsinstruktionen.</CardDescription>
+                  <CardDescription>Kompilerad från CV, onboarding och profil.</CardDescription>
                 </div>
                 {Boolean(run?.strategy_json) && <Badge variant="secondary">Versionerad</Badge>}
               </CardHeader>
@@ -556,25 +545,25 @@ return (
                 {searchQueries.length ? (
                   <ol className="divide-y divide-border rounded-lg border border-border">
                     {searchQueries.slice(0, 14).map((query, index) => (
-                      <li key={`${query}:${index}`} className="flex gap-3 px-3 py-2.5 text-sm">
+                      <li key={`${query}:${index}`} className="flex gap-3 px-3 py-2 text-sm">
                         <span className="w-5 shrink-0 font-mono text-xs text-muted-foreground">{String(index + 1).padStart(2, '0')}</span>
                         <span className="text-foreground">{query}</span>
                       </li>
                     ))}
                   </ol>
                 ) : (
-                  <p className="rounded-lg border border-border py-8 text-center text-sm text-muted-foreground">Strategin skapas när uppdraget startar.</p>
+                  <p className="rounded-lg border border-border py-6 text-center text-sm text-muted-foreground">Strategin skapas när uppdraget startar.</p>
                 )}
               </CardContent>
             </Card>
           </div>
 
-          <Card>
-            <CardHeader className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+          <Card size="sm">
+            <CardHeader className="pb-2 flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
               <div>
                 <CardTitle>Hittade jobb</CardTitle>
                 <CardDescription>
-                  Här visas jobb som agenten redan hittat. Markera de du vill prioritera och klicka på <span className="font-medium text-foreground">Lägg i uppdrag</span>. Nya jobb hämtas automatiskt medan ett uppdrag är igång.
+                  Markera de du vill prioritera och klicka på <span className="font-medium text-foreground">Lägg i uppdrag</span>.
                 </CardDescription>
               </div>
               <div className="flex flex-col gap-2 sm:flex-row">
@@ -589,7 +578,7 @@ return (
               </div>
             </CardHeader>
             <CardContent className="p-0">
-              <Table>
+              <Table className="[&_td]:p-2.5 [&_th]:p-2.5">
                 <TableHeader>
                   <TableRow>
                     <TableHead className="w-10"><span className="sr-only">Välj</span></TableHead>
@@ -647,14 +636,14 @@ return (
           </Card>
         </TabsContent>
 
-        <TabsContent value="selection" className="space-y-4">
-          <Card>
-            <CardHeader>
+        <TabsContent value="selection" className="space-y-3">
+          <Card size="sm">
+            <CardHeader className="pb-2">
               <CardTitle>Kvalitetsurval</CardTitle>
-              <CardDescription>Åtta kandidater per modell-anrop, med separat matchning, kvalitet, säkerhet och legitimetsrisk.</CardDescription>
+              <CardDescription>Åtta kandidater per modell-anrop.</CardDescription>
             </CardHeader>
             <CardContent className="p-0">
-              <Table>
+              <Table className="[&_td]:p-2.5 [&_th]:p-2.5">
                 <TableHeader>
                   <TableRow>
                     <TableHead>Roll</TableHead>
@@ -700,10 +689,10 @@ return (
           </Card>
         </TabsContent>
 
-        <TabsContent value="execution" className="space-y-4">
-          <div className="grid gap-6 xl:grid-cols-[minmax(0,1.35fr)_minmax(20rem,0.65fr)]">
-            <Card>
-              <CardHeader className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+        <TabsContent value="execution" className="space-y-3">
+          <div className="grid items-start gap-3 xl:grid-cols-[minmax(0,1.35fr)_minmax(20rem,0.65fr)]">
+            <Card size="sm">
+              <CardHeader className="pb-2 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                 <div>
                   <CardTitle>Operativ visualisering</CardTitle>
                   <CardDescription>Direkt från uppdragets worker-events.</CardDescription>
@@ -713,28 +702,28 @@ return (
                   {connected ? 'Live' : runId ? 'Återansluter' : 'Ingen körning'}
                 </span>
               </CardHeader>
-              <CardContent className="space-y-4">
+              <CardContent className="space-y-3">
                 <div className="grid gap-px overflow-hidden rounded-lg border border-border bg-border sm:grid-cols-4">
-                  <div className="bg-background p-3">
-                    <p className="text-xs text-muted-foreground">Fas</p>
+                  <div className="bg-background p-2.5">
+                    <p className="text-[11px] text-muted-foreground">Fas</p>
                     <p className="mt-1 text-sm font-medium">{currentApplyTask?.phase ?? currentEvaluation?.phase ?? run?.status ?? 'Idle'}</p>
                   </div>
-                  <div className="bg-background p-3">
-                    <p className="text-xs text-muted-foreground">Motor</p>
+                  <div className="bg-background p-2.5">
+                    <p className="text-[11px] text-muted-foreground">Motor</p>
                     <p className="mt-1 text-sm font-medium">{currentEvent ? eventEngine(currentEvent) ?? 'Autopilot' : '—'}</p>
                   </div>
-                  <div className="bg-background p-3">
-                    <p className="text-xs text-muted-foreground">Sida</p>
+                  <div className="bg-background p-2.5">
+                    <p className="text-[11px] text-muted-foreground">Sida</p>
                     <p className="mt-1 truncate text-sm font-medium" title={currentJob?.apply_target ?? currentJob?.url}>
                       {currentJob ? (() => { try { return new URL(currentJob.apply_target || currentJob.url).hostname; } catch { return 'Ansökningssida'; } })() : '—'}
                     </p>
                   </div>
-                  <div className="bg-background p-3">
-                    <p className="text-xs text-muted-foreground">Nästa steg</p>
+                  <div className="bg-background p-2.5">
+                    <p className="text-[11px] text-muted-foreground">Nästa steg</p>
                     <p className="mt-1 text-sm font-medium">{currentApplyTask ? 'Slutför och verifiera' : currentEvaluation ? 'Fortsätt urvalet' : queued ? 'Ta nästa i kön' : 'Invänta uppdrag'}</p>
                   </div>
                 </div>
-                <ol className="max-h-[620px] overflow-y-auto rounded-lg border border-border">
+                <ol className="max-h-[420px] overflow-y-auto rounded-lg border border-border">
                   {[...events].reverse().map((event) => {
                     const message = eventText(event);
                     const engine = eventEngine(event);
@@ -756,15 +745,15 @@ return (
               </CardContent>
             </Card>
 
-            <Card>
-              <CardHeader>
+            <Card size="sm">
+              <CardHeader className="pb-2">
                 <CardTitle>Arbetskö</CardTitle>
                 <CardDescription>Ett blockerat jobb stoppar aldrig resten av uppdraget.</CardDescription>
               </CardHeader>
               <CardContent>
                 <ol className="divide-y divide-border rounded-lg border border-border">
                   {applyTasks.map((task, index) => (
-                    <li key={task.id} className="grid grid-cols-[2rem_minmax(0,1fr)] gap-2 px-3 py-3">
+                    <li key={task.id} className="grid grid-cols-[2rem_minmax(0,1fr)] gap-2 px-3 py-2.5">
                       <span className="font-mono text-xs text-muted-foreground">{String(index + 1).padStart(2, '0')}</span>
                       <div className="min-w-0">
                         <p className="truncate text-sm font-medium">{task.job?.title ?? task.job_id}</p>
@@ -785,14 +774,14 @@ return (
           </div>
         </TabsContent>
 
-        <TabsContent value="results" className="space-y-4">
-          <Card>
-            <CardHeader>
+        <TabsContent value="results" className="space-y-3">
+          <Card size="sm">
+            <CardHeader className="pb-2">
               <CardTitle>Resultat per jobb</CardTitle>
               <CardDescription>Endast portal- eller arbetsgivarbekräftade submits räknas som verifierade.</CardDescription>
             </CardHeader>
             <CardContent className="p-0">
-              <Table>
+              <Table className="[&_td]:p-2.5 [&_th]:p-2.5">
                 <TableHeader>
                   <TableRow>
                     <TableHead>Jobb</TableHead>
