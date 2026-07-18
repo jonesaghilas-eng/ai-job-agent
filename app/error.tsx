@@ -3,6 +3,7 @@
 import { useEffect } from 'react';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter } from '@/components/ui/card';
 
 export default function GlobalError({ error, reset }: { error: Error & { digest?: string }; reset: () => void }) {
   useEffect(() => {
@@ -10,23 +11,29 @@ export default function GlobalError({ error, reset }: { error: Error & { digest?
   }, [error]);
 
   return (
-    <div className="flex min-h-[60vh] flex-col items-center justify-center gap-5 p-8 text-center">
-      <div className="flex size-14 items-center justify-center rounded-full bg-destructive/10 text-destructive">
-        <AlertTriangle className="size-7" aria-hidden="true" />
-      </div>
-      <div className="max-w-md space-y-2">
-        <h1 className="font-display text-2xl">Något gick snett</h1>
-        <p className="text-sm text-muted-foreground">
-          Ett oväntat fel inträffade. Om problemet kvarstår, starta om Nexus eller kontakta support.
-        </p>
-        {error.digest && (
-          <p className="font-mono text-xs text-muted-foreground">Ref: {error.digest}</p>
-        )}
-      </div>
-      <Button onClick={() => reset()}>
-        <RotateCcw className="size-4" aria-hidden="true" />
-        Försök igen
-      </Button>
+    <div className="flex min-h-[60vh] items-center justify-center p-8">
+      <Card className="w-full max-w-md">
+        <CardHeader>
+          <div className="mb-3 flex size-12 items-center justify-center rounded-full bg-destructive/10 text-destructive">
+            <AlertTriangle className="size-6" aria-hidden="true" />
+          </div>
+          <CardTitle>Något gick snett</CardTitle>
+          <CardDescription>
+            Ett oväntat fel inträffade. Om problemet kvarstår, starta om Nexus eller kontakta support.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          {error.digest && (
+            <p className="font-mono text-xs text-muted-foreground">Ref: {error.digest}</p>
+          )}
+        </CardContent>
+        <CardFooter>
+          <Button onClick={() => reset()}>
+            <RotateCcw className="size-4" aria-hidden="true" />
+            Försök igen
+          </Button>
+        </CardFooter>
+      </Card>
     </div>
   );
 }

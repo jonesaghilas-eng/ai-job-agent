@@ -9,6 +9,10 @@ import { toast } from 'sonner';
 import {
   ArrowUpDown,
   Briefcase,
+  CheckCircle2,
+  AlertCircle,
+  PauseCircle,
+  XCircle,
   FileCheck2,
   FileText,
   Loader2,
@@ -25,6 +29,7 @@ import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Card, CardContent } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { JobReportDialog } from '@/components/autopilot/job-report-dialog';
 import { StatusPill } from './status-pill';
@@ -137,47 +142,54 @@ export default function ResultsPage() {
         }
       />
 
-      <section className="mb-6 grid grid-cols-2 overflow-hidden rounded-lg border border-border bg-border sm:grid-cols-4">
-        {[
-          { label: 'Verifierade', value: counts.verified, className: 'text-emerald-700' },
-          { label: 'Osäkra submit', value: counts.unverified, className: 'text-amber-700' },
-          { label: 'Hinder', value: counts.blocked, className: 'text-orange-700' },
-          { label: 'Misslyckade', value: counts.failed, className: 'text-destructive' },
-        ].map((item) => (
-          <div key={item.label} className="bg-background px-4 py-3">
-            <p className="text-xs text-muted-foreground">{item.label}</p>
-            <p className={cn('mt-1 text-xl font-semibold', item.className)}>{item.value}</p>
-          </div>
-        ))}
-      </section>
-
-      <div className="mb-3 flex flex-col gap-3 border-y border-border py-3 lg:flex-row lg:items-center lg:justify-between">
-        <div className="flex min-w-0 flex-1 flex-wrap gap-1">
-          {FILTERS.map((item) => (
-            <Button key={item.value} size="sm" variant={filter === item.value ? 'secondary' : 'ghost'} onClick={() => setFilter(item.value)}>
-              {item.label}
-            </Button>
+      <Card className="mb-6 overflow-hidden">
+        <CardContent className="grid grid-cols-2 divide-x divide-y divide-border p-0 sm:grid-cols-4 sm:divide-y-0">
+          {[
+            { label: 'Verifierade', value: counts.verified, className: 'text-emerald-600', icon: CheckCircle2 },
+            { label: 'Osäkra submit', value: counts.unverified, className: 'text-amber-600', icon: AlertCircle },
+            { label: 'Hinder', value: counts.blocked, className: 'text-orange-600', icon: PauseCircle },
+            { label: 'Misslyckade', value: counts.failed, className: 'text-destructive', icon: XCircle },
+          ].map((item) => (
+            <div key={item.label} className="flex items-start gap-3 bg-card p-4">
+              <item.icon className="mt-0.5 size-5 text-muted-foreground/80" aria-hidden="true" />
+              <div>
+                <p className="text-xs text-muted-foreground">{item.label}</p>
+                <p className={cn('mt-0.5 text-xl font-semibold tabular-nums', item.className)}>{item.value}</p>
+              </div>
+            </div>
           ))}
-        </div>
-        <div className="flex flex-col gap-2 sm:flex-row">
-          <label className="relative min-w-64">
-            <span className="sr-only">Sök resultat</span>
-            <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-            <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Sök roll, företag eller plats" className="pl-9" />
-          </label>
-          <label htmlFor="sort" className="sr-only">Sortera resultat</label>
-          <Select value={sort} onValueChange={(value) => setSort((value as SortMode) ?? 'NEWEST')}>
-            <SelectTrigger id="sort" className="w-full sm:w-48">
-              <SelectValue>{(value) => ({ NEWEST: 'Senast tillagda', SCORE: 'Högst matchning', COMPANY: 'Företag A–Ö' }[value as SortMode] ?? value)}</SelectValue>
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="NEWEST">Senast tillagda</SelectItem>
-              <SelectItem value="SCORE">Högst matchning</SelectItem>
-              <SelectItem value="COMPANY">Företag A–Ö</SelectItem>
-            </SelectContent>
-          </Select>
-        </div>
-      </div>
+        </CardContent>
+      </Card>
+
+      <Card className="mb-4">
+        <CardContent className="flex flex-col gap-3 p-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex min-w-0 flex-1 flex-wrap gap-1">
+            {FILTERS.map((item) => (
+              <Button key={item.value} size="sm" variant={filter === item.value ? 'secondary' : 'ghost'} onClick={() => setFilter(item.value)}>
+                {item.label}
+              </Button>
+            ))}
+          </div>
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <label className="relative min-w-64">
+              <span className="sr-only">Sök resultat</span>
+              <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+              <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Sök roll, företag eller plats" className="pl-9" />
+            </label>
+            <label htmlFor="sort" className="sr-only">Sortera resultat</label>
+            <Select value={sort} onValueChange={(value) => setSort((value as SortMode) ?? 'NEWEST')}>
+              <SelectTrigger id="sort" className="w-full sm:w-48">
+                <SelectValue>{(value) => ({ NEWEST: 'Senast tillagda', SCORE: 'Högst matchning', COMPANY: 'Företag A–Ö' }[value as SortMode] ?? value)}</SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="NEWEST">Senast tillagda</SelectItem>
+                <SelectItem value="SCORE">Högst matchning</SelectItem>
+                <SelectItem value="COMPANY">Företag A–Ö</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+        </CardContent>
+      </Card>
 
       {jobsQuery.isError ? (
         <EmptyState icon={FileCheck2} title="Resultaten kunde inte läsas" description="Databasen svarade inte. Kontrollera systemstatus och försök igen." />
@@ -190,38 +202,46 @@ export default function ResultsPage() {
           description={`Inloggad som ${profile?.email ?? profile?.gmail_email ?? 'okänt konto'}. Profiler hålls helt separerade.`}
         />
       ) : (
-        <div className="rounded-xl border border-border bg-card">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Roll</TableHead>
-                <TableHead>Plats</TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead>Matchning</TableHead>
-                <TableHead><span className="inline-flex items-center gap-1">Tid <ArrowUpDown className="size-3" aria-hidden="true" /></span></TableHead>
-                <TableHead className="w-28">Rapport</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {visibleJobs.map((job) => (
-                <TableRow key={job.id}>
-                  <TableCell className="max-w-[32rem]">
-                    <p className="truncate font-medium">{stripEmoji(job.title)}</p>
-                    <p className="mt-0.5 flex items-center gap-1.5 truncate text-xs text-muted-foreground"><Briefcase className="size-3.5 shrink-0" aria-hidden="true" /> {stripEmoji(job.company)}</p>
-                  </TableCell>
-                  <TableCell className="text-muted-foreground">{job.location || '—'}</TableCell>
-                  <TableCell><StatusPill status={job.status} label={statusLabel(job.status, job.submission_verification)} /></TableCell>
-                  <TableCell>{job.score == null ? <span className="text-muted-foreground">—</span> : <ScoreRing value={job.score} size={34} />}</TableCell>
-                  <TableCell className="whitespace-nowrap text-xs text-muted-foreground">{formatDate(job.created_at)}</TableCell>
-                  <TableCell className="w-28">
-                    <Button size="sm" variant="outline" onClick={() => setReportJobId(job.id)}><FileText className="size-4" aria-hidden="true" /> Rapport</Button>
-                  </TableCell>
+        <Card>
+          <CardContent className="p-0">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Roll</TableHead>
+                  <TableHead>Plats</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead>Matchning</TableHead>
+                  <TableHead><span className="inline-flex items-center gap-1">Tid <ArrowUpDown className="size-3" aria-hidden="true" /></span></TableHead>
+                  <TableHead className="w-28">Rapport</TableHead>
                 </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-          {visibleJobs.length === 0 && <p className="px-4 py-10 text-center text-sm text-muted-foreground">Inga resultat matchar filtret.</p>}
-        </div>
+              </TableHeader>
+              <TableBody>
+                {visibleJobs.map((job) => (
+                  <TableRow key={job.id}>
+                    <TableCell className="max-w-[32rem]">
+                      <p className="truncate font-medium">{stripEmoji(job.title)}</p>
+                      <p className="mt-0.5 flex items-center gap-1.5 truncate text-xs text-muted-foreground"><Briefcase className="size-3.5 shrink-0" aria-hidden="true" /> {stripEmoji(job.company)}</p>
+                    </TableCell>
+                    <TableCell className="text-muted-foreground">{job.location || '—'}</TableCell>
+                    <TableCell><StatusPill status={job.status} label={statusLabel(job.status, job.submission_verification)} /></TableCell>
+                    <TableCell>{job.score == null ? <span className="text-muted-foreground">—</span> : <ScoreRing value={job.score} size={34} />}</TableCell>
+                    <TableCell className="whitespace-nowrap text-xs text-muted-foreground">{formatDate(job.created_at)}</TableCell>
+                    <TableCell className="w-28">
+                      <Button size="sm" variant="outline" onClick={() => setReportJobId(job.id)}><FileText className="size-4" aria-hidden="true" /> Rapport</Button>
+                    </TableCell>
+                  </TableRow>
+                ))}
+                {visibleJobs.length === 0 && (
+                  <TableRow>
+                    <TableCell colSpan={6} className="h-24 text-center text-sm text-muted-foreground">
+                      Inga resultat matchar filtret.
+                    </TableCell>
+                  </TableRow>
+                )}
+              </TableBody>
+            </Table>
+          </CardContent>
+        </Card>
       )}
 
       <div className="flex flex-wrap items-center justify-between gap-3 py-4 text-sm text-muted-foreground">

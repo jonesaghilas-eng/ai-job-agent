@@ -10,6 +10,8 @@ import { EmptyState } from '@/components/ui/empty-state';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Separator } from '@/components/ui/separator';
+import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert';
 import { cn } from '@/lib/utils';
 
 const KIND_LABEL: Record<string, string> = {
@@ -143,7 +145,7 @@ export default function WaitpointsPage() {
                 {/* Header — always visible */}
                 <div className="flex items-start justify-between gap-4 p-4">
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <Badge variant={wp.kind === 'SOLVE_CAPTCHA' ? 'destructive' : 'default'}>
                         {KIND_LABEL[wp.kind] ?? wp.kind}
                       </Badge>
@@ -156,22 +158,23 @@ export default function WaitpointsPage() {
                     </p>
                     {job && (
                       <p className="flex items-center gap-2 truncate text-xs text-muted-foreground">
-                        <span className="inline-flex items-center gap-1"><Briefcase className="size-3" />{job.company}</span>
-                        {job.location && <span className="inline-flex items-center gap-1"><MapPin className="size-3" />{job.location}</span>}
+                        <span className="inline-flex items-center gap-1"><Briefcase className="size-3" aria-hidden="true" />{job.company}</span>
+                        {job.location && <span className="inline-flex items-center gap-1"><MapPin className="size-3" aria-hidden="true" />{job.location}</span>}
                       </p>
                     )}
                   </div>
-                  <div className="flex shrink-0 items-center gap-2">
+                  <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
                     {liveViewUrl && (
                       <Button variant="outline" size="sm" onClick={() => window.open(liveViewUrl, '_blank', 'noopener,noreferrer')}>
-                        Öppna live browser <ExternalLink className="size-3.5" />
+                        <ExternalLink className="size-3.5" aria-hidden="true" /> Live browser
                       </Button>
                     )}
                     <Button variant="outline" size="sm" onClick={() => setOpen(isOpen ? null : wp.id)}>
                       Granska <ChevronDown className={cn('size-4 transition-transform', isOpen && 'rotate-180')} aria-hidden="true" />
                     </Button>
                     <Button size="sm" disabled={busy === wp.id} onClick={() => resolve(wp)}>
-                      <Check className="size-4" aria-hidden="true" /> {ACTION_LABEL[wp.kind] ?? 'Slutför'}
+                      {busy === wp.id ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <Check className="size-4" aria-hidden="true" />}
+                      {ACTION_LABEL[wp.kind] ?? 'Slutför'}
                     </Button>
                   </div>
                 </div>
@@ -179,40 +182,43 @@ export default function WaitpointsPage() {
                 {/* Review body — what the agent will submit */}
                 {isOpen && (
                   <div className="space-y-4 border-t border-border bg-muted/20 px-4 py-4">
-                    {p.summary && <p className="text-sm text-foreground/90">{p.summary}</p>}
+                    {p.summary && (
+                      <>
+                        <p className="text-sm text-foreground/90">{p.summary}</p>
+                        <Separator className="my-3" />
+                      </>
+                    )}
 
                     {wp.kind === 'SOLVE_CAPTCHA' && liveViewUrl && (
-                      <section className="rounded-lg border border-destructive/30 bg-destructive/5 p-3">
-                        <h3 className="mb-1.5 flex items-center gap-1.5 text-xs font-medium uppercase tracking-[0.12em] text-destructive">
-                          <AlertTriangle className="size-3.5" aria-hidden="true" /> CAPTCHA-hantering
-                        </h3>
-                        <p className="text-sm text-foreground/90">
+                      <Alert variant="destructive">
+                        <AlertTitle>CAPTCHA-hantering</AlertTitle>
+                        <AlertDescription>
                           Lös CAPTCHA i den öppna live-browsern. När sidan har släppt igenom dig, tryck Klar, fortsätt här.
-                        </p>
+                        </AlertDescription>
                         <div className="mt-3 flex flex-wrap gap-2">
                           <Button size="sm" variant="outline" onClick={() => window.open(liveViewUrl, '_blank', 'noopener,noreferrer')}>
-                            Öppna live browser <ExternalLink className="size-3.5" aria-hidden="true" />
+                            <ExternalLink className="size-3.5" aria-hidden="true" /> Öppna live browser
                           </Button>
                           <Button size="sm" disabled={busy === wp.id} onClick={() => resolve(wp)}>
                             {busy === wp.id ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <Check className="size-4" aria-hidden="true" />}
                             Klar, fortsätt
                           </Button>
                         </div>
-                      </section>
+                      </Alert>
                     )}
 
                     {wp.kind !== 'SOLVE_CAPTCHA' && liveViewUrl && (
-                      <section className="rounded-lg border border-border bg-card p-3">
-                        <h3 className="mb-1.5 flex items-center gap-1.5 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
-                          <Globe className="size-3.5" aria-hidden="true" /> Live browser
-                        </h3>
-                        <p className="text-sm text-foreground/90">
+                      <Alert variant="info">
+                        <AlertTitle>Live browser</AlertTitle>
+                        <AlertDescription>
                           Fortsätt i samma inloggade browser-session. När steget är klart, tryck {ACTION_LABEL[wp.kind] ?? 'Klar'}.
-                        </p>
-                        <Button className="mt-3" size="sm" variant="outline" onClick={() => window.open(liveViewUrl, '_blank', 'noopener,noreferrer')}>
-                          Öppna live browser <ExternalLink className="size-3.5" aria-hidden="true" />
-                        </Button>
-                      </section>
+                        </AlertDescription>
+                        <div className="mt-3">
+                          <Button size="sm" variant="outline" onClick={() => window.open(liveViewUrl, '_blank', 'noopener,noreferrer')}>
+                            <ExternalLink className="size-3.5" aria-hidden="true" /> Öppna live browser
+                          </Button>
+                        </div>
+                      </Alert>
                     )}
 
                     {(p.provider || (p.stageReport && p.stageReport.length > 0)) && (

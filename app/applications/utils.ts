@@ -4,12 +4,16 @@ import { createElement, type ReactNode } from 'react';
 import {
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
   PenLine,
   PauseCircle,
   XCircle,
   X,
   Circle,
   CircleDot,
+  Loader2,
+  Clock,
+  Settings2,
 } from 'lucide-react';
 import type { Job } from '@/lib/api';
 
@@ -49,11 +53,28 @@ export function statusLabel(status: string, verification?: Job['submission_verif
     SCORED: 'Poängsatt',
     APPROVED: 'väntar på agent',
     APPLIED: verification === 'VERIFIED' ? 'verifierat skickad' : 'historiskt markerad',
+    SUBMITTED: 'skickad',
     SUBMIT_UNVERIFIED: 'osäker submit',
     DRAFTED: 'utkast',
     REJECTED: 'avböjd',
     DISCARDED: 'borttagen',
     FAILED: 'fel',
+    BLOCKED_HUMAN: 'väntar på dig',
+    NEEDS_HUMAN: 'väntar på dig',
+    WAITPOINT: 'väntar på åtgärd',
+    ERROR: 'fel',
+    DEADLETTER: 'dödat meddelande',
+    QUEUED: 'i kö',
+    PREPARING: 'förbereder',
+    BROWSER_RUNNING: 'arbetar i browser',
+    RETRY_SCHEDULED: 'retry planerad',
+    SKIPPED: 'hoppad över',
+    PLANNING: 'Planerar',
+    RUNNING: 'Arbetar',
+    PAUSED: 'Pausad',
+    COMPLETED: 'Slutförd',
+    CANCELLED: 'Avslutad',
+    FAILED_SYSTEM: 'Systemfel',
   };
   return labels[status] ?? status.toLowerCase().replaceAll('_', ' ');
 }
@@ -268,85 +289,178 @@ export function taskStatusLabel(status: string, phase?: string | null): string {
   return `${labels[status] ?? status}${phase ? ` · ${phase.replaceAll('_', ' ').toLowerCase()}` : ''}`;
 }
 
-export function getStatusConfig(status?: string, statusLabel?: string): StatusConfig {
+export function getStatusConfig(status?: string, customLabel?: string): StatusConfig {
+  const base = {
+    icon: createElement(CircleDot, { className: 'size-5', 'aria-hidden': 'true' }),
+    label: customLabel ?? (status ? statusLabel(status) : 'Okänd'),
+    banner: 'bg-muted/50 border-border text-muted-foreground',
+    pill: 'bg-muted text-muted-foreground border-border hover:bg-muted/80',
+  };
+
   const configs: Record<string, StatusConfig> = {
     FETCHED: {
       icon: createElement(CircleDot, { className: 'size-5', 'aria-hidden': 'true' }),
-      label: statusLabel ?? 'Hittad',
+      label: customLabel ?? 'Hittad',
       banner: 'bg-slate-50/80 border-slate-200/60 text-slate-900',
       pill: 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100',
     },
     SCORED: {
       icon: createElement(CircleDot, { className: 'size-5', 'aria-hidden': 'true' }),
-      label: statusLabel ?? 'Poängsatt',
+      label: customLabel ?? 'Poängsatt',
       banner: 'bg-sky-50/80 border-sky-200/60 text-sky-900',
       pill: 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100',
     },
     SUBMITTED_VERIFIED: {
       icon: createElement(CheckCircle2, { className: 'size-5', 'aria-hidden': 'true' }),
-      label: statusLabel ?? 'Verifierat skickad',
+      label: customLabel ?? 'Verifierat skickad',
+      banner: 'bg-emerald-50/80 border-emerald-200/60 text-emerald-900',
+      pill: 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100',
+    },
+    SUBMITTED: {
+      icon: createElement(CheckCircle2, { className: 'size-5', 'aria-hidden': 'true' }),
+      label: customLabel ?? 'Skickad',
       banner: 'bg-emerald-50/80 border-emerald-200/60 text-emerald-900',
       pill: 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100',
     },
     APPLIED: {
       icon: createElement(CheckCircle2, { className: 'size-5', 'aria-hidden': 'true' }),
-      label: statusLabel ?? 'Ansökt',
+      label: customLabel ?? 'Ansökt',
       banner: 'bg-emerald-50/80 border-emerald-200/60 text-emerald-900',
       pill: 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100',
     },
     APPROVED: {
       icon: createElement(CircleDot, { className: 'size-5', 'aria-hidden': 'true' }),
-      label: statusLabel ?? 'Godkänd för agent',
+      label: customLabel ?? 'Godkänd för agent',
       banner: 'bg-blue-50/80 border-blue-200/60 text-blue-900',
       pill: 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100',
     },
     SUBMIT_UNVERIFIED: {
       icon: createElement(AlertCircle, { className: 'size-5', 'aria-hidden': 'true' }),
-      label: statusLabel ?? 'Skickad men obekräftad',
+      label: customLabel ?? 'Skickad men obekräftad',
       banner: 'bg-amber-50/80 border-amber-200/60 text-amber-900',
       pill: 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100',
     },
     DRAFTED: {
       icon: createElement(PenLine, { className: 'size-5', 'aria-hidden': 'true' }),
-      label: statusLabel ?? 'Utkast',
+      label: customLabel ?? 'Utkast',
       banner: 'bg-slate-50/80 border-slate-200/60 text-slate-900',
       pill: 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200',
     },
     BLOCKED_HUMAN: {
       icon: createElement(PauseCircle, { className: 'size-5', 'aria-hidden': 'true' }),
-      label: statusLabel ?? 'Väntar på dig',
+      label: customLabel ?? 'Väntar på dig',
+      banner: 'bg-blue-50/80 border-blue-200/60 text-blue-900',
+      pill: 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100',
+    },
+    NEEDS_HUMAN: {
+      icon: createElement(PauseCircle, { className: 'size-5', 'aria-hidden': 'true' }),
+      label: customLabel ?? 'Väntar på dig',
+      banner: 'bg-blue-50/80 border-blue-200/60 text-blue-900',
+      pill: 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100',
+    },
+    WAITPOINT: {
+      icon: createElement(PauseCircle, { className: 'size-5', 'aria-hidden': 'true' }),
+      label: customLabel ?? 'Väntar på åtgärd',
       banner: 'bg-blue-50/80 border-blue-200/60 text-blue-900',
       pill: 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100',
     },
     FAILED: {
       icon: createElement(XCircle, { className: 'size-5', 'aria-hidden': 'true' }),
-      label: statusLabel ?? 'Misslyckades',
+      label: customLabel ?? 'Misslyckades',
+      banner: 'bg-red-50/80 border-red-200/60 text-red-900',
+      pill: 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100',
+    },
+    ERROR: {
+      icon: createElement(XCircle, { className: 'size-5', 'aria-hidden': 'true' }),
+      label: customLabel ?? 'Fel',
+      banner: 'bg-red-50/80 border-red-200/60 text-red-900',
+      pill: 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100',
+    },
+    DEADLETTER: {
+      icon: createElement(AlertTriangle, { className: 'size-5', 'aria-hidden': 'true' }),
+      label: customLabel ?? 'Dödat meddelande',
       banner: 'bg-red-50/80 border-red-200/60 text-red-900',
       pill: 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100',
     },
     REJECTED: {
       icon: createElement(X, { className: 'size-5', 'aria-hidden': 'true' }),
-      label: statusLabel ?? 'Avböjd',
+      label: customLabel ?? 'Avböjd',
       banner: 'bg-muted/50 border-border text-muted-foreground',
       pill: 'bg-muted text-muted-foreground border-border hover:bg-muted/80',
     },
     DISCARDED: {
       icon: createElement(Circle, { className: 'size-5', 'aria-hidden': 'true' }),
-      label: statusLabel ?? 'Borttagen',
+      label: customLabel ?? 'Borttagen',
       banner: 'bg-muted/50 border-border text-muted-foreground',
       pill: 'bg-muted text-muted-foreground border-border hover:bg-muted/80',
     },
     SKIPPED: {
       icon: createElement(Circle, { className: 'size-5', 'aria-hidden': 'true' }),
-      label: statusLabel ?? 'Hoppad över',
+      label: customLabel ?? 'Hoppad över',
       banner: 'bg-muted/50 border-border text-muted-foreground',
       pill: 'bg-muted text-muted-foreground border-border hover:bg-muted/80',
     },
+    QUEUED: {
+      icon: createElement(Circle, { className: 'size-5', 'aria-hidden': 'true' }),
+      label: customLabel ?? 'I kö',
+      banner: 'bg-slate-50/80 border-slate-200/60 text-slate-900',
+      pill: 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100',
+    },
+    PREPARING: {
+      icon: createElement(Settings2, { className: 'size-5', 'aria-hidden': 'true' }),
+      label: customLabel ?? 'Förbereder',
+      banner: 'bg-sky-50/80 border-sky-200/60 text-sky-900',
+      pill: 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100',
+    },
+    BROWSER_RUNNING: {
+      icon: createElement(Loader2, { className: 'size-5 animate-spin', 'aria-hidden': 'true' }),
+      label: customLabel ?? 'Arbetar i browser',
+      banner: 'bg-blue-50/80 border-blue-200/60 text-blue-900',
+      pill: 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100',
+    },
+    RETRY_SCHEDULED: {
+      icon: createElement(Clock, { className: 'size-5', 'aria-hidden': 'true' }),
+      label: customLabel ?? 'Retry planerad',
+      banner: 'bg-amber-50/80 border-amber-200/60 text-amber-900',
+      pill: 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100',
+    },
+    PLANNING: {
+      icon: createElement(Settings2, { className: 'size-5', 'aria-hidden': 'true' }),
+      label: customLabel ?? 'Planerar',
+      banner: 'bg-sky-50/80 border-sky-200/60 text-sky-900',
+      pill: 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100',
+    },
+    RUNNING: {
+      icon: createElement(Loader2, { className: 'size-5 animate-spin', 'aria-hidden': 'true' }),
+      label: customLabel ?? 'Arbetar',
+      banner: 'bg-primary/10 border-primary/20 text-primary-foreground',
+      pill: 'bg-primary/10 text-primary border-primary/20 hover:bg-primary/20',
+    },
+    PAUSED: {
+      icon: createElement(Clock, { className: 'size-5', 'aria-hidden': 'true' }),
+      label: customLabel ?? 'Pausad',
+      banner: 'bg-amber-50/80 border-amber-200/60 text-amber-900',
+      pill: 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100',
+    },
+    COMPLETED: {
+      icon: createElement(CheckCircle2, { className: 'size-5', 'aria-hidden': 'true' }),
+      label: customLabel ?? 'Slutförd',
+      banner: 'bg-emerald-50/80 border-emerald-200/60 text-emerald-900',
+      pill: 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100',
+    },
+    CANCELLED: {
+      icon: createElement(XCircle, { className: 'size-5', 'aria-hidden': 'true' }),
+      label: customLabel ?? 'Avslutad',
+      banner: 'bg-slate-50/80 border-slate-200/60 text-slate-900',
+      pill: 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100',
+    },
+    FAILED_SYSTEM: {
+      icon: createElement(XCircle, { className: 'size-5', 'aria-hidden': 'true' }),
+      label: customLabel ?? 'Systemfel',
+      banner: 'bg-red-50/80 border-red-200/60 text-red-900',
+      pill: 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100',
+    },
   };
-  return configs[status ?? ''] ?? {
-    icon: createElement(CircleDot, { className: 'size-5', 'aria-hidden': 'true' }),
-    label: statusLabel ?? 'Slutrapport',
-    banner: 'bg-muted/50 border-border text-muted-foreground',
-    pill: 'bg-muted text-muted-foreground border-border hover:bg-muted/80',
-  };
+
+  return configs[status ?? ''] ?? base;
 }

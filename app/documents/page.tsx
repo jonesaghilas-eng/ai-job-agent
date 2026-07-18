@@ -1,11 +1,12 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { toast } from 'sonner';
-import { FileText, Loader2, Copy, Printer, AlertTriangle, Sparkles } from 'lucide-react';
+import { FileText, Loader2, Copy, Printer, AlertTriangle, Sparkles, Search } from 'lucide-react';
 import { useJobs, type Job } from '@/lib/api';
 import { PageHeader } from '@/components/ui/page-header';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
+import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { EmptyState } from '@/components/ui/empty-state';
@@ -59,10 +60,10 @@ function jobLabel(j: Job) {
   return `${j.title} — ${j.company}`;
 }
 
-function ActionButton({ busy, loading, onClick, disabled, children }: { busy?: boolean; loading?: boolean; onClick?: () => void; disabled?: boolean; children: React.ReactNode }) {
+function ActionButton({ busy, loading, onClick, disabled, icon, children }: { busy?: boolean; loading?: boolean; onClick?: () => void; disabled?: boolean; icon?: ReactNode; children: ReactNode }) {
   return (
     <Button disabled={disabled || busy || loading} onClick={onClick}>
-      {busy || loading ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : null}
+      {busy || loading ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : icon}
       {children}
     </Button>
   );
@@ -156,6 +157,7 @@ export default function DocumentsPage() {
               </Select>
               <ActionButton
                 busy={busy === 'build'}
+                icon={<Sparkles className="size-4" aria-hidden="true" />}
                 onClick={() => run<{ resume: ResumeDoc }>('build', '/api/resume/build', { jobId: buildJob || undefined }, (json) => setResume(json.resume))}
               >
                 Bygg CV
@@ -164,35 +166,35 @@ export default function DocumentsPage() {
           )}
 
           {resume && (
-            <div className="mt-5 rounded-xl border border-border bg-card p-5">
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <p className="font-display text-xl">{resume.name}</p>
-                  <p className="text-sm text-muted-foreground">{resume.headline}</p>
-                </div>
+            <Card className="mt-5">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2"><FileText className="size-4 text-brand" aria-hidden="true" /> Byggt CV</CardTitle>
+                <CardDescription>{resume.name} · {resume.headline}</CardDescription>
+              </CardHeader>
+              <CardContent>
                 <div className="flex flex-wrap gap-2">
                   <Button size="sm" variant="outline" onClick={copyResume}><Copy className="size-4" aria-hidden="true" /> Kopiera</Button>
                   <Button size="sm" variant="outline" onClick={() => window.print()}><Printer className="size-4" aria-hidden="true" /> Skriv ut / PDF</Button>
                 </div>
-              </div>
-              <p className="mt-3 text-sm">{resume.summary}</p>
-              <div className="mt-4 space-y-3">
-                {resume.experience.map((e, i) => (
-                  <div key={i}>
-                    <p className="text-sm font-medium">
-                      {e.role} — {e.company} <span className="text-muted-foreground">({e.period})</span>
-                    </p>
-                    <ul className="mt-1 list-disc pl-5 text-sm text-foreground/90">{e.bullets.map((b, k) => <li key={k}>{b}</li>)}</ul>
-                  </div>
-                ))}
-              </div>
-              {resume.skills.length > 0 && (
-                <p className="mt-4 text-sm"><span className="font-medium">Kompetenser:</span> {resume.skills.join(', ')}</p>
-              )}
-              <p className="mt-4 text-xs text-muted-foreground">
-                Verifierad faktagrund · {resume.provenance.claimToFact.length} påståenden spårade · dokument {resume.provenance.documentHash.slice(0, 12)}
-              </p>
-            </div>
+                <p className="mt-4 text-sm">{resume.summary}</p>
+                <div className="mt-4 space-y-3">
+                  {resume.experience.map((e, i) => (
+                    <div key={i}>
+                      <p className="text-sm font-medium">
+                        {e.role} — {e.company} <span className="text-muted-foreground">({e.period})</span>
+                      </p>
+                      <ul className="mt-1 list-disc pl-5 text-sm text-foreground/90">{e.bullets.map((b, k) => <li key={k}>{b}</li>)}</ul>
+                    </div>
+                  ))}
+                </div>
+                {resume.skills.length > 0 && (
+                  <p className="mt-4 text-sm"><span className="font-medium">Kompetenser:</span> {resume.skills.join(', ')}</p>
+                )}
+                <p className="mt-4 text-xs text-muted-foreground">
+                  Verifierad faktagrund · {resume.provenance.claimToFact.length} påståenden spårade · dokument {resume.provenance.documentHash.slice(0, 12)}
+                </p>
+              </CardContent>
+            </Card>
           )}
         </CardContent>
       </Card>
@@ -226,6 +228,7 @@ export default function DocumentsPage() {
               <ActionButton
                 busy={busy === 'scan'}
                 disabled={!scanJob}
+                icon={<Search className="size-4" aria-hidden="true" />}
                 onClick={() => run<{ scan: Scan }>('scan', '/api/resume/scan', { jobId: scanJob }, (json) => setScan(json.scan))}
               >
                 Granska
@@ -234,20 +237,25 @@ export default function DocumentsPage() {
           )}
 
           {scan && (
-            <div className="mt-5 rounded-xl border border-border bg-card p-5">
-              <p className="text-sm">
-                ATS-matchning: <span className="font-display text-2xl">{scan.ats_score}</span>/100
-              </p>
-              {scan.present_keywords.length > 0 && (
-                <p className="mt-2 text-sm"><span className="font-medium">Hittade nyckelord:</span> {scan.present_keywords.join(', ')}</p>
-              )}
-              {scan.missing_keywords.length > 0 && (
-                <p className="mt-2 text-sm"><span className="font-medium">Saknade nyckelord:</span> {scan.missing_keywords.join(', ')}</p>
-              )}
-              {scan.suggestions.length > 0 && (
-                <ul className="mt-2 list-disc pl-5 text-sm text-foreground/90">{scan.suggestions.map((s, i) => <li key={i}>{s}</li>)}</ul>
-              )}
-            </div>
+            <Card className="mt-5">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2"><AlertTriangle className="size-4 text-amber-500" aria-hidden="true" /> ATS-granskning resultat</CardTitle>
+                <CardDescription>
+                  Matchningsgrad: <span className="font-display text-2xl">{scan.ats_score}</span>/100
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                {scan.present_keywords.length > 0 && (
+                  <p className="text-sm"><span className="font-medium">Hittade nyckelord:</span> {scan.present_keywords.join(', ')}</p>
+                )}
+                {scan.missing_keywords.length > 0 && (
+                  <p className="mt-2 text-sm"><span className="font-medium">Saknade nyckelord:</span> {scan.missing_keywords.join(', ')}</p>
+                )}
+                {scan.suggestions.length > 0 && (
+                  <ul className="mt-2 list-disc pl-5 text-sm text-foreground/90">{scan.suggestions.map((s, i) => <li key={i}>{s}</li>)}</ul>
+                )}
+              </CardContent>
+            </Card>
           )}
         </CardContent>
       </Card>
@@ -260,9 +268,12 @@ export default function DocumentsPage() {
           <CardDescription>Fri översättning är för närvarande avstängd i den säkra v1-profilen.</CardDescription>
         </CardHeader>
         <CardContent>
-          <p className="text-sm text-muted-foreground">
-            Rå CV- eller brevtext skickas aldrig till en extern modell; översättning aktiveras först när claim-to-fact-spårningen kan bevaras genom hela översättningen.
-          </p>
+          <Alert variant="info">
+            <AlertTitle>Översättning är inaktiverad</AlertTitle>
+            <AlertDescription>
+              Rå CV- eller brevtext skickas aldrig till en extern modell; översättning aktiveras först när claim-to-fact-spårningen kan bevaras genom hela översättningen.
+            </AlertDescription>
+          </Alert>
         </CardContent>
       </Card>
     </div>

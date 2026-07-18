@@ -5,16 +5,20 @@ import { useForm, Controller } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { toast } from 'sonner';
-import { Save, ArrowLeft, Globe, Loader2, AlertTriangle, RefreshCw, ShieldCheck, UserPlus, KeyRound, ExternalLink, Cpu, Database, Brain, HardDrive, Contact, Bot, PlugZap, Wrench, Star, Check, User } from 'lucide-react';
+import { Save, ArrowLeft, Globe, Loader2, AlertTriangle, RefreshCw, ShieldCheck, UserPlus, KeyRound, ExternalLink, Cpu, Database, Brain, HardDrive, Contact, Bot, PlugZap, Wrench, Check, User, Plus, Mail, XCircle } from 'lucide-react';
 import Link from 'next/link';
 import { PageHeader } from '@/components/ui/page-header';
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle, CardDescription, CardFooter } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert';
+import { Separator } from '@/components/ui/separator';
+import { Badge } from '@/components/ui/badge';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { ProfileGraph } from '@/components/app/profile-graph';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { CvViewer } from '@/components/app/cv-viewer';
@@ -138,26 +142,26 @@ export default function ProfilePage() {
         description="All information och alla kopplingar som agenten behöver för att söka, fylla i och verifiera ansökningar."
         actions={
           <Button variant="outline" render={<Link href="/onboarding" />}>
-            <ArrowLeft className="h-4 w-4" /> Uppdatera strategi
+            <ArrowLeft className="size-4" /> Uppdatera strategi
           </Button>
         }
       />
 
       <Tabs defaultValue="strategy" className="gap-6">
         <TabsList className="h-auto w-full justify-start gap-1 overflow-x-auto bg-transparent p-0" variant="line">
-          <TabsTrigger value="strategy" className="h-10 px-3"><Contact /> Profil & urval</TabsTrigger>
-          <TabsTrigger value="profile" className="h-10 px-3"><User /> Profil & ansökningsdata</TabsTrigger>
-          <TabsTrigger value="application" className="h-10 px-3"><Bot /> Ansökningsdata</TabsTrigger>
-          <TabsTrigger value="integrations" className="h-10 px-3"><PlugZap /> Kopplingar</TabsTrigger>
-          <TabsTrigger value="system" className="h-10 px-3"><Wrench /> System</TabsTrigger>
+          <TabsTrigger value="strategy" className="h-10 px-3"><Contact className="size-4" /> Profil & urval</TabsTrigger>
+          <TabsTrigger value="profile" className="h-10 px-3"><User className="size-4" /> Profil & ansökningsdata</TabsTrigger>
+          <TabsTrigger value="application" className="h-10 px-3"><Bot className="size-4" /> Ansökningsdata</TabsTrigger>
+          <TabsTrigger value="integrations" className="h-10 px-3"><PlugZap className="size-4" /> Kopplingar</TabsTrigger>
+          <TabsTrigger value="system" className="h-10 px-3"><Wrench className="size-4" /> System</TabsTrigger>
         </TabsList>
 
         <TabsContent value="strategy" className="space-y-6">
           {activeQueries.length > 0 && (
-            <div className="rounded-lg border border-brand/20 bg-brand/5 px-4 py-3">
-              <p className="text-sm font-medium text-brand">Aktiva söktermer</p>
-              <p className="mt-1 text-sm text-muted-foreground">{activeQueries.join(', ')}</p>
-            </div>
+            <Alert variant="info">
+              <AlertTitle>Aktiva söktermer</AlertTitle>
+              <AlertDescription>{activeQueries.join(', ')}</AlertDescription>
+            </Alert>
           )}
 
           {loading ? (
@@ -321,22 +325,44 @@ function LocalSystemCard() {
       </CardHeader>
       <CardContent>
         {loading && !status ? <Skeleton className="h-32 w-full" /> : status && (
-          <div className="space-y-4">
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <div className="rounded-md border p-3"><Database className="mb-2 size-4 text-emerald-600" /><p className="text-sm font-medium">SQLite ansluten</p><p className="text-xs text-muted-foreground">{status.storage.jobs} jobb · {status.storage.applications} ansökningar</p></div>
-              <div className="rounded-md border p-3"><Brain className={`mb-2 size-4 ${ready ? 'text-emerald-600' : 'text-amber-600'}`} /><p className="text-sm font-medium">Stagehand {ready ? 'redo' : 'väntar på worker'}</p><p className="truncate text-xs text-muted-foreground">{status.services.stagehand.model} · lokal browserägare</p></div>
-              <div className="rounded-md border p-3"><Cpu className="mb-2 size-4 text-blue-600" /><p className="text-sm font-medium">Skyvern {status.services.skyvern.status === 'HEALTHY' ? 'aktiv' : status.services.skyvern.status === 'SLEEPING' ? 'sover' : 'avstängd'}</p><p className="text-xs text-muted-foreground">Startas vid behov{status.services.skyvern.memoryBytes ? ` · ${formatBytes(status.services.skyvern.memoryBytes)}` : status.services.skyvern.memory ? ` · ${status.services.skyvern.memory}` : ''}</p></div>
-              <div className="rounded-md border p-3"><HardDrive className="mb-2 size-4 text-violet-600" /><p className="text-sm font-medium">Browserprofil {formatBytes(status.storage.browserProfileBytes)}</p><p className="text-xs text-muted-foreground">Cookies och portalinloggningar lokalt</p></div>
-            </div>
-            <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-muted-foreground">
-              <span>RAM: {formatBytes(status.machine.totalMemory - status.machine.freeMemory)} / {formatBytes(status.machine.totalMemory)}</span>
-              <span>CPU-belastning: {status.machine.loadAverage.toFixed(1)}</span>
-              <span>{status.storage.events} händelser · {status.storage.candidateFacts} verifierade profilfakta</span>
-              <span className={gmail ? 'text-emerald-700' : 'text-amber-700'}>Gmail: {gmail ? 'ansluten' : 'behöver engångsgodkännande'}</span>
+          <div className="space-y-6">
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="rounded-lg border p-4">
+                <Database className="mb-3 size-5 text-emerald-600" />
+                <p className="text-xs text-muted-foreground">Databas</p>
+                <p className="text-sm font-medium">SQLite ansluten</p>
+                <p className="text-xs text-muted-foreground">{status.storage.jobs} jobb · {status.storage.applications} ansökningar</p>
+              </div>
+              <div className="rounded-lg border p-4">
+                <Brain className={`mb-3 size-5 ${ready ? 'text-emerald-600' : 'text-amber-600'}`} />
+                <p className="text-xs text-muted-foreground">Browseragent</p>
+                <p className="text-sm font-medium">Stagehand {ready ? 'redo' : 'väntar på worker'}</p>
+                <p className="truncate text-xs text-muted-foreground">{status.services.stagehand.model} · lokal browserägare</p>
+              </div>
+              <div className="rounded-lg border p-4">
+                <Cpu className="mb-3 size-5 text-sky-600" />
+                <p className="text-xs text-muted-foreground">Fallback</p>
+                <p className="text-sm font-medium">Skyvern {status.services.skyvern.status === 'HEALTHY' ? 'aktiv' : status.services.skyvern.status === 'SLEEPING' ? 'sover' : 'avstängd'}</p>
+                <p className="text-xs text-muted-foreground">Startas vid behov{status.services.skyvern.memoryBytes ? ` · ${formatBytes(status.services.skyvern.memoryBytes)}` : status.services.skyvern.memory ? ` · ${status.services.skyvern.memory}` : ''}</p>
+              </div>
+              <div className="rounded-lg border p-4">
+                <HardDrive className="mb-3 size-5 text-violet-600" />
+                <p className="text-xs text-muted-foreground">Browserprofil</p>
+                <p className="text-sm font-medium">{formatBytes(status.storage.browserProfileBytes)}</p>
+                <p className="text-xs text-muted-foreground">Cookies och portalinloggningar lokalt</p>
+              </div>
             </div>
           </div>
         )}
       </CardContent>
+      {status && (
+        <CardFooter className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-muted-foreground">
+          <span className="inline-flex items-center gap-1.5"><Database className="size-4 text-muted-foreground" /> RAM: {formatBytes(status.machine.totalMemory - status.machine.freeMemory)} / {formatBytes(status.machine.totalMemory)}</span>
+          <span className="inline-flex items-center gap-1.5"><Cpu className="size-4 text-muted-foreground" /> CPU-belastning: {status.machine.loadAverage.toFixed(1)}</span>
+          <span className="inline-flex items-center gap-1.5"><ShieldCheck className="size-4 text-muted-foreground" /> {status.storage.events} händelser · {status.storage.candidateFacts} verifierade profilfakta</span>
+          <span className={`inline-flex items-center gap-1.5 ${gmail ? 'text-emerald-700' : 'text-amber-700'}`}><Mail className="size-4" /> Gmail: {gmail ? 'ansluten' : 'behöver engångsgodkännande'}</span>
+        </CardFooter>
+      )}
     </Card>
   );
 }
@@ -437,103 +463,103 @@ function CookieImportCard() {
           Reservväg när en redan inloggad session behöver importeras från en annan Chrome-profil. Den normala vägen är den lokala loginbrowsern under Kopplingar.
         </CardDescription>
       </CardHeader>
-      <CardContent className="space-y-2">
-        <details>
-          <summary className="cursor-pointer text-sm font-medium">Visa cookieimport och anslutningstillägg</summary>
-          <div className="mt-3 space-y-2">
-        <div className="mb-1 rounded-lg border border-brand/30 bg-brand/5 p-3">
-          <p className="flex items-center gap-1.5 text-sm font-medium"><Star className="size-4 text-amber-500" aria-hidden="true" /> Enklast: ett-klicks-tillägg (rekommenderas)</p>
-          <p className="mt-1 text-xs text-muted-foreground">
-            Installera <b>Nexus Session Connector</b> (mappen <code>nexus-connector</code> i projektet — se dess README),
-            klistra in din token en gång, och koppla sedan valfri portal med ett klick efter att du loggat in. Ingen copy-paste av cookies.
-          </p>
-          <div className="mt-2 flex items-center gap-2">
-            <Button size="sm" variant="outline" onClick={() => void showToken()}>
-              <KeyRound className="size-4" /> Visa & kopiera anslutningstoken
-            </Button>
-            {token && <code className="truncate rounded bg-background px-2 py-1 text-[11px]">{token.slice(0, 14)}…</code>}
-          </div>
-        </div>
-        <p className="pt-1 text-xs font-medium text-muted-foreground">Eller manuellt per portal (Cookie-Editor → Export JSON):</p>
-        {LOGIN_PORTALS.map((p) => {
-          const connected = has(p.provider);
-          const open = importFor === p.provider;
-          return (
-            <div key={p.provider} className="rounded-lg border border-border px-3 py-2">
-              <div className="flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <p className="flex items-center gap-1 text-sm font-medium">{p.provider} {connected && <span className="inline-flex items-center gap-1 text-xs font-normal text-emerald-600"><Check className="size-3" aria-hidden="true" /> inloggad</span>}</p>
-                  <p className="truncate text-xs text-muted-foreground">{p.hint}</p>
-                </div>
-                <Button size="sm" variant={connected ? 'outline' : 'default'} disabled={busy !== null} onClick={() => { setImportFor(open ? null : p.provider); setPasted(''); }}>
-                  <KeyRound className="size-4" />
-                  {connected ? 'Uppdatera' : 'Klistra in cookies'}
-                </Button>
-              </div>
-              {open && (
-                <div className="mt-2 space-y-2">
-                  <Textarea
-                    value={pasted}
-                    onChange={(e) => setPasted(e.target.value)}
-                    placeholder='Klistra in Cookie-Editor JSON här (medan du är inloggad på portalen)…'
-                    className="h-28 font-mono text-xs"
-                  />
-                  <div className="flex items-center justify-between gap-2">
-                    <p className="text-[11px] text-muted-foreground">Installera Cookie-Editor → öppna portalen inloggad → Export → JSON → klistra in.</p>
-                    <Button size="sm" disabled={busy !== null || pasted.trim().length < 10} onClick={() => void importCookies(p.provider)}>
-                      {busy === p.provider ? <Loader2 className="size-4 animate-spin" /> : <ShieldCheck className="size-4" />} Spara session
+      <CardContent className="space-y-4">
+        <Alert variant="info">
+          <AlertTitle>Rekommenderad väg: Nexus Session Connector</AlertTitle>
+          <AlertDescription>
+            Installera tillägget i mappen <code>nexus-connector</code>, klistra in din token en gång och koppla sedan valfri portal med ett klick. Ingen copy-paste av cookies.
+            <span className="mt-3 flex items-center gap-2">
+              <Button size="sm" variant="outline" onClick={() => void showToken()}>
+                <KeyRound className="size-4" /> Visa & kopiera token
+              </Button>
+              {token && <code className="truncate rounded bg-background px-2 py-1 text-[11px]">{token.slice(0, 14)}…</code>}
+            </span>
+          </AlertDescription>
+        </Alert>
+
+        <div className="space-y-3">
+          <p className="text-xs font-medium text-muted-foreground">Eller manuellt per portal (Cookie-Editor → Export JSON):</p>
+          <div className="rounded-xl border">
+            {LOGIN_PORTALS.map((p, i) => {
+              const connected = has(p.provider);
+              const open = importFor === p.provider;
+              return (
+                <div key={p.provider} className={`p-3 ${i !== LOGIN_PORTALS.length - 1 ? 'border-b' : ''}`}>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="flex items-center gap-2 text-sm font-medium">{p.provider} {connected && <Badge variant="outline" className="border-emerald-200 bg-emerald-50 text-emerald-700"><Check className="size-3" aria-hidden="true" /> Inloggad</Badge>}</p>
+                      <p className="truncate text-xs text-muted-foreground">{p.hint}</p>
+                    </div>
+                    <Button size="sm" variant={connected ? 'outline' : 'default'} disabled={busy !== null} onClick={() => { setImportFor(open ? null : p.provider); setPasted(''); }}>
+                      <KeyRound className="size-4" />
+                      {connected ? 'Uppdatera' : 'Klistra in cookies'}
                     </Button>
                   </div>
+                  {open && (
+                    <div className="mt-3 space-y-2">
+                      <Textarea
+                        value={pasted}
+                        onChange={(e) => setPasted(e.target.value)}
+                        placeholder='Klistra in Cookie-Editor JSON här (medan du är inloggad på portalen)…'
+                        className="h-28 font-mono text-xs"
+                      />
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-[11px] text-muted-foreground">Installera Cookie-Editor → öppna portalen inloggad → Export → JSON → klistra in.</p>
+                        <Button size="sm" disabled={busy !== null || pasted.trim().length < 10} onClick={() => void importCookies(p.provider)}>
+                          {busy === p.provider ? <Loader2 className="size-4 animate-spin" /> : <ShieldCheck className="size-4" />} Spara session
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-          );
-        })}
-        {/* Not every portal is in the preset list above (e.g. EasyApply, or a
-            company's own Workday-based domain like careers.ppg.com) — without
-            this, those jobs stay BLOCKED_HUMAN forever since there's no way to
-            save a session under their name. */}
-        <div className="rounded-lg border border-dashed border-border px-3 py-2">
-          <p className="text-sm font-medium">Annan portal</p>
-          <p className="text-xs text-muted-foreground">
-            Om portalen inte finns ovan — t.ex. EasyApply eller ett bolags egen Workday-domän — skriv dess namn här.
-          </p>
-          <div className="mt-2 flex items-center gap-2">
-            <Input
-              value={customProvider}
-              onChange={(e) => setCustomProvider(e.target.value)}
-              placeholder="Portalens namn, t.ex. EasyApply"
-              className="h-8 flex-1 text-xs"
-            />
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy !== null || customProvider.trim().length < 2}
-              onClick={() => { setImportFor(importFor === customProvider.trim() ? null : customProvider.trim()); setPasted(''); }}
-            >
-              <KeyRound className="size-4" />
-              {importFor === customProvider.trim() && customProvider.trim() ? 'Stäng' : 'Klistra in cookies'}
-            </Button>
+              );
+            })}
           </div>
-          {importFor && customProvider.trim() && importFor === customProvider.trim() && (
-            <div className="mt-2 space-y-2">
-              <Textarea
-                value={pasted}
-                onChange={(e) => setPasted(e.target.value)}
-                placeholder='Klistra in Cookie-Editor JSON här (medan du är inloggad på portalen)…'
-                className="h-28 font-mono text-xs"
+
+          {/* Not every portal is in the preset list above (e.g. EasyApply, or a
+              company's own Workday-based domain like careers.ppg.com) — without
+              this, those jobs stay BLOCKED_HUMAN forever since there's no way to
+              save a session under their name. */}
+          <div className="rounded-xl border border-dashed p-3">
+            <p className="text-sm font-medium">Annan portal</p>
+            <p className="text-xs text-muted-foreground">
+              Om portalen inte finns ovan — t.ex. EasyApply eller ett bolags egen Workday-domän — skriv dess namn här.
+            </p>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Input
+                value={customProvider}
+                onChange={(e) => setCustomProvider(e.target.value)}
+                placeholder="Portalens namn, t.ex. EasyApply"
+                className="h-8 flex-1 text-xs"
               />
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-[11px] text-muted-foreground">Installera Cookie-Editor → öppna portalen inloggad → Export → JSON → klistra in.</p>
-                <Button size="sm" disabled={busy !== null || pasted.trim().length < 10} onClick={() => void importCookies(customProvider.trim())}>
-                  {busy === customProvider.trim() ? <Loader2 className="size-4 animate-spin" /> : <ShieldCheck className="size-4" />} Spara session
-                </Button>
-              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy !== null || customProvider.trim().length < 2}
+                onClick={() => { setImportFor(importFor === customProvider.trim() ? null : customProvider.trim()); setPasted(''); }}
+              >
+                <KeyRound className="size-4" />
+                {importFor === customProvider.trim() && customProvider.trim() ? 'Stäng' : 'Klistra in cookies'}
+              </Button>
             </div>
-          )}
-        </div>
+            {importFor && customProvider.trim() && importFor === customProvider.trim() && (
+              <div className="mt-3 space-y-2">
+                <Textarea
+                  value={pasted}
+                  onChange={(e) => setPasted(e.target.value)}
+                  placeholder='Klistra in Cookie-Editor JSON här (medan du är inloggad på portalen)…'
+                  className="h-28 font-mono text-xs"
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[11px] text-muted-foreground">Installera Cookie-Editor → öppna portalen inloggad → Export → JSON → klistra in.</p>
+                  <Button size="sm" disabled={busy !== null || pasted.trim().length < 10} onClick={() => void importCookies(customProvider.trim())}>
+                    {busy === customProvider.trim() ? <Loader2 className="size-4 animate-spin" /> : <ShieldCheck className="size-4" />} Spara session
+                  </Button>
+                </div>
+              </div>
+            )}
           </div>
-        </details>
+        </div>
       </CardContent>
     </Card>
   );
@@ -591,32 +617,52 @@ function TelegramCard() {
           och skickar en daglig sammanfattning på vad den gjort. Det är det som gör att du kan sätta på den och gå därifrån.
         </CardDescription>
       </CardHeader>
-      <CardContent>
+      <CardContent className="space-y-4">
         {state && !state.configured ? (
-          <p className="text-sm text-muted-foreground">Telegram-boten är inte konfigurerad än (operatören sätter TELEGRAM_BOT_TOKEN).</p>
+          <Alert variant="warning">
+            <AlertTitle>Telegram-boten är inte konfigurerad</AlertTitle>
+            <AlertDescription>Operatören måste sätta TELEGRAM_BOT_TOKEN innan notiser kan skickas.</AlertDescription>
+          </Alert>
         ) : state?.connected ? (
-          <div className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2">
-            <span className="inline-flex items-center gap-1 text-sm font-medium text-emerald-600"><Check className="size-4" aria-hidden="true" /> Kopplat</span>
-            <span className="flex gap-2">
-              <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void call('test')}>Skicka testnotis</Button>
-              <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void call('disconnect')}>Koppla från</Button>
-            </span>
-          </div>
-        ) : (
-          <div className="space-y-2">
-            <div className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2">
-              <p className="text-sm text-muted-foreground">1. Öppna boten och tryck Start.</p>
-              <Button size="sm" disabled={busy !== null} onClick={() => void call('start')}>
-                {busy === 'start' ? <Loader2 className="size-4 animate-spin" /> : <ExternalLink className="size-4" />} Öppna Telegram-bot
-              </Button>
-            </div>
-            {link && (
-              <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2">
-                <p className="text-xs text-amber-900">2. Tryckte du Start i Telegram? Verifiera anslutningen.</p>
-                <Button size="sm" disabled={busy !== null} onClick={() => void call('verify')}>
-                  {busy === 'verify' ? <Loader2 className="size-4 animate-spin" /> : <ShieldCheck className="size-4" />} Verifiera
+          <Alert variant="success">
+            <AlertTitle className="flex items-center gap-2"><Check className="size-4" aria-hidden="true" /> Kopplat</AlertTitle>
+            <AlertDescription>
+              Agenten skickar ping vid blockeringar och en daglig sammanfattning.
+              <span className="mt-3 flex flex-wrap gap-2">
+                <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void call('test')}>
+                  {busy === 'test' ? <Loader2 className="size-4 animate-spin" /> : <ExternalLink className="size-4" />} Skicka testnotis
                 </Button>
-              </div>
+                <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void call('disconnect')}>
+                  Koppla från
+                </Button>
+              </span>
+            </AlertDescription>
+          </Alert>
+        ) : (
+          <div className="space-y-3">
+            <Alert variant="info">
+              <AlertTitle>1. Öppna boten och tryck Start</AlertTitle>
+              <AlertDescription>
+                Starta kopplingen i Telegram — en kod verifierar anslutningen.
+                <span className="mt-3 block">
+                  <Button size="sm" disabled={busy !== null} onClick={() => void call('start')}>
+                    {busy === 'start' ? <Loader2 className="size-4 animate-spin" /> : <ExternalLink className="size-4" />} Öppna Telegram-bot
+                  </Button>
+                </span>
+              </AlertDescription>
+            </Alert>
+            {link && (
+              <Alert variant="warning">
+                <AlertTitle>2. Verifiera anslutningen</AlertTitle>
+                <AlertDescription>
+                  Tryckte du Start i Telegram? Bekräfta att kopplingen är på plats.
+                  <span className="mt-3 block">
+                    <Button size="sm" disabled={busy !== null} onClick={() => void call('verify')}>
+                      {busy === 'verify' ? <Loader2 className="size-4 animate-spin" /> : <ShieldCheck className="size-4" />} Verifiera
+                    </Button>
+                  </span>
+                </AlertDescription>
+              </Alert>
             )}
           </div>
         )}
@@ -703,35 +749,43 @@ function GmailVerificationCard() {
           Läser verifieringskoder och arbetsgivares kvitton, och skickar e-postansökningar från ditt eget konto när jobbet kräver det.
         </CardDescription>
       </CardHeader>
-      <CardContent className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/20 px-3 py-3">
-          <div>
-            <p className={status?.healthy ? 'text-sm font-medium text-emerald-700' : status?.connected ? 'text-sm font-medium text-amber-700' : 'text-sm font-medium'}>{statusLabel}</p>
-            {status?.error && <p className="mt-1 max-w-2xl text-xs text-destructive">{status.error}</p>}
+      <CardContent className="space-y-4">
+        <Alert
+          variant={
+            !status ? 'default' : !status.configured ? 'warning' : status.healthy ? 'success' : status.connected ? 'warning' : 'default'
+          }
+        >
+          <AlertTitle>{statusLabel}</AlertTitle>
+          <AlertDescription>
+            {status?.error && <p className="mb-2 max-w-2xl text-xs text-destructive">{status.error}</p>}
             {status?.connected && (
-              <div className="mt-2 flex flex-wrap gap-2 text-xs">
-                <span className={status.canRead ? 'text-emerald-700' : 'text-destructive'}>{status.canRead ? 'Läsning godkänd' : 'Läsning saknas'}</span>
-                <span className={status.canSend ? 'text-emerald-700' : 'text-destructive'}>{status.canSend ? 'Skicka godkänd' : 'Skicka saknas'}</span>
+              <div className="mb-2 flex flex-wrap gap-2">
+                <Badge variant={status.canRead ? 'outline' : 'destructive'} className={status.canRead ? 'border-emerald-200 bg-emerald-50 text-emerald-700' : ''}>
+                  {status.canRead ? <Check className="size-3" aria-hidden="true" /> : <XCircle className="size-3" aria-hidden="true" />} Läsning {status.canRead ? 'godkänd' : 'saknas'}
+                </Badge>
+                <Badge variant={status.canSend ? 'outline' : 'destructive'} className={status.canSend ? 'border-emerald-200 bg-emerald-50 text-emerald-700' : ''}>
+                  {status.canSend ? <Check className="size-3" aria-hidden="true" /> : <XCircle className="size-3" aria-hidden="true" />} Skicka {status.canSend ? 'godkänd' : 'saknas'}
+                </Badge>
               </div>
             )}
             {status?.checkedAt && (
-              <p className="mt-1 text-xs text-muted-foreground">
+              <p className="mb-2 text-xs text-muted-foreground">
                 Senast verifierad {new Date(status.checkedAt).toLocaleString('sv-SE')}
               </p>
             )}
-          </div>
-          <div className="flex flex-wrap gap-2">
-            {status?.connected && (
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => void testConnection()}>
-                {busy ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />} Testa
+            <span className="flex flex-wrap gap-2">
+              {status?.connected && (
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => void testConnection()}>
+                  {busy ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />} Testa
+                </Button>
+              )}
+              <Button size="sm" variant={status?.connected ? 'outline' : 'default'} disabled={busy || status?.configured === false} onClick={connect}>
+                {busy ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
+                {status?.connected ? 'Koppla om' : 'Koppla Gmail'}
               </Button>
-            )}
-            <Button size="sm" variant={status?.connected ? 'outline' : 'default'} disabled={busy || status?.configured === false} onClick={connect}>
-            {busy ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
-              {status?.connected ? 'Koppla om' : 'Koppla Gmail'}
-            </Button>
-          </div>
-        </div>
+            </span>
+          </AlertDescription>
+        </Alert>
       </CardContent>
     </Card>
   );
@@ -806,33 +860,36 @@ function ApplicationInfoCard() {
           fylla i formulär åt dig — och lägger till nya fält här när den stöter på något den saknar svar för.
         </CardDescription>
       </CardHeader>
-      <CardContent className="space-y-5">
+      <CardContent className="space-y-6">
         {loading ? (
           <Skeleton className="h-40 w-full" />
         ) : (
           <>
             {requests.length > 0 && (
-              <div className="rounded-lg border border-amber-300 bg-amber-50/60 p-4">
-                <p className="mb-2 text-sm font-medium text-amber-900">
-                  Agenten behöver dessa svar ({requests.length}) — den stötte på fälten i riktiga formulär
-                </p>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  {requests.map((r) => (
-                    <div key={r.key}>
-                      <Label className="text-xs">
-                        {r.label}
-                        {r.context && (
-                          <span className="ml-1.5 text-[10px] font-normal text-amber-700/80">({r.context})</span>
-                        )}
-                      </Label>
-                      <Input value={values[r.key] ?? ''} onChange={(e) => set(r.key, e.target.value)} />
-                    </div>
-                  ))}
-                </div>
-              </div>
+              <Alert variant="warning">
+                <AlertTitle>Agenten behöver dessa svar ({requests.length})</AlertTitle>
+                <AlertDescription>
+                  Fälten dök upp i riktiga ansökningsformulär och saknas ännu i profilen.
+                  <div className="mt-3 grid gap-4 sm:grid-cols-2">
+                    {requests.map((r) => (
+                      <div key={r.key}>
+                        <Label className="text-xs">
+                          {r.label}
+                          {r.context && (
+                            <span className="ml-1.5 text-[10px] font-normal text-amber-700/80">({r.context})</span>
+                          )}
+                        </Label>
+                        <Input value={values[r.key] ?? ''} onChange={(e) => set(r.key, e.target.value)} />
+                      </div>
+                    ))}
+                  </div>
+                </AlertDescription>
+              </Alert>
             )}
 
-            <div className="grid gap-3 sm:grid-cols-2">
+            {requests.length > 0 && <Separator />}
+
+            <div className="grid gap-4 sm:grid-cols-2">
               {APPLICATION_FIELDS.map((f) => (
                 <div key={f.key}>
                   <Label className="text-xs">{f.label}</Label>
@@ -847,9 +904,9 @@ function ApplicationInfoCard() {
               ))}
             </div>
 
-            <div className="rounded-lg border border-border bg-muted/30 p-3">
-              <p className="mb-2 text-xs font-medium text-muted-foreground">Lägg till eget fält</p>
-              <div className="flex flex-wrap items-end gap-2">
+            <div className="rounded-xl border bg-muted/30 p-4">
+              <p className="mb-3 text-xs font-medium text-muted-foreground">Lägg till eget fält</p>
+              <div className="flex flex-wrap items-end gap-3">
                 <div className="min-w-40 flex-1">
                   <Label className="text-xs">Fältnamn</Label>
                   <Input value={newLabel} placeholder="t.ex. Personnummer" onChange={(e) => setNewLabel(e.target.value)} />
@@ -858,12 +915,12 @@ function ApplicationInfoCard() {
                   <Label className="text-xs">Värde</Label>
                   <Input value={newVal} onChange={(e) => setNewVal(e.target.value)} />
                 </div>
-                <Button type="button" variant="outline" onClick={addField}>Lägg till</Button>
+                <Button type="button" variant="outline" onClick={addField}><Plus className="size-4" /> Lägg till</Button>
               </div>
             </div>
 
             <Button type="button" disabled={saving} onClick={save}>
-              <Save aria-hidden="true" /> {saving ? 'Sparar…' : 'Spara ansökningsinfo'}
+              <Save className="size-4" aria-hidden="true" /> {saving ? 'Sparar…' : 'Spara ansökningsinfo'}
             </Button>
           </>
         )}
@@ -957,7 +1014,7 @@ function ApplyAccountCard() {
           Uppgifter workern får använda när en ansökningssida kräver kandidatkonto. CAPTCHA, BankID, 2FA och e-postkod pausas fortfarande.
         </CardDescription>
       </CardHeader>
-      <CardContent className="space-y-4">
+      <CardContent className="space-y-6">
         {loading ? (
           <div className="space-y-2">
             <Skeleton className="h-10 w-full" />
@@ -994,7 +1051,7 @@ function ApplyAccountCard() {
               </div>
             </div>
 
-            <label className="flex items-start gap-2 rounded-lg border border-border bg-muted/30 p-3 text-sm">
+            <label className="flex cursor-pointer items-start gap-3 rounded-xl border p-4 text-sm transition-colors hover:bg-muted/50">
               <input
                 type="checkbox"
                 checked={account.autoCreate}
@@ -1007,15 +1064,17 @@ function ApplyAccountCard() {
               </span>
             </label>
 
-            <div className="space-y-2 rounded-lg border border-border bg-muted/20 p-3">
-              <p className="text-sm font-medium">Separata autonoma behörigheter</p>
-              <p className="text-xs text-muted-foreground">Varje val är versionsbundet, kan återkallas separat och används endast genom ett 45-sekunders engångsgrant.</p>
+            <div className="space-y-3 rounded-xl border p-4">
+              <div>
+                <p className="text-sm font-medium">Separata autonoma behörigheter</p>
+                <p className="text-xs text-muted-foreground">Varje val är versionsbundet, kan återkallas separat och används endast genom ett 45-sekunders engångsgrant.</p>
+              </div>
               {([
                 ['cvUpload', 'Tillåt uppladdning av mitt verifierade CV'],
                 ['termsAccept', 'Tillåt obligatoriska portalvillkor (aldrig marknadsföring)'],
                 ['emailSend', 'Tillåt e-postansökan endast till verifierad mottagare'],
               ] as const).map(([key, label]) => (
-                <label key={key} className="flex items-start gap-2 text-sm">
+                <label key={key} className="flex cursor-pointer items-start gap-3 rounded-lg border bg-muted/20 p-3 text-sm transition-colors hover:bg-muted/40">
                   <input
                     type="checkbox"
                     checked={account[key]}
@@ -1028,7 +1087,7 @@ function ApplyAccountCard() {
             </div>
 
             {account.passwordConfigured && (
-              <label className="flex items-center gap-2 text-sm text-muted-foreground">
+              <label className="flex cursor-pointer items-center gap-3 rounded-xl border p-4 text-sm text-muted-foreground transition-colors hover:bg-muted/50">
                 <input
                   type="checkbox"
                   checked={clearPassword}
@@ -1039,15 +1098,17 @@ function ApplyAccountCard() {
               </label>
             )}
 
-            <div className="flex flex-wrap items-center gap-3">
-              <Button type="button" disabled={saving} onClick={saveAccount}>
-                {saving ? <Loader2 className="size-4 animate-spin" /> : <KeyRound className="size-4" />}
-                Spara apply-konto
-              </Button>
-              <p className="text-xs text-muted-foreground">
+            <Alert variant="info">
+              <AlertTitle>Lagring av lösenord</AlertTitle>
+              <AlertDescription>
                 Lösenordet lagras endast i macOS Keychain och visas aldrig igen efter sparning.
-              </p>
-            </div>
+              </AlertDescription>
+            </Alert>
+
+            <Button type="button" disabled={saving} onClick={saveAccount}>
+              {saving ? <Loader2 className="size-4 animate-spin" /> : <KeyRound className="size-4" />}
+              Spara apply-konto
+            </Button>
           </>
         )}
       </CardContent>
@@ -1153,60 +1214,104 @@ function ApplyBrowserCard() {
           Stagehand äger en persistent Chromium-profil på din Mac. Playwright och eventuell Skyvern-eskalering använder samma leasade session, aldrig parallellt.
         </CardDescription>
       </CardHeader>
-      <CardContent className="space-y-4">
+      <CardContent className="space-y-6">
         {status === null ? (
           <Skeleton className="h-24 w-full" />
         ) : (
           <>
-            <div className="flex flex-wrap items-center justify-between gap-3 border-y border-border py-3">
-              <span className={`inline-flex items-center gap-2 text-sm font-medium ${healthy ? 'text-emerald-700' : 'text-amber-700'}`}>
+            <Alert variant={healthy ? 'success' : 'warning'}>
+              <AlertTitle className="flex items-center gap-2">
                 {healthy ? <ShieldCheck className="size-4" /> : <AlertTriangle className="size-4" />}
                 {healthy ? 'Stagehand och worker är redo' : 'Browsermotorn behöver kontroll'}
-              </span>
-              <Button variant="outline" size="sm" onClick={() => void load()} disabled={busy}>
-                {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />} Kontrollera igen
-              </Button>
-            </div>
-            <dl className="divide-y divide-border text-sm">
-              <div className="grid gap-1 py-3 sm:grid-cols-[12rem_1fr]"><dt className="text-muted-foreground">Browserägare</dt><dd className="font-medium">{status.stagehand?.owned ? 'Stagehand lokal' : 'Inte aktiv'}</dd></div>
-              <div className="grid gap-1 py-3 sm:grid-cols-[12rem_1fr]"><dt className="text-muted-foreground">DOM-modell</dt><dd className="font-mono font-medium">{status.stagehand?.model ?? 'Okänd'}</dd></div>
-              <div className="grid gap-1 py-3 sm:grid-cols-[12rem_1fr]"><dt className="text-muted-foreground">Persistent profil</dt><dd className="font-medium">{profileMb} MB lokalt</dd></div>
-              <div className="grid gap-1 py-3 sm:grid-cols-[12rem_1fr]"><dt className="text-muted-foreground">Senaste worker-tick</dt><dd className="font-medium">{status.worker?.lastSuccessAt ? new Date(status.worker.lastSuccessAt).toLocaleString('sv-SE', { dateStyle: 'short', timeStyle: 'short' }) : 'Ingen lyckad tick'}</dd></div>
-            </dl>
-            {loginBrowser.active ? (
-              <div className="flex flex-wrap items-center justify-between gap-3 border border-brand/30 bg-brand/5 p-3">
-                <div>
-                  <p className="text-sm font-medium">Loginbrowser öppen · {loginBrowser.provider}</p>
-                  <p className="mt-0.5 text-xs text-muted-foreground">Logga in i Chromium-fönstret. Cookies sparas direkt i samma profil som workern använder.</p>
-                </div>
-                <Button size="sm" onClick={() => void finishLoginBrowser()} disabled={busy}>
-                  {busy ? <Loader2 className="animate-spin" /> : <Check />} Klar, fortsätt kön
-                </Button>
+              </AlertTitle>
+              <AlertDescription>
+                <span className="mt-2 block">
+                  <Button variant="outline" size="sm" onClick={() => void load()} disabled={busy}>
+                    {busy ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />} Kontrollera igen
+                  </Button>
+                </span>
+              </AlertDescription>
+            </Alert>
+
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="rounded-lg border p-4">
+                <p className="text-xs text-muted-foreground">Browserägare</p>
+                <p className="text-sm font-medium">{status.stagehand?.owned ? 'Stagehand lokal' : 'Inte aktiv'}</p>
               </div>
+              <div className="rounded-lg border p-4">
+                <p className="text-xs text-muted-foreground">DOM-modell</p>
+                <p className="font-mono text-sm font-medium">{status.stagehand?.model ?? 'Okänd'}</p>
+              </div>
+              <div className="rounded-lg border p-4">
+                <p className="text-xs text-muted-foreground">Persistent profil</p>
+                <p className="text-sm font-medium">{profileMb} MB lokalt</p>
+              </div>
+              <div className="rounded-lg border p-4">
+                <p className="text-xs text-muted-foreground">Senaste worker-tick</p>
+                <p className="text-sm font-medium">{status.worker?.lastSuccessAt ? new Date(status.worker.lastSuccessAt).toLocaleString('sv-SE', { dateStyle: 'short', timeStyle: 'short' }) : 'Ingen lyckad tick'}</p>
+              </div>
+            </div>
+
+            {loginBrowser.active ? (
+              <Alert variant="info">
+                <AlertTitle>Loginbrowser öppen · {loginBrowser.provider}</AlertTitle>
+                <AlertDescription>
+                  Logga in i Chromium-fönstret. Cookies sparas direkt i samma profil som workern använder.
+                  <span className="mt-3 block">
+                    <Button size="sm" onClick={() => void finishLoginBrowser()} disabled={busy}>
+                      {busy ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />} Klar, fortsätt kön
+                    </Button>
+                  </span>
+                </AlertDescription>
+              </Alert>
             ) : (
-              <div>
-                <p className="text-sm font-medium">Öppna loginbrowser</p>
-                <p className="mt-1 text-xs text-muted-foreground">Valfritt engångssteg. Browserprofilen är separerad per Nexus-profil och workern pausas av en exklusiv lease medan fönstret är öppet.</p>
-                <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                  {LOGIN_PORTALS.map((portal) => (
-                    <div key={portal.provider} className="flex items-center justify-between gap-3 border-y border-border py-2">
-                      <div className="min-w-0"><p className="text-sm font-medium">{portal.provider}</p><p className="truncate text-xs text-muted-foreground">{portal.hint}</p></div>
-                      <Button size="sm" variant="outline" onClick={() => void openLoginBrowser(portal.provider)} disabled={busy}>
-                        <ExternalLink /> Öppna
-                      </Button>
-                    </div>
-                  ))}
+              <div className="space-y-3">
+                <div>
+                  <p className="text-sm font-medium">Öppna loginbrowser</p>
+                  <p className="text-xs text-muted-foreground">Valfritt engångssteg. Browserprofilen är separerad per Nexus-profil och workern pausas av en exklusiv lease medan fönstret är öppet.</p>
+                </div>
+                <div className="rounded-xl border">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Portal</TableHead>
+                        <TableHead className="w-px" />
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {LOGIN_PORTALS.map((portal) => (
+                        <TableRow key={portal.provider}>
+                          <TableCell>
+                            <p className="font-medium">{portal.provider}</p>
+                            <p className="text-xs text-muted-foreground">{portal.hint}</p>
+                          </TableCell>
+                          <TableCell>
+                            <Button size="sm" variant="outline" onClick={() => void openLoginBrowser(portal.provider)} disabled={busy}>
+                              <ExternalLink className="size-4" /> Öppna
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
                 </div>
               </div>
             )}
-            <div>
+
+            <div className="space-y-2">
               <p className="text-sm font-medium">Sparade portalsessioner</p>
-              <div className="mt-2 flex flex-wrap gap-2">
-                {sessions.map((session) => <span key={session.provider} className="rounded-md border border-border px-2 py-1 text-xs">{session.provider} · {session.count} cookies</span>)}
+              <div className="flex flex-wrap gap-2">
+                {sessions.map((session) => <Badge key={session.provider} variant="outline">{session.provider} · {session.count} cookies</Badge>)}
                 {!sessions.length && <span className="text-sm text-muted-foreground">Inga separata cookieimporter. Den persistenta browserprofilen används automatiskt.</span>}
               </div>
             </div>
-            {status.worker?.lastError && <p className="rounded-md border border-destructive/25 bg-destructive/5 p-3 text-sm text-destructive">{status.worker.lastError}</p>}
+
+            {status.worker?.lastError && (
+              <Alert variant="destructive">
+                <AlertTitle>Worker-fel</AlertTitle>
+                <AlertDescription>{status.worker.lastError}</AlertDescription>
+              </Alert>
+            )}
           </>
         )}
       </CardContent>

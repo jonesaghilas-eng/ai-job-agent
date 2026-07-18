@@ -9,12 +9,14 @@ import { Trash2, Plus, KeyRound, ExternalLink, CheckCircle2, Circle, Cpu, Gauge 
 import { PROVIDERS, type ProviderId } from '@/lib/providers';
 import { PageHeader } from '@/components/ui/page-header';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
+import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { MobilePairing } from '@/components/settings/mobile-pairing';
 
 type ApiKey = { id: string; provider: string; label: string | null; masked: string; is_active: boolean };
@@ -160,10 +162,15 @@ export default function SettingsPage() {
 
       <Card className="mb-6">
         <CardHeader>
-          <CardTitle>Dina nycklar</CardTitle>
-          <CardDescription>OpenRouter-nyckeln lagras endast i macOS Keychain. Samtycket gäller datareduceringspolicy openrouter-redacted-v1.</CardDescription>
+          <CardTitle className="flex items-center gap-2"><KeyRound className="size-4 text-brand" aria-hidden="true" /> Dina nycklar</CardTitle>
         </CardHeader>
         <CardContent>
+          <Alert variant="info" className="mb-4">
+            <AlertTitle>Säker lagring</AlertTitle>
+            <AlertDescription>
+              OpenRouter-nyckeln lagras endast i macOS Keychain. Samtycket gäller datareduceringspolicy openrouter-redacted-v1.
+            </AlertDescription>
+          </Alert>
           {loading ? (
             <div className="space-y-3"><Skeleton className="h-12 w-full" /><Skeleton className="h-12 w-full" /></div>
           ) : keys.length === 0 ? (
@@ -200,13 +207,36 @@ export default function SettingsPage() {
           <CardDescription>Produktionsmotorn använder en fast, budgeterad väg. Dyrare modeller väljs aldrig tyst.</CardDescription>
         </CardHeader>
         <CardContent>
-          <dl className="divide-y divide-border border-y border-border text-sm">
-            <div className="grid gap-1 py-3 sm:grid-cols-[13rem_1fr]"><dt className="text-muted-foreground">Normal modell</dt><dd className="font-mono font-medium">{runtimePolicy?.runtime?.models?.normal ?? 'deepseek/deepseek-v4-flash'}</dd></div>
-            <div className="grid gap-1 py-3 sm:grid-cols-[13rem_1fr]"><dt className="text-muted-foreground">Vision efter browserfel</dt><dd className="font-mono font-medium">{runtimePolicy?.runtime?.models?.vision ?? 'Qwen vision (explicit eskalering)'}</dd></div>
-            <div className="grid gap-1 py-3 sm:grid-cols-[13rem_1fr]"><dt className="flex items-center gap-1.5 text-muted-foreground"><Gauge className="size-3.5" /> Dagstak</dt><dd className="font-mono font-medium">${(runtimePolicy?.runtime?.budgets?.dailyUsd ?? 0.5).toFixed(2)}</dd></div>
-            <div className="grid gap-1 py-3 sm:grid-cols-[13rem_1fr]"><dt className="text-muted-foreground">Tak per uppdrag</dt><dd className="font-mono font-medium">${(runtimePolicy?.runtime?.budgets?.runUsd ?? 0.15).toFixed(2)}</dd></div>
-            <div className="grid gap-1 py-3 sm:grid-cols-[13rem_1fr]"><dt className="text-muted-foreground">Tak per visionseskalering</dt><dd className="font-mono font-medium">${(runtimePolicy?.runtime?.budgets?.visionUsd ?? 0.03).toFixed(2)}</dd></div>
-          </dl>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead className="w-52">Inställning</TableHead>
+                <TableHead>Värde</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <TableRow>
+                <TableCell className="text-muted-foreground">Normal modell</TableCell>
+                <TableCell className="font-mono font-medium">{runtimePolicy?.runtime?.models?.normal ?? 'deepseek/deepseek-v4-flash'}</TableCell>
+              </TableRow>
+              <TableRow>
+                <TableCell className="text-muted-foreground">Vision efter browserfel</TableCell>
+                <TableCell className="font-mono font-medium">{runtimePolicy?.runtime?.models?.vision ?? 'Qwen vision (explicit eskalering)'}</TableCell>
+              </TableRow>
+              <TableRow>
+                <TableCell className="flex items-center gap-1.5 text-muted-foreground"><Gauge className="size-3.5" aria-hidden="true" /> Dagstak</TableCell>
+                <TableCell className="font-mono font-medium">${(runtimePolicy?.runtime?.budgets?.dailyUsd ?? 0.5).toFixed(2)}</TableCell>
+              </TableRow>
+              <TableRow>
+                <TableCell className="text-muted-foreground">Tak per uppdrag</TableCell>
+                <TableCell className="font-mono font-medium">${(runtimePolicy?.runtime?.budgets?.runUsd ?? 0.15).toFixed(2)}</TableCell>
+              </TableRow>
+              <TableRow>
+                <TableCell className="text-muted-foreground">Tak per visionseskalering</TableCell>
+                <TableCell className="font-mono font-medium">${(runtimePolicy?.runtime?.budgets?.visionUsd ?? 0.03).toFixed(2)}</TableCell>
+              </TableRow>
+            </TableBody>
+          </Table>
         </CardContent>
       </Card>
     </div>

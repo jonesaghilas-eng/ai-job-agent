@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Textarea } from '@/components/ui/textarea';
+import { EmptyState } from '@/components/ui/empty-state';
 
 function ProfileText({ value }: { value: string }) {
   const sections = useMemo(() => {
@@ -91,33 +92,36 @@ export function CvViewer({ initialText, initialCompiled }: { initialText: string
             <CardDescription>En kompakt, sanningsenlig profil som används i sökning, scoring och ansökningar.</CardDescription>
           </div>
           <Button variant="outline" size="sm" onClick={() => { setDraft(raw); setEditing(true); setShowRaw(true); }} disabled={editing}>
-            <Pencil className="size-4" /> Redigera CV
+            <Pencil className="size-4" aria-hidden="true" /> Redigera CV
           </Button>
         </div>
       </CardHeader>
-      <CardContent className="space-y-5">
+      <CardContent className="space-y-6">
         {editing ? (
           <div className="space-y-3">
             <Textarea value={draft} onChange={(event) => setDraft(event.target.value)} className="min-h-[420px] resize-y font-mono text-sm leading-6" />
             <div className="flex justify-end gap-2">
-              <Button variant="ghost" onClick={() => { setEditing(false); setDraft(raw); }} disabled={saving}><X className="size-4" /> Avbryt</Button>
-              <Button onClick={save} disabled={saving || !draft.trim()}>{saving ? <Loader2 className="size-4 animate-spin" /> : <Save className="size-4" />} Spara och bygg profil</Button>
+              <Button variant="ghost" onClick={() => { setEditing(false); setDraft(raw); }} disabled={saving}><X className="size-4" aria-hidden="true" /> Avbryt</Button>
+              <Button onClick={save} disabled={saving || !draft.trim()}>{saving ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <Save className="size-4" aria-hidden="true" />} Spara och bygg profil</Button>
             </div>
           </div>
         ) : compiled ? (
           <ProfileText value={compiled} />
         ) : (
-          <div className="rounded-md border border-dashed p-5 text-sm text-muted-foreground">
-            Kandidatprofilen byggs från ditt CV. Öppna Redigera CV och spara för att skapa den igen.
-          </div>
+          <EmptyState
+            icon={FileText}
+            title="Ingen kandidatprofil ännu"
+            description="Kandidatprofilen byggs från ditt CV. Öppna Redigera CV och spara för att skapa den igen."
+            action={<Button variant="outline" size="sm" onClick={() => { setDraft(raw); setEditing(true); setShowRaw(true); }}><Pencil className="size-4" aria-hidden="true" /> Redigera CV</Button>}
+          />
         )}
 
         {!editing && raw && (
           <div className="border-t pt-4">
-            <button type="button" onClick={() => setShowRaw((value) => !value)} className="flex w-full items-center justify-between text-left text-sm font-medium">
-              <span className="flex items-center gap-2"><FileText className="size-4" /> Original-CV</span>
-              {showRaw ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
-            </button>
+            <Button variant="ghost" size="sm" onClick={() => setShowRaw((value) => !value)} className="flex w-full items-center justify-between px-0 text-left text-sm font-medium">
+              <span className="flex items-center gap-2"><FileText className="size-4" aria-hidden="true" /> Original-CV</span>
+              {showRaw ? <ChevronUp className="size-4" aria-hidden="true" /> : <ChevronDown className="size-4" aria-hidden="true" />}
+            </Button>
             {showRaw && <pre className="mt-3 max-h-[520px] overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/40 p-4 font-sans text-sm leading-6">{raw}</pre>}
           </div>
         )}

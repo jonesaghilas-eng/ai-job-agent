@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { JobReportDialog } from '@/components/autopilot/job-report-dialog';
+import { StatusPill } from '@/app/applications/status-pill';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
@@ -181,15 +182,6 @@ function taskStatus(status: string): string {
     BLOCKED_HUMAN: 'Behöver svar', SUBMIT_UNVERIFIED: 'Inväntar kvitto', SUBMITTED_VERIFIED: 'Verifierat skickad',
     FAILED: 'Misslyckad', SKIPPED: 'Överhoppad', RUNNING: 'Arbetar', COMPLETED: 'Klar',
   } as Record<string, string>)[status] ?? status;
-}
-
-function statusTone(status: string): string {
-  if (status === 'SUBMITTED_VERIFIED' || status === 'COMPLETED') return 'border-emerald-200 bg-emerald-50 text-emerald-800';
-  if (status === 'SUBMIT_UNVERIFIED' || status === 'RETRY_SCHEDULED' || status === 'PAUSED') return 'border-amber-200 bg-amber-50 text-amber-800';
-  if (status === 'FAILED' || status === 'FAILED_SYSTEM' || status === 'BLOCKED_HUMAN') return 'border-red-200 bg-red-50 text-red-800';
-  if (status === 'BROWSER_RUNNING' || status === 'RUNNING' || status === 'PREPARING') return 'border-sky-200 bg-sky-50 text-sky-800';
-  if (status === 'FETCHED' || status === 'SCORED') return 'border-slate-200 bg-slate-50 text-slate-700';
-  return 'border-border bg-muted/50 text-muted-foreground';
 }
 
 function eventText(event: WorkerEvent): { title: string; detail: string | null } {
@@ -638,7 +630,7 @@ return (
                         <TableCell className="text-muted-foreground">{job.source ?? 'Tidigare'}</TableCell>
                         <TableCell className="font-mono">{job.score == null ? '—' : Math.round(job.score * 100)}</TableCell>
                         <TableCell>
-                          <Badge variant="outline" className={statusTone(job.status)}>{taskStatus(job.status)}</Badge>
+                          <StatusPill status={job.status} label={taskStatus(job.status)} />
                         </TableCell>
                       </TableRow>
                     );
@@ -689,9 +681,10 @@ return (
                         <TableCell className="font-mono">{percentage(result.confidence)}</TableCell>
                         <TableCell>{typeof result.legitimacy_risk === 'string' ? result.legitimacy_risk : '—'}</TableCell>
                         <TableCell>
-                          <Badge variant="outline" className={statusTone(row.score?.status ?? 'QUEUED')}>
-                            {row.strategy ? 'Vald för ansökan' : taskStatus(row.score?.phase ?? row.score?.status ?? 'QUEUED')}
-                          </Badge>
+                          <StatusPill
+                            status={row.score?.phase ?? row.score?.status ?? 'QUEUED'}
+                            label={row.strategy ? 'Vald för ansökan' : taskStatus(row.score?.phase ?? row.score?.status ?? 'QUEUED')}
+                          />
                         </TableCell>
                       </TableRow>
                     );
@@ -776,7 +769,7 @@ return (
                       <div className="min-w-0">
                         <p className="truncate text-sm font-medium">{task.job?.title ?? task.job_id}</p>
                         <div className="mt-1 flex flex-wrap items-center gap-2">
-                          <Badge variant="outline" className={statusTone(task.status)}>{taskStatus(task.status)}</Badge>
+                          <StatusPill status={task.status} label={taskStatus(task.status)} />
                           <span className="text-xs text-muted-foreground">{task.provider ?? 'Generic'} · försök {task.attempt_count}/3</span>
                         </div>
                         {task.last_error && <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{task.last_error}</p>}
@@ -818,7 +811,7 @@ return (
                       </TableCell>
                       <TableCell className="text-muted-foreground">{task.provider ?? 'Generic'}</TableCell>
                       <TableCell>
-                        <Badge variant="outline" className={statusTone(task.status)}>{taskStatus(task.status)}</Badge>
+                        <StatusPill status={task.status} label={taskStatus(task.status)} />
                       </TableCell>
                       <TableCell className="font-mono">{task.attempt_count}</TableCell>
                       <TableCell className="text-right">

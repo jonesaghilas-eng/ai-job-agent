@@ -2,12 +2,17 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
-import { Plus, Trash2, Save, FileText, ShieldCheck, AlertCircle } from 'lucide-react';
+import { Plus, Trash2, Save, FileText, ShieldCheck, AlertCircle, User, Contact, GraduationCap, Briefcase, Star, Languages, FileArchive, PenTool, MessageSquare } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
+import { Skeleton } from '@/components/ui/skeleton';
+import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert';
+import { Separator } from '@/components/ui/separator';
+import { Badge } from '@/components/ui/badge';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import type { Profile } from '@/lib/profile';
 import type { ProfileCompletenessReport } from '@/lib/profile-completeness';
@@ -54,23 +59,23 @@ export function ProfileSections() {
   };
 
   if (sections === null) {
-    return <div className="space-y-3"><div className="h-8 w-1/3 animate-pulse rounded bg-muted" /><div className="h-40 animate-pulse rounded bg-muted" /></div>;
+    return <div className="space-y-4"><Skeleton className="h-8 w-1/3" /><Skeleton className="h-40 w-full" /></div>;
   }
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <CompletenessReport report={report} />
       <Tabs defaultValue="personal" className="gap-4">
         <TabsList className="h-auto w-full flex-wrap justify-start gap-1 bg-transparent p-0" variant="line">
-          <TabsTrigger value="personal" className="h-9 px-3">Personligt</TabsTrigger>
-          <TabsTrigger value="contact" className="h-9 px-3">Kontakt</TabsTrigger>
-          <TabsTrigger value="education" className="h-9 px-3">Utbildning</TabsTrigger>
-          <TabsTrigger value="work" className="h-9 px-3">Erfarenhet</TabsTrigger>
-          <TabsTrigger value="skills" className="h-9 px-3">Kompetenser</TabsTrigger>
-          <TabsTrigger value="languages" className="h-9 px-3">Språk</TabsTrigger>
-          <TabsTrigger value="documents" className="h-9 px-3">Dokument</TabsTrigger>
-          <TabsTrigger value="coverLetters" className="h-9 px-3">Brev</TabsTrigger>
-          <TabsTrigger value="answers" className="h-9 px-3">Svar</TabsTrigger>
+          <TabsTrigger value="personal" className="h-9 px-3"><User className="size-4" /> Personligt</TabsTrigger>
+          <TabsTrigger value="contact" className="h-9 px-3"><Contact className="size-4" /> Kontakt</TabsTrigger>
+          <TabsTrigger value="education" className="h-9 px-3"><GraduationCap className="size-4" /> Utbildning</TabsTrigger>
+          <TabsTrigger value="work" className="h-9 px-3"><Briefcase className="size-4" /> Erfarenhet</TabsTrigger>
+          <TabsTrigger value="skills" className="h-9 px-3"><Star className="size-4" /> Kompetenser</TabsTrigger>
+          <TabsTrigger value="languages" className="h-9 px-3"><Languages className="size-4" /> Språk</TabsTrigger>
+          <TabsTrigger value="documents" className="h-9 px-3"><FileArchive className="size-4" /> Dokument</TabsTrigger>
+          <TabsTrigger value="coverLetters" className="h-9 px-3"><PenTool className="size-4" /> Brev</TabsTrigger>
+          <TabsTrigger value="answers" className="h-9 px-3"><MessageSquare className="size-4" /> Svar</TabsTrigger>
         </TabsList>
 
         <TabsContent value="personal" className="space-y-4">
@@ -300,26 +305,31 @@ function DocumentsSection({ documents, onChange }: { documents: { id: string; na
       </CardHeader>
       <CardContent className="space-y-4">
         <form onSubmit={upload} className="space-y-3">
-          <div className="grid gap-3 sm:grid-cols-3">
+          <div className="grid gap-4 sm:grid-cols-3">
             <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="Namn (valfritt)" />
-            <select value={type} onChange={(e) => setType(e.target.value)} className="h-9 rounded-md border border-border bg-card px-2 text-sm">
-              <option value="other">Annat</option>
-              <option value="cover_letter">Personligt brev</option>
-              <option value="certificate">Certifikat</option>
-              <option value="cv">CV</option>
-            </select>
+            <Select value={type} onValueChange={(value) => setType(value ?? 'other')}>
+              <SelectTrigger>
+                <SelectValue>{(value: string) => ({ other: 'Annat', cover_letter: 'Personligt brev', certificate: 'Certifikat', cv: 'CV' }[value] ?? value)}</SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="other">Annat</SelectItem>
+                <SelectItem value="cover_letter">Personligt brev</SelectItem>
+                <SelectItem value="certificate">Certifikat</SelectItem>
+                <SelectItem value="cv">CV</SelectItem>
+              </SelectContent>
+            </Select>
             <Input type="file" />
           </div>
           <Button type="submit" disabled={uploading}><Plus className="size-4" /> {uploading ? 'Laddar upp…' : 'Ladda upp'}</Button>
         </form>
-        <div className="space-y-2">
-          {documents.map((doc) => (
-            <div key={doc.id} className="flex items-center justify-between rounded-lg border p-3">
+        <div className="rounded-xl border">
+          {documents.map((doc, i) => (
+            <div key={doc.id} className={`flex items-center justify-between p-3 ${i !== documents.length - 1 ? 'border-b' : ''}`}>
               <div className="min-w-0">
                 <p className="text-sm font-medium">{doc.name}</p>
-                <p className="text-xs text-muted-foreground">{doc.filename} · {doc.type}</p>
+                <p className="text-xs text-muted-foreground">{doc.filename} · <Badge variant="outline">{doc.type}</Badge></p>
               </div>
-              <div className="flex gap-2">
+              <div className="flex items-center gap-2">
                 <a href={`/api/profile/documents?id=${encodeURIComponent(doc.id)}`} className="text-xs text-brand hover:underline" download>Ladda ner</a>
                 {!doc.id.startsWith('user-cv') && <Button size="icon" variant="ghost" onClick={() => remove(doc.id)}><Trash2 className="size-4" /></Button>}
               </div>
@@ -340,31 +350,37 @@ function CompletenessReport({ report }: { report: ProfileCompletenessReport | nu
         <CardTitle className="flex items-center gap-2"><ShieldCheck className="size-5" /> Profilstatus</CardTitle>
         <CardDescription>Obligatoriska fält, valfria fält och uppskattad ATS-kompatibilitet.</CardDescription>
       </CardHeader>
-      <CardContent className="space-y-4">
-        <div className="grid gap-3 sm:grid-cols-3">
-          <div className="rounded-lg border p-3">
+      <CardContent className="space-y-6">
+        <div className="grid gap-4 sm:grid-cols-3">
+          <div className="rounded-lg border p-4">
+            <ShieldCheck className="mb-3 size-5 text-emerald-600" />
             <p className="text-xs text-muted-foreground">Obligatoriskt</p>
             <p className="text-2xl font-semibold">{report.requiredScore}%</p>
           </div>
-          <div className="rounded-lg border p-3">
+          <div className="rounded-lg border p-4">
+            <Star className="mb-3 size-5 text-sky-600" />
             <p className="text-xs text-muted-foreground">Valfritt</p>
             <p className="text-2xl font-semibold">{report.optionalScore}%</p>
           </div>
-          <div className="rounded-lg border p-3">
+          <div className="rounded-lg border p-4">
+            <FileText className="mb-3 size-5 text-violet-600" />
             <p className="text-xs text-muted-foreground">ATS-poäng</p>
             <p className="text-2xl font-semibold">{report.atsScore}/100</p>
           </div>
         </div>
         {report.missing.length > 0 && (
-          <div className="rounded-lg border border-amber-200 bg-amber-50/60 p-3 text-sm text-amber-900">
-            <p className="flex items-center gap-2 font-medium"><AlertCircle className="size-4" /> Saknas:</p>
-            <p className="mt-1">{report.missing.join(', ')}</p>
-          </div>
+          <Alert variant="warning">
+            <AlertTitle className="flex items-center gap-2"><AlertCircle className="size-4" aria-hidden="true" /> Saknas</AlertTitle>
+            <AlertDescription>{report.missing.join(', ')}</AlertDescription>
+          </Alert>
         )}
         {report.atsNotes.length > 0 && (
-          <ul className="space-y-1 text-sm text-muted-foreground">
-            {report.atsNotes.map((note, i) => <li key={i}>• {note}</li>)}
-          </ul>
+          <>
+            <Separator />
+            <ul className="space-y-1 text-sm text-muted-foreground">
+              {report.atsNotes.map((note, i) => <li key={i} className="flex items-start gap-2"><span className="mt-2 size-1.5 shrink-0 rounded-full bg-brand" /> {note}</li>)}
+            </ul>
+          </>
         )}
       </CardContent>
     </Card>

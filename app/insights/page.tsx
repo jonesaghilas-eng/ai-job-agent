@@ -1,12 +1,14 @@
 'use client';
 
-import { BarChart3 } from 'lucide-react';
+import { BarChart3, Activity, Clock, Layers } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
 import { useInsights } from '@/lib/api';
 import { PageHeader } from '@/components/ui/page-header';
 import { EmptyState } from '@/components/ui/empty-state';
 import { Counter } from '@/components/ui/counter';
 import { SimpleBar } from '@/components/charts';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Table, TableBody, TableCell, TableRow } from '@/components/ui/table';
 import { Skeleton } from '@/components/ui/skeleton';
 
 const actionLabel = (a: string) =>
@@ -35,11 +37,13 @@ export default function InsightsPage() {
         <EmptyState icon={BarChart3} title="Ingen AI-aktivitet ännu" description="Kör agenten för att skapa mätbar historik." />
       ) : (
         <div className="space-y-8">
-          <div className="grid grid-cols-2 gap-y-7 rounded-xl border border-border bg-card px-6 py-7 sm:grid-cols-3 sm:gap-x-6">
-            <Metric label="AI-anrop" value={ins.totalCalls} />
-            <Metric label="Svarstid i snitt" value={ins.avgLatencyMs} suffix=" ms" className="sm:border-l sm:border-border sm:pl-6" />
-            <Metric label="Modeller använda" value={ins.byModel.length} className="sm:border-l sm:border-border sm:pl-6" />
-          </div>
+          <Card>
+            <CardContent className="grid grid-cols-1 divide-y divide-border p-0 sm:grid-cols-3 sm:divide-x sm:divide-y-0">
+              <Metric label="AI-anrop" value={ins.totalCalls} icon={Activity} />
+              <Metric label="Svarstid i snitt" value={ins.avgLatencyMs} suffix=" ms" icon={Clock} />
+              <Metric label="Modeller använda" value={ins.byModel.length} icon={Layers} />
+            </CardContent>
+          </Card>
 
           <Card>
             <CardHeader>
@@ -59,14 +63,16 @@ export default function InsightsPage() {
               </CardTitle>
             </CardHeader>
             <CardContent>
-              <ul className="divide-y divide-border">
-                {ins.byAction.map((a) => (
-                  <li key={a.action} className="flex items-center justify-between py-3 text-sm">
-                    <span className="font-medium">{actionLabel(a.action)}</span>
-                    <span className="tabular-nums text-muted-foreground">{a.count} anrop · {a.avgLatencyMs} ms i snitt</span>
-                  </li>
-                ))}
-              </ul>
+              <Table>
+                <TableBody>
+                  {ins.byAction.map((a) => (
+                    <TableRow key={a.action}>
+                      <TableCell className="font-medium">{actionLabel(a.action)}</TableCell>
+                      <TableCell className="text-right tabular-nums text-muted-foreground">{a.count} anrop · {a.avgLatencyMs} ms i snitt</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
             </CardContent>
           </Card>
         </div>
@@ -75,13 +81,16 @@ export default function InsightsPage() {
   );
 }
 
-function Metric({ label, value, suffix, className }: { label: string; value: number; suffix?: string; className?: string }) {
+function Metric({ label, value, suffix, icon: Icon }: { label: string; value: number; suffix?: string; icon?: LucideIcon }) {
   return (
-    <div className={className}>
-      <div className="font-display text-4xl tabular-nums">
-        <Counter value={value} />{suffix}
+    <div className="flex items-start gap-3 p-5">
+      {Icon && <Icon className="mt-1 size-5 text-muted-foreground/80" aria-hidden="true" />}
+      <div>
+        <div className="font-display text-3xl tabular-nums">
+          <Counter value={value} />{suffix}
+        </div>
+        <div className="mt-1 text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground">{label}</div>
       </div>
-      <div className="mt-2 text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground">{label}</div>
     </div>
   );
 }
