@@ -234,7 +234,7 @@ export function AutopilotClient() {
   const [goal, setGoal] = useState('Hitta och slutför relevanta jobbansökningar');
   const [instructions, setInstructions] = useState('');
   const [duration, setDuration] = useState(60);
-  const [dailyLimit, setDailyLimit] = useState(20);
+  const [dailyLimit, setDailyLimit] = useState(3);
   const [selectedJobs, setSelectedJobs] = useState<Set<string>>(new Set());
   const [reportJobId, setReportJobId] = useState<string | null>(null);
   const [now, setNow] = useState<number | null>(null);
@@ -399,7 +399,7 @@ export function AutopilotClient() {
                     {DURATION_OPTIONS.map((option) => <button key={option.value} type="button" onClick={() => setDuration(option.value)} disabled={isActive} className={cn('h-9 border-r border-border px-2 text-xs font-medium last:border-r-0', duration === option.value ? 'bg-primary text-primary-foreground' : 'bg-background hover:bg-muted')}>{option.label}</button>)}
                   </div>
                 </div>
-                <label className="block space-y-1.5 text-sm font-medium">Verifierade per dag<Input type="number" min={1} max={100} value={dailyLimit} onChange={(event) => setDailyLimit(Number(event.target.value))} disabled={isActive} /></label>
+                <label className="block space-y-1.5 text-sm font-medium">Verifierade per dag<Input type="number" min={0} max={3} value={dailyLimit} onChange={(event) => setDailyLimit(Math.min(3, Math.max(0, Number(event.target.value) || 0)))} disabled={isActive} /></label>
               </div>
               <Button size="lg" onClick={() => startMutation.mutate(undefined)} disabled={isActive || startMutation.isPending || !goal.trim()}>
                 {startMutation.isPending ? <Loader2 className="animate-spin" /> : <Play />} Starta Autopilot
