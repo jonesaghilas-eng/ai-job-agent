@@ -10,9 +10,11 @@ import {
   Clock3,
   Cpu,
   FileCheck2,
+  Info,
   ListChecks,
   Loader2,
   Pause,
+  PauseCircle,
   Play,
   Plus,
   RefreshCw,
@@ -24,7 +26,10 @@ import { toast } from 'sonner';
 import { JobReportDialog } from '@/components/autopilot/job-report-dialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import { PageHeader } from '@/components/ui/page-header';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { cn } from '@/lib/utils';
@@ -171,6 +176,7 @@ function liveRunError(run: RunDetail | null): { title: string; message: string }
 
 function taskStatus(status: string): string {
   return ({
+    FETCHED: 'Hittad', SCORED: 'Poängsatt',
     QUEUED: 'Köad', PREPARING: 'Förbereder', BROWSER_RUNNING: 'Browser arbetar', RETRY_SCHEDULED: 'Återförsök',
     BLOCKED_HUMAN: 'Behöver svar', SUBMIT_UNVERIFIED: 'Inväntar kvitto', SUBMITTED_VERIFIED: 'Verifierat skickad',
     FAILED: 'Misslyckad', SKIPPED: 'Överhoppad', RUNNING: 'Arbetar', COMPLETED: 'Klar',
@@ -182,6 +188,7 @@ function statusTone(status: string): string {
   if (status === 'SUBMIT_UNVERIFIED' || status === 'RETRY_SCHEDULED' || status === 'PAUSED') return 'border-amber-200 bg-amber-50 text-amber-800';
   if (status === 'FAILED' || status === 'FAILED_SYSTEM' || status === 'BLOCKED_HUMAN') return 'border-red-200 bg-red-50 text-red-800';
   if (status === 'BROWSER_RUNNING' || status === 'RUNNING' || status === 'PREPARING') return 'border-sky-200 bg-sky-50 text-sky-800';
+  if (status === 'FETCHED' || status === 'SCORED') return 'border-slate-200 bg-slate-50 text-slate-700';
   return 'border-border bg-muted/50 text-muted-foreground';
 }
 
@@ -390,125 +397,193 @@ export function AutopilotClient() {
   const searchQueries = Array.isArray(latestStrategy.queries) ? latestStrategy.queries.filter((value): value is string => typeof value === 'string') : [];
   const isActive = Boolean(run && ACTIVE_RUN_STATES.has(run.status));
   const liveError = liveRunError(run);
-
-  return (
+return (
     <div className="mx-auto w-full max-w-[1600px] px-4 py-5 md:px-6 lg:px-8">
-      <header className="flex flex-col gap-4 border-b border-border pb-5 lg:flex-row lg:items-start lg:justify-between">
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-2xl font-semibold">Autopilot</h1>
-            {run && <Badge variant="outline" className={cn('border', statusTone(run.status))}>{runStatus(run.status)}</Badge>}
-          </div>
-          <p className="mt-1 max-w-3xl text-sm text-muted-foreground">
-            {run?.goal ?? 'Ett sammanhängande uppdrag från jobbsökning till verifierad ansökan.'}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {run?.status === 'RUNNING' && <Button variant="outline" onClick={() => actionMutation.mutate('PAUSE')} disabled={actionMutation.isPending}><Pause /> Pausa</Button>}
-          {run?.status === 'PAUSED' && <Button onClick={() => actionMutation.mutate('RESUME')} disabled={actionMutation.isPending}><Play /> Fortsätt</Button>}
-          {isActive && <Button variant="destructive" onClick={() => actionMutation.mutate('CANCEL')} disabled={actionMutation.isPending}><CircleStop /> Avsluta</Button>}
-          <Button variant="ghost" size="icon" aria-label="Uppdatera" title="Uppdatera" onClick={refresh}><RefreshCw /></Button>
-        </div>
-      </header>
+      <PageHeader
+        title="Autopilot"
+        description={run?.goal ?? 'Ett sammanhängande uppdrag från jobbsökning till verifierad ansökan.'}
+        actions={
+          <>
+            {run?.status === 'RUNNING' && (
+              <Button variant="outline" onClick={() => actionMutation.mutate('PAUSE')} disabled={actionMutation.isPending}>
+                <Pause /> Pausa
+              </Button>
+            )}
+            {run?.status === 'PAUSED' && (
+              <Button onClick={() => actionMutation.mutate('RESUME')} disabled={actionMutation.isPending}>
+                <Play /> Fortsätt
+              </Button>
+            )}
+            {isActive && (
+              <Button variant="destructive" onClick={() => actionMutation.mutate('CANCEL')} disabled={actionMutation.isPending}>
+                <CircleStop /> Avsluta
+              </Button>
+            )}
+            <Button variant="ghost" size="icon" aria-label="Uppdatera" title="Uppdatera" onClick={refresh}>
+              <RefreshCw />
+            </Button>
+          </>
+        }
+      />
 
       {run?.paused_reason && (
-        <div className="mb-4 rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
-          <p className="font-medium">Uppdraget behöver åtgärdas</p>
-          <p className="mt-0.5">{run.paused_reason}</p>
+        <div className="mb-6 flex gap-3 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
+          <PauseCircle className="mt-0.5 size-5 shrink-0" />
+          <div>
+            <p className="font-semibold">Uppdraget behöver åtgärdas</p>
+            <p className="mt-0.5">{run.paused_reason}</p>
+          </div>
         </div>
       )}
 
       {isActive && liveError && (
-        <div className="mb-4 rounded-md border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">
-          <p className="font-medium flex items-center gap-1.5"><AlertTriangle className="size-4" /> {liveError.title}</p>
-          <p className="mt-0.5">{liveError.message}</p>
+        <div className="mb-6 flex gap-3 rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
+          <AlertTriangle className="mt-0.5 size-5 shrink-0" />
+          <div>
+            <p className="font-semibold">{liveError.title}</p>
+            <p className="mt-0.5">{liveError.message}</p>
+          </div>
         </div>
       )}
 
       {!run && !runsQuery.isLoading && (
-        <div className="mb-4 rounded-md border border-sky-200 bg-sky-50 p-3 text-sm text-sky-800">
-          <p className="font-medium">Inget aktivt uppdrag</p>
-          <p className="mt-0.5">
-            Fyll i målet nedan och klicka på <span className="font-medium">Starta Autopilot</span> så söker agenten automatiskt efter jobb, poängsätter dem och förbereder ansökningar åt dig.
-          </p>
+        <div className="mb-6 flex gap-3 rounded-lg border border-sky-200 bg-sky-50 p-4 text-sm text-sky-800">
+          <Info className="mt-0.5 size-5 shrink-0" />
+          <div>
+            <p className="font-semibold">Inget aktivt uppdrag</p>
+            <p className="mt-0.5">
+              Fyll i målet nedan och klicka på <span className="font-semibold">Starta Autopilot</span> så söker agenten automatiskt efter jobb, poängsätter dem och förbereder ansökningar åt dig.
+            </p>
+          </div>
         </div>
       )}
 
-      <section aria-label="Uppdragsstatus" className="grid border-b border-border sm:grid-cols-2 lg:grid-cols-6">
-        {[
-          { label: 'Återstående', value: remainingLabel, icon: Clock3 },
-          { label: 'Kostnad', value: `$${Number(run?.spent_usd ?? 0).toFixed(3)} / $${Number(run?.budget_usd ?? 0.15).toFixed(2)}`, icon: WalletCards },
-          { label: 'Kö', value: String(queued), icon: ListChecks },
-          { label: 'Aktuellt jobb', value: currentJob ? currentJob.title : 'Inget aktivt', icon: Bot },
-          { label: 'Verifierade', value: String(verified), icon: ShieldCheck },
-          { label: 'Blockers', value: `${blockers} · ${unverified} osäkra`, icon: AlertTriangle },
-        ].map(({ label, value, icon: Icon }) => (
-          <div key={label} className="min-h-24 border-r border-border px-3 py-4 last:border-r-0 sm:px-4">
-            <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Icon className="size-3.5" />{label}</p>
-            <p className="mt-2 line-clamp-2 text-sm font-semibold">{value}</p>
-          </div>
-        ))}
-      </section>
+      <Card className="mb-6">
+        <CardContent className="p-0">
+          <section aria-label="Uppdragsstatus" className="grid divide-x divide-border border-y border-border sm:grid-cols-2 lg:grid-cols-6">
+            {[
+              { label: 'Återstående', value: remainingLabel, icon: Clock3 },
+              { label: 'Kostnad', value: `$${Number(run?.spent_usd ?? 0).toFixed(3)} / $${Number(run?.budget_usd ?? 0.15).toFixed(2)}`, icon: WalletCards },
+              { label: 'Kö', value: String(queued), icon: ListChecks },
+              { label: 'Aktuellt jobb', value: currentJob ? currentJob.title : 'Inget aktivt', icon: Bot },
+              { label: 'Verifierade', value: String(verified), icon: ShieldCheck },
+              { label: 'Blockers', value: `${blockers} · ${unverified} osäkra`, icon: AlertTriangle },
+            ].map(({ label, value, icon: Icon }) => (
+              <div key={label} className="flex min-h-[5.5rem] flex-col gap-1 px-4 py-4 first:rounded-l-xl last:rounded-r-xl">
+                <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <Icon className="size-3.5" />
+                  {label}
+                </p>
+                <p className="line-clamp-2 text-sm font-semibold">{value}</p>
+              </div>
+            ))}
+          </section>
+        </CardContent>
+      </Card>
 
-      <Tabs value={tab} onValueChange={setTab} className="mt-5 gap-5">
-        <TabsList variant="line" className="w-full justify-start border-b border-border pb-2">
-          <TabsTrigger value="discover"><Search /> Upptäck</TabsTrigger>
-          <TabsTrigger value="selection"><ListChecks /> Urval</TabsTrigger>
-          <TabsTrigger value="execution"><Cpu /> Körning</TabsTrigger>
-          <TabsTrigger value="results"><FileCheck2 /> Resultat</TabsTrigger>
+      <Tabs value={tab} onValueChange={setTab} className="gap-5">
+        <TabsList variant="line" className="w-full justify-start">
+          <TabsTrigger value="discover"><Search className="size-4" /> Upptäck</TabsTrigger>
+          <TabsTrigger value="selection"><ListChecks className="size-4" /> Urval</TabsTrigger>
+          <TabsTrigger value="execution"><Cpu className="size-4" /> Körning</TabsTrigger>
+          <TabsTrigger value="results"><FileCheck2 className="size-4" /> Resultat</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="discover" className="space-y-7">
-          <div className="rounded-lg border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-800">
-            <p className="font-medium">Jobb läggs till automatiskt</p>
-            <p className="mt-1 text-sky-900/80">
-              Agenten söker löpande på svenska jobbsajter utifrån din profil och strategi. Du behöver inte lägga till jobb för hand här. Vill du ändra roller, platser eller annan strategi? Gå till{' '}
-              <a href="/profile" className="font-medium underline">Profil</a>.
-            </p>
+        <TabsContent value="discover" className="space-y-6">
+          <div className="flex gap-3 rounded-lg border border-sky-200 bg-sky-50 p-4 text-sm text-sky-800">
+            <Info className="mt-0.5 size-5 shrink-0" />
+            <div>
+              <p className="font-semibold">Jobb läggs till automatiskt</p>
+              <p className="mt-0.5 text-sky-900/80">
+                Agenten söker löpande på svenska jobbsajter utifrån din profil och strategi. Du behöver inte lägga till jobb för hand här. Vill du ändra roller, platser eller annan strategi? Gå till{' '}
+                <a href="/profile" className="font-semibold underline">Profil</a>.
+              </p>
+            </div>
           </div>
 
-          <div className="grid gap-8 lg:grid-cols-[minmax(0,1.1fr)_minmax(22rem,0.9fr)]">
-            <section className="space-y-4">
-              <div>
-                <h2 className="text-base font-semibold">Nytt uppdrag</h2>
-                <p className="mt-1 text-sm text-muted-foreground">Nexus fortsätter i bakgrunden till deadline, dagsgräns eller budgettak. När uppdraget startar söker agenten automatiskt efter passande jobb.</p>
-              </div>
-              <label className="block space-y-1.5 text-sm font-medium">Mål<Input value={goal} onChange={(event) => setGoal(event.target.value)} disabled={isActive} /></label>
-              <label className="block space-y-1.5 text-sm font-medium">Extra instruktion, valfri<Textarea value={instructions} onChange={(event) => setInstructions(event.target.value)} disabled={isActive} rows={4} placeholder="Exempel: prioritera butikschef och kundservice i Stockholm denna körning." /></label>
-              <div className="grid gap-4">
+          <div className="grid gap-6 lg:grid-cols-[minmax(0,1.2fr)_minmax(20rem,1fr)]">
+            <Card>
+              <CardHeader>
+                <CardTitle>Nytt uppdrag</CardTitle>
+                <CardDescription>
+                  Nexus fortsätter i bakgrunden till deadline, dagsgräns eller budgettak. När uppdraget startar söker agenten automatiskt efter passande jobb.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <label className="block space-y-1.5 text-sm font-medium">
+                  Mål
+                  <Input value={goal} onChange={(event) => setGoal(event.target.value)} disabled={isActive} />
+                </label>
+                <label className="block space-y-1.5 text-sm font-medium">
+                  Extra instruktion, valfri
+                  <Textarea
+                    value={instructions}
+                    onChange={(event) => setInstructions(event.target.value)}
+                    disabled={isActive}
+                    rows={4}
+                    placeholder="Exempel: prioritera butikschef och kundservice i Stockholm denna körning."
+                  />
+                </label>
                 <div>
-                  <p className="mb-1.5 text-sm font-medium">Körtid <span className="font-normal text-muted-foreground">— välj 1 min för en snabb testkörning</span></p>
+                  <p className="mb-2 text-sm font-medium">
+                    Körtid <span className="font-normal text-muted-foreground">— välj 1 min för en snabb testkörning</span>
+                  </p>
                   <div className="grid grid-cols-5 overflow-hidden rounded-lg border border-border">
-                    {DURATION_OPTIONS.map((option) => <button key={option.value} type="button" onClick={() => setDuration(option.value)} disabled={isActive} className={cn('h-9 border-r border-border px-2 text-xs font-medium last:border-r-0', duration === option.value ? 'bg-primary text-primary-foreground' : 'bg-background hover:bg-muted')}>{option.label}</button>)}
+                    {DURATION_OPTIONS.map((option) => (
+                      <button
+                        key={option.value}
+                        type="button"
+                        onClick={() => setDuration(option.value)}
+                        disabled={isActive}
+                        className={cn(
+                          'h-10 border-r border-border px-2 text-xs font-medium transition-colors last:border-r-0',
+                          duration === option.value ? 'bg-primary text-primary-foreground' : 'bg-background hover:bg-muted'
+                        )}
+                      >
+                        {option.label}
+                      </button>
+                    ))}
                   </div>
                 </div>
-              </div>
-              <Button size="lg" onClick={() => startMutation.mutate(undefined)} disabled={isActive || startMutation.isPending || !goal.trim()}>
-                {startMutation.isPending ? <Loader2 className="animate-spin" /> : <Play />} Starta Autopilot
-              </Button>
-              {isActive && (
-                <p className="text-xs text-muted-foreground">Stoppa det pågående uppdraget om du vill starta ett nytt.</p>
-              )}
-            </section>
+                <Button size="lg" onClick={() => startMutation.mutate(undefined)} disabled={isActive || startMutation.isPending || !goal.trim()}>
+                  {startMutation.isPending ? <Loader2 className="animate-spin" /> : <Play />} Starta Autopilot
+                </Button>
+                {isActive && <p className="text-xs text-muted-foreground">Stoppa det pågående uppdraget om du vill starta ett nytt.</p>}
+              </CardContent>
+            </Card>
 
-            <section className="border-l-0 border-border lg:border-l lg:pl-8">
-              <div className="flex items-center justify-between gap-3">
-                <div><h2 className="text-base font-semibold">Sökstrategi</h2><p className="mt-1 text-sm text-muted-foreground">Kompilerad från CV, onboarding, profilfakta och uppdragsinstruktionen.</p></div>
+            <Card>
+              <CardHeader className="flex flex-col gap-1 sm:flex-row sm:items-start sm:justify-between">
+                <div>
+                  <CardTitle>Sökstrategi</CardTitle>
+                  <CardDescription>Kompilerad från CV, onboarding, profilfakta och uppdragsinstruktionen.</CardDescription>
+                </div>
                 {Boolean(run?.strategy_json) && <Badge variant="secondary">Versionerad</Badge>}
-              </div>
-              {searchQueries.length ? (
-                <ol className="mt-4 divide-y divide-border border-y border-border">
-                  {searchQueries.slice(0, 14).map((query, index) => <li key={`${query}:${index}`} className="flex gap-3 py-2.5 text-sm"><span className="w-5 shrink-0 font-mono text-xs text-muted-foreground">{String(index + 1).padStart(2, '0')}</span><span>{query}</span></li>)}
-                </ol>
-              ) : <p className="mt-5 border-y border-border py-6 text-sm text-muted-foreground">Strategin skapas när uppdraget startar.</p>}
-            </section>
+              </CardHeader>
+              <CardContent>
+                {searchQueries.length ? (
+                  <ol className="divide-y divide-border rounded-lg border border-border">
+                    {searchQueries.slice(0, 14).map((query, index) => (
+                      <li key={`${query}:${index}`} className="flex gap-3 px-3 py-2.5 text-sm">
+                        <span className="w-5 shrink-0 font-mono text-xs text-muted-foreground">{String(index + 1).padStart(2, '0')}</span>
+                        <span className="text-foreground">{query}</span>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <p className="rounded-lg border border-border py-8 text-center text-sm text-muted-foreground">Strategin skapas när uppdraget startar.</p>
+                )}
+              </CardContent>
+            </Card>
           </div>
 
-          <section>
-            <div className="mb-3 flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+          <Card>
+            <CardHeader className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
               <div>
-                <h2 className="text-base font-semibold">Hittade jobb</h2>
-                <p className="mt-1 max-w-2xl text-sm text-muted-foreground">Här visas jobb som agenten redan hittat. Markera de du vill prioritera och klicka på <span className="font-medium">Lägg i uppdrag</span>. Nya jobb hämtas automatiskt medan ett uppdrag är igång.</p>
+                <CardTitle>Hittade jobb</CardTitle>
+                <CardDescription>
+                  Här visas jobb som agenten redan hittat. Markera de du vill prioritera och klicka på <span className="font-medium text-foreground">Lägg i uppdrag</span>. Nya jobb hämtas automatiskt medan ett uppdrag är igång.
+                </CardDescription>
               </div>
               <div className="flex flex-col gap-2 sm:flex-row">
                 <label className="relative min-w-56">
@@ -516,93 +591,250 @@ export function AutopilotClient() {
                   <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
                   <Input value={jobSearch} onChange={(event) => setJobSearch(event.target.value)} placeholder="Sök roll, företag eller plats" className="pl-9" />
                 </label>
-                <Button variant="outline" disabled={!selectedJobs.size || addSelectedMutation.isPending} onClick={() => addSelectedMutation.mutate()}>{addSelectedMutation.isPending ? <Loader2 className="animate-spin" /> : <Plus />} Lägg i uppdrag ({selectedJobs.size})</Button>
+                <Button variant="outline" disabled={!selectedJobs.size || addSelectedMutation.isPending} onClick={() => addSelectedMutation.mutate()}>
+                  {addSelectedMutation.isPending ? <Loader2 className="animate-spin" /> : <Plus />} Lägg i uppdrag ({selectedJobs.size})
+                </Button>
               </div>
-            </div>
-            <div className="overflow-x-auto rounded-lg border border-border">
-              <table className="w-full min-w-[760px] text-left text-sm">
-                <thead className="bg-muted/60 text-xs text-muted-foreground"><tr><th className="w-10 px-3 py-2"><span className="sr-only">Välj</span></th><th className="px-3 py-2 font-medium">Roll</th><th className="px-3 py-2 font-medium">Plats</th><th className="px-3 py-2 font-medium">Källa</th><th className="px-3 py-2 font-medium">Matchning</th><th className="px-3 py-2 font-medium">Status</th></tr></thead>
-                <tbody className="divide-y divide-border">
+            </CardHeader>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="w-10"><span className="sr-only">Välj</span></TableHead>
+                    <TableHead>Roll</TableHead>
+                    <TableHead>Plats</TableHead>
+                    <TableHead>Källa</TableHead>
+                    <TableHead>Matchning</TableHead>
+                    <TableHead>Status</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
                   {!jobsQuery.isLoading && visibleDiscoveredJobs.length === 0 && (
-                    <tr><td colSpan={6} className="px-4 py-10 text-center text-muted-foreground">{discoveredSearchNeedle ? 'Inga jobb matchar sökningen.' : 'Inga jobb ännu. Starta ett uppdrag för att agenten ska börja leta.'}</td></tr>
+                    <TableRow>
+                      <TableCell colSpan={6} className="py-10 text-center text-muted-foreground">
+                        {discoveredSearchNeedle ? 'Inga jobb matchar sökningen.' : 'Inga jobb ännu. Starta ett uppdrag för att agenten ska börja leta.'}
+                      </TableCell>
+                    </TableRow>
                   )}
                   {visibleDiscoveredJobs.map((job) => {
                     const disabled = ['APPLIED', 'REJECTED', 'DISCARDED'].includes(job.status);
-                    return <tr key={job.id} className="hover:bg-muted/30"><td className="px-3 py-2"><input type="checkbox" aria-label={`Välj ${job.title}`} disabled={disabled} checked={selectedJobs.has(job.id)} onChange={() => setSelectedJobs((current) => { const next = new Set(current); if (next.has(job.id)) next.delete(job.id); else next.add(job.id); return next; })} className="size-4 accent-[var(--brand)]" /></td><td className="px-3 py-2"><p className="font-medium">{job.title}</p><p className="text-xs text-muted-foreground">{job.company}</p></td><td className="px-3 py-2 text-muted-foreground">{job.location ?? '—'}</td><td className="px-3 py-2 text-muted-foreground">{job.source ?? 'Tidigare'}</td><td className="px-3 py-2 font-mono">{job.score == null ? '—' : Math.round(job.score * 100)}</td><td className="px-3 py-2"><Badge variant="outline">{taskStatus(job.status)}</Badge></td></tr>;
+                    return (
+                      <TableRow key={job.id}>
+                        <TableCell>
+                          <input
+                            type="checkbox"
+                            aria-label={`Välj ${job.title}`}
+                            disabled={disabled}
+                            checked={selectedJobs.has(job.id)}
+                            onChange={() => setSelectedJobs((current) => { const next = new Set(current); if (next.has(job.id)) next.delete(job.id); else next.add(job.id); return next; })}
+                            className="size-4 accent-[var(--brand)]"
+                          />
+                        </TableCell>
+                        <TableCell>
+                          <p className="font-medium">{job.title}</p>
+                          <p className="text-xs text-muted-foreground">{job.company}</p>
+                        </TableCell>
+                        <TableCell className="text-muted-foreground">{job.location ?? '—'}</TableCell>
+                        <TableCell className="text-muted-foreground">{job.source ?? 'Tidigare'}</TableCell>
+                        <TableCell className="font-mono">{job.score == null ? '—' : Math.round(job.score * 100)}</TableCell>
+                        <TableCell>
+                          <Badge variant="outline" className={statusTone(job.status)}>{taskStatus(job.status)}</Badge>
+                        </TableCell>
+                      </TableRow>
+                    );
                   })}
-                </tbody>
-              </table>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm text-muted-foreground">
-              <p>Visar {visibleDiscoveredJobs.length} av {filteredDiscoveredJobs.length} hittade jobb{jobsQuery.isFetching ? ' · uppdaterar…' : ''}.</p>
+                </TableBody>
+              </Table>
+            </CardContent>
+            <CardFooter className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-sm text-muted-foreground">Visar {visibleDiscoveredJobs.length} av {filteredDiscoveredJobs.length} hittade jobb{jobsQuery.isFetching ? ' · uppdaterar…' : ''}.</p>
               {canLoadMoreDiscovered && (
                 <Button variant="outline" size="sm" onClick={() => setVisibleCount((current) => current + 30)}>Visa fler</Button>
               )}
-            </div>
-          </section>
+            </CardFooter>
+          </Card>
         </TabsContent>
 
-        <TabsContent value="selection">
-          <section>
-            <div className="mb-3"><h2 className="text-base font-semibold">Kvalitetsurval</h2><p className="mt-1 text-sm text-muted-foreground">Åtta kandidater per modell-anrop, med separat matchning, kvalitet, säkerhet och legitimetsrisk.</p></div>
-            <div className="overflow-x-auto rounded-lg border border-border">
-              <table className="w-full min-w-[920px] text-left text-sm">
-                <thead className="bg-muted/60 text-xs text-muted-foreground"><tr><th className="px-3 py-2 font-medium">Roll</th><th className="px-3 py-2 font-medium">Källa</th><th className="px-3 py-2 font-medium">Match</th><th className="px-3 py-2 font-medium">Kvalitet</th><th className="px-3 py-2 font-medium">Säkerhet</th><th className="px-3 py-2 font-medium">Risk</th><th className="px-3 py-2 font-medium">Beslut</th></tr></thead>
-                <tbody className="divide-y divide-border">
+        <TabsContent value="selection" className="space-y-4">
+          <Card>
+            <CardHeader>
+              <CardTitle>Kvalitetsurval</CardTitle>
+              <CardDescription>Åtta kandidater per modell-anrop, med separat matchning, kvalitet, säkerhet och legitimetsrisk.</CardDescription>
+            </CardHeader>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Roll</TableHead>
+                    <TableHead>Källa</TableHead>
+                    <TableHead>Match</TableHead>
+                    <TableHead>Kvalitet</TableHead>
+                    <TableHead>Säkerhet</TableHead>
+                    <TableHead>Risk</TableHead>
+                    <TableHead>Beslut</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
                   {selectionRows.map((row) => {
                     const result = object(row.score?.result);
-                    return <tr key={row.jobId} className="hover:bg-muted/30"><td className="px-3 py-2"><p className="font-medium">{row.job?.title ?? row.jobId}</p><p className="text-xs text-muted-foreground">{row.job?.company ?? 'Okänt företag'}</p></td><td className="px-3 py-2 text-muted-foreground">{row.job?.source ?? '—'}</td><td className="px-3 py-2 font-mono font-medium">{row.job?.score == null ? percentage(result.score) : Math.round(row.job.score * 100)}</td><td className="px-3 py-2 font-mono">{percentage(result.quality_score)}</td><td className="px-3 py-2 font-mono">{percentage(result.confidence)}</td><td className="px-3 py-2">{typeof result.legitimacy_risk === 'string' ? result.legitimacy_risk : '—'}</td><td className="px-3 py-2"><Badge variant="outline" className={statusTone(row.score?.status ?? 'QUEUED')}>{row.strategy ? 'Vald för ansökan' : taskStatus(row.score?.phase ?? row.score?.status ?? 'QUEUED')}</Badge></td></tr>;
+                    return (
+                      <TableRow key={row.jobId}>
+                        <TableCell>
+                          <p className="font-medium">{row.job?.title ?? row.jobId}</p>
+                          <p className="text-xs text-muted-foreground">{row.job?.company ?? 'Okänt företag'}</p>
+                        </TableCell>
+                        <TableCell className="text-muted-foreground">{row.job?.source ?? '—'}</TableCell>
+                        <TableCell className="font-mono font-medium">{row.job?.score == null ? percentage(result.score) : Math.round(row.job.score * 100)}</TableCell>
+                        <TableCell className="font-mono">{percentage(result.quality_score)}</TableCell>
+                        <TableCell className="font-mono">{percentage(result.confidence)}</TableCell>
+                        <TableCell>{typeof result.legitimacy_risk === 'string' ? result.legitimacy_risk : '—'}</TableCell>
+                        <TableCell>
+                          <Badge variant="outline" className={statusTone(row.score?.status ?? 'QUEUED')}>
+                            {row.strategy ? 'Vald för ansökan' : taskStatus(row.score?.phase ?? row.score?.status ?? 'QUEUED')}
+                          </Badge>
+                        </TableCell>
+                      </TableRow>
+                    );
                   })}
-                  {!selectionRows.length && <tr><td colSpan={7} className="px-4 py-10 text-center text-muted-foreground">Inget urval ännu. Starta ett uppdrag under Upptäck.</td></tr>}
-                </tbody>
-              </table>
-            </div>
-          </section>
+                  {!selectionRows.length && (
+                    <TableRow>
+                      <TableCell colSpan={7} className="py-10 text-center text-muted-foreground">Inget urval ännu. Starta ett uppdrag under Upptäck.</TableCell>
+                    </TableRow>
+                  )}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
         </TabsContent>
 
-        <TabsContent value="execution">
+        <TabsContent value="execution" className="space-y-4">
           <div className="grid gap-6 xl:grid-cols-[minmax(0,1.35fr)_minmax(20rem,0.65fr)]">
-            <section className="min-w-0">
-              <div className="mb-3 flex items-center justify-between gap-3"><div><h2 className="text-base font-semibold">Operativ visualisering</h2><p className="mt-1 text-sm text-muted-foreground">Direkt från uppdragets worker-events.</p></div><span className={cn('inline-flex items-center gap-1.5 text-xs', connected ? 'text-emerald-700' : 'text-muted-foreground')}><span className={cn('size-2 rounded-full', connected ? 'bg-emerald-500' : 'bg-muted-foreground')} />{connected ? 'Live' : runId ? 'Återansluter' : 'Ingen körning'}</span></div>
-              <div className="mb-4 grid gap-px overflow-hidden rounded-lg border border-border bg-border sm:grid-cols-4">
-                <div className="bg-background p-3"><p className="text-xs text-muted-foreground">Fas</p><p className="mt-1 text-sm font-medium">{currentApplyTask?.phase ?? currentEvaluation?.phase ?? run?.status ?? 'Idle'}</p></div>
-                <div className="bg-background p-3"><p className="text-xs text-muted-foreground">Motor</p><p className="mt-1 text-sm font-medium">{currentEvent ? eventEngine(currentEvent) ?? 'Autopilot' : '—'}</p></div>
-                <div className="bg-background p-3"><p className="text-xs text-muted-foreground">Sida</p><p className="mt-1 truncate text-sm font-medium" title={currentJob?.apply_target ?? currentJob?.url}>{currentJob ? (() => { try { return new URL(currentJob.apply_target || currentJob.url).hostname; } catch { return 'Ansökningssida'; } })() : '—'}</p></div>
-                <div className="bg-background p-3"><p className="text-xs text-muted-foreground">Nästa steg</p><p className="mt-1 text-sm font-medium">{currentApplyTask ? 'Slutför och verifiera' : currentEvaluation ? 'Fortsätt urvalet' : queued ? 'Ta nästa i kön' : 'Invänta uppdrag'}</p></div>
-              </div>
-              <ol className="max-h-[620px] overflow-y-auto border-y border-border">
-                {[...events].reverse().map((event) => {
-                  const message = eventText(event);
-                  const engine = eventEngine(event);
-                  return <li key={event.id} className="grid grid-cols-[4.5rem_minmax(0,1fr)] gap-3 border-b border-border px-1 py-3 last:border-b-0 sm:grid-cols-[5rem_7rem_minmax(0,1fr)]"><time className="font-mono text-xs text-muted-foreground">{formatTime(event.occurred_at)}</time><span className="hidden text-xs text-muted-foreground sm:block">{engine ?? event.source ?? 'System'}</span><div className="min-w-0"><p className="text-sm font-medium">{message.title}</p>{message.detail && <p className="mt-0.5 break-words text-xs leading-5 text-muted-foreground">{message.detail}</p>}</div></li>;
-                })}
-                {!events.length && <li className="px-4 py-12 text-center text-sm text-muted-foreground">{runId ? 'Väntar på första worker-eventet…' : 'Starta ett uppdrag för att se den riktiga arbetsloggen.'}</li>}
-              </ol>
-            </section>
+            <Card>
+              <CardHeader className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+                <div>
+                  <CardTitle>Operativ visualisering</CardTitle>
+                  <CardDescription>Direkt från uppdragets worker-events.</CardDescription>
+                </div>
+                <span className={cn('inline-flex items-center gap-1.5 text-xs', connected ? 'text-emerald-700' : 'text-muted-foreground')}>
+                  <span className={cn('size-2 rounded-full', connected ? 'bg-emerald-500' : 'bg-muted-foreground')} />
+                  {connected ? 'Live' : runId ? 'Återansluter' : 'Ingen körning'}
+                </span>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="grid gap-px overflow-hidden rounded-lg border border-border bg-border sm:grid-cols-4">
+                  <div className="bg-background p-3">
+                    <p className="text-xs text-muted-foreground">Fas</p>
+                    <p className="mt-1 text-sm font-medium">{currentApplyTask?.phase ?? currentEvaluation?.phase ?? run?.status ?? 'Idle'}</p>
+                  </div>
+                  <div className="bg-background p-3">
+                    <p className="text-xs text-muted-foreground">Motor</p>
+                    <p className="mt-1 text-sm font-medium">{currentEvent ? eventEngine(currentEvent) ?? 'Autopilot' : '—'}</p>
+                  </div>
+                  <div className="bg-background p-3">
+                    <p className="text-xs text-muted-foreground">Sida</p>
+                    <p className="mt-1 truncate text-sm font-medium" title={currentJob?.apply_target ?? currentJob?.url}>
+                      {currentJob ? (() => { try { return new URL(currentJob.apply_target || currentJob.url).hostname; } catch { return 'Ansökningssida'; } })() : '—'}
+                    </p>
+                  </div>
+                  <div className="bg-background p-3">
+                    <p className="text-xs text-muted-foreground">Nästa steg</p>
+                    <p className="mt-1 text-sm font-medium">{currentApplyTask ? 'Slutför och verifiera' : currentEvaluation ? 'Fortsätt urvalet' : queued ? 'Ta nästa i kön' : 'Invänta uppdrag'}</p>
+                  </div>
+                </div>
+                <ol className="max-h-[620px] overflow-y-auto rounded-lg border border-border">
+                  {[...events].reverse().map((event) => {
+                    const message = eventText(event);
+                    const engine = eventEngine(event);
+                    return (
+                      <li key={event.id} className="grid grid-cols-[4.5rem_minmax(0,1fr)] gap-3 border-b border-border px-3 py-3 last:border-b-0 sm:grid-cols-[5rem_7rem_minmax(0,1fr)]">
+                        <time className="font-mono text-xs text-muted-foreground">{formatTime(event.occurred_at)}</time>
+                        <span className="hidden text-xs text-muted-foreground sm:block">{engine ?? event.source ?? 'System'}</span>
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium">{message.title}</p>
+                          {message.detail && <p className="mt-0.5 break-words text-xs leading-5 text-muted-foreground">{message.detail}</p>}
+                        </div>
+                      </li>
+                    );
+                  })}
+                  {!events.length && (
+                    <li className="px-4 py-12 text-center text-sm text-muted-foreground">{runId ? 'Väntar på första worker-eventet…' : 'Starta ett uppdrag för att se den riktiga arbetsloggen.'}</li>
+                  )}
+                </ol>
+              </CardContent>
+            </Card>
 
-            <section className="xl:border-l xl:border-border xl:pl-6">
-              <div className="mb-3"><h2 className="text-base font-semibold">Arbetskö</h2><p className="mt-1 text-sm text-muted-foreground">Ett blockerat jobb stoppar aldrig resten av uppdraget.</p></div>
-              <ol className="divide-y divide-border border-y border-border">
-                {applyTasks.map((task, index) => <li key={task.id} className="grid grid-cols-[2rem_minmax(0,1fr)] gap-2 py-3"><span className="font-mono text-xs text-muted-foreground">{String(index + 1).padStart(2, '0')}</span><div className="min-w-0"><p className="truncate text-sm font-medium">{task.job?.title ?? task.job_id}</p><div className="mt-1 flex flex-wrap items-center gap-2"><Badge variant="outline" className={statusTone(task.status)}>{taskStatus(task.status)}</Badge><span className="text-xs text-muted-foreground">{task.provider ?? 'Generic'} · försök {task.attempt_count}/3</span></div>{task.last_error && <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{task.last_error}</p>}</div></li>)}
-                {!applyTasks.length && <li className="py-10 text-center text-sm text-muted-foreground">Browserkön är tom.</li>}
-              </ol>
-            </section>
+            <Card>
+              <CardHeader>
+                <CardTitle>Arbetskö</CardTitle>
+                <CardDescription>Ett blockerat jobb stoppar aldrig resten av uppdraget.</CardDescription>
+              </CardHeader>
+              <CardContent>
+                <ol className="divide-y divide-border rounded-lg border border-border">
+                  {applyTasks.map((task, index) => (
+                    <li key={task.id} className="grid grid-cols-[2rem_minmax(0,1fr)] gap-2 px-3 py-3">
+                      <span className="font-mono text-xs text-muted-foreground">{String(index + 1).padStart(2, '0')}</span>
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-medium">{task.job?.title ?? task.job_id}</p>
+                        <div className="mt-1 flex flex-wrap items-center gap-2">
+                          <Badge variant="outline" className={statusTone(task.status)}>{taskStatus(task.status)}</Badge>
+                          <span className="text-xs text-muted-foreground">{task.provider ?? 'Generic'} · försök {task.attempt_count}/3</span>
+                        </div>
+                        {task.last_error && <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{task.last_error}</p>}
+                      </div>
+                    </li>
+                  ))}
+                  {!applyTasks.length && (
+                    <li className="py-10 text-center text-sm text-muted-foreground">Browserkön är tom.</li>
+                  )}
+                </ol>
+              </CardContent>
+            </Card>
           </div>
         </TabsContent>
 
-        <TabsContent value="results">
-          <section>
-            <div className="mb-3"><h2 className="text-base font-semibold">Resultat per jobb</h2><p className="mt-1 text-sm text-muted-foreground">Endast portal- eller arbetsgivarbekräftade submits räknas som verifierade.</p></div>
-            <div className="overflow-x-auto rounded-lg border border-border">
-              <table className="w-full min-w-[840px] text-left text-sm">
-                <thead className="bg-muted/60 text-xs text-muted-foreground"><tr><th className="px-3 py-2 font-medium">Jobb</th><th className="px-3 py-2 font-medium">Portal</th><th className="px-3 py-2 font-medium">Status</th><th className="px-3 py-2 font-medium">Försök</th><th className="px-3 py-2 text-right font-medium">Rapport</th></tr></thead>
-                <tbody className="divide-y divide-border">
-                  {applyTasks.filter((task) => !ACTIVE_TASK_STATES.has(task.status)).map((task) => <tr key={task.id}><td className="px-3 py-2"><p className="font-medium">{task.job?.title ?? task.job_id}</p><p className="text-xs text-muted-foreground">{task.job?.company ?? 'Okänt företag'}</p></td><td className="px-3 py-2 text-muted-foreground">{task.provider ?? 'Generic'}</td><td className="px-3 py-2"><Badge variant="outline" className={statusTone(task.status)}>{taskStatus(task.status)}</Badge></td><td className="px-3 py-2 font-mono">{task.attempt_count}</td><td className="px-3 py-2 text-right"><Button size="sm" variant="outline" onClick={() => setReportJobId(task.job_id)}>Öppna <ArrowUpRight /></Button></td></tr>)}
-                  {!applyTasks.some((task) => !ACTIVE_TASK_STATES.has(task.status)) && <tr><td colSpan={5} className="px-4 py-10 text-center text-muted-foreground">Inga slutresultat ännu.</td></tr>}
-                </tbody>
-              </table>
-            </div>
-          </section>
+        <TabsContent value="results" className="space-y-4">
+          <Card>
+            <CardHeader>
+              <CardTitle>Resultat per jobb</CardTitle>
+              <CardDescription>Endast portal- eller arbetsgivarbekräftade submits räknas som verifierade.</CardDescription>
+            </CardHeader>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Jobb</TableHead>
+                    <TableHead>Portal</TableHead>
+                    <TableHead>Status</TableHead>
+                    <TableHead>Försök</TableHead>
+                    <TableHead className="text-right">Rapport</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {applyTasks.filter((task) => !ACTIVE_TASK_STATES.has(task.status)).map((task) => (
+                    <TableRow key={task.id}>
+                      <TableCell>
+                        <p className="font-medium">{task.job?.title ?? task.job_id}</p>
+                        <p className="text-xs text-muted-foreground">{task.job?.company ?? 'Okänt företag'}</p>
+                      </TableCell>
+                      <TableCell className="text-muted-foreground">{task.provider ?? 'Generic'}</TableCell>
+                      <TableCell>
+                        <Badge variant="outline" className={statusTone(task.status)}>{taskStatus(task.status)}</Badge>
+                      </TableCell>
+                      <TableCell className="font-mono">{task.attempt_count}</TableCell>
+                      <TableCell className="text-right">
+                        <Button size="sm" variant="outline" onClick={() => setReportJobId(task.job_id)}>Öppna <ArrowUpRight /></Button>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                  {!applyTasks.some((task) => !ACTIVE_TASK_STATES.has(task.status)) && (
+                    <TableRow>
+                      <TableCell colSpan={5} className="py-10 text-center text-muted-foreground">Inga slutresultat ännu.</TableCell>
+                    </TableRow>
+                  )}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
         </TabsContent>
       </Tabs>
 

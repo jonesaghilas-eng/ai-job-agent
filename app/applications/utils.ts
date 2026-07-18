@@ -45,6 +45,8 @@ export interface WorkerReport {
 
 export function statusLabel(status: string, verification?: Job['submission_verification']): string {
   const labels: Record<string, string> = {
+    FETCHED: 'Hittad',
+    SCORED: 'Poängsatt',
     APPROVED: 'väntar på agent',
     APPLIED: verification === 'VERIFIED' ? 'verifierat skickad' : 'historiskt markerad',
     SUBMIT_UNVERIFIED: 'osäker submit',
@@ -268,6 +270,18 @@ export function taskStatusLabel(status: string, phase?: string | null): string {
 
 export function getStatusConfig(status?: string, statusLabel?: string): StatusConfig {
   const configs: Record<string, StatusConfig> = {
+    FETCHED: {
+      icon: createElement(CircleDot, { className: 'size-5', 'aria-hidden': 'true' }),
+      label: statusLabel ?? 'Hittad',
+      banner: 'bg-slate-50/80 border-slate-200/60 text-slate-900',
+      pill: 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100',
+    },
+    SCORED: {
+      icon: createElement(CircleDot, { className: 'size-5', 'aria-hidden': 'true' }),
+      label: statusLabel ?? 'Poängsatt',
+      banner: 'bg-sky-50/80 border-sky-200/60 text-sky-900',
+      pill: 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100',
+    },
     SUBMITTED_VERIFIED: {
       icon: createElement(CheckCircle2, { className: 'size-5', 'aria-hidden': 'true' }),
       label: statusLabel ?? 'Verifierat skickad',
