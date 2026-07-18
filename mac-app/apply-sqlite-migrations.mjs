@@ -94,6 +94,35 @@ for (const name of migrations) {
   previousSequence = sequence;
 }
 
+// Reconcile legacy or stale ledger rows before applying anything.
+// Empty/unsealed entries that match a packaged migration are sealed.
+// Empty/unsealed entries with no packaged migration are removed so they
+// cannot later break the backup/restore checksum checks.
+const unsealedNames = execute(
+  `SELECT "name" FROM "_nexus_local_migrations" WHERE COALESCE("checksum", '') = '' ORDER BY "name";`,
+  'read unsealed ledger entries',
+).split('\n').filter(Boolean);
+for (const unsealedName of unsealedNames) {
+  const filename = path.join(migrationsDirectory, unsealedName);
+  if (fs.existsSync(filename)) {
+    const source = fs.readFileSync(filename, 'utf8');
+    const checksum = crypto.createHash('sha256').update(source).digest('hex');
+    execute(`
+BEGIN IMMEDIATE;
+UPDATE "_nexus_local_migrations"
+SET "checksum"=${quote(checksum)}, "release_id"=${quote(releaseId)}, "schema_version"=${quote(unsealedName)}
+WHERE "name"=${quote(unsealedName)};
+COMMIT;
+`, `seal legacy ledger ${unsealedName}`);
+  } else {
+    execute(`
+BEGIN IMMEDIATE;
+DELETE FROM "_nexus_local_migrations" WHERE "name"=${quote(unsealedName)};
+COMMIT;
+`, `remove stale ledger ${unsealedName}`);
+  }
+}
+
 for (const name of migrations) {
   const filename = path.join(migrationsDirectory, name);
   const source = fs.readFileSync(filename, 'utf8');
@@ -110,7 +139,7 @@ for (const name of migrations) {
   }
 
   const legacyApplied = execute(
-    `SELECT COUNT(*) FROM "_nexus_local_migrations" WHERE "name"=${quote(name)} AND "checksum" IS NULL;`,
+    `SELECT COUNT(*) FROM "_nexus_local_migrations" WHERE "name"=${quote(name)} AND COALESCE("checksum", '') = '';`,
     `read legacy ledger ${name}`,
   ) === '1';
   if (legacyApplied) {
@@ -118,7 +147,7 @@ for (const name of migrations) {
 BEGIN IMMEDIATE;
 UPDATE "_nexus_local_migrations"
 SET "checksum"=${quote(checksum)}, "release_id"=${quote(releaseId)}, "schema_version"=${quote(name)}
-WHERE "name"=${quote(name)} AND "checksum" IS NULL;
+WHERE "name"=${quote(name)} AND COALESCE("checksum", '') = '';
 COMMIT;
 `, `seal legacy ledger ${name}`);
     continue;
