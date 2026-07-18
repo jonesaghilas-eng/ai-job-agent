@@ -13,41 +13,46 @@ import { AsyncLocalStorage } from 'node:async_hooks';
  * overlapping request inherit another user's authority after an async-context
  * loss. Missing context therefore fails closed in the Prisma extension.
  *
- * The storage instance is pinned on globalThis because Next.js server bundling
- * can otherwise inline this module into multiple chunks, giving each chunk its
- * own AsyncLocalStorage and breaking tenant isolation at runtime.
+ * The AsyncLocalStorage instance is resolved from globalThis on every call.
+ * Next.js server bundling can inline this module into multiple chunks; a
+ * module-level storage variable would create divergent instances and break
+ * tenant isolation at runtime. Using a single lazy getter avoids that.
  */
-type TenantStore = { userId: string | null };
+export type TenantStore = { userId: string | null };
 
 const GLOBAL_KEY = '__nexusTenantStorage__' as const;
-const globalRef = globalThis as unknown as Record<string, unknown>;
-const storage = (globalRef[GLOBAL_KEY] as AsyncLocalStorage<TenantStore>)
-  ?? new AsyncLocalStorage<TenantStore>();
-if (!globalRef[GLOBAL_KEY]) {
-  globalRef[GLOBAL_KEY] = storage;
+
+function getStorage(): AsyncLocalStorage<TenantStore> {
+  const globalRef = globalThis as unknown as Record<string, unknown>;
+  let storage = globalRef[GLOBAL_KEY] as AsyncLocalStorage<TenantStore> | undefined;
+  if (!storage) {
+    storage = new AsyncLocalStorage<TenantStore>();
+    globalRef[GLOBAL_KEY] = storage;
+  }
+  return storage;
 }
 
 /** Set the tenant for the remainder of the current async chain (per request). */
 export function setTenant(userId: string): void {
-  storage.enterWith({ userId });
+  getStorage().enterWith({ userId });
 }
 
 /** Mark the rest of this chain as operator (worker/cron) — queries run unscoped. */
 export function setOperator(): void {
-  storage.enterWith({ userId: null });
+  getStorage().enterWith({ userId: null });
 }
 
 /** Run `fn` scoped to a specific user (e.g. cron iterating users). */
 export function runWithTenant<T>(userId: string, fn: () => Promise<T>): Promise<T> {
-  return storage.run({ userId }, fn);
+  return getStorage().run({ userId }, fn);
 }
 
 /** Run `fn` as an operator — tenant models are NOT auto-scoped (worker/cron). */
 export function runAsOperator<T>(fn: () => Promise<T>): Promise<T> {
-  return storage.run({ userId: null }, fn);
+  return getStorage().run({ userId: null }, fn);
 }
 
 /** The current request/task-local store. Missing context always fails closed. */
 export function tenantStore(): TenantStore | undefined {
-  return storage.getStore();
+  return getStorage().getStore();
 }

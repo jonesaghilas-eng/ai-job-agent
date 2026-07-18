@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { findActiveDeviceSession } from './lib/device-auth';
 import { DEVICE_COOKIE, verifyDeviceSession } from './lib/device-session';
+import { LOCAL_MODE } from './lib/local-mode';
 import {
   checkBrowserMutationSecurity,
   hasValidDesktopBootstrap,
@@ -59,7 +60,10 @@ export async function proxy(request: NextRequest) {
   // local service supervisor. The latter owns the independent worker
   // capability; an exact valid bearer may read this one endpoint, while an
   // invalid/missing bearer falls through to normal owner authentication.
-  if (pathname === '/api/readiness' && workerBearerStatus(request.headers) === 'VALID') {
+  // In local desktop builds there is no separate native bootstrap or worker
+  // secret configured yet, so the readiness route resolves the local tenant
+  // itself and must still be reachable for manual/curl checks.
+  if (pathname === '/api/readiness' && (LOCAL_MODE || workerBearerStatus(request.headers) === 'VALID')) {
     return NextResponse.next();
   }
 
