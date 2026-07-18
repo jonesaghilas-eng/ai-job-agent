@@ -8,6 +8,20 @@ import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 
+const RUN_STATUS_LABEL: Record<string, string> = {
+  PLANNING: 'Planerar',
+  RUNNING: 'Arbetar',
+  PAUSED: 'Pausad',
+  COMPLETED: 'Slutförd',
+  CANCELLED: 'Avslutad',
+  FAILED: 'Misslyckades',
+  FAILED_SYSTEM: 'Systemfel',
+};
+
+function runStatusLabel(status: string) {
+  return RUN_STATUS_LABEL[status] ?? status.toLowerCase().replaceAll('_', ' ');
+}
+
 function duration(run: Run) {
   if (!run.ended_at) return run.status === 'RUNNING' ? 'pågår…' : '—';
   const ms = new Date(run.ended_at).getTime() - new Date(run.started_at).getTime();
@@ -16,8 +30,12 @@ function duration(run: Run) {
   return `${Math.round(ms / 60000)}m`;
 }
 
-const variant = (s: string): 'default' | 'secondary' | 'destructive' | 'outline' =>
-  s === 'COMPLETED' || s === 'RUNNING' ? 'default' : s === 'FAILED' ? 'destructive' : 'secondary';
+function variant(s: string): 'default' | 'secondary' | 'destructive' | 'outline' {
+  if (s === 'RUNNING' || s === 'PLANNING') return 'default';
+  if (s === 'COMPLETED') return 'secondary';
+  if (s === 'FAILED' || s === 'FAILED_SYSTEM' || s === 'CANCELLED') return 'destructive';
+  return 'outline';
+}
 
 const shortModel = (m?: string | null) => (m ? m.split('/').pop()! : '—');
 
@@ -55,7 +73,9 @@ export default function RunsPage() {
             <TableBody>
               {runs.map((run) => (
                 <TableRow key={run.id}>
-                  <TableCell><Badge variant={variant(run.status)}>{run.status.toLowerCase()}</Badge></TableCell>
+                  <TableCell>
+                    <Badge variant={variant(run.status)} title={run.status}>{runStatusLabel(run.status)}</Badge>
+                  </TableCell>
                   <TableCell className="text-sm text-muted-foreground">
                     {new Date(run.started_at).toLocaleString('sv-SE', { dateStyle: 'medium', timeStyle: 'short' })}
                   </TableCell>

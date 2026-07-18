@@ -24,7 +24,8 @@ import { EmptyState } from '@/components/ui/empty-state';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
-import { Badge } from '@/components/ui/badge';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { JobReportDialog } from '@/components/autopilot/job-report-dialog';
 import { StatusPill } from './status-pill';
 import { statusLabel, stripEmoji } from './utils';
@@ -164,14 +165,17 @@ export default function ResultsPage() {
             <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Sök roll, företag eller plats" className="pl-9" />
           </label>
-          <label>
-            <span className="sr-only">Sortera resultat</span>
-            <select value={sort} onChange={(event) => setSort(event.target.value as SortMode)} className="h-9 rounded-md border border-input bg-background px-3 text-sm">
-              <option value="NEWEST">Senast tillagda</option>
-              <option value="SCORE">Högst matchning</option>
-              <option value="COMPANY">Företag A–Ö</option>
-            </select>
-          </label>
+          <label htmlFor="sort" className="sr-only">Sortera resultat</label>
+          <Select value={sort} onValueChange={(value) => setSort((value as SortMode) ?? 'NEWEST')}>
+            <SelectTrigger id="sort" className="w-full sm:w-48">
+              <SelectValue>{(value) => ({ NEWEST: 'Senast tillagda', SCORE: 'Högst matchning', COMPANY: 'Företag A–Ö' }[value as SortMode] ?? value)}</SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="NEWEST">Senast tillagda</SelectItem>
+              <SelectItem value="SCORE">Högst matchning</SelectItem>
+              <SelectItem value="COMPANY">Företag A–Ö</SelectItem>
+            </SelectContent>
+          </Select>
         </div>
       </div>
 
@@ -186,36 +190,36 @@ export default function ResultsPage() {
           description={`Inloggad som ${profile?.email ?? profile?.gmail_email ?? 'okänt konto'}. Profiler hålls helt separerade.`}
         />
       ) : (
-        <div className="overflow-x-auto rounded-lg border border-border bg-card">
-          <table className="w-full min-w-[900px] text-left text-sm">
-            <thead className="bg-muted/60 text-xs text-muted-foreground">
-              <tr>
-                <th className="px-3 py-2 font-medium">Roll</th>
-                <th className="px-3 py-2 font-medium">Plats</th>
-                <th className="px-3 py-2 font-medium">Status</th>
-                <th className="px-3 py-2 font-medium">Matchning</th>
-                <th className="px-3 py-2 font-medium"><span className="inline-flex items-center gap-1">Tid <ArrowUpDown className="size-3" /></span></th>
-                <th className="w-28 px-3 py-2 font-medium">Rapport</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border">
+        <div className="rounded-xl border border-border bg-card">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Roll</TableHead>
+                <TableHead>Plats</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead>Matchning</TableHead>
+                <TableHead><span className="inline-flex items-center gap-1">Tid <ArrowUpDown className="size-3" aria-hidden="true" /></span></TableHead>
+                <TableHead className="w-28">Rapport</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {visibleJobs.map((job) => (
-                <tr key={job.id} className="hover:bg-muted/35">
-                  <td className="max-w-[32rem] px-3 py-2.5">
+                <TableRow key={job.id}>
+                  <TableCell className="max-w-[32rem]">
                     <p className="truncate font-medium">{stripEmoji(job.title)}</p>
-                    <p className="mt-0.5 flex items-center gap-1.5 truncate text-xs text-muted-foreground"><Briefcase className="size-3.5 shrink-0" /> {stripEmoji(job.company)}</p>
-                  </td>
-                  <td className="px-3 py-2.5 text-muted-foreground">{job.location || '—'}</td>
-                  <td className="px-3 py-2.5"><StatusPill status={job.status} label={statusLabel(job.status, job.submission_verification)} /></td>
-                  <td className="px-3 py-2.5">{job.score == null ? <span className="text-muted-foreground">—</span> : <ScoreRing value={job.score} size={34} />}</td>
-                  <td className="whitespace-nowrap px-3 py-2.5 text-xs text-muted-foreground">{formatDate(job.created_at)}</td>
-                  <td className="px-3 py-2.5">
-                    <Button size="sm" variant="outline" onClick={() => setReportJobId(job.id)}><FileText /> Rapport</Button>
-                  </td>
-                </tr>
+                    <p className="mt-0.5 flex items-center gap-1.5 truncate text-xs text-muted-foreground"><Briefcase className="size-3.5 shrink-0" aria-hidden="true" /> {stripEmoji(job.company)}</p>
+                  </TableCell>
+                  <TableCell className="text-muted-foreground">{job.location || '—'}</TableCell>
+                  <TableCell><StatusPill status={job.status} label={statusLabel(job.status, job.submission_verification)} /></TableCell>
+                  <TableCell>{job.score == null ? <span className="text-muted-foreground">—</span> : <ScoreRing value={job.score} size={34} />}</TableCell>
+                  <TableCell className="whitespace-nowrap text-xs text-muted-foreground">{formatDate(job.created_at)}</TableCell>
+                  <TableCell className="w-28">
+                    <Button size="sm" variant="outline" onClick={() => setReportJobId(job.id)}><FileText className="size-4" aria-hidden="true" /> Rapport</Button>
+                  </TableCell>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
           {visibleJobs.length === 0 && <p className="px-4 py-10 text-center text-sm text-muted-foreground">Inga resultat matchar filtret.</p>}
         </div>
       )}

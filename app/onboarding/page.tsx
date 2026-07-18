@@ -26,6 +26,7 @@ import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { INTAKE_FIELDS, INTAKE_STEPS, type IntakeField } from '@/lib/intake-fields';
 import { PROVIDERS, type ProviderId } from '@/lib/providers';
 
@@ -316,7 +317,7 @@ export default function OnboardingPage() {
         </Card>
         <div className="flex justify-center gap-3">
           <Button variant="outline" onClick={() => setStrategy(null)}>
-            Justera svar
+            Öppna onboarding / justera svar
           </Button>
           <Button onClick={() => router.push('/applications')}>
             Till ansökningar <ArrowRight className="size-4" />
@@ -403,30 +404,32 @@ export default function OnboardingPage() {
 
               <div className="space-y-1.5">
                 <Label htmlFor="provider">AI-leverantör</Label>
-                <select
-                  id="provider"
+                <Select
                   value={provider}
-                  onChange={(e) => {
-                    setProvider(e.target.value as ProviderId);
+                  onValueChange={(value) => {
+                    setProvider(value as ProviderId);
                     setKeySaved(false);
                     setKeyMask(null);
                   }}
-                  className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm"
                 >
-                  {PROVIDER_ORDER.map((id) => (
-                    <option key={id} value={id}>
-                      {PROVIDERS[id].label}
-                      {id === 'deepseek' ? ' — rekommenderas (billigast)' : ''}
-                    </option>
-                  ))}
-                </select>
+                  <SelectTrigger id="provider" className="w-full">
+                    <SelectValue>{(value: ProviderId | null) => (value ? PROVIDERS[value]?.label : 'Välj leverantör')}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {PROVIDER_ORDER.map((id) => (
+                      <SelectItem key={id} value={id}>
+                        {PROVIDERS[id].label}{id === 'deepseek' ? ' — rekommenderas (billigast)' : ''}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
                 <a
                   href={PROVIDERS[provider].consoleUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 text-xs text-muted-foreground underline-offset-2 hover:underline"
                 >
-                  Hämta en nyckel hos {PROVIDERS[provider].label} <ExternalLink className="size-3" />
+                  Hämta en nyckel hos {PROVIDERS[provider].label} <ExternalLink className="size-3" aria-hidden="true" />
                 </a>
               </div>
 

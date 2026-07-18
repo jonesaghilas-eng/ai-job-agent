@@ -293,14 +293,14 @@ export function AutopilotClient() {
   const run = runQuery.data?.run ?? null;
   const { events, connected } = useRunEvents(runId);
 
-  const allDiscoveredJobs = jobsQuery.data?.jobs ?? [];
   const discoveredSearchNeedle = jobSearch.trim().toLocaleLowerCase('sv');
   const filteredDiscoveredJobs = useMemo(() => {
+    const allDiscoveredJobs = jobsQuery.data?.jobs ?? [];
     if (!discoveredSearchNeedle) return allDiscoveredJobs;
     return allDiscoveredJobs.filter((job) =>
       `${job.title} ${job.company} ${job.location ?? ''} ${job.source ?? ''}`.toLocaleLowerCase('sv').includes(discoveredSearchNeedle)
     );
-  }, [allDiscoveredJobs, discoveredSearchNeedle]);
+  }, [jobsQuery.data?.jobs, discoveredSearchNeedle]);
   const visibleDiscoveredJobs = filteredDiscoveredJobs.slice(0, visibleCount);
   const canLoadMoreDiscovered = visibleDiscoveredJobs.length < filteredDiscoveredJobs.length;
 

@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { useForm } from 'react-hook-form';
+import { useForm, Controller } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { toast } from 'sonner';
@@ -14,6 +14,7 @@ import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { ProfileGraph } from '@/components/app/profile-graph';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { CvViewer } from '@/components/app/cv-viewer';
@@ -47,7 +48,7 @@ export default function ProfilePage() {
   const [cvText, setCvText] = useState('');
   const [compiledProfile, setCompiledProfile] = useState('');
   const {
-    register, handleSubmit, reset, watch,
+    register, handleSubmit, reset, watch, control,
     formState: { isSubmitting },
   } = useForm<Values>({
     resolver: zodResolver(schema),
@@ -185,12 +186,23 @@ export default function ProfilePage() {
                 {field('locations', 'Platser', 'Göteborg, Stockholm, Remote')}
                 <div>
                   <Label htmlFor="remote" className="mb-1.5 block">Arbetsläge</Label>
-                  <select id="remote" {...register('remote')} className="h-9 w-full rounded-md border border-border bg-card px-3 text-sm">
-                    <option value="any">Alla</option>
-                    <option value="remote">Remote</option>
-                    <option value="hybrid">Hybrid</option>
-                    <option value="onsite">På plats</option>
-                  </select>
+                  <Controller
+                    name="remote"
+                    control={control}
+                    render={({ field }) => (
+                      <Select value={field.value} onValueChange={field.onChange}>
+                        <SelectTrigger id="remote" className="w-full">
+                          <SelectValue>{(value) => ({ any: 'Alla', remote: 'Remote', hybrid: 'Hybrid', onsite: 'På plats' }[value as Values['remote']] ?? value)}</SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="any">Alla</SelectItem>
+                          <SelectItem value="remote">Remote</SelectItem>
+                          <SelectItem value="hybrid">Hybrid</SelectItem>
+                          <SelectItem value="onsite">På plats</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    )}
+                  />
                 </div>
                 {field('employment_types', 'Anställningstyper', 'heltid, konsult')}
                 {field('seniority', 'Erfarenhetsnivå', 'senior, lead')}

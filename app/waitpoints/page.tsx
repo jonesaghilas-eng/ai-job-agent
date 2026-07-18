@@ -13,16 +13,16 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 
 const KIND_LABEL: Record<string, string> = {
-  APPROVE_DRAFT: 'Approve draft',
+  APPROVE_DRAFT: 'Granska utkast',
   ANSWER_QUESTION: 'Sann info/verifiering',
-  SOLVE_CAPTCHA: 'Solve CAPTCHA',
+  SOLVE_CAPTCHA: 'Lös CAPTCHA',
   CONFIRM_SUBMIT: 'Autopilot-submit',
 };
 
 const ACTION_LABEL: Record<string, string> = {
-  APPROVE_DRAFT: 'Approve',
+  APPROVE_DRAFT: 'Godkänn',
   ANSWER_QUESTION: 'Klart, fortsätt',
-  SOLVE_CAPTCHA: 'Done, fortsätt',
+  SOLVE_CAPTCHA: 'Klar, fortsätt',
   CONFIRM_SUBMIT: 'Fortsätt',
 };
 
@@ -68,7 +68,7 @@ export default function WaitpointsPage() {
   async function resolve(wp: Waitpoint) {
     if (busy) return;
     setBusy(wp.id);
-    const id = toast.loading(wp.kind === 'SOLVE_CAPTCHA' || wp.kind === 'ANSWER_QUESTION' ? 'Fortsätter workern…' : 'Submitting…');
+    const id = toast.loading(wp.kind === 'SOLVE_CAPTCHA' || wp.kind === 'ANSWER_QUESTION' ? 'Fortsätter workern…' : 'Skickar ansökan…');
     try {
       const res = await fetch('/api/waitpoints/resolve', {
         method: 'POST',
@@ -77,15 +77,15 @@ export default function WaitpointsPage() {
       });
       const json = await res.json().catch(() => ({ success: false }));
       if (res.status === 409) {
-        toast.error('Already resolved or expired — refreshing.', { id });
+        toast.error('Redan slutförd eller utgången — uppdaterar.', { id });
       } else if (!json.success) {
-        toast.error(json.error ?? 'Failed to resolve.', { id });
+        toast.error(json.error ?? 'Kunde inte slutföra.', { id });
       } else {
-        toast.success(wp.kind === 'SOLVE_CAPTCHA' || wp.kind === 'ANSWER_QUESTION' ? 'Done — workern fortsätter.' : 'Approved — the agent will submit.', { id });
+        toast.success(wp.kind === 'SOLVE_CAPTCHA' || wp.kind === 'ANSWER_QUESTION' ? 'Klart — workern fortsätter.' : 'Godkänt — agenten skickar ansökan.', { id });
       }
       await queryClient.invalidateQueries({ queryKey: ['waitpoints'] });
     } catch {
-      toast.error('Failed to resolve.', { id });
+      toast.error('Kunde inte slutföra.', { id });
     } finally {
       setBusy(null);
     }
@@ -122,13 +122,13 @@ export default function WaitpointsPage() {
       />
 
       {isError ? (
-        <EmptyState icon={BellRing} title="Couldn't load the review queue" description="Please try again in a moment." />
+        <EmptyState icon={BellRing} title="Kunde inte läsa åtgärdslistan" description="Försök igen om en stund." />
       ) : isLoading ? (
         <div className="space-y-2">
           {Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="h-20 w-full" />)}
         </div>
       ) : waitpoints.length === 0 ? (
-        <EmptyState icon={BellRing} title="Nothing waiting on you" description="When the agent has an application ready to submit, it'll show up here to review." />
+        <EmptyState icon={BellRing} title="Inget väntar på dig" description="När agenten har en ansökan redo att skicka visas den här för granskning." />
       ) : (
         <ul className="space-y-3">
           {waitpoints.map((wp) => {
@@ -148,7 +148,7 @@ export default function WaitpointsPage() {
                         {KIND_LABEL[wp.kind] ?? wp.kind}
                       </Badge>
                       <span className="text-xs text-muted-foreground">
-                        {new Date(wp.created_at).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' })}
+                        {new Date(wp.created_at).toLocaleString('sv-SE', { dateStyle: 'medium', timeStyle: 'short' })}
                       </span>
                     </div>
                     <p className="mt-1.5 truncate text-sm font-medium text-foreground">
@@ -168,10 +168,10 @@ export default function WaitpointsPage() {
                       </Button>
                     )}
                     <Button variant="outline" size="sm" onClick={() => setOpen(isOpen ? null : wp.id)}>
-                      Review <ChevronDown className={cn('size-4 transition-transform', isOpen && 'rotate-180')} />
+                      Granska <ChevronDown className={cn('size-4 transition-transform', isOpen && 'rotate-180')} aria-hidden="true" />
                     </Button>
                     <Button size="sm" disabled={busy === wp.id} onClick={() => resolve(wp)}>
-                      <Check className="size-4" /> {ACTION_LABEL[wp.kind] ?? 'Resolve'}
+                      <Check className="size-4" aria-hidden="true" /> {ACTION_LABEL[wp.kind] ?? 'Slutför'}
                     </Button>
                   </div>
                 </div>
@@ -184,18 +184,18 @@ export default function WaitpointsPage() {
                     {wp.kind === 'SOLVE_CAPTCHA' && liveViewUrl && (
                       <section className="rounded-lg border border-destructive/30 bg-destructive/5 p-3">
                         <h3 className="mb-1.5 flex items-center gap-1.5 text-xs font-medium uppercase tracking-[0.12em] text-destructive">
-                          <AlertTriangle className="size-3.5" /> CAPTCHA handoff
+                          <AlertTriangle className="size-3.5" aria-hidden="true" /> CAPTCHA-hantering
                         </h3>
                         <p className="text-sm text-foreground/90">
-                          Lös CAPTCHA i den öppna live-browsern. När sidan har släppt igenom dig, tryck Done, fortsätt här.
+                          Lös CAPTCHA i den öppna live-browsern. När sidan har släppt igenom dig, tryck Klar, fortsätt här.
                         </p>
                         <div className="mt-3 flex flex-wrap gap-2">
                           <Button size="sm" variant="outline" onClick={() => window.open(liveViewUrl, '_blank', 'noopener,noreferrer')}>
-                            Öppna live browser <ExternalLink className="size-3.5" />
+                            Öppna live browser <ExternalLink className="size-3.5" aria-hidden="true" />
                           </Button>
                           <Button size="sm" disabled={busy === wp.id} onClick={() => resolve(wp)}>
-                            {busy === wp.id ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />}
-                            Done, fortsätt
+                            {busy === wp.id ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <Check className="size-4" aria-hidden="true" />}
+                            Klar, fortsätt
                           </Button>
                         </div>
                       </section>
@@ -204,13 +204,13 @@ export default function WaitpointsPage() {
                     {wp.kind !== 'SOLVE_CAPTCHA' && liveViewUrl && (
                       <section className="rounded-lg border border-border bg-card p-3">
                         <h3 className="mb-1.5 flex items-center gap-1.5 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
-                          <Globe className="size-3.5" /> Live browser handoff
+                          <Globe className="size-3.5" aria-hidden="true" /> Live browser
                         </h3>
                         <p className="text-sm text-foreground/90">
-                          Fortsätt i samma inloggade browser-session. När steget är klart, tryck {ACTION_LABEL[wp.kind] ?? 'Done'}.
+                          Fortsätt i samma inloggade browser-session. När steget är klart, tryck {ACTION_LABEL[wp.kind] ?? 'Klar'}.
                         </p>
                         <Button className="mt-3" size="sm" variant="outline" onClick={() => window.open(liveViewUrl, '_blank', 'noopener,noreferrer')}>
-                          Öppna live browser <ExternalLink className="size-3.5" />
+                          Öppna live browser <ExternalLink className="size-3.5" aria-hidden="true" />
                         </Button>
                       </section>
                     )}
@@ -218,7 +218,7 @@ export default function WaitpointsPage() {
                     {(p.provider || (p.stageReport && p.stageReport.length > 0)) && (
                       <section>
                         <h3 className="mb-1.5 flex items-center gap-1.5 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
-                          <Globe className="size-3.5" /> Worker route
+                          <Globe className="size-3.5" aria-hidden="true" /> Workerns väg
                         </h3>
                         <div className="rounded-lg border border-border bg-card p-3 text-sm">
                           {p.provider && <p className="font-medium">{p.provider}</p>}
@@ -242,7 +242,7 @@ export default function WaitpointsPage() {
                     {p.missing && p.missing.length > 0 && (
                       <section>
                         <h3 className="mb-1.5 flex items-center gap-1.5 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
-                          <AlertTriangle className="size-3.5" /> Needs input
+                          <AlertTriangle className="size-3.5" aria-hidden="true" /> Behöver inmatning
                         </h3>
                         <dl className="divide-y divide-border rounded-lg border border-amber-200 bg-amber-50/70 text-sm">
                           {p.missing.map((m, i) => (
@@ -259,7 +259,7 @@ export default function WaitpointsPage() {
 
                     {job?.description && (
                       <section>
-                        <h3 className="mb-1.5 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">Job</h3>
+                        <h3 className="mb-1.5 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">Jobbeskrivning</h3>
                         <p className="rounded-lg border border-border bg-card p-3 text-sm leading-relaxed text-foreground/90">
                           {job.description.slice(0, 500)}{job.description.length > 500 ? '…' : ''}
                         </p>
@@ -270,7 +270,7 @@ export default function WaitpointsPage() {
                       <section>
                         <div className="mb-1.5 flex items-center justify-between gap-2">
                           <h3 className="flex items-center gap-1.5 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
-                            <FileText className="size-3.5" /> Cover letter to be sent
+                            <FileText className="size-3.5" aria-hidden="true" /> Personligt brev som skickas
                           </h3>
                           {editing !== wp.id && (
                             <Button
@@ -312,7 +312,7 @@ export default function WaitpointsPage() {
 
                     {p.filled && p.filled.length > 0 && (
                       <section>
-                        <h3 className="mb-1.5 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">Form answers</h3>
+                        <h3 className="mb-1.5 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">Förifyllda svar</h3>
                         <dl className="divide-y divide-border rounded-lg border border-border bg-card text-sm">
                           {p.filled.map((f, i) => (
                             <div key={i} className="flex gap-3 p-2.5">
@@ -331,13 +331,13 @@ export default function WaitpointsPage() {
                         rel="noreferrer"
                         className="inline-flex items-center gap-1 text-sm text-brand hover:underline"
                       >
-                        Open the posting <ExternalLink className="size-3.5" />
+                        Öppna annonsen <ExternalLink className="size-3.5" aria-hidden="true" />
                       </a>
                     )}
 
                     {!job && !p.summary && (
                       <p className="text-sm text-muted-foreground">
-                        No extra detail captured for this item (job {wp.job_key}).
+                        Inga ytterligare detaljer sparades för detta ärende (jobb {wp.job_key}).
                       </p>
                     )}
                   </div>
