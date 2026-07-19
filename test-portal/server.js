@@ -592,7 +592,8 @@ async function serveStatic(req, res, filePath, contentType) {
   try {
     const data = await fs.promises.readFile(filePath);
     send(res, 200, data, contentType);
-  } catch (err) {
+  } catch (_err) {
+    void _err;
     send(res, 404, 'Not found');
   }
 }

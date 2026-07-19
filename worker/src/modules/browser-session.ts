@@ -6,7 +6,7 @@
  * Playwright fallback and the explicit login-mode launcher.
  */
 
-import { chromium, type BrowserContext, type ElementHandle, type Frame, type Page } from 'playwright';
+import { chromium, type ElementHandle, type Frame, type Page } from 'playwright';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { QueueItem, Session, BrowserRuntime } from './types.js';
@@ -61,7 +61,7 @@ export async function ensurePageNameShim(page: { evaluate(fn: string): Promise<u
 export async function acquire(
   headless: boolean,
   _contextId?: string,
-  _runtime: BrowserRuntime = 'local',
+  _runtime: BrowserRuntime,
   profileKey = 'shared',
 ): Promise<Session> {
   const profileDir = path.join(USER_DATA_DIR, safeProfileKey(profileKey));
@@ -143,6 +143,7 @@ export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // Compatibility surfaces used by older tests/adapters. Runtime selection is no
 // longer dynamic: one Stagehand-owned local browser is the product architecture.
 export function chooseBrowserRuntime(_item: QueueItem): BrowserRuntime {
+  void _item;
   return 'local';
 }
 

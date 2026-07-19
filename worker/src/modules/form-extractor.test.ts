@@ -1,4 +1,4 @@
-import { describe, it, beforeEach } from 'node:test';
+import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { classifyPage } from './form-extractor.js';
 import type { Page } from 'playwright';

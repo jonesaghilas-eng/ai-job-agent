@@ -6,7 +6,7 @@
  * circular-reference hazards.
  */
 
-import type { BrowserContext, ElementHandle, Frame, Page } from 'playwright';
+import type { BrowserContext } from 'playwright';
 import type { AutonomyPolicy } from './autonomy-policy.js';
 
 // ── Browser session ────────────────────────────────────────────────────────

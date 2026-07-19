@@ -288,7 +288,8 @@ describe('Recovery scenarios', () => {
   it('crashed worker during submit → intent becomes RECOVERING, not blindly retried', () => {
     // Scenario: worker submits, crashes before verifying. The intent goes
     // IN_FLIGHT → RECOVERING. It must NOT go back to PREPARED or QUEUED.
-    const path = ['PREPARED', 'IN_FLIGHT', 'RECOVERING'];
+    const _path = ['PREPARED', 'IN_FLIGHT', 'RECOVERING'];
+    void _path;
 
     // RECOVERING can only go to IN_FLIGHT, VERIFIED, or FAILED
     const validNextFromRecovering = ['IN_FLIGHT', 'VERIFIED', 'FAILED'];
@@ -304,7 +305,8 @@ describe('Recovery scenarios', () => {
 
   it('maintenance sweep cleans up stale IN_FLIGHT intents without re-submitting', () => {
     // Maintenance should move stale IN_FLIGHT → RECOVERING, never back to PREPARED
-    const staleIntent = { status: 'IN_FLIGHT', in_flight_at: new Date(Date.now() - 3600_000) };
+    const _staleIntent = { status: 'IN_FLIGHT', in_flight_at: new Date(Date.now() - 3600_000) };
+    void _staleIntent;
     const correctedStatus = 'RECOVERING'; // Not PREPARED, not IN_FLIGHT
 
     assert.notEqual(correctedStatus, 'PREPARED', 'Must not go back to PREPARED');

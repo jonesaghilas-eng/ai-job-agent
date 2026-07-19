@@ -9,7 +9,7 @@
 import type { Page } from 'playwright';
 import { api } from './api-client.js';
 import { providerForUrl } from './url-utils.js';
-import type { QueueItem, BrowserCookie, RunReportData, InboxVerification, StageReport } from './types.js';
+import type { QueueItem, BrowserCookie, RunReportData } from './types.js';
 import { logger } from './logger.js';
 
 const log = logger('reporter');

@@ -3,13 +3,14 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import { prisma } from '../lib/db';
-import { createApplyRun, ApplyTaskStatus, TERMINAL } from '../lib/apply/run';
+import { createApplyRun, TERMINAL } from '../lib/apply/run';
 import { runWithTenant, runAsOperator } from '../lib/tenant';
 import { encryptSecret, maskSecret } from '../lib/crypto';
 import { APPLY_ACCOUNT_PASSWORD_PROVIDER } from '../lib/apply-account';
 import { requireLiveDatabaseTestOptIn } from './live-db-test-guard';
 
-const APP_URL = 'http://127.0.0.1:3210';
+const _APP_URL = 'http://127.0.0.1:3210';
+void _APP_URL;
 const PORTAL_URL = 'http://localhost:3999';
 const REPO_ROOT = '/Users/zina/ai-job-agent';
 const WORKER_DIR = `${REPO_ROOT}/worker`;

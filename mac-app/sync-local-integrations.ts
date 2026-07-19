@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
-const repo = path.resolve(import.meta.dirname, '..');
+const _repo = path.resolve(import.meta.dirname, '..');
+void _repo;
 
 function replaceEnv(source: string, updates: Record<string, string>) {
   const pending = new Map(Object.entries(updates));

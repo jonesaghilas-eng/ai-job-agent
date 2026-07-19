@@ -86,7 +86,8 @@ async function loadSkills() {
       label.appendChild(document.createTextNode(skill));
       container.appendChild(label);
     }
-  } catch (e) {
+  } catch (_e) {
+    void _e;
     container.innerHTML = '<p class="error">Failed to load skills.</p>';
   }
 }

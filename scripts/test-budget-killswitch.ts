@@ -9,7 +9,8 @@ import { runWithTenant } from '../lib/tenant';
 import type { FormField } from '../lib/forms';
 import { requireLiveDatabaseTestOptIn } from './live-db-test-guard';
 
-const REPO_ROOT = '/Users/zina/ai-job-agent';
+const _REPO_ROOT = '/Users/zina/ai-job-agent';
+void _REPO_ROOT;
 const DB_URL = `file:${os.homedir()}/.nexus-data/nexus-v3.db`;
 
 requireLiveDatabaseTestOptIn('test-budget-killswitch', DB_URL);

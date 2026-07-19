@@ -6,7 +6,7 @@
  * job processing dispatch, scheduler functions, and runtime settings.
  */
 import os from 'node:os';
-import type { BrowserContext, Page, Response } from 'playwright';
+import type { BrowserContext, Response } from 'playwright';
 import { pathToFileURL } from 'node:url';
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -40,7 +40,6 @@ import {
   capture,
   flushReports,
   getApplySessionCookies,
-  answerSnapshots,
 } from './modules/reporter.js';
 
 // ── Browser session ────────────────────────────────────────────────────────
@@ -57,7 +56,6 @@ import {
 import {
   normalizeApplyUrl,
   providerForUrl,
-  isJobClosedText,
   healthForApplyUrl,
   extractEmbeddedApplicationInfo,
 } from './modules/url-utils.js';
@@ -67,7 +65,6 @@ import {
   acceptConsent,
   classifyPage,
   extractFields,
-  findAction,
   hasAction,
   hasSubmitCandidate,
   NEXT_ACTIONS,
@@ -98,7 +95,7 @@ import {
 import { acquireBrowserLease, type BrowserLeaseHandle } from './modules/browser-lease.js';
 import { BrowserActionBroker, installNavigationGuard } from './modules/browser-action-broker.js';
 import { executeSubmissionCommit } from './modules/submit-executor.js';
-import { canSubmit, canUploadCv } from './modules/autonomy-policy.js';
+import { canSubmit } from './modules/autonomy-policy.js';
 import { runtimeGate } from './modules/runtime-gate.js';
 
 // ── Skyvern ────────────────────────────────────────────────────────────────
@@ -118,7 +115,6 @@ import {
   parkWaitpoint,
   waitForWaitpointResolution,
   softEscalate,
-  stopForHardVerificationBlocker,
   tryEmailFallback,
   applyDiscoveredEmail,
   requestProfileFields,
@@ -130,7 +126,6 @@ import {
 } from './modules/submit-auth.js';
 
 // ── Verification ───────────────────────────────────────────────────────────
-import { isHardVerificationBlockerText } from './modules/verification.js';
 
 // ── Re-exports (every module surface) ──────────────────────────────────────
 export * from './modules/types.js';

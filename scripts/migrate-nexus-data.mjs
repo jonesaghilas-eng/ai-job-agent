@@ -16,7 +16,7 @@ async function walk(dir) {
           allFiles.push(p);
         }
       }
-    } catch(e) {}
+    } catch(_e) { void _e; }
   }
   return allFiles;
 }

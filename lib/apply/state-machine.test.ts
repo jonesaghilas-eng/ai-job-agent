@@ -230,7 +230,8 @@ describe('Submit idempotence invariants', () => {
       'QUEUED', 'PREPARING', 'BROWSER_RUNNING', 'RETRY_SCHEDULED',
       'BLOCKED_HUMAN', 'SUBMIT_UNVERIFIED',
     ];
-    const terminal: TaskState[] = ['SUBMITTED_VERIFIED', 'FAILED', 'SKIPPED'];
+    const _terminal: TaskState[] = ['SUBMITTED_VERIFIED', 'FAILED', 'SKIPPED'];
+    void _terminal;
 
     // Non-terminal states are mutually exclusive per job
     for (const a of nonTerminal) {

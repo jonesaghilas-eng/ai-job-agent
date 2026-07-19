@@ -53,7 +53,8 @@ const TENANT_CONTEXT_ARG = '__nexusTenantContext' as const
 
 function stripTenantContext(args: Record<string, unknown>): Record<string, unknown> {
   if (!(TENANT_CONTEXT_ARG in args)) return args
-  const { [TENANT_CONTEXT_ARG]: _, ...rest } = args
+  const { [TENANT_CONTEXT_ARG]: _unused, ...rest } = args
+  void _unused;
   return rest
 }
 
@@ -104,7 +105,8 @@ function wrapModel<T extends Record<string, unknown>>(model: T): T {
               delete firstArg[TENANT_CONTEXT_ARG]
             }
           } else {
-            const { [TENANT_CONTEXT_ARG]: _, ...rest } = firstArg
+            const { [TENANT_CONTEXT_ARG]: _unused, ...rest } = firstArg
+            void _unused;
             fnArgs[0] = store ? { ...rest, [TENANT_CONTEXT_ARG]: store } : rest
           }
         }
