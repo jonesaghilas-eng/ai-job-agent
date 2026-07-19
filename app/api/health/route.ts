@@ -15,7 +15,7 @@ export const dynamic = 'force-dynamic';
  */
 export async function GET() {
   try {
-    await prisma.$queryRaw`SELECT 1`;
+    await prisma.$queryRawUnsafe('SELECT 1');
     const config = runtimeConfig();
     let apiHeartbeat = false;
     const email = process.env.NEXUS_LOCAL_USER_EMAIL;

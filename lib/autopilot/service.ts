@@ -194,14 +194,14 @@ export async function createAutopilotRun(user: User, input: CreateAutopilotInput
         deadline_at: deadline,
         selection_policy: policy as unknown as Prisma.InputJsonValue,
         daily_verified_limit: clamp(
-          Number(input.dailyVerifiedLimit ?? autonomyPolicy.maxDailySubmits),
+          Number(input.dailyVerifiedLimit ?? 0),
           0,
           autonomyPolicy.maxDailySubmits,
         ),
         budget_usd: clamp(
           Number(input.budgetUsd ?? runtime.budgets.runUsd),
           0,
-          Math.min(0.01, runtime.budgets.dailyUsd, autonomyPolicy.budgets.dayUsd, autonomyPolicy.budgets.missionUsd),
+          Math.min(runtime.budgets.runUsd, runtime.budgets.dailyUsd, autonomyPolicy.budgets.dayUsd, autonomyPolicy.budgets.missionUsd),
         ),
         vision_budget_usd: clamp(
           Number(input.visionBudgetUsd ?? runtime.budgets.visionUsd),
@@ -650,7 +650,7 @@ async function sourceNextBatch(runId: string, user: User): Promise<number> {
   const run = await prisma.autopilotRun.findFirstOrThrow({ where: { id: runId, user_id: user.id } });
   const strategy = parseStrategy(run.strategy_json);
   if (!strategy || strategy.cursor.sourcingComplete) return 0;
-  if (await verifiedToday(user.id) >= run.daily_verified_limit) {
+  if (run.daily_verified_limit > 0 && await verifiedToday(user.id) >= run.daily_verified_limit) {
     strategy.cursor.sourcingComplete = true;
     await prisma.autopilotRun.update({
       where: { id: run.id },

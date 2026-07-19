@@ -52,6 +52,8 @@ interface CallOptions {
   tags?: string[];
   /** Optional AbortSignal for caller-controlled cancellation. */
   signal?: AbortSignal;
+  /** Cap the number of generated tokens (OpenRouter credits are reserved against max_tokens). */
+  maxTokens?: number;
   budget?: {
     runId: string;
     node: string;
@@ -157,6 +159,7 @@ async function generateTextForConfig(cfg: LlmConfig, opts: CallOptions) {
     model: resolveModel(cfg),
     system: opts.system,
     prompt: opts.prompt,
+    maxOutputTokens: opts.maxTokens ?? 4096,
     abortSignal: opts.signal ?? AbortSignal.timeout(llmTimeoutMs()),
   });
   return { text: result.text, usage: result.usage as LanguageModelUsage };
@@ -172,6 +175,7 @@ async function generateObjectForConfig<T>(cfg: LlmConfig, opts: CallOptions & { 
     // task behaves consistently across providers.
     system: `${opts.system}\n\nReturn only valid JSON matching the requested schema.`,
     prompt: opts.prompt,
+    maxOutputTokens: opts.maxTokens ?? 4096,
     abortSignal: opts.signal ?? AbortSignal.timeout(llmTimeoutMs()),
   });
   return { object: result.object, usage: result.usage as LanguageModelUsage };

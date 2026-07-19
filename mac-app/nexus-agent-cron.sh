@@ -31,7 +31,7 @@ fi
 . "$REPO/mac-app/load-keychain-secrets.sh"
 export NEXUS_DAILY_BUDGET_USD="${NEXUS_DAILY_BUDGET_USD:-0.03}"
 export NEXUS_RUN_BUDGET_USD="${NEXUS_RUN_BUDGET_USD:-0.01}"
-export NEXUS_VISION_BUDGET_USD="${NEXUS_VISION_BUDGET_USD:-0.005}"
+export NEXUS_VISION_BUDGET_USD="${NEXUS_VISION_BUDGET_USD:-0.02}"
 # shellcheck disable=SC1091
 . "$REPO/mac-app/load-release-identity.sh"
 
