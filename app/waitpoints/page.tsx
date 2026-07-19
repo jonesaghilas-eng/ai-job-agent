@@ -11,6 +11,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Separator } from '@/components/ui/separator';
+import { Textarea } from '@/components/ui/textarea';
 import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert';
 import { cn } from '@/lib/utils';
 
@@ -293,11 +294,11 @@ export default function WaitpointsPage() {
                         </div>
                         {editing === wp.id ? (
                           <div className="space-y-2">
-                            <textarea
+                            <Textarea
                               value={draftText}
                               onChange={(e) => setDraftText(e.target.value)}
                               rows={12}
-                              className="w-full resize-y rounded-lg border border-border bg-card p-3 text-sm leading-relaxed"
+                              className="min-h-32 resize-y"
                             />
                             <div className="flex gap-2">
                               <Button size="sm" disabled={savingLetter} onClick={() => saveLetter(job)}>

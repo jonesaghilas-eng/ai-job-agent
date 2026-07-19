@@ -389,7 +389,7 @@ export function AutopilotClient() {
   const isActive = Boolean(run && ACTIVE_RUN_STATES.has(run.status));
   const liveError = liveRunError(run);
 return (
-    <div className="mx-auto w-full max-w-[1600px] px-3 py-4 md:px-5 lg:px-6">
+    <div className="mx-auto w-full max-w-[1440px] px-3 py-4 md:px-5 lg:px-6">
       <PageHeader
         className="mb-4"
         title="Autopilot"
