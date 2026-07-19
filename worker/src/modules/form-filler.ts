@@ -11,6 +11,8 @@ import { humanType, pageRoots } from './browser-session.js';
 import { findAction } from './form-extractor.js';
 import type { QueueItem, RawField, FieldAnswer, FilledField, MissingField } from './types.js';
 import type { BrowserActionBroker, ProposedBrowserAction } from './browser-action-broker.js';
+import { logger } from './logger.js';
+const log = logger('form-filler');
 
 // ── Core fill ──────────────────────────────────────────────────────────────
 
@@ -998,7 +1000,7 @@ export async function requiredStillMissing(page: Page): Promise<MissingField[]> 
     }
     return missing;
   })()`).catch((error) => {
-    console.error('[requiredStillMissing] evaluator failed:', error instanceof Error ? error.message : String(error));
+    log.error('[requiredStillMissing] evaluator failed:', { error: error instanceof Error ? error.message : String(error) });
     return [] as MissingField[];
   })));
   return all.flat() as MissingField[];

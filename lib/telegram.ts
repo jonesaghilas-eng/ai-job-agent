@@ -7,6 +7,7 @@
 import { createHash } from 'crypto';
 import { prisma } from './db';
 import { decryptSecret, encryptSecret, maskSecret } from './crypto';
+import { logger } from '@/lib/logger';
 
 const TELEGRAM_TOKEN_PROVIDER = 'telegram_bot_token';
 
@@ -50,7 +51,7 @@ export type InlineButton =
 /** Send a Markdown message, optionally with inline buttons. Silent no-op on failure. */
 export async function sendTelegram(chatId: string, text: string, buttons?: InlineButton[][]): Promise<boolean> {
   if (!chatId || !(await getBotToken())) {
-    console.warn('[telegram] sendTelegram skipped: missing chatId or token');
+    logger.warn('[telegram] sendTelegram skipped: missing chatId or token');
     return false;
   }
   const basePayload = {
@@ -81,14 +82,14 @@ export async function sendTelegram(chatId: string, text: string, buttons?: Inlin
       });
       if (!res2.ok) {
         const body2 = await res2.json().catch(() => null);
-        console.error('[telegram] sendMessage plain fallback failed:', res2.status, body2?.description ?? body2);
+        logger.error('[telegram] sendMessage plain fallback failed:', { status: res2.status, description: body2?.description ?? body2 });
       }
       return res2.ok;
     }
-    console.error('[telegram] sendMessage failed:', res.status, body?.description ?? body);
+    logger.error('[telegram] sendMessage failed:', { status: res.status, description: body?.description ?? body });
     return false;
   } catch (e) {
-    console.error('[telegram] sendMessage exception:', e instanceof Error ? e.message : e);
+    logger.error('[telegram] sendMessage exception:', { error: e instanceof Error ? e.message : String(e) });
     return false;
   }
 }
@@ -106,7 +107,7 @@ export async function sendChatAction(chatId: string, action: ChatAction): Promis
       signal: AbortSignal.timeout(10_000),
     });
   } catch (e) {
-    console.error('[telegram] sendChatAction exception:', e instanceof Error ? e.message : e);
+    logger.error('[telegram] sendChatAction exception:', { error: e instanceof Error ? e.message : String(e) });
   }
 }
 
@@ -120,10 +121,10 @@ export async function answerCallbackQuery(callbackId: string, text?: string): Pr
     });
     if (!res.ok) {
       const body = await res.json().catch(() => null);
-      console.error('[telegram] answerCallbackQuery failed:', res.status, body?.description ?? body);
+      logger.error('[telegram] answerCallbackQuery failed:', { status: res.status, description: body?.description ?? body });
     }
   } catch (e) {
-    console.error('[telegram] answerCallbackQuery exception:', e instanceof Error ? e.message : e);
+    logger.error('[telegram] answerCallbackQuery exception:', { error: e instanceof Error ? e.message : String(e) });
   }
 }
 
@@ -136,7 +137,7 @@ export async function webhookSecret(): Promise<string> {
 /** Point the bot's updates at our webhook (enables two-way replies/buttons). */
 export async function setWebhook(url: string, secret: string): Promise<boolean> {
   if (!(await getBotToken())) {
-    console.warn('[telegram] setWebhook skipped: missing token');
+    logger.warn('[telegram] setWebhook skipped: missing token');
     return false;
   }
   try {
@@ -146,11 +147,11 @@ export async function setWebhook(url: string, secret: string): Promise<boolean> 
     });
     const j = await res.json().catch(() => null);
     if (!j?.ok) {
-      console.error('[telegram] setWebhook failed:', res.status, j?.description ?? j);
+      logger.error('[telegram] setWebhook failed:', { status: res.status, description: j?.description ?? j });
     }
     return Boolean(j?.ok);
   } catch (e) {
-    console.error('[telegram] setWebhook exception:', e instanceof Error ? e.message : e);
+    logger.error('[telegram] setWebhook exception:', { error: e instanceof Error ? e.message : String(e) });
     return false;
   }
 }
@@ -158,18 +159,18 @@ export async function setWebhook(url: string, secret: string): Promise<boolean> 
 /** The bot's @username, for building the t.me deep link. */
 export async function getBotUsername(): Promise<string | null> {
   if (!(await getBotToken())) {
-    console.warn('[telegram] getBotUsername skipped: missing token');
+    logger.warn('[telegram] getBotUsername skipped: missing token');
     return null;
   }
   try {
     const res = await fetch(await API('getMe'), { signal: AbortSignal.timeout(10_000) });
     const j = await res.json().catch(() => null);
     if (!j?.ok) {
-      console.error('[telegram] getMe failed:', res.status, j?.description ?? j);
+      logger.error('[telegram] getMe failed:', { status: res.status, description: j?.description ?? j });
     }
     return j?.ok && j.result?.username ? String(j.result.username) : null;
   } catch (e) {
-    console.error('[telegram] getMe exception:', e instanceof Error ? e.message : e);
+    logger.error('[telegram] getMe exception:', { error: e instanceof Error ? e.message : String(e) });
     return null;
   }
 }
@@ -181,14 +182,14 @@ export async function getBotUsername(): Promise<string | null> {
  */
 export async function findChatIdForLinkCode(code: string): Promise<string | null> {
   if (!code || !(await getBotToken())) {
-    console.warn('[telegram] findChatIdForLinkCode skipped: missing code or token');
+    logger.warn('[telegram] findChatIdForLinkCode skipped: missing code or token');
     return null;
   }
   try {
     const res = await fetch(await API('getUpdates') + '?limit=100&timeout=0', { signal: AbortSignal.timeout(15_000) });
     const j = await res.json().catch(() => null);
     if (!j?.ok || !Array.isArray(j.result)) {
-      console.error('[telegram] getUpdates failed:', res.status, j?.description ?? j);
+      logger.error('[telegram] getUpdates failed:', { status: res.status, description: j?.description ?? j });
       return null;
     }
     // Newest first — take the latest chat that sent our code.
@@ -199,7 +200,7 @@ export async function findChatIdForLinkCode(code: string): Promise<string | null
     }
     return null;
   } catch (e) {
-    console.error('[telegram] getUpdates exception:', e instanceof Error ? e.message : e);
+    logger.error('[telegram] getUpdates exception:', { error: e instanceof Error ? e.message : String(e) });
     return null;
   }
 }

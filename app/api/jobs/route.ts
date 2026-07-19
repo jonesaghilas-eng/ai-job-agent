@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { withUser } from '@/lib/with-tenant';
+import { logger } from '@/lib/logger';
 
 const DEFAULT_TAKE = 200;
 const MAX_TAKE = 500;
@@ -140,7 +141,7 @@ export async function GET(req: Request) {
       return NextResponse.json({ success: true, jobs: enriched, take, skip, total });
     });
   } catch (error) {
-    console.error("Error fetching jobs:", error);
+    logger.error('Error fetching jobs:', { error: error instanceof Error ? error.message : String(error) });
     const message = error instanceof Error ? error.message : String(error);
     return NextResponse.json({ success: false, error: message }, { status: 500 });
   }

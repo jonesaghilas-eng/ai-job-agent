@@ -4,6 +4,7 @@ import { runWithTenant } from '@/lib/tenant';
 import {
   getProfileNodes, selectRelevant, seedNodesFromCvText, createNode, deleteNode, ProfileKind,
 } from '@/lib/profile';
+import { logger } from '@/lib/logger';
 
 const VALID_KINDS = new Set<string>(Object.values(ProfileKind));
 
@@ -41,7 +42,7 @@ export async function GET(req: Request) {
       return NextResponse.json({ success: true, nodes });
     });
   } catch (error) {
-    console.error('Profile nodes failed:', error);
+    logger.error('Profile nodes failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json({ success: false, error: 'Failed to load profile graph' }, { status: 500 });
   }
 }

@@ -4,6 +4,7 @@ import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
 import { parsePreferences } from '@/lib/preferences';
 import { sendTelegram } from '@/lib/telegram';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -45,7 +46,7 @@ export async function POST(req: Request) {
       await sendTelegram(prefs.telegram_chat_id, lines.join('\n')).catch(() => {});
     });
   } catch (e) {
-    console.error('worker/captcha-needed failed:', e instanceof Error ? e.message : e);
+    logger.error('worker/captcha-needed failed:', { error: e instanceof Error ? e.message : String(e) });
   }
   return NextResponse.json({ success: true });
 }

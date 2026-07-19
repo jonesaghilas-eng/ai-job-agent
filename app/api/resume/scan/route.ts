@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { withUser } from '@/lib/with-tenant';
 import { scanResume } from '@/lib/resume';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -31,7 +32,7 @@ export async function POST(req: Request) {
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to scan résumé';
     const status = /API key|Confirm profile facts|Raw CV text/i.test(message) ? 400 : 500;
-    if (status === 500) console.error('Résumé scan failed:', error);
+    if (status === 500) logger.error('Résumé scan failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json({ success: false, error: message }, { status });
   }
 }

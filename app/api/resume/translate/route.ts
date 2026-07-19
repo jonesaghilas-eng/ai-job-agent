@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { withUser } from '@/lib/with-tenant';
 import { translateResume } from '@/lib/resume';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -24,7 +25,7 @@ export async function POST(req: Request) {
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to translate';
     const status = /disabled|ungrounded|API key/i.test(message) ? 400 : 500;
-    if (status === 500) console.error('Translate failed:', error);
+    if (status === 500) logger.error('Translate failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json({ success: false, error: message }, { status });
   }
 }

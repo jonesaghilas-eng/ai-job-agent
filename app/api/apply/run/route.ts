@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { withUser } from '@/lib/with-tenant';
 import { createApplyRun } from '@/lib/apply/run';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -28,7 +29,7 @@ export async function POST(req: Request) {
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Could not start autopilot run';
-    console.error('apply/run failed:', error);
+    logger.error('apply/run failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json({ success: false, error: message }, { status: 500 });
   }
 }

@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from './db';
+import { logger } from '@/lib/logger';
 
 /**
  * No-discard event store.
@@ -79,7 +80,7 @@ export async function recordEvent(
     });
   } catch (error) {
     if (opts.strict) throw error;
-    console.error(`recordEvent(${args.type}) failed for ${args.jobKey}:`, error);
+    logger.error(`recordEvent(${args.type}) failed for ${args.jobKey}:`, { error: error instanceof Error ? error.message : String(error) });
   }
 }
 
@@ -116,7 +117,7 @@ export async function recordEvents(
     });
   } catch (error) {
     if (opts.strict) throw error;
-    console.error(`recordEvents(${events.length}) failed:`, error);
+    logger.error(`recordEvents(${events.length}) failed:`, { error: error instanceof Error ? error.message : String(error) });
   }
 }
 
@@ -155,7 +156,7 @@ export async function recordRunEvent(args: {
       });
     });
   } catch (error) {
-    console.error(`recordRunEvent(${args.eventCode}) failed for ${args.runId}:`, error);
+    logger.error(`recordRunEvent(${args.eventCode}) failed for ${args.runId}:`, { error: error instanceof Error ? error.message : String(error) });
   }
 }
 

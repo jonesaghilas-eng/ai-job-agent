@@ -2,6 +2,7 @@ import type { Prisma, Waitpoint } from '@prisma/client';
 import { prisma } from './db';
 import { recordEvent, JobEventType } from './events';
 import { notifyWaitpointOpened } from './notify';
+import { logger } from '@/lib/logger';
 
 /**
  * Human-in-the-loop waitpoint primitive.
@@ -62,7 +63,7 @@ export async function openWaitpoint(args: {
   // Persist the durable notification before returning. Provider delivery still
   // happens asynchronously through DeliveryOutbox and can never mutate run state.
   await notifyWaitpointOpened(wp).catch((error) => {
-    console.error('Could not enqueue waitpoint notification:', error instanceof Error ? error.message : error);
+    logger.error('Could not enqueue waitpoint notification:', { error: error instanceof Error ? error.message : String(error) });
   });
 
   return wp;

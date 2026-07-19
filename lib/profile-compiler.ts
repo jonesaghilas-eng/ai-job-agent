@@ -6,6 +6,7 @@ import { prisma } from './db';
 import { externalPreferenceSummary, parsePreferences, sanitizePreferences } from './preferences';
 import { getProfileNodes, nodeText, getApplyProfile, type ApplyProfile } from './profile';
 import { externalModelCandidateSnapshot, syncCandidateMemory } from './profile-memory';
+import { logger } from '@/lib/logger';
 
 const compiledProfileSchema = z.object({
   summary: z.string(),
@@ -60,7 +61,7 @@ export async function compileProfile(user: CompilableUser): Promise<CompiledProf
     });
     return object;
   } catch (error) {
-    console.error('Structured profile compilation failed; using heuristic fallback:', error);
+    logger.error('Structured profile compilation failed; using heuristic fallback:', { error: error instanceof Error ? error.message : String(error) });
     return compileProfileHeuristic(user, applyProfile, nodes.map(nodeText));
   }
 }

@@ -1660,7 +1660,7 @@ export async function tick(shared: Session | null): Promise<Session | null> {
 // ── Login mode ─────────────────────────────────────────────────────────────
 
 async function runLogin(): Promise<void> {
-  console.log('Login mode — Nexus opens the tenant-isolated persistent browser. Close it when sign-in is complete.');
+  log.info('Login mode — Nexus opens the tenant-isolated persistent browser. Close it when sign-in is complete.');
   const profileKey = process.env.NEXUS_LOCAL_USER_EMAIL || 'local-user';
   const { context } = await acquire(false, undefined, 'local', profileKey);
   for (const url of LOGIN_URLS) {
@@ -1668,7 +1668,7 @@ async function runLogin(): Promise<void> {
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
   }
   await new Promise<void>((resolve) => context.on('close', () => resolve()));
-  console.log('Login session saved.');
+  log.info('Login session saved.');
 }
 
 // ── Graceful shutdown ──────────────────────────────────────────────────────
@@ -1710,7 +1710,7 @@ async function main() {
   startHeartbeat();
 
   if (LOGIN_MODE) {
-    process.on('SIGTERM', () => { console.log('[login] SIGTERM ignored'); });
+    process.on('SIGTERM', () => { log.info('[login] SIGTERM ignored'); });
     await runLogin();
     return;
   }
@@ -1723,7 +1723,7 @@ async function main() {
   } catch (e) {
     log.error({ message: '[main] Failed to init worker state', error: e });
   }
-  console.log(
+  log.info(
     `Nexus apply worker started. App: ${APP_URL}. Poll: ${POLL_INTERVAL_MS}ms. ` +
     `Metrics: ${METRICS_INTERVAL_MS}ms. ` +
     `Browser: Stagehand-owned local Chromium + Playwright (${USER_DATA_DIR}); Skyvern is exclusive fallback.`,

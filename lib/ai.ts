@@ -7,6 +7,7 @@ import type { z } from 'zod';
 import { providerFromModel, type ProviderId } from './providers';
 import { isProviderHealthy, markProviderError } from './provider-health';
 import { reserveBudget, reconcileBudget, releaseBudget } from './budget';
+import { logger } from '@/lib/logger';
 
 /**
  * The universal LLM engine.
@@ -257,7 +258,7 @@ export async function runText(cfg: LlmConfig, opts: CallOptions) {
     } catch (error) {
       if (reservation) await releaseBudget(reservation.id).catch(() => {});
       lastError = error;
-      console.warn(`runText failed for ${modelId}:`, error instanceof Error ? error.message : error);
+      logger.warn(`runText failed for ${modelId}:`, { error: error instanceof Error ? error.message : String(error) });
     }
   }
   throw lastError;
@@ -287,7 +288,7 @@ export async function runObject<T>(
     } catch (error) {
       if (reservation) await releaseBudget(reservation.id).catch(() => {});
       lastError = error;
-      console.warn(`runObject failed for ${modelId}:`, error instanceof Error ? error.message : error);
+      logger.warn(`runObject failed for ${modelId}:`, { error: error instanceof Error ? error.message : String(error) });
     }
   }
   throw lastError;

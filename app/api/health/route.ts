@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { runtimeConfig } from '@/lib/runtime-config';
 import { runWithTenant } from '@/lib/tenant';
 import { upsertHeartbeat } from '@/lib/ops/heartbeats';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -39,7 +40,7 @@ export async function GET() {
           }));
           apiHeartbeat = true;
         } catch (heartbeatError) {
-          console.error('API heartbeat write failed:', heartbeatError instanceof Error ? heartbeatError.message : heartbeatError);
+          logger.error('API heartbeat write failed:', { error: heartbeatError instanceof Error ? heartbeatError.message : String(heartbeatError) });
         }
       }
     }
@@ -54,7 +55,7 @@ export async function GET() {
       configHash: config.configHash,
     });
   } catch (error) {
-    console.error('Health check failed:', error);
+    logger.error('Health check failed:', { error: error instanceof Error ? error.message : String(error) });
     const reason = error instanceof Error ? error.message.split('\n')[0] : String(error);
     return NextResponse.json({ ok: false, db: 'unreachable', reason }, { status: 503 });
   }

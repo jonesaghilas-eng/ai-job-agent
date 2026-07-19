@@ -8,6 +8,8 @@ import {
   verifySubmitted,
   type QueueItem,
 } from './index';
+import { logger } from './modules/logger.js';
+const log = logger('auth-smoke');
 
 const PORT = Number(process.env.AUTH_SMOKE_PORT ?? '4178');
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -171,7 +173,7 @@ async function run() {
     await page.waitForLoadState('domcontentloaded', { timeout: 10_000 }).catch(() => {});
     await assert(await verifySubmitted(page, beforeSubmit), 'submit was not verified on thank-you page');
 
-    console.log('auth-smoke ok: signup, multistep signup, login, apply submit, and verification passed');
+    log.info('auth-smoke ok: signup, multistep signup, login, apply submit, and verification passed');
   } finally {
     await context.close().catch(() => {});
     await browser.close().catch(() => {});
@@ -180,6 +182,6 @@ async function run() {
 }
 
 run().catch((error) => {
-  console.error(error instanceof Error ? error.message : error);
+  log.error('auth-smoke failed:', { error: error instanceof Error ? error.message : String(error) });
   process.exit(1);
 });

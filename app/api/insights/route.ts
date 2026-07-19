@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { withUser } from '@/lib/with-tenant';
+import { logger } from '@/lib/logger';
 
 /** AI transparency: aggregates over the AiLog audit trail + score distribution. */
 export async function GET() {
@@ -40,7 +41,7 @@ export async function GET() {
     });
     });
   } catch (error) {
-    console.error('GET /api/insights failed:', error);
+    logger.error('GET /api/insights failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json({ success: false, error: 'Failed to load insights.' }, { status: 500 });
   }
 }

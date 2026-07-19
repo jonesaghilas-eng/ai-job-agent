@@ -3,6 +3,7 @@ import type { Prisma, User } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { runAsOperator, runWithTenant } from '@/lib/tenant';
 import { externalPreferenceSummary, parsePreferences } from '@/lib/preferences';
+import { logger } from '@/lib/logger';
 import {
   buildDeterministicSearchPlan,
   mergeIntelligentSearchPlan,
@@ -609,7 +610,7 @@ async function planRun(runId: string, user: User): Promise<void> {
       });
       plan = mergeIntelligentSearchPlan(base, aiPlan);
     } catch (error) {
-      console.warn('Autopilot search planner used deterministic fallback:', error);
+      logger.warn('Autopilot search planner used deterministic fallback:', { error: error instanceof Error ? error.message : String(error) });
     }
   }
   const state: StrategyState = {

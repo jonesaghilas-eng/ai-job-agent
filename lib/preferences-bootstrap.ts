@@ -3,6 +3,7 @@ import { prisma } from './db';
 import { parsePreferences, sanitizePreferences, type Preferences } from './preferences';
 import { compileProfile, compileProfileHeuristic, renderCompiledProfile } from './profile-compiler';
 import { getApplyProfile } from './profile';
+import { logger } from '@/lib/logger';
 
 function looksEmpty(prefs: Preferences): boolean {
   return (
@@ -57,7 +58,7 @@ export async function bootstrapPreferencesIfNeeded(
   }
 
   const compiled = await compileProfile(user).catch(async (error) => {
-    console.error('[bootstrap] profile compilation failed, using heuristic:', error);
+    logger.error('[bootstrap] profile compilation failed, using heuristic:', { error: error instanceof Error ? error.message : String(error) });
     const applyProfile = await getApplyProfile(user);
     return compileProfileHeuristic(user, applyProfile, []);
   });

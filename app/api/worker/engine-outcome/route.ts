@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
 import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -48,7 +49,7 @@ export async function POST(req: Request) {
       await prisma.user.update({ where: { id: userId }, data: { preferences_json: JSON.stringify(next) } });
     });
   } catch (e) {
-    console.error('worker/engine-outcome failed:', e instanceof Error ? e.message : e);
+    logger.error('worker/engine-outcome failed:', { error: e instanceof Error ? e.message : String(e) });
   }
   return NextResponse.json({ success: true });
 }

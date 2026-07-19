@@ -4,6 +4,7 @@ import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
 import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
 import { sendTelegram } from '@/lib/telegram';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -47,7 +48,7 @@ export async function POST(req: Request) {
       }
     });
   } catch (e) {
-    console.error('worker/session-needed failed:', e instanceof Error ? e.message : e);
+    logger.error('worker/session-needed failed:', { error: e instanceof Error ? e.message : String(e) });
   }
   return NextResponse.json({ success: true });
 }

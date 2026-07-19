@@ -5,6 +5,7 @@ import { upsertHeartbeat } from '@/lib/ops/heartbeats';
 import { collectReadinessSnapshot, evaluateReadiness } from '@/lib/ops/readiness';
 import { runtimeConfig } from '@/lib/runtime-config';
 import { runWithTenant } from '@/lib/tenant';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -55,7 +56,7 @@ export async function GET() {
       checks: result.checks,
     }, { status: result.ready ? 200 : 503 });
   } catch (error) {
-    console.error('Readiness check failed:', error instanceof Error ? error.message : error);
+    logger.error('Readiness check failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json({ ready: false, error: 'READINESS_CHECK_FAILED' }, { status: 503 });
   }
 }

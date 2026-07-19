@@ -3,6 +3,7 @@ import { timingSafeEqual } from 'crypto';
 import { classifyOutcome, recordOutcome } from '@/lib/outcome';
 import { prisma } from '@/lib/db';
 import { runAsOperator, runWithTenant } from '@/lib/tenant';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -68,7 +69,7 @@ export async function POST(req: Request) {
     );
     return NextResponse.json({ success: true, classified: outcome, ...result });
   } catch (error) {
-    console.error('Inbound outcome failed:', error);
+    logger.error('Inbound outcome failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json({ success: false, error: 'Failed to record outcome' }, { status: 500 });
   }
 }

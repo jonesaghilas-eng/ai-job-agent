@@ -1,4 +1,5 @@
 import { prisma } from './db';
+import { logger } from '@/lib/logger';
 
 const allowedTransitions: Record<string, string[]> = {
   NEW: ["FETCHED", "CANDIDATE_BACKLOG"],
@@ -70,7 +71,7 @@ export async function handleJobError(jobId: string, currentState: string, errorM
         attempts: newRetryCount,
         last_error: errorMsg,
       },
-    }).catch((e) => console.error('DeadLetter write failed:', e));
+    }).catch((e) => logger.error('DeadLetter write failed:', { error: e instanceof Error ? e.message : String(e) }));
   } else {
     // Exponential backoff: scoring is cheap and transient, so retry quickly;
     // drafting is expensive and may need a human fix, so back off more.

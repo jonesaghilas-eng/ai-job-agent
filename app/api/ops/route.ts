@@ -5,6 +5,7 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { withUser } from '@/lib/with-tenant';
 import { heartbeatState } from '@/lib/ops/heartbeats';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -102,7 +103,7 @@ export async function GET() {
       });
     });
   } catch (error) {
-    console.error('Ops read failed:', error);
+    logger.error('Ops read failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json({ success: false, error: 'Failed to read ops' }, { status: 500 });
   }
 }

@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { listOpenWaitpoints } from '@/lib/waitpoint';
 import { withUser } from '@/lib/with-tenant';
 import { prisma } from '@/lib/db';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -44,7 +45,7 @@ export async function GET() {
       });
     });
   } catch (error) {
-    console.error('List waitpoints failed:', error);
+    logger.error('List waitpoints failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json({ success: false, error: 'Failed to load waitpoints' }, { status: 500 });
   }
 }

@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { setOperator } from '@/lib/tenant';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -21,7 +22,7 @@ export async function GET(req: Request) {
     const value = row ? JSON.parse(row.value) : null;
     return NextResponse.json({ success: true, value });
   } catch (e) {
-    console.error('worker/state GET failed:', e instanceof Error ? e.message : e);
+    logger.error('worker/state GET failed:', { error: e instanceof Error ? e.message : String(e) });
     return NextResponse.json({ success: false, error: 'Failed to load worker state' }, { status: 500 });
   }
 }
@@ -50,7 +51,7 @@ export async function POST(req: Request) {
     });
     return NextResponse.json({ success: true });
   } catch (e) {
-    console.error('worker/state POST failed:', e instanceof Error ? e.message : e);
+    logger.error('worker/state POST failed:', { error: e instanceof Error ? e.message : String(e) });
     return NextResponse.json({ success: false, error: 'Failed to save worker state' }, { status: 500 });
   }
 }
@@ -75,7 +76,7 @@ export async function DELETE(req: Request) {
     await prisma.workerState.deleteMany({ where: { key: body.key } });
     return NextResponse.json({ success: true });
   } catch (e) {
-    console.error('worker/state DELETE failed:', e instanceof Error ? e.message : e);
+    logger.error('worker/state DELETE failed:', { error: e instanceof Error ? e.message : String(e) });
     return NextResponse.json({ success: false, error: 'Failed to delete worker state' }, { status: 500 });
   }
 }

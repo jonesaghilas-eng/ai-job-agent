@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { dayBudget } from '@/lib/budget';
 import { withUser } from '@/lib/with-tenant';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -13,7 +14,7 @@ export async function GET() {
       return NextResponse.json({ success: true, budget });
     });
   } catch (error) {
-    console.error('Budget read failed:', error);
+    logger.error('Budget read failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json({ success: false, error: 'Failed to read budget' }, { status: 500 });
   }
 }

@@ -6,6 +6,8 @@
  * state survives worker restarts.
  */
 import { api } from './api-client.js';
+import { logger } from './logger.js';
+const log = logger('worker-state');
 
 export const WORKER_STATE_KEYS = [
   'skyvern:cooldown',
@@ -38,7 +40,7 @@ function hydrate(key: string, value: unknown): void {
     try {
       fn(value);
     } catch (e) {
-      console.error(`[worker-state] hydration failed for ${key}:`, e instanceof Error ? e.message : e);
+      log.error(`[worker-state] hydration failed for ${key}:`, { error: e instanceof Error ? e.message : String(e) });
     }
   }
 }

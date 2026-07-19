@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { withUser } from '@/lib/with-tenant';
 import { extractCvText } from '@/lib/cv';
 import { compileAndPersistProfile } from '@/lib/profile-compiler';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -36,7 +37,7 @@ export async function POST(req: Request) {
   try {
     text = await extractCvText(bytes, file.type, file.name);
   } catch (error) {
-    console.error('CV parse failed:', error);
+    logger.error('CV parse failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json(
       { success: false, error: "Couldn't read that file — try a PDF/DOCX export, or paste the text." },
       { status: 422 },
@@ -66,7 +67,7 @@ export async function POST(req: Request) {
   try {
     compiledProfile = await compileAndPersistProfile(updated.id);
   } catch (error) {
-    console.error('CV profile compilation failed:', error);
+    logger.error('CV profile compilation failed:', { error: error instanceof Error ? error.message : String(error) });
   }
 
     return NextResponse.json({

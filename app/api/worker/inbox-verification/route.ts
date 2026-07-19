@@ -4,6 +4,7 @@ import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
 import { findInboxVerification } from '@/lib/apply/gmail-verification';
 import { GmailSendError } from '@/lib/apply/gmail';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -51,7 +52,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ success: true, verification: { found: false, reason: error.reason, detail: error.message } });
     }
     const message = error instanceof Error ? error.message : 'Inbox verification failed';
-    console.error('worker/inbox-verification failed:', error);
+    logger.error('worker/inbox-verification failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json({ success: false, error: message }, { status: 500 });
   }
 }

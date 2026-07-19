@@ -6,6 +6,7 @@ import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
 import { getApplyProfile } from '@/lib/profile';
 import { recordEvent, JobEventType } from '@/lib/events';
 import { sendTelegram } from '@/lib/telegram';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -92,7 +93,7 @@ export async function POST(req: Request) {
       });
     });
   } catch (e) {
-    console.error('worker/field-request failed:', e instanceof Error ? e.message : e);
+    logger.error('worker/field-request failed:', { error: e instanceof Error ? e.message : String(e) });
   }
   return NextResponse.json({ success: true });
 }

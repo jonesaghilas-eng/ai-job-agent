@@ -5,6 +5,7 @@ import { withJobOwner } from '@/lib/worker-scope';
 import { notifyWorkerEvent } from '@/lib/notify';
 import { recordEvent, JobEventType } from '@/lib/events';
 import { z } from 'zod';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -69,7 +70,7 @@ export async function POST(req: Request) {
       }).catch(() => {});
     });
   } catch (e) {
-    console.error('worker/notify failed:', e instanceof Error ? e.message : e);
+    logger.error('worker/notify failed:', { error: e instanceof Error ? e.message : String(e) });
     return NextResponse.json(
       { success: false, error: e instanceof Error ? e.message : 'Notification delivery failed' },
       { status: 502 },

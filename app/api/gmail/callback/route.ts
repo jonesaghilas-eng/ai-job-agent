@@ -8,6 +8,7 @@ import {
   safeLocalPath,
   verifyGmailOAuthState,
 } from '@/lib/oauth-state';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -75,7 +76,7 @@ export async function GET(req: Request) {
   if (!tokenRes.ok) {
     // Provider bodies can echo request details. Keep OAuth codes/tokens out of
     // desktop logs and retain only the status needed for diagnostics.
-    console.error('gmail/callback token exchange failed with status:', tokenRes.status);
+    logger.error('gmail/callback token exchange failed with status:', { status: tokenRes.status });
     return redirect('token_exchange_failed');
   }
 
@@ -89,11 +90,11 @@ export async function GET(req: Request) {
   const info = await tokenInfo(token.access_token);
   const scope = info.scope ?? token.scope;
   if (!hasRequiredScopes(scope)) {
-    console.error('gmail/callback missing scopes:', scope);
+    logger.error('gmail/callback missing scopes:', { scope });
     return redirect('missing_required_scope');
   }
   if (!token.refresh_token) {
-    console.error('gmail/callback missing refresh token despite prompt=consent');
+    logger.error('gmail/callback missing refresh token despite prompt=consent');
     return redirect('missing_refresh_token');
   }
 

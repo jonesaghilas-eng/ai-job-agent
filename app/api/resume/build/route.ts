@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { withUser } from '@/lib/with-tenant';
 import { buildResume } from '@/lib/resume';
 import { persistGroundedResumeArtifact } from '@/lib/apply/cv-artifact';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -35,7 +36,7 @@ export async function POST(req: Request) {
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to build résumé';
     const status = /API key|verified|Confirm profile facts|No verified/i.test(message) ? 400 : 500;
-    if (status === 500) console.error('Résumé build failed:', error);
+    if (status === 500) logger.error('Résumé build failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json({ success: false, error: message }, { status });
   }
 }

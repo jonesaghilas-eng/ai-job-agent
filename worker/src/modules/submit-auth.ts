@@ -32,6 +32,8 @@ import { runLocalStagehandOwnedPreparation } from './stagehand.js';
 import type { BrowserActionBroker, LocalSideEffectGrant } from './browser-action-broker.js';
 import { acquireHostSideEffectGrant, completeHostSideEffectGrant, issueHostSideEffectGrant } from './side-effect-grants.js';
 import { acceptRequiredPortalTerms } from './terms-handler.js';
+import { logger } from './logger.js';
+const log = logger('submit-auth');
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 export const MAX_RETRIES = Number(process.env.MAX_RETRIES ?? '3'); // fail-safe retries for transient errors
@@ -486,7 +488,7 @@ export async function waitForWaitpointResolution(jobKey: string, waitpointId: st
       if (status === 'RESOLVED' || status === 'EXPIRED') return status;
       await report(jobKey, 'Väntar på mänskligt steg', `${Math.ceil((deadline - Date.now()) / 1000)}s kvar`);
     } catch (e) {
-      console.error(`[job ${jobKey}] waitpoint poll failed:`, e instanceof Error ? e.message : e);
+      log.error(`[job ${jobKey}] waitpoint poll failed:`, { error: e instanceof Error ? e.message : String(e) });
     }
   }
   return 'OPEN';

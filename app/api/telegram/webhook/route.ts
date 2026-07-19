@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { setOperator } from '@/lib/tenant';
 import { webhookSecret } from '@/lib/telegram';
 import { handleTelegramUpdateDurably } from '@/lib/telegram-update-dedup';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -17,14 +18,14 @@ export async function POST(req: Request) {
     if (got !== expectedSecret) return NextResponse.json({ ok: true });
   }
   const update = await req.json().catch(() => null);
-  console.log('[Telegram Webhook] Received update:', JSON.stringify(update, null, 2));
+  logger.info('[Telegram Webhook] Received update:', { update });
   if (!update) return NextResponse.json({ ok: true });
   setOperator();
 
   try {
     await handleTelegramUpdateDurably(update);
   } catch (e) {
-    console.error('telegram webhook failed:', e instanceof Error ? e.message : e);
+    logger.error('telegram webhook failed:', { error: e instanceof Error ? e.message : String(e) });
   }
   return NextResponse.json({ ok: true });
 }

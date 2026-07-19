@@ -7,6 +7,7 @@ import { compileAndPersistProfile } from '@/lib/profile-compiler';
 import { mutatePreferences } from '@/lib/preferences-store';
 import { getProfile, setPersonal, setContact, setEducation, setWork, setSkills, setLanguages, setCoverLetters, setAnswers } from '@/lib/profile';
 import { syncCandidateMemory } from '@/lib/profile-memory';
+import { logger } from '@/lib/logger';
 
 export async function GET() {
   return withUser(async (user) => {
@@ -120,7 +121,7 @@ export async function PUT(req: Request) {
       const refreshed = await prisma.user.findUnique({ where: { id: updated.id }, select: { preferences_json: true } });
       resolvedPreferences = parsePreferences(refreshed?.preferences_json);
     } catch (error) {
-      console.error('Profile compilation failed:', error);
+      logger.error('Profile compilation failed:', { error: error instanceof Error ? error.message : String(error) });
     }
   }
 

@@ -1,6 +1,7 @@
 import { prisma } from './db';
 import { decryptSecret } from './crypto';
 import { getBotToken } from './telegram';
+import { logger } from '@/lib/logger';
 
 export interface TranscribeResult {
   text: string;
@@ -54,12 +55,12 @@ async function transcribeOpenAI(audioBuffer: Buffer, apiKey: string): Promise<st
     });
     const data = await res.json().catch(() => null);
     if (!res.ok || !data?.text) {
-      console.error('[transcribe] OpenAI failed:', data?.error?.message ?? res.status);
+      logger.error('[transcribe] OpenAI failed:', { error: data?.error?.message ?? res.status });
       return null;
     }
     return String(data.text).trim();
   } catch (e) {
-    console.error('[transcribe] OpenAI error:', e instanceof Error ? e.message : e);
+    logger.error('[transcribe] OpenAI error:', { error: e instanceof Error ? e.message : String(e) });
     return null;
   }
 }
@@ -83,12 +84,12 @@ async function transcribeGemini(audioBuffer: Buffer, apiKey: string): Promise<st
     const data = await res.json().catch(() => null);
     const text = data?.candidates?.[0]?.content?.parts?.map((p: { text?: string }) => p.text).join('').trim();
     if (!text) {
-      console.error('[transcribe] Gemini failed:', data?.error?.message ?? res.status);
+      logger.error('[transcribe] Gemini failed:', { error: data?.error?.message ?? res.status });
       return null;
     }
     return text;
   } catch (e) {
-    console.error('[transcribe] Gemini error:', e instanceof Error ? e.message : e);
+    logger.error('[transcribe] Gemini error:', { error: e instanceof Error ? e.message : String(e) });
     return null;
   }
 }

@@ -4,6 +4,7 @@ import { withJobOwner } from '@/lib/worker-scope';
 import { recordEvent, recordRunEvent, JobEventType } from '@/lib/events';
 import { prisma } from '@/lib/db';
 import { APPLY_PHASE_TIMEOUT_MS } from '@/lib/apply/retry-policy';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -112,7 +113,7 @@ export async function POST(req: Request) {
         });
       });
     } catch (e) {
-      console.error('worker/event failed:', e instanceof Error ? e.message : e);
+      logger.error('worker/event failed:', { error: e instanceof Error ? e.message : String(e) });
     }
   }
   return NextResponse.json({ success: true });

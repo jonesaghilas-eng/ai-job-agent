@@ -4,6 +4,7 @@ import { autoApplyEmail } from './auto';
 import { draftForJob } from './draft';
 import { recordEvent, JobEventType } from '../events';
 import { WaitpointKind } from '../waitpoint';
+import { logger } from '@/lib/logger';
 
 /**
  * Tiered apply for ONE job — pick the best automatable channel:
@@ -48,7 +49,7 @@ export async function applyTiered(user: User, jobId: string): Promise<TierResult
       await draftForJob(user, jobId);
     } catch (e) {
       draftError = e instanceof Error ? e.message : 'draft failed';
-      console.error(`applyTiered draft failed for ${jobId}:`, draftError);
+      logger.error(`applyTiered draft failed for ${jobId}:`, { error: draftError });
       if (isEmail) return { status: 'no_draft', detail: draftError };
     }
   }
@@ -67,7 +68,7 @@ export async function applyTiered(user: User, jobId: string): Promise<TierResult
       return { status: 'failed', detail: `email: ${res.reason}` };
     } catch (e) {
       const detail = e instanceof Error ? e.message : 'send failed';
-      console.error(`applyTiered email failed for ${jobId}:`, detail);
+      logger.error(`applyTiered email failed for ${jobId}:`, { error: detail });
       return { status: 'failed', detail };
     }
   }
@@ -158,7 +159,7 @@ export async function applyBatch(user: User, jobIds?: string[]): Promise<BatchSu
       const { status } = await applyTiered(user, j.id);
       summary[status === 'not_found' ? 'failed' : status] += 1;
     } catch (err) {
-      console.error('applyBatch failed for', j.id, err);
+      logger.error('applyBatch failed for', { jobId: j.id, error: err instanceof Error ? err.message : String(err) });
       summary.failed += 1;
     }
   }

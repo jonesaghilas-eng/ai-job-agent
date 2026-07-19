@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { mapFormFields, type FormField } from '@/lib/forms';
 import { ensurePortalAccountCredentials } from '@/lib/apply-account';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -76,7 +77,7 @@ export async function POST(req: Request) {
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to map fields';
     const status = message.includes('API key') ? 400 : 500;
-    if (status === 500) console.error('map-fields failed:', error);
+    if (status === 500) logger.error('map-fields failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json({ success: false, error: message }, { status });
   }
 }

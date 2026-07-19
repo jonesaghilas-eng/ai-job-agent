@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { recordOutcome, type OutcomeSignal } from '@/lib/outcome';
 import { withUser } from '@/lib/with-tenant';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -32,7 +33,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ success: true, ...result });
     });
   } catch (error) {
-    console.error('Record outcome failed:', error);
+    logger.error('Record outcome failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json({ success: false, error: 'Failed to record outcome' }, { status: 500 });
   }
 }

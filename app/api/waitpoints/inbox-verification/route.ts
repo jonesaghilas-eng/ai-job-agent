@@ -6,6 +6,7 @@ import { GmailSendError } from '@/lib/apply/gmail';
 import { resolveWaitpoint, WaitpointNotOpenError } from '@/lib/waitpoint';
 import { ApplyTaskStatus, REQUEUE_AFTER_INPUT_STATUSES, refreshApplyRunCounts, resumeParentAutopilotRuns } from '@/lib/apply/run';
 import { recordEvent, JobEventType } from '@/lib/events';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -155,7 +156,7 @@ export async function POST(req: Request) {
       });
     }
     const message = error instanceof Error ? error.message : 'Inbox verification failed';
-    console.error('waitpoints/inbox-verification failed:', error);
+    logger.error('waitpoints/inbox-verification failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json({ success: false, error: message }, { status: message === 'UNAUTHENTICATED' ? 401 : 500 });
   }
 }

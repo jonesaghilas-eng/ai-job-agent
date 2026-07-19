@@ -16,6 +16,8 @@ import { canUploadCv, type AutonomyPolicy } from './autonomy-policy.js';
 import type { QueueItem } from './types.js';
 import type { BrowserActionBroker, LocalSideEffectGrant } from './browser-action-broker.js';
 import { acquireHostSideEffectGrant, completeHostSideEffectGrant } from './side-effect-grants.js';
+import { logger } from './logger.js';
+const log = logger('cv-handler');
 
 // ── Environment (same contract as index.ts) ────────────────────────────────
 
@@ -57,7 +59,7 @@ export async function fetchCvFile(
     headers: { Authorization: `Bearer ${WORKER_SECRET}` },
   });
   if (!res.ok) {
-    console.log(`[job ${jobKey}] no CV available (${res.status}).`);
+    log.info(`[job ${jobKey}] no CV available (${res.status}).`);
     cvCache.set(cacheKey, { cv: null, at: now });
     return null;
   }
@@ -65,7 +67,7 @@ export async function fetchCvFile(
   const mime = res.headers.get('content-type') || 'application/pdf';
   const documentHash = res.headers.get('x-nexus-document-hash') ?? '';
   if (!/^[a-f0-9]{64}$/.test(documentHash)) {
-    console.log(`[job ${jobKey}] CV response omitted its host document hash.`);
+    log.info(`[job ${jobKey}] CV response omitted its host document hash.`);
     cvCache.set(cacheKey, { cv: null, at: now });
     return null;
   }
@@ -110,7 +112,7 @@ export async function uploadCv(
   autonomyPolicy: AutonomyPolicy | undefined = item.autonomyPolicy,
 ): Promise<number> {
   if (!canUploadCv(autonomyPolicy)) {
-    console.log(`[job ${item.jobKey}] CV upload skipped: cv_upload not consented in autonomy policy.`);
+    log.info(`[job ${item.jobKey}] CV upload skipped: cv_upload not consented in autonomy policy.`);
     return 0;
   }
   if (fileHandles.length === 0 && !page) return 0;
@@ -129,14 +131,14 @@ export async function uploadCv(
   }
   if (!grant) {
     cvTempFiles.add(tmp);
-    console.log(`[job ${item.jobKey}] CV upload skipped: a consumed CV_UPLOAD grant was not available.`);
+    log.info(`[job ${item.jobKey}] CV upload skipped: a consumed CV_UPLOAD grant was not available.`);
     return 0;
   }
   if (grant.documentHash !== cv.documentHash) {
     await completeHostSideEffectGrant({ item, grant, succeeded: false });
     cvCache.delete(`${item.userId ?? 'unknown'}:${item.jobKey}`);
     cvTempFiles.add(tmp);
-    console.log(`[job ${item.jobKey}] CV upload skipped: cached document no longer matches the grant snapshot.`);
+    log.info(`[job ${item.jobKey}] CV upload skipped: cached document no longer matches the grant snapshot.`);
     return 0;
   }
 
@@ -228,7 +230,7 @@ export async function uploadCv(
     if (page) {
       const proven = (await Promise.all(pageRoots(page).map(verifyAttached))).some(Boolean);
       if (!proven) {
-        console.log(`[job ${item.jobKey}] CV attach not verifiable on page — reporting 0 so the required-CV gate holds.`);
+        log.info(`[job ${item.jobKey}] CV attach not verifiable on page — reporting 0 so the required-CV gate holds.`);
         await completeHostSideEffectGrant({ item, grant, succeeded: false });
         return 0;
       }

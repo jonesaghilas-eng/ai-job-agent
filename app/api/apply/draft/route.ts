@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { withUser } from '@/lib/with-tenant';
 import { draftForJob } from '@/lib/apply/draft';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -26,7 +27,7 @@ export async function POST(req: Request) {
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to draft';
     const status = /API key|CV/.test(message) ? 400 : message === 'Job not found' ? 404 : 500;
-    if (status === 500) console.error('Draft failed:', error);
+    if (status === 500) logger.error('Draft failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json({ success: false, error: message }, { status });
   }
 }

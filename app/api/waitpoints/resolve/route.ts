@@ -3,6 +3,7 @@ import { resolveWaitpoint, WaitpointNotOpenError } from '@/lib/waitpoint';
 import { withUser } from '@/lib/with-tenant';
 import { prisma } from '@/lib/db';
 import { ApplyTaskStatus, REQUEUE_AFTER_INPUT_STATUSES, refreshApplyRunCounts, resumeParentAutopilotRuns } from '@/lib/apply/run';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -79,7 +80,7 @@ export async function POST(req: Request) {
         { status: 409 },
       );
     }
-    console.error('Resolve waitpoint failed:', error);
+    logger.error('Resolve waitpoint failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json({ success: false, error: 'Failed to resolve waitpoint' }, { status: 500 });
   }
 }

@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { getBotToken } from '@/lib/telegram';
 import { handleTelegramUpdateDurably } from '@/lib/telegram-update-dedup';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -29,7 +30,7 @@ export async function POST(req: Request) {
     });
     const data = await res.json().catch(() => ({ ok: false, result: [] })) as { ok: boolean; description?: string; result: { update_id: number }[] };
     if (!data.ok || !Array.isArray(data.result)) {
-      console.error('[telegram-poll] Telegram rejected getUpdates:', res.status, data.description ?? 'invalid response');
+      logger.error('[telegram-poll] Telegram rejected getUpdates:', { status: res.status, description: data.description ?? 'invalid response' });
       return NextResponse.json({ ok: false, processed: 0, error: data.description ?? `Telegram HTTP ${res.status}` }, { status: 502 });
     }
 
@@ -39,7 +40,7 @@ export async function POST(req: Request) {
         await handleTelegramUpdateDurably(update);
         lastUpdateId = Math.max(lastUpdateId, update.update_id);
       } catch (e) {
-        console.error('[telegram-poll] update handler failed:', e instanceof Error ? e.message : e);
+        logger.error('[telegram-poll] update handler failed:', { error: e instanceof Error ? e.message : String(e) });
       }
     }
 
@@ -47,7 +48,7 @@ export async function POST(req: Request) {
   } catch (e) {
     const cause = e instanceof Error && e.cause instanceof Error ? e.cause.message : '';
     const message = [e instanceof Error ? e.message : String(e), cause].filter(Boolean).join(': ');
-    console.error('[telegram-poll] Telegram fetch failed:', message);
+    logger.error('[telegram-poll] Telegram fetch failed:', { error: message });
     return NextResponse.json({ ok: false, processed: 0, error: message }, { status: 502 });
   }
 }

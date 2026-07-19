@@ -1,5 +1,6 @@
 import { checkWorkerAuth } from './worker-auth';
 import { setOperator } from './tenant';
+import { logger } from '@/lib/logger';
 
 export interface WorkerHealthPrisma {
   applyTask: {
@@ -51,10 +52,7 @@ export async function getWorkerHealth(
     const inFlight = parseNumberState(inFlightRow?.value ?? null) ?? 0;
     return Response.json({ ok: true, db: 'connected', queueDepth, inFlight });
   } catch (e) {
-    console.error(
-      'worker health GET failed:',
-      e instanceof Error ? e.message : e,
-    );
+    logger.error('worker health GET failed:', { error: e instanceof Error ? e.message : String(e) });
     return Response.json(
       { ok: false, db: 'unreachable', reason: 'failed to read task state' },
       { status: 503 },
@@ -108,10 +106,7 @@ export async function getWorkerMetrics(
       ),
     });
   } catch (e) {
-    console.error(
-      'worker metrics GET failed:',
-      e instanceof Error ? e.message : e,
-    );
+    logger.error('worker metrics GET failed:', { error: e instanceof Error ? e.message : String(e) });
     return Response.json(
       { success: false, error: 'Failed to read metrics' },
       { status: 500 },
@@ -155,10 +150,7 @@ export async function postWorkerMetrics(
 
     return Response.json({ success: true });
   } catch (e) {
-    console.error(
-      'worker metrics POST failed:',
-      e instanceof Error ? e.message : e,
-    );
+    logger.error('worker metrics POST failed:', { error: e instanceof Error ? e.message : String(e) });
     return Response.json(
       { success: false, error: 'Failed to save worker metrics' },
       { status: 500 },

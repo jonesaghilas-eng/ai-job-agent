@@ -3,6 +3,7 @@ import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
 import { confirmSubmittedWithGrant, type SubmissionEvidenceInput } from '@/lib/apply/submission';
 import { refreshApplyRunCounts } from '@/lib/apply/run';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -75,13 +76,13 @@ export async function POST(req: Request) {
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to confirm submission';
-    console.error('worker/submitted failed:', error);
+    logger.error('worker/submitted failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json({ success: false, error: message }, { status: 500 });
   }
   if (out === null) return NextResponse.json({ success: false, error: 'Unknown jobKey' }, { status: 404 });
 
   await Promise.all(out.applyRunIds.map((runId) => refreshApplyRunCounts(runId))).catch((error) => {
-    console.error('worker/submitted count projection refresh failed:', error);
+    logger.error('worker/submitted count projection refresh failed:', { error: error instanceof Error ? error.message : String(error) });
   });
   if (!out.ok) {
     return NextResponse.json(

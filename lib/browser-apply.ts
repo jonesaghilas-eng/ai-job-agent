@@ -1,4 +1,5 @@
 import { chromium } from 'playwright';
+import { logger } from '@/lib/logger';
 
 interface ApplicationData {
   url: string;
@@ -15,7 +16,7 @@ interface ApplicationData {
  * This is intended for local usage or with an external Browserless service.
  */
 export async function autoApply(data: ApplicationData): Promise<{ success: boolean; message: string }> {
-  console.log("Starting browser automation for:", data.url);
+  logger.info('Starting browser automation for:', { url: data.url });
 
   let browser: Awaited<ReturnType<typeof chromium.launch>> | null = null;
   try {
@@ -56,14 +57,14 @@ export async function autoApply(data: ApplicationData): Promise<{ success: boole
     // const submitBtn = page.locator('button[type="submit"], button:has-text("Apply"), button:has-text("Submit")').first();
     // await submitBtn.click();
     
-    console.log("Form filled. Awaiting manual review in browser or uncomment submit to automate.");
+    logger.info('Form filled. Awaiting manual review in browser or uncomment submit to automate.');
     
     await page.waitForTimeout(5000); // Wait to observe the result
 
     return { success: true, message: "Application automation completed." };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.error("Browser apply failed:", error);
+    logger.error('Browser apply failed:', { error: message });
     return { success: false, message: `Failed: ${message}` };
   } finally {
     // Always release the browser, even on error, to avoid leaking instances.

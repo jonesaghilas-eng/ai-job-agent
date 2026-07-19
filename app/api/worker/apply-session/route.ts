@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
 import { getAllApplySessionCookies } from '@/lib/apply-session';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -24,7 +25,7 @@ export async function GET(req: Request) {
     const cookies = await withJobOwner(jobKey, (userId) => getAllApplySessionCookies(userId));
     return NextResponse.json({ success: true, cookies: cookies ?? [] });
   } catch (e) {
-    console.error('worker/apply-session failed:', e instanceof Error ? e.message : e);
+    logger.error('worker/apply-session failed:', { error: e instanceof Error ? e.message : String(e) });
     return NextResponse.json({ success: true, cookies: [] });
   }
 }

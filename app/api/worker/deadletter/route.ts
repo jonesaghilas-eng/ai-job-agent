@@ -6,6 +6,7 @@ import { recordEvent, JobEventType } from '@/lib/events';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -68,7 +69,7 @@ export async function POST(req: Request) {
       });
     });
   } catch (e) {
-    console.error('worker/deadletter failed:', e instanceof Error ? e.message : e);
+    logger.error('worker/deadletter failed:', { error: e instanceof Error ? e.message : String(e) });
     return NextResponse.json({ success: false, error: 'failed to record' }, { status: 500 });
   }
   return NextResponse.json({ success: true });
