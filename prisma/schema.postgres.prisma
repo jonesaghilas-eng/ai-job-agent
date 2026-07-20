@@ -236,18 +236,24 @@ model DeliveryOutbox {
 // are a subscriber (lib/notify.ts), never a driver. Resolve is state-guarded:
 // OPEN -> RESOLVED only, so a resolve after expiry can't double-resume a run.
 model Waitpoint {
-  id          String    @id @default(uuid())
-  user_id     String    @default("") // tenant owner
-  job_key     String
-  kind        String // APPROVE_DRAFT | ANSWER_QUESTION | SOLVE_CAPTCHA | CONFIRM_SUBMIT
-  prompt      Json
-  status      String    @default("OPEN") // OPEN | RESOLVED | EXPIRED
-  resolution  Json?
-  created_at  DateTime  @default(now())
-  resolved_at DateTime?
-  expires_at  DateTime?
+  id               String    @id @default(uuid())
+  user_id          String    @default("") // tenant owner
+  job_key          String
+  kind             String // APPROVE_DRAFT | ANSWER_QUESTION | SOLVE_CAPTCHA | CONFIRM_SUBMIT
+  prompt           Json
+  status           String    @default("OPEN") // OPEN | RESOLVED | EXPIRED
+  resolution       Json?
+  created_at       DateTime  @default(now())
+  resolved_at      DateTime?
+  expires_at       DateTime?
+  reason_code      String    @default("")
+  scope_type       String    @default("JOB")
+  scope_key        String    @default("")
+  resource_hash    String    @default("")
+  occurrence_count Int       @default(1)
 
   @@index([status, created_at])
+  @@index([user_id, status, reason_code, scope_key])
   @@index([job_key])
   @@index([user_id])
 }
@@ -300,10 +306,10 @@ model SubmissionEvidence {
   collected_at    DateTime         @default(now())
   created_at      DateTime         @default(now())
 
+  @@unique([user_id, intent_id, evidence_hash])
   @@index([intent_id])
   @@index([grant_id, strength])
   @@index([user_id])
-  @@unique([user_id, intent_id, evidence_hash])
 }
 
 model SideEffectGrant {
@@ -393,30 +399,30 @@ model ApplyRun {
 }
 
 model ApplyTask {
-  id                 String    @id @default(uuid())
-  user_id            String    @default("") // tenant owner
-  apply_run_id       String
-  applyRun           ApplyRun  @relation(fields: [apply_run_id], references: [id], onDelete: Cascade)
-  job_id             String
-  status             String    @default("QUEUED") // QUEUED | PREPARING | BROWSER_RUNNING | RETRY_SCHEDULED | BLOCKED_HUMAN | SUBMIT_UNVERIFIED | SUBMITTED_VERIFIED | FAILED | SKIPPED
-  phase              String?
-  provider           String?
-  attempt_count      Int       @default(0)
-  cancel_epoch       Int       @default(0)
-  attempt_phase      String?
-  phase_attempt_count Int      @default(0)
-  phase_started_at   DateTime?
-  phase_deadline_at  DateTime?
-  last_progress_at   DateTime?
-  next_attempt_at    DateTime?
-  lease_until        DateTime?
-  worker_id          String?
-  live_view_url      String?
-  browser_session_id String?
-  stage_report       Json?
-  last_error         String?
-  created_at         DateTime  @default(now())
-  updated_at         DateTime  @updatedAt
+  id                  String    @id @default(uuid())
+  user_id             String    @default("") // tenant owner
+  apply_run_id        String
+  applyRun            ApplyRun  @relation(fields: [apply_run_id], references: [id], onDelete: Cascade)
+  job_id              String
+  status              String    @default("QUEUED") // QUEUED | PREPARING | BROWSER_RUNNING | RETRY_SCHEDULED | BLOCKED_HUMAN | SUBMIT_UNVERIFIED | SUBMITTED_VERIFIED | FAILED | SKIPPED
+  phase               String?
+  provider            String?
+  attempt_count       Int       @default(0)
+  cancel_epoch        Int       @default(0)
+  attempt_phase       String?
+  phase_attempt_count Int       @default(0)
+  phase_started_at    DateTime?
+  phase_deadline_at   DateTime?
+  last_progress_at    DateTime?
+  next_attempt_at     DateTime?
+  lease_until         DateTime?
+  worker_id           String?
+  live_view_url       String?
+  browser_session_id  String?
+  stage_report        Json?
+  last_error          String?
+  created_at          DateTime  @default(now())
+  updated_at          DateTime  @updatedAt
 
   externalAgentRuns ExternalAgentRun[]
 
@@ -470,6 +476,7 @@ model ExternalAgentRun {
 model AutopilotRun {
   id                   String           @id @default(uuid())
   user_id              String           @default("")
+  run_type             String           @default("LEGACY") // DISCOVERY | APPLICATION | LEGACY
   status               String           @default("PLANNING") // PLANNING | RUNNING | PAUSED | COMPLETED | CANCELLED | FAILED_SYSTEM
   goal                 String
   instructions         String?
@@ -492,7 +499,7 @@ model AutopilotRun {
   applyRuns            ApplyRun[]
   evaluationTasks      EvaluationTask[]
 
-  @@index([user_id, status, created_at])
+  @@index([user_id, run_type, status, created_at])
   @@index([deadline_at])
 }
 
@@ -562,6 +569,63 @@ model CandidateAnswer {
 
   @@unique([user_id, key])
   @@index([user_id, verified])
+}
+
+model CandidateProfileSnapshot {
+  id              String    @id @default(uuid())
+  user_id         String
+  version         Int
+  fact_hash       String
+  preference_hash String
+  snapshot_hash   String
+  facts           Json
+  preferences     Json
+  status          String    @default("ACTIVE")
+  created_at      DateTime  @default(now())
+  activated_at    DateTime  @default(now())
+  superseded_at   DateTime?
+
+  @@unique([user_id, version])
+  @@unique([user_id, snapshot_hash])
+  @@index([user_id, status, created_at])
+}
+
+model JobAssessment {
+  id                  String    @id @default(uuid())
+  user_id             String
+  job_id              String
+  autopilot_run_id    String
+  profile_snapshot_id String
+  job_content_hash    String
+  scorer_version      String
+  input_hash          String
+  assessment          Json
+  score               Float
+  quality_score       Float
+  confidence          Float
+  legitimacy_risk     String
+  decision            String    @default("SCORED")
+  invalidated_at      DateTime?
+  created_at          DateTime  @default(now())
+  updated_at          DateTime  @updatedAt
+
+  @@unique([user_id, autopilot_run_id, job_id, input_hash])
+  @@index([user_id, autopilot_run_id, decision])
+  @@index([job_id, created_at])
+}
+
+model ShortlistEntry {
+  id               String   @id @default(uuid())
+  user_id          String
+  discovery_run_id String
+  job_id           String
+  assessment_id    String
+  status           String   @default("SHORTLISTED")
+  created_at       DateTime @default(now())
+  updated_at       DateTime @updatedAt
+
+  @@unique([user_id, discovery_run_id, job_id])
+  @@index([user_id, status, created_at])
 }
 
 // Operational truth. Readiness is based on a fresh successful heartbeat, not
@@ -753,34 +817,34 @@ model SourceRun {
 }
 
 model SourceCursorState {
-  id              String   @id @default(uuid())
-  user_id         String   @default("")
+  id              String    @id @default(uuid())
+  user_id         String    @default("")
   source          String
   scope_id        String
   query_key       String
   cursor          String?
-  exhausted       Boolean  @default(false)
+  exhausted       Boolean   @default(false)
   last_success_at DateTime?
-  created_at      DateTime @default(now())
-  updated_at      DateTime @updatedAt
+  created_at      DateTime  @default(now())
+  updated_at      DateTime  @updatedAt
 
   @@unique([user_id, source, scope_id, query_key])
   @@index([user_id, source, exhausted])
 }
 
 model SourceCircuitState {
-  id                   String   @id @default(uuid())
-  user_id              String   @default("")
+  id                   String    @id @default(uuid())
+  user_id              String    @default("")
   source               String
-  state                String   @default("CLOSED")
-  consecutive_failures Int      @default(0)
+  state                String    @default("CLOSED")
+  consecutive_failures Int       @default(0)
   retry_at             DateTime?
   probe_lease_until    DateTime?
   last_error_code      String?
   last_success_at      DateTime?
   last_failure_at      DateTime?
-  created_at           DateTime @default(now())
-  updated_at           DateTime @updatedAt
+  created_at           DateTime  @default(now())
+  updated_at           DateTime  @updatedAt
 
   @@unique([user_id, source])
   @@index([state, retry_at])

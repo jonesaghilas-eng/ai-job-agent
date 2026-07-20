@@ -55,12 +55,12 @@ test('browser mutation security rejects cross-site and missing origins', () => {
   assert.deepEqual(checkBrowserMutationSecurity(missingOrigin), { ok: false, reason: 'ORIGIN_MISMATCH' });
 });
 
-test('browser mutation security accepts exact paired-device and authenticated native origins', () => {
-  const paired = new Request('https://nexus.test/api/profile', {
+test('browser mutation security accepts exact same-origin and authenticated native origins', () => {
+  const sameOrigin = new Request('https://nexus.test/api/profile', {
     method: 'POST',
     headers: { host: 'nexus.test', origin: 'https://nexus.test', 'sec-fetch-site': 'same-origin' },
   });
-  assert.deepEqual(checkBrowserMutationSecurity(paired), { ok: true });
+  assert.deepEqual(checkBrowserMutationSecurity(sameOrigin), { ok: true });
 
   const native = new Request('http://127.0.0.1:3210/api/profile', {
     method: 'POST',
@@ -73,4 +73,3 @@ test('worker bearer is independent from desktop bootstrap', () => {
   assert.equal(workerBearerStatus(new Headers({ authorization: 'Bearer worker-channel-secret' })), 'VALID');
   assert.equal(workerBearerStatus(new Headers({ authorization: `Bearer ${bootstrap}` })), 'INVALID');
 });
-

@@ -40,7 +40,10 @@ function hydrate(key: string, value: unknown): void {
     try {
       fn(value);
     } catch (e) {
-      log.error(`[worker-state] hydration failed for ${key}:`, { error: e instanceof Error ? e.message : String(e) });
+      log.error({
+        message: `hydration failed for ${key}`,
+        error: e instanceof Error ? e.message : String(e),
+      });
     }
   }
 }

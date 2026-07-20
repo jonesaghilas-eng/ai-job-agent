@@ -2,7 +2,7 @@
 # Source this file after runtime.env. Explicit test/development values win, but
 # the packaged desktop runtime always replaces them from Keychain.
 
-NEXUS_KEYCHAIN_SERVICE="com.nexus.desktop.secret"
+NEXUS_KEYCHAIN_SERVICE="${NEXUS_KEYCHAIN_SERVICE:-com.nexus.desktop.secret}"
 NEXUS_SECRET_NAMES=(
   WORKER_SECRET APP_ENCRYPTION_KEY NEXUS_DESKTOP_BOOTSTRAP_TOKEN NEXUS_SESSION_SECRET
   GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET AI_GATEWAY_API_KEY

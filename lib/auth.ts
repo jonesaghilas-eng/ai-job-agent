@@ -1,8 +1,6 @@
 import type { User } from '@prisma/client';
-import { cookies, headers } from 'next/headers';
+import { headers } from 'next/headers';
 import { prisma } from './db';
-import { findActiveDeviceSession, touchActiveDeviceSession } from './device-auth';
-import { DEVICE_COOKIE, verifyDeviceSession } from './device-session';
 import { LOCAL_USER_EMAIL, LOCAL_USER_NAME } from './local-mode';
 import { hasValidDesktopBootstrap, workerBearerStatus } from './request-security';
 import { setTenant } from './tenant';
@@ -27,27 +25,15 @@ async function configuredDesktopOwner(): Promise<User> {
   });
 }
 
-async function pairedDeviceUser(cookieValue: string | undefined): Promise<User | null> {
-  const session = verifyDeviceSession(cookieValue);
-  if (!session) return null;
-  const active = await findActiveDeviceSession(session);
-  if (!active) return null;
-  const user = await prisma.user.findUnique({ where: { id: active.userId } });
-  if (!user) return null;
-  await touchActiveDeviceSession(active);
-  return user;
-}
-
 /**
  * Resolve the authenticated local tenant. Loopback is deliberately not an
- * identity. The only accepted channels are the native Keychain bootstrap, an
- * active database-backed v2 device session, or the worker bearer channel.
+ * identity. Single-user v1 accepts only the native Keychain bootstrap or the
+ * independent worker bearer channel. Remote/device sessions remain disabled.
  */
 export async function getCurrentUser(): Promise<User> {
   let requestHeaders: Awaited<ReturnType<typeof headers>>;
-  let cookieStore: Awaited<ReturnType<typeof cookies>>;
   try {
-    [requestHeaders, cookieStore] = await Promise.all([headers(), cookies()]);
+    requestHeaders = await headers();
   } catch {
     throw new AuthenticationError();
   }
@@ -55,8 +41,6 @@ export async function getCurrentUser(): Promise<User> {
   let user: User | null = null;
   if (hasValidDesktopBootstrap(requestHeaders) || workerBearerStatus(requestHeaders) === 'VALID') {
     user = await configuredDesktopOwner();
-  } else {
-    user = await pairedDeviceUser(cookieStore.get(DEVICE_COOKIE)?.value);
   }
 
   if (!user) throw new AuthenticationError();
@@ -72,4 +56,3 @@ export async function getCurrentUserOrNull(): Promise<User | null> {
     return null;
   }
 }
-

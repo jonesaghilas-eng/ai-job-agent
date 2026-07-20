@@ -4,7 +4,7 @@ import { runObject } from './ai';
 import { resolveLlmForUser } from './ai-tasks';
 import { prisma } from './db';
 import { parsePreferences, sanitizePreferences } from './preferences';
-import { createNode, deleteNode, getProfileNodes, ProfileKind } from './profile';
+import { clearProfileNodeCache, ProfileKind } from './profile';
 import {
   externalModelCandidateSnapshot,
   syncCandidateMemory,
@@ -35,9 +35,21 @@ const splitList = (s?: string): string[] =>
     .map((x) => x.trim())
     .filter(Boolean);
 
-function parseSalary(s?: string): number | null {
-  const digits = clean(s).replace(/[^\d]/g, '');
-  return digits ? Number(digits) : null;
+export function parseSalary(s?: string): number | null {
+  const match = clean(s).toLowerCase().replace(/\s/g, '').match(/(\d+(?:[.,]\d+)?)\s*(k|tusen)?/);
+  if (!match) return null;
+  const value = Number(match[1].replace(',', '.'));
+  if (!Number.isFinite(value)) return null;
+  const abbreviated = Boolean(match[2]) || (value < 1_000 && /(?:^|\d)k(?:\b|$)/.test(clean(s).toLowerCase()));
+  return Math.round(value * (abbreviated ? 1_000 : 1));
+}
+
+export function parseRemoteMode(s?: string): 'any' | 'remote' | 'hybrid' | 'onsite' {
+  const value = clean(s).toLowerCase();
+  if (/hybrid|blandat|både.*distans|distans.*kontor/.test(value)) return 'hybrid';
+  if (/distans|remote|hemifrån/.test(value)) return 'remote';
+  if (/på plats|on.?site|kontor/.test(value)) return 'onsite';
+  return 'any';
 }
 
 /**
@@ -48,17 +60,16 @@ function parseSalary(s?: string): number | null {
  */
 export async function saveIntake(user: User, answers: IntakeAnswers): Promise<void> {
   const current = parsePreferences(user.preferences_json);
-  const remote = /distans|remote/i.test(answers.remote_pref || '')
-    ? true
-    : /på plats|on.?site|kontor/i.test(answers.remote_pref || '')
-      ? false
-      : current.remote;
+  const parsedRemote = parseRemoteMode(answers.remote_pref);
+  const remote = parsedRemote === 'any' ? current.remote : parsedRemote;
   const prefs = sanitizePreferences(
     {
       current_role: clean(answers.current_role),
       queries: splitList(answers.desired_roles), // later refined by synthesizeStrategy
       locations: splitList(answers.location),
-      seniority: clean(answers.seniority) ? [clean(answers.seniority)] : current.seniority,
+      seniority: clean(answers.desired_level || answers.seniority)
+        ? [clean(answers.desired_level || answers.seniority)]
+        : current.seniority,
       languages: splitList(answers.languages),
       industries: splitList(answers.industries_target),
       exclude_keywords: splitList(answers.dealbreakers),
@@ -73,13 +84,6 @@ export async function saveIntake(user: User, answers: IntakeAnswers): Promise<vo
     },
     current,
   );
-  await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(prefs) } });
-
-  const existing = await getProfileNodes(user.id);
-  await Promise.all(
-    existing.filter((n) => n.source === ONBOARDING_SOURCE).map((n) => deleteNode(user.id, n.id)),
-  );
-
   const specs: Array<{ kind: ProfileKind; key: string; text?: string }> = [
     { kind: ProfileKind.FACT, key: 'Current role', text: answers.current_role },
     { kind: ProfileKind.FACT, key: 'Industries background', text: answers.industries_background },
@@ -97,12 +101,6 @@ export async function saveIntake(user: User, answers: IntakeAnswers): Promise<vo
     { kind: ProfileKind.CONSTRAINT, key: 'Must NOT claim', text: answers.must_not_claim },
     { kind: ProfileKind.ANSWER, key: 'Other context', text: answers.elaboration },
   ];
-  for (const s of specs) {
-    if (clean(s.text)) {
-      await createNode({ userId: user.id, kind: s.kind, key: s.key, text: clean(s.text), source: ONBOARDING_SOURCE });
-    }
-  }
-
   // The intake form is an explicit user confirmation, so its factual fields
   // may enter canonical memory as verified truth. Preference-only answers stay
   // in Preferences and free-form context never becomes an application fact.
@@ -122,18 +120,46 @@ export async function saveIntake(user: User, answers: IntakeAnswers): Promise<vo
     { key: 'salary_expectation', value: answers.salary },
     { key: 'languages', value: answers.languages },
   ];
-  await Promise.all(
-    confirmedFacts
-      .filter((fact) => clean(fact.value))
-      .map((fact) => upsertCandidateFact({
+  const presentFacts = confirmedFacts.filter((fact) => clean(fact.value));
+  await prisma.$transaction(async (tx) => {
+    await tx.user.update({
+      where: { id: user.id },
+      data: { preferences_json: JSON.stringify(prefs) },
+    });
+    await tx.profileNode.deleteMany({
+      where: { user_id: user.id, source: ONBOARDING_SOURCE },
+    });
+    const nodes = specs
+      .filter((spec) => clean(spec.text))
+      .map((spec) => ({
+        user_id: user.id,
+        kind: spec.kind,
+        key: spec.key,
+        value: { text: clean(spec.text) },
+        source: ONBOARDING_SOURCE,
+      }));
+    if (nodes.length) await tx.profileNode.createMany({ data: nodes });
+
+    const presentKeys = presentFacts.map((fact) => fact.key);
+    await tx.candidateFact.deleteMany({
+      where: {
+        user_id: user.id,
+        source: 'onboarding_manual',
+        ...(presentKeys.length ? { key: { notIn: presentKeys } } : {}),
+      },
+    });
+    for (const fact of presentFacts) {
+      await upsertCandidateFact({
         userId: user.id,
         key: fact.key,
         value: clean(fact.value),
         source: 'onboarding_manual',
         verified: true,
         confidence: 1,
-      })),
-  );
+      }, tx);
+    }
+  });
+  clearProfileNodeCache();
 }
 
 const strategySchema = z.object({

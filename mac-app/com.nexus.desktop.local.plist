@@ -25,6 +25,8 @@
     <string>__NEXUS_AGENT_CRON_LABEL__</string>
     <key>NEXUS_ISOLATED_RUNTIME</key>
     <string>__NEXUS_ISOLATED_RUNTIME__</string>
+    <key>NEXUS_KEYCHAIN_SERVICE</key>
+    <string>__NEXUS_KEYCHAIN_SERVICE__</string>
     <key>AUTO_SOURCE_ENABLED</key>
     <string>__AUTO_SOURCE_ENABLED__</string>
     <key>AUTO_TRIGGER_EVERY_MS</key>

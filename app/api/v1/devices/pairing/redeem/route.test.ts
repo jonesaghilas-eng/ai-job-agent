@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { POST } from './route';
 
-test('pairing redeem rejects insecure non-loopback transport before reading a token', async () => {
+test('pairing redeem is disabled for remote single-user v1', async () => {
   const response = await POST(new Request('http://100.64.0.10:3210/api/v1/devices/pairing/redeem', {
     method: 'POST',
     headers: {
@@ -13,11 +13,11 @@ test('pairing redeem rejects insecure non-loopback transport before reading a to
     },
     body: JSON.stringify({ token: 'a'.repeat(43) }),
   }));
-  assert.equal(response.status, 426);
-  assert.equal((await response.json()).error, 'HTTPS_REQUIRED');
+  assert.equal(response.status, 410);
+  assert.equal((await response.json()).error, 'REMOTE_PAIRING_NOT_SUPPORTED_IN_SINGLE_USER_V1');
 });
 
-test('pairing redeem validates token type and size without throwing', async () => {
+test('pairing redeem stays disabled on loopback', async () => {
   const response = await POST(new Request('http://127.0.0.1:3210/api/v1/devices/pairing/redeem', {
     method: 'POST',
     headers: {
@@ -28,6 +28,5 @@ test('pairing redeem validates token type and size without throwing', async () =
     },
     body: JSON.stringify({ token: 1234, deviceName: 99 }),
   }));
-  assert.equal(response.status, 400);
+  assert.equal(response.status, 410);
 });
-

@@ -70,7 +70,7 @@ export type CsrfCheck = { ok: true } | { ok: false; reason: string };
  * Enforce browser mutation provenance. Machine channels (worker/webhooks) are
  * authenticated separately and must not call this helper. Unsafe native calls
  * are bound to the nexus:// origin asserted by the Keychain-authenticated host;
- * paired devices must supply an exact same-origin Origin header.
+ * any future browser channel must supply an exact same-origin Origin header.
  */
 export function checkBrowserMutationSecurity(
   request: Request,

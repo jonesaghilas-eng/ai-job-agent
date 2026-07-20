@@ -41,12 +41,31 @@ enum RuntimeEnvironment {
 
   static let localBaseURL = URL(string: "http://127.0.0.1:\(localPort)")!
 
+  static let keychainService = setting(
+    environment: "NEXUS_KEYCHAIN_SERVICE",
+    infoKey: "NexusKeychainService"
+  ) ?? "com.nexus.desktop.secret"
+
+  /// Development verification may receive one disposable bootstrap capability
+  /// through an inherited pipe. Release Info.plist files never contain this
+  /// key, so production always uses Keychain directly.
+  static let verificationBootstrapFileDescriptor: Int32? = {
+    guard launchLabel != "com.nexus.desktop.local",
+          let value = Bundle.main.object(
+            forInfoDictionaryKey: "NexusVerificationBootstrapFileDescriptor"
+          ) as? NSNumber,
+          (3...1_024).contains(value.intValue)
+    else { return nil }
+    return value.int32Value
+  }()
+
   static var recoveryProcessEnvironment: [String: String] {
     var environment = processEnvironment
     environment["NEXUS_STATE_DIR"] = stateDirectoryURL.path
     environment["NEXUS_LOCAL_PORT"] = String(localPort)
     environment["NEXUS_LAUNCH_LABEL"] = launchLabel
     environment["NEXUS_AGENT_CRON_LABEL"] = cronLabel
+    environment["NEXUS_KEYCHAIN_SERVICE"] = keychainService
     if launchLabel != "com.nexus.desktop.local" {
       environment["NEXUS_ISOLATED_RUNTIME"] = "true"
     }

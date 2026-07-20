@@ -15,6 +15,7 @@ import { canonicalJobUrl, contentHash as sourceContentHash } from '@/lib/sources
 import {
   buildAiSearchPlan,
   buildStrategy,
+  PROMPTS,
   resolveLlmForUser,
   scoreJobsBatch,
 } from '@/lib/ai-tasks';
@@ -43,6 +44,11 @@ import {
   policyHash as hashAutonomyPolicy,
 } from '@/lib/autonomy/policy';
 import { stockholmBudgetWindow } from '@/lib/budget';
+import {
+  assessmentJobContentHash,
+  ensureActiveCandidateProfileSnapshot,
+  jobAssessmentInputHash,
+} from '@/lib/assessment-snapshots';
 
 export const AutopilotRunStatus = {
   PLANNING: 'PLANNING',
@@ -62,6 +68,13 @@ export const EvaluationTaskStatus = {
   FAILED: 'FAILED',
   SKIPPED: 'SKIPPED',
 } as const;
+
+export const AutopilotRunType = {
+  DISCOVERY: 'DISCOVERY',
+  APPLICATION: 'APPLICATION',
+  LEGACY: 'LEGACY',
+} as const;
+export type AutopilotRunType = (typeof AutopilotRunType)[keyof typeof AutopilotRunType];
 
 type SelectionPolicy = {
   minScore: number;
@@ -86,6 +99,7 @@ type StrategyState = IntelligentSearchPlan & {
 };
 
 type CreateAutopilotInput = {
+  runType?: Exclude<AutopilotRunType, 'LEGACY'>;
   goal?: string;
   instructions?: string;
   durationMinutes?: number;
@@ -172,6 +186,12 @@ export async function createAutopilotRun(user: User, input: CreateAutopilotInput
   const durationMinutes = clamp(Number(input.durationMinutes ?? 60), 1, 8 * 60);
   const deadline = input.deadlineAt ?? new Date(Date.now() + durationMinutes * 60_000);
   const manualJobIds = [...new Set((input.jobIds ?? []).filter(Boolean))];
+  const runType = input.runType ?? (manualJobIds.length
+    ? AutopilotRunType.APPLICATION
+    : AutopilotRunType.DISCOVERY);
+  if (runType === AutopilotRunType.APPLICATION && manualJobIds.length === 0) {
+    throw new Error('APPLICATION_JOBS_REQUIRED');
+  }
   const policy: SelectionPolicy = {
     minScore: Math.max(
       autonomyPolicy.minScoreThreshold / 100,
@@ -181,7 +201,7 @@ export async function createAutopilotRun(user: User, input: CreateAutopilotInput
     minConfidence: clamp(Number(input.selectionPolicy?.minConfidence ?? 0.65), 0, 1),
     maxLegitimacyRisk: input.selectionPolicy?.maxLegitimacyRisk === 'medium' ? 'medium' : 'low',
     manualJobIds,
-    sourceMode: manualJobIds.length ? 'SELECTED_ONLY' : 'DISCOVER',
+    sourceMode: runType === AutopilotRunType.APPLICATION ? 'SELECTED_ONLY' : 'DISCOVER',
     autonomyPolicyVersion: autonomyPolicy.version,
     autonomyPolicyHash,
   };
@@ -190,12 +210,13 @@ export async function createAutopilotRun(user: User, input: CreateAutopilotInput
     const run = await tx.autopilotRun.create({
       data: {
         user_id: user.id,
-        goal: input.goal?.trim() || (manualJobIds.length ? 'Slutför valda ansökningar' : 'Hitta och slutför relevanta jobbansökningar'),
+        run_type: runType,
+        goal: input.goal?.trim() || (runType === AutopilotRunType.APPLICATION ? 'Förbered valda jobbansökningar' : 'Hitta och rangordna relevanta jobb'),
         instructions: input.instructions?.trim().slice(0, 4_000) || null,
         deadline_at: deadline,
         selection_policy: policy as unknown as Prisma.InputJsonValue,
         daily_verified_limit: clamp(
-          Number(input.dailyVerifiedLimit ?? 0),
+          Number(input.dailyVerifiedLimit ?? autonomyPolicy.maxDailySubmits),
           0,
           autonomyPolicy.maxDailySubmits,
         ),
@@ -223,16 +244,22 @@ export async function createAutopilotRun(user: User, input: CreateAutopilotInput
         params_json: JSON.stringify({ durable: true, policy }),
       },
     });
-    const applyRun = await tx.applyRun.create({
-      data: {
-        user_id: user.id,
-        autopilot_run_id: run.id,
-        status: 'RUNNING',
-        mode: 'FULL_AUTOPILOT',
-        speed_profile: 'AGGRESSIVE_HUMAN',
-        settings_json: JSON.stringify({ source: 'autopilot_run', autoSubmit: true }),
-      },
-    });
+    const applyRun = runType === AutopilotRunType.APPLICATION
+      ? await tx.applyRun.create({
+          data: {
+            user_id: user.id,
+            autopilot_run_id: run.id,
+            status: 'RUNNING',
+            mode: 'REVIEW_FIRST',
+            speed_profile: 'CAUTIOUS',
+            settings_json: JSON.stringify({
+              source: 'application_run',
+              autoSubmit: false,
+              enginesPrepareOnly: true,
+            }),
+          },
+        })
+      : null;
     if (manualJobIds.length) {
       const owned = await tx.job.findMany({
         where: { user_id: user.id, id: { in: manualJobIds } },
@@ -262,7 +289,7 @@ export async function createAutopilotRun(user: User, input: CreateAutopilotInput
     type: JobEventType.WORKER_STEP,
     eventCode: 'AUTOPILOT_CREATED',
     displayText: 'Autopilotuppdrag skapat',
-    payload: { goal: created.run.goal, deadlineAt: deadline.toISOString(), manualJobs: manualJobIds.length },
+    payload: { goal: created.run.goal, runType, deadlineAt: deadline.toISOString(), manualJobs: manualJobIds.length },
   });
   return getAutopilotRun(created.run.id, user.id);
 }
@@ -280,6 +307,9 @@ export async function enqueueJobsIntoAutopilotRun(
   const uniqueIds = [...new Set(jobIds.filter(Boolean))];
   const run = await prisma.autopilotRun.findFirst({ where: { id: runId } });
   if (!run) return { queued: 0, run: null };
+  if (run.run_type === AutopilotRunType.DISCOVERY && options.manualPriority !== false) {
+    throw new Error('DISCOVERY_RUN_CANNOT_APPLY');
+  }
   if (uniqueIds.length === 0) return { queued: 0, run: await getAutopilotRun(runId, run.user_id) };
   const owned = await prisma.job.findMany({
     where: { user_id: run.user_id, id: { in: uniqueIds } },
@@ -366,7 +396,26 @@ export async function getAutopilotRun(id: string, userId: string) {
     },
   }) : [];
   const jobById = new Map(jobs.map((job) => [job.id, job]));
-  const costs = await prisma.runCost.aggregate({ where: { user_id: userId, run_id: id }, _sum: { usd: true } });
+  const [costs, assessments, shortlistEntries] = await Promise.all([
+    prisma.runCost.aggregate({ where: { user_id: userId, run_id: id }, _sum: { usd: true } }),
+    prisma.jobAssessment.findMany({
+      where: { user_id: userId, autopilot_run_id: id },
+      orderBy: { created_at: 'asc' },
+    }),
+    run.run_type === AutopilotRunType.DISCOVERY
+      ? prisma.shortlistEntry.findMany({
+          where: { user_id: userId, discovery_run_id: id },
+          orderBy: { created_at: 'asc' },
+        })
+      : Promise.resolve([]),
+  ]);
+  const profileSnapshotIds = [...new Set(assessments.map((assessment) => assessment.profile_snapshot_id))];
+  const profileSnapshots = profileSnapshotIds.length > 0
+    ? await prisma.candidateProfileSnapshot.findMany({
+        where: { user_id: userId, id: { in: profileSnapshotIds } },
+        orderBy: { version: 'asc' },
+      })
+    : [];
   const counts = {
     evaluation: run.evaluationTasks.reduce<Record<string, number>>((acc, task) => {
       acc[task.status] = (acc[task.status] ?? 0) + 1;
@@ -381,6 +430,9 @@ export async function getAutopilotRun(id: string, userId: string) {
     ...run,
     spent_usd: costs._sum.usd ?? run.spent_usd,
     counts,
+    assessments,
+    shortlistEntries,
+    profileSnapshots,
     evaluationTasks: run.evaluationTasks.map((task) => ({ ...task, job: jobById.get(task.job_id) ?? null })),
     applyRuns: run.applyRuns.map((applyRun) => ({
       ...applyRun,
@@ -590,6 +642,39 @@ async function planRun(runId: string, user: User): Promise<void> {
   const prefs = parsePreferences(user.preferences_json);
   const policy = parsePolicy(run.selection_policy);
   const base = buildDeterministicSearchPlan(prefs);
+  if (run.run_type === AutopilotRunType.APPLICATION) {
+    const state: StrategyState = {
+      ...base,
+      cursor: {
+        queryIndex: 0,
+        offsets: {},
+        fetched: 0,
+        accepted: 0,
+        sourcingComplete: true,
+      },
+    };
+    const planned = await prisma.autopilotRun.updateMany({
+      where: {
+        id: run.id,
+        user_id: user.id,
+        status: AutopilotRunStatus.PLANNING,
+        cancel_epoch: run.cancel_epoch,
+      },
+      data: {
+        status: AutopilotRunStatus.RUNNING,
+        started_at: run.started_at ?? new Date(),
+        strategy_json: state as unknown as Prisma.InputJsonValue,
+      },
+    });
+    if (planned.count !== 1) throw new Error('AUTOPILOT_PLAN_LEASE_LOST');
+    await recordRunEvent({
+      runId: run.id,
+      type: JobEventType.WORKER_STEP,
+      eventCode: 'APPLICATION_QUEUE_READY',
+      displayText: 'Valda jobb är redo för bedömning och dokument',
+    });
+    return;
+  }
   const llm = await resolveLlmForUser(user);
   if (!llm) throw new Error('OPENROUTER_NOT_CONFIGURED');
   let plan: IntelligentSearchPlan = base;
@@ -651,7 +736,7 @@ async function sourceNextBatch(runId: string, user: User): Promise<number> {
   const run = await prisma.autopilotRun.findFirstOrThrow({ where: { id: runId, user_id: user.id } });
   const strategy = parseStrategy(run.strategy_json);
   if (!strategy || strategy.cursor.sourcingComplete) return 0;
-  if (run.daily_verified_limit > 0 && await verifiedToday(user.id) >= run.daily_verified_limit) {
+  if (run.run_type !== AutopilotRunType.DISCOVERY && run.daily_verified_limit > 0 && await verifiedToday(user.id) >= run.daily_verified_limit) {
     strategy.cursor.sourcingComplete = true;
     await prisma.autopilotRun.update({
       where: { id: run.id },
@@ -703,7 +788,7 @@ async function sourceNextBatch(runId: string, user: User): Promise<number> {
             ...(raw.externalId ? [{ source: raw.source, external_id: raw.externalId }] : []),
           ],
         },
-        select: { id: true },
+        select: { id: true, content_hash: true },
       });
       const data = {
         title: raw.title,
@@ -718,15 +803,40 @@ async function sourceNextBatch(runId: string, user: User): Promise<number> {
         canonical_url: canonicalUrl,
         content_hash: hash,
       };
-      const job = existing
-        ? await prisma.job.update({ where: { id: existing.id }, data })
-        : await prisma.job.create({
-          data: {
-            user_id: user.id,
-            ...data,
-            status: 'FETCHED',
-          },
-        });
+      const job = await prisma.$transaction(async (tx) => {
+        if (!existing) {
+          return tx.job.create({
+            data: {
+              user_id: user.id,
+              ...data,
+              status: 'FETCHED',
+            },
+          });
+        }
+        const updated = await tx.job.update({ where: { id: existing.id }, data });
+        if (existing.content_hash !== hash) {
+          const stale = await tx.jobAssessment.findMany({
+            where: {
+              user_id: user.id,
+              job_id: existing.id,
+              decision: { not: 'INVALIDATED' },
+            },
+            select: { id: true },
+          });
+          if (stale.length > 0) {
+            const staleIds = stale.map((assessment) => assessment.id);
+            await tx.jobAssessment.updateMany({
+              where: { id: { in: staleIds } },
+              data: { decision: 'INVALIDATED', invalidated_at: new Date() },
+            });
+            await tx.shortlistEntry.updateMany({
+              where: { assessment_id: { in: staleIds } },
+              data: { status: 'INVALIDATED' },
+            });
+          }
+        }
+        return updated;
+      });
       observed.push({ id: job.id, source: raw.source, created: !existing });
     }
     for (const job of observed) {
@@ -908,6 +1018,7 @@ async function evaluateScoreBatch(runId: string, user: User, workerId: string): 
   const policy = parsePolicy(run.selection_policy);
   try {
     await syncCandidateMemory(user);
+    const profileSnapshot = await ensureActiveCandidateProfileSnapshot(user);
     const facts = await externalModelCandidateSnapshot(user.id);
     if (facts.length === 0) throw new Error('VERIFIED_CANDIDATE_FACTS_REQUIRED');
     const factPrompt = facts
@@ -920,17 +1031,26 @@ async function evaluateScoreBatch(runId: string, user: User, workerId: string): 
       run.id,
       externalPreferenceSummary(parsePreferences(user.preferences_json)),
     );
+    const jobsById = new Map(jobs.map((job) => [job.id, job]));
     for (const task of tasks) {
       const assessment = assessments.get(task.job_id);
-      if (!assessment) {
-        await retryEvaluation(task, new Error('MODEL_OMITTED_JOB'));
+      const job = jobsById.get(task.job_id);
+      if (!assessment || !job) {
+        await retryEvaluation(task, new Error(!job ? 'JOB_NOT_FOUND' : 'MODEL_OMITTED_JOB'));
         continue;
       }
       const selected = shouldSelect(policy, task.job_id, assessment);
+      const jobContentHash = assessmentJobContentHash(job);
+      const inputHash = jobAssessmentInputHash({
+        jobContentHash,
+        profileSnapshotHash: profileSnapshot.snapshot_hash,
+        scorerVersion: PROMPTS.SCORE_V1,
+      });
       const committed = await prisma.$transaction(async (tx) => {
         const ownsLease = await claimEvaluationResult(tx, task, {
           status: EvaluationTaskStatus.COMPLETED,
           phase: selected ? 'SELECTED' : 'BELOW_POLICY',
+          input_hash: inputHash,
           result: assessment as unknown as Prisma.InputJsonValue,
           lease_until: null,
           worker_id: null,
@@ -941,7 +1061,93 @@ async function evaluateScoreBatch(runId: string, user: User, workerId: string): 
           where: { id: task.job_id },
           data: { score: assessment.score, status: selected ? 'RANKED' : 'SCORED', last_error: null },
         });
-        if (selected) {
+        const durableAssessment = await tx.jobAssessment.upsert({
+          where: {
+            user_id_autopilot_run_id_job_id_input_hash: {
+              user_id: user.id,
+              autopilot_run_id: run.id,
+              job_id: task.job_id,
+              input_hash: inputHash,
+            },
+          },
+          update: {
+            profile_snapshot_id: profileSnapshot.id,
+            job_content_hash: jobContentHash,
+            scorer_version: PROMPTS.SCORE_V1,
+            assessment: assessment as unknown as Prisma.InputJsonValue,
+            score: assessment.score,
+            quality_score: assessment.quality_score,
+            confidence: assessment.confidence,
+            legitimacy_risk: assessment.legitimacy_risk,
+            decision: selected ? 'SHORTLISTED' : 'REJECTED',
+            invalidated_at: null,
+          },
+          create: {
+            user_id: user.id,
+            job_id: task.job_id,
+            autopilot_run_id: run.id,
+            profile_snapshot_id: profileSnapshot.id,
+            job_content_hash: jobContentHash,
+            scorer_version: PROMPTS.SCORE_V1,
+            input_hash: inputHash,
+            assessment: assessment as unknown as Prisma.InputJsonValue,
+            score: assessment.score,
+            quality_score: assessment.quality_score,
+            confidence: assessment.confidence,
+            legitimacy_risk: assessment.legitimacy_risk,
+            decision: selected ? 'SHORTLISTED' : 'REJECTED',
+          },
+        });
+        const staleAssessments = await tx.jobAssessment.findMany({
+          where: {
+            user_id: user.id,
+            job_id: task.job_id,
+            id: { not: durableAssessment.id },
+            decision: { not: 'INVALIDATED' },
+          },
+          select: { id: true },
+        });
+        if (staleAssessments.length > 0) {
+          const staleIds = staleAssessments.map((row) => row.id);
+          await tx.jobAssessment.updateMany({
+            where: { id: { in: staleIds } },
+            data: { decision: 'INVALIDATED', invalidated_at: new Date() },
+          });
+          await tx.shortlistEntry.updateMany({
+            where: { assessment_id: { in: staleIds } },
+            data: { status: 'INVALIDATED' },
+          });
+        }
+        if (run.run_type === AutopilotRunType.DISCOVERY) {
+          if (selected) {
+            await tx.shortlistEntry.upsert({
+              where: {
+                user_id_discovery_run_id_job_id: {
+                  user_id: user.id,
+                  discovery_run_id: run.id,
+                  job_id: task.job_id,
+                },
+              },
+              update: {
+                assessment_id: durableAssessment.id,
+                status: 'SHORTLISTED',
+              },
+              create: {
+                user_id: user.id,
+                discovery_run_id: run.id,
+                job_id: task.job_id,
+                assessment_id: durableAssessment.id,
+                status: 'SHORTLISTED',
+              },
+            });
+          } else {
+            await tx.shortlistEntry.updateMany({
+              where: { discovery_run_id: run.id, job_id: task.job_id },
+              data: { status: 'REJECTED' },
+            });
+          }
+        }
+        if (selected && run.run_type !== AutopilotRunType.DISCOVERY) {
           await tx.evaluationTask.upsert({
             where: { autopilot_run_id_job_id_kind: { autopilot_run_id: run.id, job_id: task.job_id, kind: 'BUILD_STRATEGY' } },
             update: {},
@@ -1154,13 +1360,25 @@ async function evaluateDraft(runId: string, user: User, workerId: string): Promi
       return true;
     });
     if (!committed) return 0;
-    if (job.apply_method === 'FORM' || job.apply_method === 'EXTERNAL') {
+    const applyRun = await prisma.applyRun.findFirstOrThrow({
+      where: { user_id: user.id, autopilot_run_id: runId },
+      orderBy: { started_at: 'asc' },
+    });
+    const applySettings = (() => {
+      try {
+        return JSON.parse(applyRun.settings_json || '{}') as Record<string, unknown>;
+      } catch {
+        return {};
+      }
+    })();
+    if (applySettings.autoSubmit !== true) {
+      await prisma.evaluationTask.updateMany({
+        where: { id: task.id, status: EvaluationTaskStatus.COMPLETED },
+        data: { phase: 'APPLICATION_READY_FOR_REVIEW' },
+      });
+    } else if (job.apply_method === 'FORM' || job.apply_method === 'EXTERNAL') {
       await queueBrowserApplication(user.id, runId, job);
     } else {
-      const applyRun = await prisma.applyRun.findFirstOrThrow({
-        where: { user_id: user.id, autopilot_run_id: runId, status: 'RUNNING' },
-        orderBy: { started_at: 'asc' },
-      });
       const email = await executeAutonomousEmailApplication({
         user,
         job,
@@ -1184,7 +1402,21 @@ async function evaluateDraft(runId: string, user: User, workerId: string): Promi
       });
     }
     await prisma.agentRun.updateMany({ where: { autopilot_run_id: runId, status: 'RUNNING' }, data: { jobs_ranked: { increment: 1 }, cursor_state: JSON.stringify({ phase: 'DRAFT', jobId: job.id }) } });
-    await recordRunEvent({ runId, jobKey: job.id, taskId: task.id, type: JobEventType.DRAFTED, eventCode: 'APPLICATION_DRAFT_READY', displayText: `Ansökan klar och köad för ${job.title}`, payload: { critiqueScore: critiqueWithProvenance.score, applyMethod: job.apply_method } });
+    await recordRunEvent({
+      runId,
+      jobKey: job.id,
+      taskId: task.id,
+      type: JobEventType.DRAFTED,
+      eventCode: 'APPLICATION_DRAFT_READY',
+      displayText: applySettings.autoSubmit === true
+        ? `Ansökan klar och köad för ${job.title}`
+        : `Ansökningsdokument klara för granskning: ${job.title}`,
+      payload: {
+        critiqueScore: critiqueWithProvenance.score,
+        applyMethod: job.apply_method,
+        prepareOnly: applySettings.autoSubmit !== true,
+      },
+    });
     return 1;
   } catch (error) {
     await retryEvaluation(task, error);
@@ -1298,10 +1530,13 @@ export async function advanceAutopilotRun(runId: string, workerId = 'autopilot-w
     if (run.status === AutopilotRunStatus.PLANNING) await planRun(run.id, user);
     const fresh = await prisma.autopilotRun.findUniqueOrThrow({ where: { id: run.id } });
     if (fresh.status !== AutopilotRunStatus.RUNNING) return { advanced: false, reason: fresh.status };
-    const sourced = await sourceNextBatch(run.id, user);
+    const sourced = fresh.run_type === AutopilotRunType.APPLICATION
+      ? 0
+      : await sourceNextBatch(run.id, user);
     const scored = await evaluateScoreBatch(run.id, user, workerId);
-    const strategized = await evaluateStrategy(run.id, user, workerId);
-    const drafted = await evaluateDraft(run.id, user, workerId);
+    const preparesApplications = fresh.run_type !== AutopilotRunType.DISCOVERY;
+    const strategized = preparesApplications ? await evaluateStrategy(run.id, user, workerId) : 0;
+    const drafted = preparesApplications ? await evaluateDraft(run.id, user, workerId) : 0;
     const completed = await finalizeRunIfDone(run.id);
     return { advanced: true, sourced, scored, strategized, drafted, completed };
   } catch (error) {

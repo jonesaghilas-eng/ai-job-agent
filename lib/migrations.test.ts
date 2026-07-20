@@ -43,6 +43,8 @@ test('apply-local-migrations creates a deterministic schema on a fresh database'
     assert.ok(migrations.includes('015_generic_side_effect_grants.sql'));
     assert.ok(migrations.includes('016_require_explicit_side_effect_consent.sql'));
     assert.ok(migrations.includes('017_tenant_contracts_and_job_snapshots.sql'));
+    assert.ok(migrations.includes('019_split_autopilot_run_types.sql'));
+    assert.ok(migrations.includes('020_waitpoint_deduplication.sql'));
 
     const indexes = sqlite(dbPath, 'SELECT name FROM sqlite_master WHERE type="index" AND tbl_name="ApplyTask";');
     assert.ok(indexes.includes('ApplyTask_one_active_per_user_job'));
@@ -58,6 +60,11 @@ test('apply-local-migrations creates a deterministic schema on a fresh database'
     const browserLeaseColumns = sqlite(dbPath, 'SELECT name FROM pragma_table_info("BrowserLease") ORDER BY cid;');
     assert.ok(browserLeaseColumns.includes('fence_token'));
     assert.ok(browserLeaseColumns.includes('generation'));
+    const autopilotColumns = sqlite(dbPath, 'SELECT name FROM pragma_table_info("AutopilotRun") ORDER BY cid;');
+    assert.ok(autopilotColumns.includes('run_type'));
+    const waitpointColumns = sqlite(dbPath, 'SELECT name FROM pragma_table_info("Waitpoint") ORDER BY cid;');
+    assert.ok(waitpointColumns.includes('reason_code'));
+    assert.ok(waitpointColumns.includes('occurrence_count'));
     assert.equal(
       sqlite(dbPath, 'SELECT dflt_value FROM pragma_table_info("SideEffectGrant") WHERE name="status";'),
       "'ISSUED'",

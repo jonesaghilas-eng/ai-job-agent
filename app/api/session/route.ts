@@ -84,6 +84,7 @@ export async function GET() {
       strategy: prefs.strategy || '',
       autoApply: prefs.auto_apply,
       autoSubmit: prefs.auto_submit,
+      autonomyMode: prefs.autonomy_mode,
       quietHours: prefs.quiet_hours,
       dailyApplyCap: prefs.daily_apply_cap,
       gmailConnected: Boolean(user.gmail_refresh_token),
@@ -96,7 +97,7 @@ export async function GET() {
 
 /** Toggle auto-apply (email) and/or autonomous submit (browser) modes. */
 export async function POST(req: Request) {
-  let body: { autoApply?: boolean; autoSubmit?: boolean; quietHours?: string; dailyApplyCap?: number };
+  let body: { autoApply?: boolean; autoSubmit?: boolean; autonomyMode?: 'OFF' | 'REVIEW_EACH' | 'AUTONOMOUS'; quietHours?: string; dailyApplyCap?: number };
   try {
     body = await req.json();
   } catch {
@@ -111,14 +112,22 @@ export async function POST(req: Request) {
     if (typeof body.autoSubmit === 'boolean') {
       patch.auto_submit = body.autoSubmit;
       patch.submit_consent_version = body.autoSubmit ? AUTONOMY_POLICY_VERSION : '';
+      patch.autonomy_mode = body.autoSubmit ? 'AUTONOMOUS' : 'REVIEW_EACH';
+      patch.autonomy_enabled = true;
     }
-    if (typeof body.autoApply === 'boolean' || typeof body.autoSubmit === 'boolean') {
+    if (body.autonomyMode === 'OFF' || body.autonomyMode === 'REVIEW_EACH' || body.autonomyMode === 'AUTONOMOUS') {
+      patch.autonomy_mode = body.autonomyMode;
+      patch.autonomy_enabled = body.autonomyMode !== 'OFF';
+      patch.auto_submit = body.autonomyMode === 'AUTONOMOUS';
+      patch.submit_consent_version = body.autonomyMode === 'AUTONOMOUS' ? AUTONOMY_POLICY_VERSION : '';
+    }
+    if (typeof body.autoApply === 'boolean' || typeof body.autoSubmit === 'boolean' || body.autonomyMode) {
       patch.autonomy_policy_version = AUTONOMY_POLICY_VERSION;
     }
     if (typeof body.quietHours === 'string') patch.quiet_hours = body.quietHours;
     if (typeof body.dailyApplyCap === 'number') patch.daily_apply_cap = body.dailyApplyCap;
     const updated = sanitizePreferences(patch, current);
     await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(updated) } });
-    return NextResponse.json({ success: true, autoApply: updated.auto_apply, autoSubmit: updated.auto_submit, quietHours: updated.quiet_hours, dailyApplyCap: updated.daily_apply_cap });
+    return NextResponse.json({ success: true, autoApply: updated.auto_apply, autoSubmit: updated.auto_submit, autonomyMode: updated.autonomy_mode, quietHours: updated.quiet_hours, dailyApplyCap: updated.daily_apply_cap });
   });
 }

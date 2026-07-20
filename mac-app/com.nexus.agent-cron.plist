@@ -15,6 +15,8 @@
     <string>__NEXUS_STATE_DIR__</string>
     <key>NEXUS_LOCAL_PORT</key>
     <string>__NEXUS_LOCAL_PORT__</string>
+    <key>NEXUS_KEYCHAIN_SERVICE</key>
+    <string>__NEXUS_KEYCHAIN_SERVICE__</string>
   </dict>
   <key>StartInterval</key>
   <integer>14400</integer>

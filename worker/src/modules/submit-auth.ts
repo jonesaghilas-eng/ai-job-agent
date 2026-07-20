@@ -488,7 +488,11 @@ export async function waitForWaitpointResolution(jobKey: string, waitpointId: st
       if (status === 'RESOLVED' || status === 'EXPIRED') return status;
       await report(jobKey, 'Väntar på mänskligt steg', `${Math.ceil((deadline - Date.now()) / 1000)}s kvar`);
     } catch (e) {
-      log.error(`[job ${jobKey}] waitpoint poll failed:`, { error: e instanceof Error ? e.message : String(e) });
+      log.error({
+        message: 'waitpoint poll failed',
+        jobKey,
+        error: e instanceof Error ? e.message : String(e),
+      });
     }
   }
   return 'OPEN';

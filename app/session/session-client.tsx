@@ -29,6 +29,7 @@ interface Plan {
   defaultModel?: string | null;
   autoApply?: boolean;
   autoSubmit?: boolean;
+  autonomyMode?: 'OFF' | 'REVIEW_EACH' | 'AUTONOMOUS';
   canAutoSend?: boolean;
   gmailConnected?: boolean;
   strategy?: string;
@@ -121,6 +122,7 @@ export function SessionPage({ initialPlan }: { initialPlan?: Plan | null }) {
   const [resetting, setResetting] = useState(false);
   const [autoApply, setAutoApply] = useState(false);
   const [autoSubmit, setAutoSubmit] = useState(false);
+  const [autonomyMode, setAutonomyMode] = useState<'OFF' | 'REVIEW_EACH' | 'AUTONOMOUS'>('REVIEW_EACH');
   const [quietHours, setQuietHours] = useState('');
   const [dailyCap, setDailyCap] = useState(3);
   const [savingSchedule, setSavingSchedule] = useState(false);
@@ -134,6 +136,11 @@ export function SessionPage({ initialPlan }: { initialPlan?: Plan | null }) {
         setPlan(d);
         setAutoApply(Boolean(d.autoApply));
         setAutoSubmit(Boolean(d.autoSubmit));
+        setAutonomyMode(
+          d.autonomyMode === 'OFF' || d.autonomyMode === 'AUTONOMOUS'
+            ? d.autonomyMode
+            : 'REVIEW_EACH',
+        );
         setQuietHours(typeof d.quietHours === 'string' ? d.quietHours : '');
         setDailyCap(typeof d.dailyApplyCap === 'number' ? d.dailyApplyCap : 3);
       })
@@ -181,16 +188,24 @@ export function SessionPage({ initialPlan }: { initialPlan?: Plan | null }) {
     }
   }
 
-  async function toggleAutoSubmit(next: boolean) {
-    setAutoSubmit(next); // optimistic
+  async function changeAutonomyMode(next: 'OFF' | 'REVIEW_EACH' | 'AUTONOMOUS') {
+    const previousMode = autonomyMode;
+    const previousSubmit = autoSubmit;
+    setAutonomyMode(next);
+    setAutoSubmit(next === 'AUTONOMOUS');
     try {
-      await fetch('/api/session', {
+      const response = await fetch('/api/session', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ autoSubmit: next }),
+        body: JSON.stringify({ autonomyMode: next }),
       });
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.success) throw new Error('SAVE_FAILED');
+      setAutonomyMode(data.autonomyMode ?? next);
+      setAutoSubmit(Boolean(data.autoSubmit));
     } catch {
-      setAutoSubmit(!next);
+      setAutonomyMode(previousMode);
+      setAutoSubmit(previousSubmit);
       toast.error('Kunde inte spara läget.');
     }
   }
@@ -543,35 +558,43 @@ export function SessionPage({ initialPlan }: { initialPlan?: Plan | null }) {
                   </div>
                 )}
 
-                {/* Fully autonomous form submission (browser agent) */}
-                <div className="flex items-center justify-between gap-3 border-t border-border pt-3">
+                {/* Explicit operating mode. Irreversible grants remain separate. */}
+                <div className="space-y-3 border-t border-border pt-3">
                   <div>
-                    <p className="text-sm font-medium">Skicka in formulärsansökningar helt automatiskt</p>
+                    <p className="text-sm font-medium">Autonomiläge</p>
                     <p className="text-xs text-muted-foreground">
-                      {autoSubmit
-                        ? 'Agenten skickar in själv när ansökan är komplett (alla obligatoriska fält + CV). Är något oklart, eller finns CAPTCHA/inloggning, pausar den för din granskning.'
-                        : 'Av — agenten fyller i och låter dig granska + godkänna innan något skickas.'}
+                      Ett tydligt val ersätter återkommande småfrågor. CAPTCHA, BankID, 2FA och saknad sann information pausar alltid bara det berörda jobbet.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={autoSubmit}
-                    aria-label="Skicka in formulärsansökningar helt automatiskt"
-                    disabled={running}
-                    onClick={() => void toggleAutoSubmit(!autoSubmit)}
-                    className={cn(
-                      'relative h-6 w-11 shrink-0 rounded-full transition-colors',
-                      autoSubmit ? 'bg-foreground' : 'bg-muted',
-                    )}
-                  >
-                    <span className={cn('absolute top-0.5 size-5 rounded-full bg-background transition-all', autoSubmit ? 'left-[22px]' : 'left-0.5')} />
-                  </button>
+                  <div className="grid gap-2 sm:grid-cols-3" role="radiogroup" aria-label="Autonomiläge">
+                    {([
+                      ['OFF', 'Av', 'Ingen bakgrundskörning.'],
+                      ['REVIEW_EACH', 'Granska', 'Sök och förbered; ett godkännande per jobb.'],
+                      ['AUTONOMOUS', 'Autonom', 'Kör inom separata samtycken och säkerhetstak.'],
+                    ] as const).map(([mode, label, description]) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        role="radio"
+                        aria-checked={autonomyMode === mode}
+                        disabled={running}
+                        onClick={() => void changeAutonomyMode(mode)}
+                        className={cn(
+                          'rounded-lg border px-3 py-2 text-left transition-colors',
+                          autonomyMode === mode ? 'border-foreground bg-foreground text-background' : 'bg-background hover:bg-muted',
+                        )}
+                      >
+                        <span className="block text-sm font-medium">{label}</span>
+                        <span className={cn('mt-0.5 block text-xs', autonomyMode === mode ? 'text-background/75' : 'text-muted-foreground')}>
+                          {description}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
                 </div>
-                {autoSubmit && (
+                {autonomyMode === 'AUTONOMOUS' && (
                   <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
-                    Helt autonomt: kompletta ansökningar skickas i ditt namn utan granskning och kan inte ångras.
-                    Endast jobb du redan godkänt köras, och allt loggas i Runs/Applications.
+                    Autonomt läge tillåter bara rättigheter som du separat har godkänt. Slutlig submit kräver fortfarande ett kortlivat engångsgrant och kvalificerad verifiering.
                   </p>
                 )}
 

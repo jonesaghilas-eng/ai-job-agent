@@ -131,8 +131,8 @@ export async function POST(req: Request) {
         summary: body.summary ?? 'An application is filled and ready to submit. Review and confirm.',
         taskId: body.applyTaskId ?? null,
         attemptCount: body.attemptCount ?? null,
-        attemptKey: body.applyTaskId && body.attemptCount
-          ? `${body.applyTaskId}:${body.attemptCount}`
+        attemptKey: body.applyTaskId && body.attemptCount && activeTask
+          ? `${body.applyTaskId}:${body.attemptCount}:${activeTask.cancel_epoch}`
           : null,
         cancelEpoch: activeTask?.cancel_epoch ?? null,
         // answerWaitpoint intentionally resets the retry counter after human

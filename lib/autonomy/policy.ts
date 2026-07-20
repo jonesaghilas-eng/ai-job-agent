@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
  */
 
 export const AUTONOMY_POLICY_VERSION = 'nexus-autonomy-v1';
+export type AutonomyMode = 'OFF' | 'REVIEW_EACH' | 'AUTONOMOUS';
 
 export type AutonomyRight =
   | 'submit'
@@ -20,6 +21,7 @@ export type AutonomyRight =
 
 export interface AutonomyPolicy {
   version: string;
+  mode: AutonomyMode;
   enabled: boolean;
   paused: boolean;
   maxDailySubmits: number;
@@ -43,6 +45,7 @@ export interface AutonomyPolicy {
 
 export const DEFAULT_AUTONOMY_POLICY: AutonomyPolicy = {
   version: AUTONOMY_POLICY_VERSION,
+  mode: 'REVIEW_EACH',
   enabled: true,
   paused: false,
   maxDailySubmits: 3,
@@ -72,6 +75,7 @@ export interface AutonomyPolicyInput {
   terms_consent_version?: string;
   autonomy_enabled?: boolean;
   autonomy_paused?: boolean;
+  autonomy_mode?: string;
   max_daily_submits?: number;
   max_concurrent_browsers?: number;
   min_score_threshold?: number;
@@ -125,6 +129,11 @@ function consentValue(value: unknown): string {
  * consents are reset to empty (CONSENT_REQUIRED) so the user must re-approve.
  */
 export function getAutonomyPolicy(input: AutonomyPolicyInput = {}): AutonomyPolicy {
+  const mode: AutonomyMode = input.autonomy_mode === 'OFF'
+    || input.autonomy_mode === 'REVIEW_EACH'
+    || input.autonomy_mode === 'AUTONOMOUS'
+    ? input.autonomy_mode
+    : DEFAULT_AUTONOMY_POLICY.mode;
   const versionMatch = input.autonomy_policy_version === AUTONOMY_POLICY_VERSION;
   const consents = versionMatch
     ? {
@@ -138,7 +147,9 @@ export function getAutonomyPolicy(input: AutonomyPolicyInput = {}): AutonomyPoli
 
   return {
     version: AUTONOMY_POLICY_VERSION,
-    enabled: typeof input.autonomy_enabled === 'boolean' ? input.autonomy_enabled : DEFAULT_AUTONOMY_POLICY.enabled,
+    mode,
+    enabled: mode !== 'OFF'
+      && (typeof input.autonomy_enabled === 'boolean' ? input.autonomy_enabled : DEFAULT_AUTONOMY_POLICY.enabled),
     paused: input.autonomy_paused === true,
     maxDailySubmits: clampInt(input.max_daily_submits, 0, DEFAULT_AUTONOMY_POLICY.maxDailySubmits, DEFAULT_AUTONOMY_POLICY.maxDailySubmits),
     maxConcurrentBrowsers: clampInt(input.max_concurrent_browsers, 0, DEFAULT_AUTONOMY_POLICY.maxConcurrentBrowsers, DEFAULT_AUTONOMY_POLICY.maxConcurrentBrowsers),
@@ -159,6 +170,7 @@ export function getAutonomyPolicy(input: AutonomyPolicyInput = {}): AutonomyPoli
 export function policyHash(policy: AutonomyPolicy): string {
   const canonical = {
     version: policy.version,
+    mode: policy.mode,
     enabled: policy.enabled,
     paused: policy.paused,
     maxDailySubmits: policy.maxDailySubmits,
@@ -177,7 +189,7 @@ export function policyHash(policy: AutonomyPolicy): string {
 }
 
 export function canPerformRight(policy: AutonomyPolicy, right: AutonomyRight): boolean {
-  if (!policy.enabled || policy.paused) return false;
+  if (!policy.enabled || policy.paused || policy.mode !== 'AUTONOMOUS') return false;
   return policy.consents[right] === AUTONOMY_POLICY_VERSION;
 }
 

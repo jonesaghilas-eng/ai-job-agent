@@ -1,6 +1,4 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { findActiveDeviceSession } from './lib/device-auth';
-import { DEVICE_COOKIE, verifyDeviceSession } from './lib/device-session';
 import { LOCAL_MODE } from './lib/local-mode';
 import {
   checkBrowserMutationSecurity,
@@ -43,12 +41,6 @@ function unauthenticated(request: NextRequest) {
   return NextResponse.redirect(pairing);
 }
 
-async function hasActiveDeviceCookie(request: NextRequest): Promise<boolean> {
-  const session = verifyDeviceSession(request.cookies.get(DEVICE_COOKIE)?.value);
-  if (!session) return false;
-  return Boolean(await findActiveDeviceSession(session));
-}
-
 /**
  * Security boundary for the local desktop server. Proxy performs optimistic
  * channel checks; route handlers still resolve and authorize the tenant.
@@ -85,15 +77,10 @@ export async function proxy(request: NextRequest) {
   }
 
   const nativeAuthenticated = hasValidDesktopBootstrap(request.headers);
-  let deviceAuthenticated = false;
-  if (!nativeAuthenticated) {
-    try {
-      deviceAuthenticated = await hasActiveDeviceCookie(request);
-    } catch {
-      return apiError(503, 'DEVICE_SESSION_STORE_UNAVAILABLE');
-    }
-  }
-  if (!nativeAuthenticated && !deviceAuthenticated) return unauthenticated(request);
+  // Single-user v1 has exactly one owner channel: the Keychain-backed native
+  // bootstrap. Remote/device sessions remain disabled until a separate
+  // multi-user/remote-access threat model and release gate exists.
+  if (!nativeAuthenticated) return unauthenticated(request);
 
   const csrf = checkBrowserMutationSecurity(request, { nativeAuthenticated });
   if (!csrf.ok) return apiError(403, csrf.reason);

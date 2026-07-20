@@ -31,6 +31,14 @@ test('direct loopback API request is not owner authentication', async () => {
   assert.equal((await response.json()).error, 'UNAUTHENTICATED');
 });
 
+test('legacy device cookies cannot become an owner-auth fallback in single-user v1', async () => {
+  const response = await proxy(new NextRequest('http://127.0.0.1:3210/api/profile', {
+    headers: { cookie: 'nexus_device_session=legacy-active-session' },
+  }));
+  assert.equal(response.status, 401);
+  assert.equal((await response.json()).error, 'UNAUTHENTICATED');
+});
+
 test('native Keychain bootstrap allows same-origin mutation', async () => {
   const response = await proxy(new NextRequest('http://127.0.0.1:3210/api/profile', {
     method: 'POST',

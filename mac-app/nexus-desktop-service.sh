@@ -17,10 +17,13 @@ export NEXUS_DESKTOP_RUNTIME=true
 mkdir -p "$STATE_DIR"
 umask 077
 PAUSE_FILE="$STATE_DIR/paused"
-while [ -f "$PAUSE_FILE" ]; do
-  printf '[%s] Paused by %s. Waiting.\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$PAUSE_FILE" >> "$STATE_DIR/desktop-service.out.log"
-  sleep 30
-done
+wait_while_paused() {
+  while [ -f "$PAUSE_FILE" ]; do
+    printf '[%s] Paused by %s. Waiting.\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$PAUSE_FILE" >> "$STATE_DIR/desktop-service.out.log"
+    sleep 5
+  done
+}
+wait_while_paused
 
 # A launchd service must be independently bootable after a fresh install or a
 # partial/legacy upgrade. It cannot assume run-local-stack.sh already created
@@ -101,7 +104,7 @@ export NEXT_PUBLIC_NEXUS_LOCAL_MODE=true
 export WORKER_CONCURRENCY=1
 export NEXUS_DAILY_BUDGET_USD="${NEXUS_DAILY_BUDGET_USD:-0.03}"
 export NEXUS_RUN_BUDGET_USD="${NEXUS_RUN_BUDGET_USD:-0.01}"
-export NEXUS_VISION_BUDGET_USD="${NEXUS_VISION_BUDGET_USD:-0.02}"
+export NEXUS_VISION_BUDGET_USD="${NEXUS_VISION_BUDGET_USD:-0.005}"
 export NEXUS_NORMAL_MODEL="deepseek/deepseek-v4-flash"
 export NEXUS_VISION_MODEL="qwen/qwen3-vl-8b-instruct"
 # shellcheck disable=SC1091
@@ -326,6 +329,11 @@ run_pair() {
   local worker_backoff=3
   local poller_backoff=3
   while kill -0 "$next_pid" >/dev/null 2>&1; do
+    if [ -f "$PAUSE_FILE" ]; then
+      printf '[%s] Pause observed during runtime; stopping API, worker and poller.\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.out.log"
+      cleanup_children
+      return 0
+    fi
     if ! kill -0 "$worker_pid" >/dev/null 2>&1; then
       wait "$worker_pid" >/dev/null 2>&1 || true
       printf '[%s] worker exited; restarting independently in %ss\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$worker_backoff" >> "$STATE_DIR/desktop-service.err.log"
@@ -355,6 +363,7 @@ restart_backoff=3
 max_backoff=60
 pair_started_at=0
 while true; do
+  wait_while_paused
   pair_started_at=$(date +%s)
   run_pair
   pair_ended_at=$(date +%s)

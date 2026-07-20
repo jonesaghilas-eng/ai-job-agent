@@ -55,6 +55,24 @@ export function priceFor(model: string): Price {
   return PRICES.find((p) => p.match.test(model))?.price ?? DEFAULT_PRICE;
 }
 
+/**
+ * Conservative, model-specific reservation for one provider call. Reserving
+ * the whole mission budget for every call makes even cheap batch scoring
+ * impossible; reserving from the bounded prompt/output size preserves the
+ * atomic guard without inventing budget headroom.
+ */
+export function estimateModelCallUsd(args: {
+  model: string;
+  inputChars: number;
+  maxOutputTokens: number;
+}): number {
+  const price = priceFor(args.model);
+  const inputTokens = Math.ceil(Math.max(0, args.inputChars) / 3);
+  const outputTokens = Math.max(1, Math.trunc(args.maxOutputTokens));
+  const estimated = ((inputTokens * price.in) + (outputTokens * price.out)) / 1_000_000;
+  return Math.max(0.000_001, Math.ceil(estimated * 1.25 * 1_000_000) / 1_000_000);
+}
+
 /** Tolerant token reader — handles AI SDK v6 (`inputTokens`) and older shapes. */
 function tokens(usage: unknown): { input: number; output: number } {
   const u = (usage ?? {}) as Record<string, unknown>;

@@ -79,8 +79,11 @@ function isSha256(value: string) {
   return /^[a-f0-9]{64}$/i.test(value);
 }
 
-function isCommitId(value: string) {
-  return /^[a-f0-9]{40}$/i.test(value);
+function isBuildId(value: string) {
+  // Developer ID releases are tied to a Git commit. Dirty-tree,
+  // assemble-only beta artifacts are deliberately non-distributable and use
+  // the deterministic SHA-256 of their staged source tree instead.
+  return /^[a-f0-9]{40}$/i.test(value) || /^assemble-[a-f0-9]{64}$/i.test(value);
 }
 
 function heartbeatDetails(value: unknown): Record<string, unknown> | null {
@@ -102,7 +105,7 @@ export function evaluateReadiness(snapshot: ReadinessSnapshot, now = Date.now())
     snapshot.paused ? 'RUNTIME_PAUSED' : 'RUNTIME_DRAINING');
   add(
     'release_identity',
-    isCommitId(snapshot.expected.buildSha)
+    isBuildId(snapshot.expected.buildSha)
       && /^\d{3}_.+\.sql$/.test(snapshot.expected.schemaVersion)
       && isSha256(snapshot.expected.schemaHash)
       && isSha256(snapshot.expected.configHash)
@@ -415,7 +418,7 @@ function collectBackupReadiness(stateDir: string, now: number): ReadinessSnapsho
         && Number.isFinite(restoreDrillAt)
         && typeof value.restoreDrillRtoSeconds === 'number'
         && value.restoreDrillRtoSeconds >= 0
-        && isCommitId(identity.buildSha ?? '')
+        && isBuildId(identity.buildSha ?? '')
         && isSha256(identity.schemaHash ?? '')
         && isSha256(identity.configHash ?? ''),
       failureMarker: fallback.failureMarker,

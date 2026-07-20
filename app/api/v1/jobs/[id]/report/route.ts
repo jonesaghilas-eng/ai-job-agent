@@ -50,7 +50,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
     const job = await prisma.job.findFirst({ where: { id, user_id: user.id } });
     if (!job) return NextResponse.json({ success: false, error: 'Jobbet hittades inte' }, { status: 404 });
 
-    const [applications, tasks, intents, waitpoints, events, evaluations, aiLogs] = await Promise.all([
+    const [applications, tasks, intents, waitpoints, events, evaluations, durableAssessments, aiLogs] = await Promise.all([
       prisma.application.findMany({ where: { job_id: id, user_id: user.id }, orderBy: { timestamp: 'asc' } }),
       prisma.applyTask.findMany({
         where: { job_id: id, user_id: user.id },
@@ -65,6 +65,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
       prisma.waitpoint.findMany({ where: { job_key: id, user_id: user.id }, orderBy: { created_at: 'asc' } }),
       prisma.jobEvent.findMany({ where: { job_key: id, user_id: user.id }, orderBy: [{ occurred_at: 'asc' }, { sequence: 'asc' }] }),
       prisma.evaluationTask.findMany({ where: { job_id: id, user_id: user.id }, orderBy: { created_at: 'asc' } }),
+      prisma.jobAssessment.findMany({ where: { job_id: id, user_id: user.id }, orderBy: { created_at: 'asc' } }),
       prisma.aiLog.findMany({ where: { job_id: id, user_id: user.id }, orderBy: { created_at: 'asc' } }),
     ]);
 
@@ -166,6 +167,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
     const endedAt = endedCandidates.length ? new Date(Math.max(...endedCandidates.map((value) => value.getTime()))) : null;
 
     const scoring = [...evaluations].reverse().find((task) => task.kind === 'SCORE_JOB' && task.result);
+    const durableScoring = [...durableAssessments].reverse().find((assessment) => assessment.decision !== 'INVALIDATED');
     const strategy = [...evaluations].reverse().find((task) => task.kind === 'BUILD_STRATEGY' && task.result);
     const latestApplication = applications.at(-1) ?? null;
     const diagnostics = [
@@ -206,7 +208,15 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
         },
         score: {
           total: job.score,
-          assessment: scoring?.result ?? null,
+          assessment: durableScoring?.assessment ?? scoring?.result ?? null,
+          provenance: durableScoring ? {
+            assessmentId: durableScoring.id,
+            inputHash: durableScoring.input_hash,
+            jobContentHash: durableScoring.job_content_hash,
+            profileSnapshotId: durableScoring.profile_snapshot_id,
+            scorerVersion: durableScoring.scorer_version,
+            decision: durableScoring.decision,
+          } : null,
           strategy: strategy?.result ?? parseJsonString(job.strategy_json),
         },
         application: latestApplication ? {
@@ -234,6 +244,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
           waitpoints,
           timeline: events,
           evaluationTasks: evaluations,
+          jobAssessments: durableAssessments,
         },
       },
     }, { headers: { 'Cache-Control': 'no-store' } });

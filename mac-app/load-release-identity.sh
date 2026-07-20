@@ -85,7 +85,7 @@ config_material="$(
     "model.vision=${NEXUS_VISION_MODEL:-qwen/qwen3-vl-8b-instruct}" \
     "budget.daily=${NEXUS_DAILY_BUDGET_USD:-0.03}" \
     "budget.mission=${NEXUS_RUN_BUDGET_USD:-0.01}" \
-    "budget.vision=${NEXUS_VISION_BUDGET_USD:-0.02}"
+    "budget.vision=${NEXUS_VISION_BUDGET_USD:-0.005}"
 )"
 NEXUS_CONFIG_HASH="${NEXUS_CONFIG_HASH:-$(
   printf '%s' "$config_material" | shasum -a 256 | awk '{print $1}'

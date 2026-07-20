@@ -295,7 +295,7 @@ export async function scoreJobsBatch(
       })))}`,
     ].join('\n\n'),
     tags: ['score_batch', PROMPTS.SCORE_V1],
-    budget: { runId, node: 'SCORE_BATCH', maxUsd: 0.03 },
+    budget: { runId, node: 'SCORE_BATCH' },
   });
 
   const requested = new Set(batch.map((job) => job.id));

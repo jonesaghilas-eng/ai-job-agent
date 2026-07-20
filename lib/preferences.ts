@@ -12,6 +12,7 @@
  */
 
 export type RemoteMode = 'any' | 'remote' | 'hybrid' | 'onsite';
+export type AutonomyMode = 'OFF' | 'REVIEW_EACH' | 'AUTONOMOUS';
 export type BrowserProviderStatus = 'unknown' | 'logged_in' | 'logged_out' | 'blocked';
 
 export interface BrowserProviderHealth {
@@ -68,6 +69,7 @@ export interface Preferences {
   terms_consent_version: string; // 'nexus-autonomy-v1' if the user has opted into autonomous terms acceptance
   autonomy_enabled: boolean; // master kill-switch for autonomous side effects
   autonomy_paused: boolean; // user-requested pause; takes precedence over individual consents
+  autonomy_mode: AutonomyMode; // explicit operating mode; default is safe review-first
   engine_order: ('playwright' | 'stagehand' | 'skyvern')[]; // allowed engine order
   source_allow_list: string[]; // empty = all allowed except block list
   source_block_list: string[]; // never source from these IDs
@@ -142,6 +144,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   terms_consent_version: '',
   autonomy_enabled: true,
   autonomy_paused: false,
+  autonomy_mode: 'REVIEW_EACH',
   engine_order: ['playwright', 'stagehand', 'skyvern'],
   source_allow_list: [],
   source_block_list: [],
@@ -278,6 +281,7 @@ const browserHealth = (v: unknown): BrowserProviderHealth[] => {
 };
 
 const REMOTE: RemoteMode[] = ['any', 'remote', 'hybrid', 'onsite'];
+const AUTONOMY_MODES: AutonomyMode[] = ['OFF', 'REVIEW_EACH', 'AUTONOMOUS'];
 
 /** Parse stored preferences JSON into the full shape (back-compatible). */
 export function parsePreferences(json: string | null | undefined): Preferences {
@@ -348,6 +352,9 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     terms_consent_version: typeof p.terms_consent_version === 'string' ? p.terms_consent_version.trim() : '',
     autonomy_enabled: p.autonomy_enabled !== false,
     autonomy_paused: p.autonomy_paused === true,
+    autonomy_mode: AUTONOMY_MODES.includes(p.autonomy_mode as AutonomyMode)
+      ? p.autonomy_mode as AutonomyMode
+      : DEFAULT_PREFERENCES.autonomy_mode,
     engine_order: engineOrder(p.engine_order),
     source_allow_list: strArray(p.source_allow_list),
     source_block_list: strArray(p.source_block_list),
@@ -420,6 +427,9 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
     terms_consent_version: pick(p.terms_consent_version, current.terms_consent_version, (x) => typeof x === 'string'),
     autonomy_enabled: typeof p.autonomy_enabled === 'boolean' ? p.autonomy_enabled : current.autonomy_enabled,
     autonomy_paused: typeof p.autonomy_paused === 'boolean' ? p.autonomy_paused : current.autonomy_paused,
+    autonomy_mode: AUTONOMY_MODES.includes(p.autonomy_mode as AutonomyMode)
+      ? p.autonomy_mode as AutonomyMode
+      : current.autonomy_mode,
     engine_order: Array.isArray(p.engine_order) ? engineOrder(p.engine_order) : current.engine_order,
     source_allow_list: Array.isArray(p.source_allow_list) ? strArray(p.source_allow_list) : current.source_allow_list,
     source_block_list: Array.isArray(p.source_block_list) ? strArray(p.source_block_list) : current.source_block_list,

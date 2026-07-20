@@ -25,11 +25,10 @@ if [ ! -f mac-app/skyvern-requirements.lock ]; then
 fi
 
 if git ls-files '*.env' '*.env.*' \
-  | grep -Ev '^(\.env\.example|worker/\.env\.example)$' \
+  | grep -Ev '^(\.env\.example|worker/\.env\.example|mac-app/runtime-versions\.env)$' \
   | grep -q .; then
   echo "A non-template environment file is tracked." >&2
   exit 1
 fi
 
 printf 'source hygiene ok\n'
-

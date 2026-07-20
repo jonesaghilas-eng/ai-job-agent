@@ -1,4 +1,4 @@
-import type { Prisma, Waitpoint } from '@prisma/client';
+import { Prisma, type Waitpoint } from '@prisma/client';
 import { prisma } from './db';
 import { recordEvent, JobEventType } from './events';
 import { notifyWaitpointOpened } from './notify';
@@ -42,16 +42,49 @@ export async function openWaitpoint(args: {
   kind: WaitpointKind;
   prompt: Prisma.InputJsonValue;
   expiresInMs?: number;
+  reasonCode?: string;
+  scopeType?: string;
+  scopeKey?: string;
+  resourceHash?: string;
 }): Promise<Waitpoint> {
-  const wp = await prisma.waitpoint.create({
-    data: {
-      job_key: args.jobKey,
-      kind: args.kind,
-      prompt: args.prompt,
-      status: 'OPEN',
-      expires_at: args.expiresInMs ? new Date(Date.now() + args.expiresInMs) : null,
-    },
-  });
+  const dedupe = {
+    reason_code: args.reasonCode?.trim() || args.kind,
+    scope_type: args.scopeType?.trim() || 'JOB',
+    scope_key: args.scopeKey?.trim() || args.jobKey,
+    resource_hash: args.resourceHash?.trim() || '',
+  };
+  const existing = await prisma.waitpoint.findFirst({ where: { status: 'OPEN', ...dedupe } });
+  if (existing) {
+    return prisma.waitpoint.update({
+      where: { id: existing.id },
+      data: {
+        prompt: args.prompt,
+        occurrence_count: { increment: 1 },
+        expires_at: args.expiresInMs ? new Date(Date.now() + args.expiresInMs) : existing.expires_at,
+      },
+    });
+  }
+
+  let wp: Waitpoint;
+  try {
+    wp = await prisma.waitpoint.create({
+      data: {
+        job_key: args.jobKey,
+        kind: args.kind,
+        prompt: args.prompt,
+        status: 'OPEN',
+        expires_at: args.expiresInMs ? new Date(Date.now() + args.expiresInMs) : null,
+        ...dedupe,
+      },
+    });
+  } catch (error) {
+    if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
+    const raced = await prisma.waitpoint.findFirstOrThrow({ where: { status: 'OPEN', ...dedupe } });
+    return prisma.waitpoint.update({
+      where: { id: raced.id },
+      data: { prompt: args.prompt, occurrence_count: { increment: 1 } },
+    });
+  }
 
   await recordEvent({
     jobKey: args.jobKey,

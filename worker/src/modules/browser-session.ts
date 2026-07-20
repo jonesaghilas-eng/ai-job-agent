@@ -60,7 +60,7 @@ export async function ensurePageNameShim(page: { evaluate(fn: string): Promise<u
  */
 export async function acquire(
   headless: boolean,
-  _contextId?: string,
+  _contextId: string | undefined,
   _runtime: BrowserRuntime,
   profileKey = 'shared',
 ): Promise<Session> {

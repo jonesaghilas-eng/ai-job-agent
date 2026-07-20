@@ -1,26 +1,127 @@
+import Darwin
 import Foundation
-import Security
 @preconcurrency import WebKit
+
+private final class KeychainBootstrapTokenCache: @unchecked Sendable {
+  private let condition = NSCondition()
+  private let loader: @Sendable () -> String?
+  private var loading = true
+  private var token: String?
+
+  init(loader: @escaping @Sendable () -> String?) {
+    self.loader = loader
+    launchLoader()
+  }
+
+  private func launchLoader() {
+    DispatchQueue.global(qos: .userInitiated).async { [self] in
+      let loadedToken = loader()
+      condition.lock()
+      if let loadedToken {
+        token = loadedToken
+      }
+      loading = false
+      condition.broadcast()
+      condition.unlock()
+    }
+  }
+
+  /// Keychain remains the persistent source of truth, but Security IPC can
+  /// occasionally stall even with interaction disabled. Never let that stall
+  /// AppKit or the serial WebKit scheme queue indefinitely. A timed-out
+  /// navigation fails closed; WebKit's bounded retry path can use the cached
+  /// result if the in-flight Security call later completes.
+  func value(waitingAtMost timeout: TimeInterval) -> String? {
+    condition.lock()
+    if token == nil, !loading {
+      loading = true
+      condition.unlock()
+      launchLoader()
+      condition.lock()
+    }
+    if token == nil, loading {
+      _ = condition.wait(until: Date().addingTimeInterval(timeout))
+    }
+    let result = token
+    condition.unlock()
+    return result
+  }
+}
 
 private enum NativeRequestAuthenticator {
   static let bootstrapHeader = "X-Nexus-Desktop-Bootstrap"
   static let nativeOriginHeader = "X-Nexus-Native-Origin"
   static let nativeOrigin = "nexus://app"
-  static let keychainService = "com.nexus.desktop.secret"
   static let bootstrapAccount = "NEXUS_DESKTOP_BOOTSTRAP_TOKEN"
+  static let verificationBootstrapToken: String? = {
+    guard let descriptor = RuntimeEnvironment.verificationBootstrapFileDescriptor else { return nil }
+    let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    guard let data = try? handle.readToEnd(),
+          let token = String(data: data, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+          token.count >= 32
+    else { return nil }
+    return token
+  }()
+  private static let keychainBootstrapToken = KeychainBootstrapTokenCache {
+    loadKeychainBootstrapToken()
+  }
 
   static func bootstrapToken() -> String? {
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: keychainService,
-      kSecAttrAccount as String: bootstrapAccount,
-      kSecReturnData as String: true,
-      kSecMatchLimit as String: kSecMatchLimitOne,
+    if let verificationBootstrapToken {
+      return verificationBootstrapToken
+    }
+    return keychainBootstrapToken.value(waitingAtMost: 2)
+  }
+
+  static func warmUp() {
+    _ = keychainBootstrapToken
+  }
+
+  private static func loadKeychainBootstrapToken() -> String? {
+    // The packaged runtime provisions this item through Apple's immutable
+    // `security` tool. Reading through that same signed system binary avoids an
+    // ad-hoc beta build acquiring a different Keychain ACL on every rebuild.
+    // No secret is placed in arguments or inherited environment.
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+    process.arguments = [
+      "find-generic-password",
+      "-s", RuntimeEnvironment.keychainService,
+      "-a", bootstrapAccount,
+      "-w",
     ]
-    var result: CFTypeRef?
-    guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-          let data = result as? Data,
-          let token = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+    process.environment = [
+      "HOME": NSHomeDirectory(),
+      "PATH": "/usr/bin:/bin",
+    ]
+    let output = Pipe()
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    let completed = DispatchSemaphore(value: 0)
+    process.terminationHandler = { _ in completed.signal() }
+
+    do {
+      try process.run()
+    } catch {
+      return nil
+    }
+
+    guard completed.wait(timeout: .now() + 1.5) == .success else {
+      process.terminate()
+      if completed.wait(timeout: .now() + 0.25) == .timedOut, process.isRunning {
+        kill(process.processIdentifier, SIGKILL)
+        _ = completed.wait(timeout: .now() + 0.25)
+      }
+      return nil
+    }
+
+    guard process.terminationStatus == 0,
+          let token = String(
+            data: output.fileHandleForReading.readDataToEndOfFile(),
+            encoding: .utf8
+          )?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
           token.count >= 32 else {
       return nil
     }
@@ -47,12 +148,14 @@ private enum NativeRequestAuthenticator {
       }
       return request
     }
-    guard let token = bootstrapToken(), let url = request.url else { return nil }
+    guard let token = bootstrapToken(), request.url != nil else { return nil }
     request.setValue(token, forHTTPHeaderField: bootstrapHeader)
     request.setValue(nativeOrigin, forHTTPHeaderField: nativeOriginHeader)
     request.setValue(nativeOrigin, forHTTPHeaderField: "Origin")
-    let host = url.host == "::1" ? "[::1]" : (url.host ?? "127.0.0.1")
-    request.setValue("\(host):\(url.port ?? RuntimeEnvironment.localPort)", forHTTPHeaderField: "Host")
+    // URLSession owns Host from the verified target URL. Forwarding the
+    // custom-scheme host (`app`) would make the server reject loopback auth,
+    // and Foundation does not reliably permit clients to override Host.
+    request.setValue(nil, forHTTPHeaderField: "Host")
     return request
   }
 }
@@ -99,6 +202,11 @@ final class LocalServerSchemeHandler: NSObject, WKURLSchemeHandler {
   /// never interleaved.
   private let taskQueue = DispatchQueue(label: "com.nexus.desktop.scheme-handler")
 
+  override init() {
+    super.init()
+    NativeRequestAuthenticator.warmUp()
+  }
+
   func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
     guard let sourceURL = urlSchemeTask.request.url else {
       urlSchemeTask.didFailWithError(URLError(.badURL))
@@ -118,75 +226,92 @@ final class LocalServerSchemeHandler: NSObject, WKURLSchemeHandler {
     request.httpMethod = urlSchemeTask.request.httpMethod
     request.httpBody = urlSchemeTask.request.httpBody
     request.allHTTPHeaderFields = urlSchemeTask.request.allHTTPHeaderFields
+    // Never forward authority/capability headers from untrusted web content.
+    // NativeRequestAuthenticator reconstructs the exact trusted values below.
+    request.setValue(nil, forHTTPHeaderField: "Host")
+    request.setValue(nil, forHTTPHeaderField: "Authorization")
+    request.setValue(nil, forHTTPHeaderField: NativeRequestAuthenticator.bootstrapHeader)
+    request.setValue(nil, forHTTPHeaderField: NativeRequestAuthenticator.nativeOriginHeader)
     request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
     request.cachePolicy = .reloadIgnoringLocalCacheData
-    guard let authenticatedRequest = NativeRequestAuthenticator.secured(request) else {
-      urlSchemeTask.didFailWithError(URLError(.userAuthenticationRequired))
-      return
-    }
+    request.timeoutInterval = 30
+    let proxyRequest = request
+    let proxySession = session
 
     let id = ObjectIdentifier(urlSchemeTask)
     let schemeTask = SchemeTaskBox(urlSchemeTask)
-    let task = session.dataTask(with: authenticatedRequest) { [weak self] data, response, error in
+    // Keychain can take seconds when securityd is busy. WKURLSchemeHandler is
+    // invoked on AppKit's main thread, so authentication and URLSession setup
+    // must happen on the same private queue that owns task lifecycle state.
+    taskQueue.async { [weak self] in
       guard let self else { return }
-      // Serialize ALL urlSchemeTask calls through one queue. This guarantees
-      // that if `stop` fires, it either happens-before this block (and we see
-      // the task removed) or happens-after (and `didFinish` completes safely
-      // before `stop` runs).
-      self.taskQueue.async {
-        guard self.dataTasks[id] != nil else { return } // stopped before we ran
-
-        if let error {
-          let failure = error as NSError
-          self.record("failed \(self.safeDescription(sourceURL)): \(failure.domain) code=\(failure.code)")
-          schemeTask.value.didFailWithError(error)
-          self.dataTasks.removeValue(forKey: id)
-          return
-        }
-        guard let response else {
-          schemeTask.value.didFailWithError(URLError(.badServerResponse))
-          self.dataTasks.removeValue(forKey: id)
-          return
-        }
-
-        let httpResponse = response as? HTTPURLResponse
-        let mimeType = httpResponse?
-          .value(forHTTPHeaderField: "Content-Type")?
-          .split(separator: ";", maxSplits: 1)
-          .first
-          .map(String.init)
-        let contentLength = data?.count ?? Int(response.expectedContentLength)
-        let headers = httpResponse?.allHeaderFields as? [String: String] ?? [:]
-        let proxiedResponse = HTTPURLResponse(
-          url: sourceURL,
-          statusCode: httpResponse?.statusCode ?? 502,
-          httpVersion: "HTTP/1.1",
-          headerFields: headers.merging(["Content-Type": mimeType ?? "application/octet-stream"]) { _, new in new }
-        ) ?? URLResponse(
-          url: sourceURL,
-          mimeType: mimeType ?? "application/octet-stream",
-          expectedContentLength: contentLength,
-          textEncodingName: nil
-        )
-
-        schemeTask.value.didReceive(proxiedResponse)
-        if let data, !data.isEmpty {
-          let chunkSize = 32 * 1024
-          var offset = 0
-          while offset < data.count {
-            let end = min(offset + chunkSize, data.count)
-            schemeTask.value.didReceive(data.subdata(in: offset..<end))
-            offset = end
-          }
-        }
-        schemeTask.value.didFinish()
-        self.dataTasks.removeValue(forKey: id)
-        self.record("finished \(self.safeDescription(sourceURL)) (\(contentLength) bytes, status \(httpResponse?.statusCode ?? 502))")
+      guard let authenticatedRequest = NativeRequestAuthenticator.secured(proxyRequest) else {
+        self.record("blocked \(self.safeDescription(sourceURL)): native Keychain bootstrap unavailable")
+        schemeTask.value.didFailWithError(URLError(.userAuthenticationRequired))
+        return
       }
-    }
+      self.record("authorized \(self.safeDescription(sourceURL)): native Keychain bootstrap attached")
 
-    dataTasks[id] = task
-    task.resume()
+      let task = proxySession.dataTask(with: authenticatedRequest) { [weak self] data, response, error in
+        guard let self else { return }
+        // Serialize ALL urlSchemeTask calls through one queue. This guarantees
+        // that if `stop` fires, it either happens-before this block (and we see
+        // the task removed) or happens-after (and `didFinish` completes safely
+        // before `stop` runs).
+        self.taskQueue.async {
+          guard self.dataTasks[id] != nil else { return } // stopped before we ran
+
+          if let error {
+            let failure = error as NSError
+            self.record("failed \(self.safeDescription(sourceURL)): \(failure.domain) code=\(failure.code)")
+            schemeTask.value.didFailWithError(error)
+            self.dataTasks.removeValue(forKey: id)
+            return
+          }
+          guard let response else {
+            schemeTask.value.didFailWithError(URLError(.badServerResponse))
+            self.dataTasks.removeValue(forKey: id)
+            return
+          }
+
+          let httpResponse = response as? HTTPURLResponse
+          let mimeType = httpResponse?
+            .value(forHTTPHeaderField: "Content-Type")?
+            .split(separator: ";", maxSplits: 1)
+            .first
+            .map(String.init)
+          let contentLength = data?.count ?? Int(response.expectedContentLength)
+          let headers = httpResponse?.allHeaderFields as? [String: String] ?? [:]
+          let proxiedResponse = HTTPURLResponse(
+            url: sourceURL,
+            statusCode: httpResponse?.statusCode ?? 502,
+            httpVersion: "HTTP/1.1",
+            headerFields: headers.merging(["Content-Type": mimeType ?? "application/octet-stream"]) { _, new in new }
+          ) ?? URLResponse(
+            url: sourceURL,
+            mimeType: mimeType ?? "application/octet-stream",
+            expectedContentLength: contentLength,
+            textEncodingName: nil
+          )
+
+          schemeTask.value.didReceive(proxiedResponse)
+          if let data, !data.isEmpty {
+            let chunkSize = 32 * 1024
+            var offset = 0
+            while offset < data.count {
+              let end = min(offset + chunkSize, data.count)
+              schemeTask.value.didReceive(data.subdata(in: offset..<end))
+              offset = end
+            }
+          }
+          schemeTask.value.didFinish()
+          self.dataTasks.removeValue(forKey: id)
+          self.record("finished \(self.safeDescription(sourceURL)) (\(contentLength) bytes, status \(httpResponse?.statusCode ?? 502))")
+        }
+      }
+      self.dataTasks[id] = task
+      task.resume()
+    }
   }
 
   func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {

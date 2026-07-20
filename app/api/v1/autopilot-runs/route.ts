@@ -1,13 +1,14 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
-import { createAutopilotRun } from '@/lib/autopilot/service';
+import { AutopilotRunType, createAutopilotRun } from '@/lib/autopilot/service';
 import { withUser } from '@/lib/with-tenant';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const createSchema = z.object({
+  runType: z.enum([AutopilotRunType.DISCOVERY, AutopilotRunType.APPLICATION]).default(AutopilotRunType.DISCOVERY),
   goal: z.string().trim().max(500).optional(),
   instructions: z.string().trim().max(4_000).optional(),
   durationMinutes: z.number().int().min(1).max(480).optional(),
@@ -30,12 +31,19 @@ export async function POST(req: Request) {
     return NextResponse.json({ success: false, error: 'Ogiltiga uppdragsinställningar', issues: parsed.error.flatten() }, { status: 400 });
   }
   return withUser(async (user) => {
+    if (parsed.data.runType === AutopilotRunType.APPLICATION && !(parsed.data.jobIds?.length)) {
+      return NextResponse.json({ success: false, error: 'Välj minst ett jobb för en ansökningskörning' }, { status: 400 });
+    }
     const active = await prisma.autopilotRun.findFirst({
-      where: { user_id: user.id, status: { in: ['PLANNING', 'RUNNING', 'PAUSED'] } },
+      where: {
+        user_id: user.id,
+        run_type: parsed.data.runType,
+        status: { in: ['PLANNING', 'RUNNING', 'PAUSED'] },
+      },
       orderBy: { created_at: 'desc' },
     });
     if (active) {
-      return NextResponse.json({ success: false, error: 'Ett Autopilotuppdrag är redan aktivt', runId: active.id }, { status: 409 });
+      return NextResponse.json({ success: false, error: `En aktiv ${parsed.data.runType === AutopilotRunType.DISCOVERY ? 'jobbsökning' : 'ansökningskörning'} finns redan`, runId: active.id }, { status: 409 });
     }
     const run = await createAutopilotRun(user, {
       ...parsed.data,

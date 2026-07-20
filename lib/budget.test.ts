@@ -5,6 +5,7 @@ import {
   PRODUCT_DAILY_BUDGET_USD,
   PRODUCT_MISSION_BUDGET_USD,
   PRODUCT_VISION_BUDGET_USD,
+  estimateModelCallUsd,
   recordCost,
   releaseBudget,
   stockholmBudgetWindow,
@@ -138,6 +139,27 @@ describe('recordCost', () => {
         usage: { inputTokens: 1_000_000, outputTokens: 0 },
       }),
     );
+  });
+});
+
+describe('model-call reservation estimate', () => {
+  it('keeps a bounded DeepSeek batch below the mission cap', () => {
+    const estimate = estimateModelCallUsd({
+      model: 'deepseek/deepseek-v4-flash',
+      inputChars: 70_000,
+      maxOutputTokens: 4_096,
+    });
+    assert.ok(estimate > 0);
+    assert.ok(estimate < PRODUCT_MISSION_BUDGET_USD);
+  });
+
+  it('fails expensive models honestly instead of hiding their worst case', () => {
+    const estimate = estimateModelCallUsd({
+      model: 'openai/gpt-4o',
+      inputChars: 70_000,
+      maxOutputTokens: 4_096,
+    });
+    assert.ok(estimate > PRODUCT_MISSION_BUDGET_USD);
   });
 });
 

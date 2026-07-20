@@ -4,7 +4,7 @@ set -euo pipefail
 REPO="${NEXUS_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 STATE_DIR="${NEXUS_STATE_DIR:-${HOME:?}/.nexus-data}"
 RUNTIME_ENV="$STATE_DIR/runtime.env"
-SERVICE="com.nexus.desktop.secret"
+SERVICE="${NEXUS_KEYCHAIN_SERVICE:-com.nexus.desktop.secret}"
 BACKUP="$STATE_DIR/backups/runtime.env.$(date +%Y%m%d-%H%M%S).bak"
 
 [ -f "$RUNTIME_ENV" ] || exit 0

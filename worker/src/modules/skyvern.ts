@@ -284,8 +284,26 @@ async function waitForProcessExit(pid: number, timeoutMs: number): Promise<boole
 export async function reconcileLocalSkyvernOrphans(): Promise<void> {
   let processTable = '';
   try {
-    processTable = execFileSync('/bin/ps', ['-axo', 'pid=,command='], { encoding: 'utf8', timeout: 3000 });
+    processTable = execFileSync('/bin/ps', ['-axo', 'pid=,command='], {
+      encoding: 'utf8',
+      timeout: 10_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
   } catch (error) {
+    const cause = error as NodeJS.ErrnoException & {
+      status?: number | null;
+      signal?: NodeJS.Signals | null;
+      killed?: boolean;
+    };
+    log.error({
+      message: 'Skyvern orphan reconciliation could not inspect the local process table',
+      metadata: {
+        code: cause.code ?? null,
+        status: cause.status ?? null,
+        signal: cause.signal ?? null,
+        killed: cause.killed ?? false,
+      },
+    });
     throw new Error('SKYVERN_ORPHAN_RECONCILIATION_PS_FAILED', { cause: error });
   }
   const commandPrefix = `${SKYVERN_PYTHON} ${SKYVERN_WRAPPER} --port `;

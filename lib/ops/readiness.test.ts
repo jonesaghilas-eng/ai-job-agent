@@ -68,6 +68,33 @@ test('readiness requires one matching release identity across every service', ()
   assert.equal(blocked.checks.find((check) => check.name === 'worker_heartbeat')?.ok, false);
 });
 
+test('readiness accepts only deterministic assemble-only source identities for beta artifacts', () => {
+  const healthy = healthySnapshot();
+  const buildSha = `assemble-${'d'.repeat(64)}`;
+  const releaseId = `nexus-0.1.0-${buildSha}-${healthy.expected.schemaVersion}`;
+  const assembleSnapshot: ReadinessSnapshot = {
+    ...healthy,
+    expected: { ...healthy.expected, buildSha, releaseId },
+    heartbeats: healthy.heartbeats.map((heartbeat) => ({
+      ...heartbeat,
+      buildSha,
+      details: { ...heartbeat.details!, releaseId },
+    })),
+    backup: { ...healthy.backup, buildSha, releaseId },
+  };
+
+  assert.equal(evaluateReadiness(assembleSnapshot, now).ready, true);
+
+  const unsafe = {
+    ...assembleSnapshot,
+    expected: { ...assembleSnapshot.expected, buildSha: 'assemble-local' },
+  };
+  assert.equal(
+    evaluateReadiness(unsafe, now).checks.find((check) => check.name === 'release_identity')?.ok,
+    false,
+  );
+});
+
 test('readiness fails closed for pause, uncertain work, stale leases, budgets, and dead letters', () => {
   const healthy = healthySnapshot();
   const snapshot: ReadinessSnapshot = {

@@ -8,7 +8,6 @@ import {
   Bot,
   CircleStop,
   Clock3,
-  Cpu,
   FileCheck2,
   ListChecks,
   Loader2,
@@ -36,6 +35,7 @@ import { cn } from '@/lib/utils';
 
 type RunRow = {
   id: string;
+  run_type: 'DISCOVERY' | 'APPLICATION' | 'LEGACY';
   status: string;
   goal: string;
   instructions: string | null;
@@ -76,6 +76,20 @@ type EvaluationTask = {
   job: RunJob | null;
 };
 
+type DurableAssessment = {
+  id: string;
+  job_id: string;
+  profile_snapshot_id: string;
+  input_hash: string;
+  scorer_version: string;
+  assessment: unknown;
+  score: number;
+  quality_score: number;
+  confidence: number;
+  legitimacy_risk: string;
+  decision: string;
+};
+
 type ApplyTask = {
   id: string;
   job_id: string;
@@ -94,6 +108,9 @@ type ApplyTask = {
 type RunDetail = RunRow & {
   counts: { evaluation: Record<string, number>; apply: Record<string, number> };
   evaluationTasks: EvaluationTask[];
+  assessments: DurableAssessment[];
+  shortlistEntries: Array<{ id: string; job_id: string; assessment_id: string; status: string }>;
+  profileSnapshots: Array<{ id: string; version: number; snapshot_hash: string; status: string }>;
   applyRuns: Array<{ id: string; status: string; tasks: ApplyTask[] }>;
   searchRuns: Array<{ id: string; jobs_fetched: number; jobs_scored: number; jobs_ranked: number }>;
 };
@@ -260,8 +277,8 @@ function useRunEvents(runId: string | null) {
 export function AutopilotClient() {
   const queryClient = useQueryClient();
   const [pinnedRunId, setPinnedRunId] = useState<string | null>(null);
-  const [tab, setTab] = useState('discover');
-  const [goal, setGoal] = useState('Hitta och slutför relevanta jobbansökningar');
+  const [tab, setTab] = useState('jobs');
+  const [goal, setGoal] = useState('Hitta och rangordna relevanta jobb');
   const [instructions, setInstructions] = useState('');
   const [duration, setDuration] = useState(60);
   const [selectedJobs, setSelectedJobs] = useState<Set<string>>(new Set());
@@ -275,8 +292,17 @@ export function AutopilotClient() {
     queryFn: () => json<{ runs: RunRow[] }>('/api/v1/autopilot-runs'),
     refetchInterval: 4_000,
   });
-  const activeSummary = runsQuery.data?.runs.find((run) => ACTIVE_RUN_STATES.has(run.status)) ?? null;
-  const runId = pinnedRunId ?? activeSummary?.id ?? runsQuery.data?.runs[0]?.id ?? null;
+  const visibleRunType = tab === 'applications' ? 'APPLICATION' : 'DISCOVERY';
+  const visibleRuns = (runsQuery.data?.runs ?? []).filter((candidate) =>
+    candidate.run_type === visibleRunType || candidate.run_type === 'LEGACY'
+  );
+  const activeSummary = visibleRuns.find((candidate) => ACTIVE_RUN_STATES.has(candidate.status)) ?? null;
+  const pinnedRun = pinnedRunId
+    ? (runsQuery.data?.runs ?? []).find((candidate) => candidate.id === pinnedRunId)
+    : null;
+  const runId = pinnedRun && (pinnedRun.run_type === visibleRunType || pinnedRun.run_type === 'LEGACY')
+    ? pinnedRun.id
+    : activeSummary?.id ?? visibleRuns[0]?.id ?? null;
   const runQuery = useQuery({
     queryKey: ['autopilot-run', runId],
     queryFn: () => json<{ run: RunDetail }>(`/api/v1/autopilot-runs/${runId}`),
@@ -319,13 +345,19 @@ export function AutopilotClient() {
     mutationFn: (jobIds?: string[]) => json<{ run: RunDetail }>('/api/v1/autopilot-runs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ goal, instructions: instructions || undefined, durationMinutes: duration, jobIds }),
+      body: JSON.stringify({
+        runType: 'DISCOVERY',
+        goal,
+        instructions: instructions || undefined,
+        durationMinutes: duration,
+        jobIds,
+      }),
     }),
     onSuccess: async (data) => {
       setPinnedRunId(data.run.id);
       setSelectedJobs(new Set());
-      setTab('execution');
-      toast.success('Autopilotuppdraget startade');
+      setTab('jobs');
+      toast.success('Jobbsökningen startade');
       await refresh();
     },
     onError: (error) => toast.error(error.message),
@@ -342,12 +374,17 @@ export function AutopilotClient() {
   const addSelectedMutation = useMutation({
     mutationFn: async () => {
       const ids = [...selectedJobs];
-      if (!run || !ACTIVE_RUN_STATES.has(run.status)) return startMutation.mutateAsync(ids);
       return json<{ run: RunDetail }>('/api/v1/commands', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ command: 'APPLY', payload: { jobIds: ids } }),
       });
     },
-    onSuccess: async () => { setSelectedJobs(new Set()); setTab('selection'); toast.success('Valda jobb ligger först i uppdragets kö'); await refresh(); },
+    onSuccess: async (data) => {
+      setPinnedRunId(data.run.id);
+      setSelectedJobs(new Set());
+      setTab('applications');
+      toast.success('Valda jobb ligger i en separat ansökningskö');
+      await refresh();
+    },
     onError: (error) => toast.error(error.message),
   });
 
@@ -361,6 +398,7 @@ export function AutopilotClient() {
     jobId,
     job: tasks.find((task) => task.job)?.job ?? null,
     score: tasks.find((task) => task.kind === 'SCORE_JOB') ?? null,
+    assessment: run?.assessments.find((assessment) => assessment.job_id === jobId && assessment.decision !== 'INVALIDATED') ?? null,
     strategy: tasks.find((task) => task.kind === 'BUILD_STRATEGY') ?? null,
     draft: tasks.find((task) => task.kind === 'DRAFT_APPLICATION') ?? null,
   }));
@@ -393,7 +431,7 @@ return (
       <PageHeader
         className="mb-4"
         title="Autopilot"
-        description={run?.goal ?? 'Ett sammanhängande uppdrag från jobbsökning till verifierad ansökan.'}
+        description={run?.goal ?? 'Sök, poängsätt och ansök i två tydligt separerade arbetsflöden.'}
         actions={
           <>
             {run?.status === 'RUNNING' && (
@@ -436,7 +474,7 @@ return (
         <Alert variant="info" className="mb-4 p-3">
           <AlertTitle>Inget aktivt uppdrag</AlertTitle>
           <AlertDescription>
-            Fyll i målet nedan och klicka på <span className="font-semibold">Starta Autopilot</span> så söker agenten automatiskt efter jobb, poängsätter dem och förbereder ansökningar åt dig.
+              Starta ett jobbflöde för att hitta och poängsätta jobb. Du väljer sedan vilka som ska flyttas till den separata ansökningskön.
           </AlertDescription>
         </Alert>
       )}
@@ -446,7 +484,7 @@ return (
           <section aria-label="Uppdragsstatus" className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
             {[
               { label: 'Återstående', value: remainingLabel, icon: Clock3 },
-              { label: 'Kostnad', value: `$${Number(run?.spent_usd ?? 0).toFixed(3)} / $${Number(run?.budget_usd ?? 0.15).toFixed(2)}`, icon: WalletCards },
+              { label: 'Kostnad', value: `$${Number(run?.spent_usd ?? 0).toFixed(3)} / $${Number(run?.budget_usd ?? 0.01).toFixed(3)}`, icon: WalletCards },
               { label: 'Kö', value: String(queued), icon: ListChecks },
               { label: 'Aktuellt jobb', value: currentJob ? currentJob.title : 'Inget aktivt', icon: Bot },
               { label: 'Verifierade', value: String(verified), icon: ShieldCheck },
@@ -466,17 +504,15 @@ return (
 
       <Tabs value={tab} onValueChange={setTab} className="gap-3">
         <TabsList variant="line" className="w-full justify-start">
-          <TabsTrigger value="discover"><Search className="size-4" /> Upptäck</TabsTrigger>
-          <TabsTrigger value="selection"><ListChecks className="size-4" /> Urval</TabsTrigger>
-          <TabsTrigger value="execution"><Cpu className="size-4" /> Körning</TabsTrigger>
-          <TabsTrigger value="results"><FileCheck2 className="size-4" /> Resultat</TabsTrigger>
+          <TabsTrigger value="jobs"><Search className="size-4" /> Jobbflöde</TabsTrigger>
+          <TabsTrigger value="applications"><FileCheck2 className="size-4" /> Ansökningskö</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="discover" className="space-y-3">
+        <TabsContent value="jobs" className="space-y-3">
           <Alert variant="info" className="p-3">
             <AlertTitle>Jobb läggs till automatiskt</AlertTitle>
             <AlertDescription>
-              Agenten söker löpande på svenska jobbsajter utifrån din profil och strategi. Du behöver inte lägga till jobb för hand här. Vill du ändra roller, platser eller annan strategi? Gå till{' '}
+              Agenten hämtar och poängsätter jobb utifrån din verifierade profil. Inga ansökningar skapas i detta flöde. Vill du ändra roller, platser eller annan strategi? Gå till{' '}
               <a href="/profile" className="font-semibold underline">Profil</a>.
             </AlertDescription>
           </Alert>
@@ -486,7 +522,7 @@ return (
               <CardHeader className="pb-2">
                 <CardTitle>Nytt uppdrag</CardTitle>
                 <CardDescription>
-                  Nexus fortsätter i bakgrunden till deadline, dagsgräns eller budgettak.
+                  Nexus söker och rangordnar i bakgrunden till deadline eller budgettak.
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
@@ -527,7 +563,7 @@ return (
                   </div>
                 </div>
                 <Button onClick={() => startMutation.mutate(undefined)} disabled={isActive || startMutation.isPending || !goal.trim()}>
-                  {startMutation.isPending ? <Loader2 className="animate-spin" /> : <Play />} Starta Autopilot
+                  {startMutation.isPending ? <Loader2 className="animate-spin" /> : <Play />} Starta jobbflöde
                 </Button>
                 {isActive && <p className="text-xs text-muted-foreground">Stoppa det pågående uppdraget om du vill starta ett nytt.</p>}
               </CardContent>
@@ -544,7 +580,7 @@ return (
               <CardContent>
                 {searchQueries.length ? (
                   <ol className="divide-y divide-border rounded-lg border border-border">
-                    {searchQueries.slice(0, 14).map((query, index) => (
+                    {searchQueries.slice(0, 4).map((query, index) => (
                       <li key={`${query}:${index}`} className="flex gap-3 px-3 py-2 text-sm">
                         <span className="w-5 shrink-0 font-mono text-xs text-muted-foreground">{String(index + 1).padStart(2, '0')}</span>
                         <span className="text-foreground">{query}</span>
@@ -634,13 +670,13 @@ return (
               )}
             </CardFooter>
           </Card>
-        </TabsContent>
-
-        <TabsContent value="selection" className="space-y-3">
           <Card size="sm">
             <CardHeader className="pb-2">
               <CardTitle>Kvalitetsurval</CardTitle>
-              <CardDescription>Åtta kandidater per modell-anrop.</CardDescription>
+              <CardDescription>
+                Förklarbar bedömning mot verifierad onboarding och profil
+                {run?.profileSnapshots.at(-1)?.version ? ` · profilversion ${run.profileSnapshots.at(-1)?.version}` : ''}.
+              </CardDescription>
             </CardHeader>
             <CardContent className="p-0">
               <Table className="[&_td]:p-2.5 [&_th]:p-2.5">
@@ -653,11 +689,16 @@ return (
                     <TableHead>Säkerhet</TableHead>
                     <TableHead>Risk</TableHead>
                     <TableHead>Beslut</TableHead>
+                    <TableHead>Förklaring</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {selectionRows.map((row) => {
-                    const result = object(row.score?.result);
+                    const result = object(row.assessment?.assessment ?? row.score?.result);
+                    const hardConflicts = Array.isArray(result.hard_conflicts)
+                      ? result.hard_conflicts.filter((value): value is string => typeof value === 'string')
+                      : [];
+                    const reasoning = typeof result.reasoning === 'string' ? result.reasoning : '';
                     return (
                       <TableRow key={row.jobId}>
                         <TableCell>
@@ -671,16 +712,23 @@ return (
                         <TableCell>{typeof result.legitimacy_risk === 'string' ? result.legitimacy_risk : '—'}</TableCell>
                         <TableCell>
                           <StatusPill
-                            status={row.score?.phase ?? row.score?.status ?? 'QUEUED'}
-                            label={row.strategy ? 'Vald för ansökan' : taskStatus(row.score?.phase ?? row.score?.status ?? 'QUEUED')}
+                            status={row.assessment?.decision ?? row.score?.phase ?? row.score?.status ?? 'QUEUED'}
+                            label={row.assessment?.decision === 'SHORTLISTED'
+                              ? 'På shortlist'
+                              : taskStatus(row.assessment?.decision ?? row.score?.phase ?? row.score?.status ?? 'QUEUED')}
                           />
+                        </TableCell>
+                        <TableCell className="max-w-80">
+                          <p className="line-clamp-2 text-xs leading-5 text-muted-foreground" title={reasoning}>
+                            {hardConflicts.length > 0 ? `Konflikt: ${hardConflicts.join(', ')}` : reasoning || 'Inväntar bedömning'}
+                          </p>
                         </TableCell>
                       </TableRow>
                     );
                   })}
                   {!selectionRows.length && (
                     <TableRow>
-                      <TableCell colSpan={7} className="py-10 text-center text-muted-foreground">Inget urval ännu. Starta ett uppdrag under Upptäck.</TableCell>
+                      <TableCell colSpan={8} className="py-10 text-center text-muted-foreground">Inget urval ännu. Starta ett jobbflöde ovan.</TableCell>
                     </TableRow>
                   )}
                 </TableBody>
@@ -689,7 +737,7 @@ return (
           </Card>
         </TabsContent>
 
-        <TabsContent value="execution" className="space-y-3">
+        <TabsContent value="applications" className="space-y-3">
           <div className="grid items-start gap-3 xl:grid-cols-[minmax(0,1.35fr)_minmax(20rem,0.65fr)]">
             <Card size="sm">
               <CardHeader className="pb-2 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
@@ -772,9 +820,6 @@ return (
               </CardContent>
             </Card>
           </div>
-        </TabsContent>
-
-        <TabsContent value="results" className="space-y-3">
           <Card size="sm">
             <CardHeader className="pb-2">
               <CardTitle>Resultat per jobb</CardTitle>

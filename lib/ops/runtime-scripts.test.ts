@@ -18,11 +18,17 @@ test('desktop startup fails closed and never clears the pause kill-switch', () =
 
 test('desktop service waits while paused instead of starting children', () => {
   const script = fs.readFileSync(path.join(repo, 'mac-app/nexus-desktop-service.sh'), 'utf8');
-  const pauseWait = script.indexOf('while [ -f "$PAUSE_FILE" ]; do');
-  const startChildren = script.indexOf('start_poller()');
+  const runPair = script.indexOf('run_pair() {');
+  const pauseWait = script.indexOf('\nwait_while_paused\n');
+  const startChildren = script.indexOf('\n  start_poller\n', runPair);
+  const runtimePause = script.indexOf('Pause observed during runtime');
+  const supervisorPause = script.lastIndexOf('\n  wait_while_paused\n');
 
-  assert.ok(pauseWait >= 0, 'service must honor the pause marker');
+  assert.ok(runPair >= 0, 'service must define its child execution body');
+  assert.ok(pauseWait >= 0, 'service must invoke the pause wait before startup');
   assert.ok(startChildren > pauseWait, 'pause wait must happen before child startup');
+  assert.ok(runtimePause > startChildren, 'service must stop already-running children when pause appears');
+  assert.ok(supervisorPause > runtimePause, 'supervisor must re-enter the pause wait before restarting children');
 });
 
 test('desktop service self-heals a missing non-secret runtime identity', () => {
@@ -75,6 +81,48 @@ test('desktop verification uses isolated state, port and launchd labels', () => 
   assert.match(nativeRuntime, /NEXUS_STATE_DIR/);
   assert.match(nativeRuntime, /NEXUS_LOCAL_PORT/);
   assert.match(nativeRuntime, /recoveryProcessEnvironment/);
+});
+
+test('native UI proxy never performs Keychain authentication on the AppKit main thread', () => {
+  const handler = fs.readFileSync(
+    path.join(repo, 'mac-app/Sources/NexusDesktop/Services/LocalServerSchemeHandler.swift'),
+    'utf8',
+  );
+  const start = handler.indexOf('func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask)');
+  const queued = handler.indexOf('taskQueue.async { [weak self] in', start);
+  const secured = handler.indexOf('NativeRequestAuthenticator.secured(proxyRequest)', start);
+
+  assert.ok(start >= 0);
+  assert.ok(queued > start);
+  assert.ok(secured > queued, 'Keychain-backed request authentication must happen off the main thread');
+  assert.match(handler, /private static let keychainBootstrapToken/);
+  assert.match(handler, /KeychainBootstrapTokenCache/);
+  assert.match(handler, /value\(waitingAtMost: 2\)/);
+  assert.match(handler, /NativeRequestAuthenticator\.warmUp\(\)/);
+  assert.match(handler, /URL\(fileURLWithPath: "\/usr\/bin\/security"\)/);
+  assert.match(handler, /process\.environment = \[/);
+  assert.match(handler, /process\.terminate\(\)/);
+  assert.match(handler, /kill\(process\.processIdentifier, SIGKILL\)/);
+  assert.match(handler, /request\.timeoutInterval = 30/);
+});
+
+test('packaged startup treats signed static assets as immutable', () => {
+  const stack = fs.readFileSync(path.join(repo, 'mac-app/run-local-stack.sh'), 'utf8');
+  const packagedGuard = stack.indexOf('if [ "$PACKAGED_RUNTIME" = "true" ]; then', stack.indexOf('STANDALONE_DIR='));
+  const packagedBranchEnd = stack.indexOf('elif [ -d "$REPO/.next-local/standalone" ]; then', packagedGuard);
+  const developmentCopy = stack.indexOf('cp -R "$REPO/.next-local/static"', packagedGuard);
+
+  assert.match(
+    stack,
+    /NEXT_BUILD_ID="\$REPO\/\.next-local\/standalone\/\.next-local\/BUILD_ID"/,
+    'packaged startup must validate the BUILD_ID that is actually shipped in the standalone bundle',
+  );
+  assert.ok(packagedGuard >= 0, 'packaged static assets need a dedicated immutable branch');
+  assert.ok(packagedBranchEnd > packagedGuard, 'packaged and development static handling must be separate');
+  assert.ok(developmentCopy > packagedGuard, 'static copying must remain in the development-only branch');
+  const packagedBranch = stack.slice(packagedGuard, packagedBranchEnd);
+  assert.match(packagedBranch, /Packaged static assets are missing from the immutable runtime/);
+  assert.doesNotMatch(packagedBranch, /rm -rf|cp -R/);
 });
 
 test('upgrade requires explicit authority, drains, backs up, verifies readiness, and can roll back', () => {
@@ -146,6 +194,13 @@ test('release packaging is repo-independent, version-pinned, and notarization is
   assert.match(script, /skyvern-requirements\.lock/);
   assert.match(script, /playwright\/cli\.js" install chromium/);
   assert.match(script, /local runtime or browser profile entered the app bundle/);
+  assert.match(script, /NEXUS_PYTHON_LIBCRYPTO_SHA256/);
+  assert.match(script, /@loader_path/);
+  assert.match(script, /entitlements-node-beta\.plist/);
+  assert.match(script, /verify-release-artifact\.sh" --assemble-only/);
+  const verifier = fs.readFileSync(path.join(repo, 'mac-app/verify-release-artifact.sh'), 'utf8');
+  assert.match(verifier, /ad-hoc validation Node cannot load packaged native modules/);
+  assert.match(verifier, /distribution Node disables library validation/);
 });
 
 test('Skyvern offline install keeps entrypoint shebangs at the final venv path', () => {

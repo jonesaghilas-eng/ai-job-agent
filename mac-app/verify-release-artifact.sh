@@ -19,7 +19,7 @@ fail() {
   exit 1
 }
 
-for tool in codesign file lipo node plutil realpath rg shasum; do
+for tool in codesign file lipo node otool plutil realpath rg shasum; do
   command -v "$tool" >/dev/null 2>&1 || fail "required tool is missing: $tool"
 done
 
@@ -38,6 +38,16 @@ TARGET_ARCH="${NEXUS_RUNTIME_ARCH:-arm64}"
 [ -f "$RUNTIME/.nexus-release-build" ] || fail "immutable release identity is missing"
 [ -f "$RUNTIME_MANIFEST" ] || fail "runtime manifest is missing"
 [ -f "$RELEASE_MANIFEST" ] || fail "release manifest is missing"
+
+embedded_python="$RUNTIME/python/bin/python3.11"
+[ -x "$embedded_python" ] || fail "embedded Python executable is missing"
+python_version="$(
+  PYTHONHOME="$RUNTIME/python" "$embedded_python" -I -c \
+    'import decimal, lzma, platform, sqlite3, ssl; assert lzma.FORMAT_XZ >= 0; assert decimal.getcontext().prec > 0; print(platform.python_version())'
+)" || fail "embedded Python is not relocatable/executable"
+[ "$python_version" = "3.11.15" ] \
+  || fail "embedded Python version mismatch: $python_version"
+
 [ "$(plutil -extract CFBundleIdentifier raw -o - "$INFO")" = "com.nexus.desktop" ] \
   || fail "unexpected bundle identifier"
 [ -n "$(plutil -extract CFBundleShortVersionString raw -o - "$INFO")" ] \
@@ -55,7 +65,7 @@ else
     || fail "assemble-only marker is malformed"
 fi
 
-for forbidden in '.env.local' 'runtime.env' 'nexus-v3.db' 'Cookies' 'Login Data'; do
+for forbidden in '.env.local' 'runtime.env' 'nexus-v3.db' 'Cookies' 'Login Data' 'INSTALL_RECEIPT.json'; do
   if find "$RUNTIME" -name "$forbidden" -print -quit | grep -q .; then
     fail "forbidden local state in bundle: $forbidden"
   fi
@@ -238,20 +248,47 @@ while IFS= read -r executable; do
     || fail "invalid nested code signature: $executable"
   details="$(codesign -dvvv "$executable" 2>&1)"
   grep -Eq 'flags=.*runtime' <<< "$details" || fail "nested code lacks hardened runtime: $executable"
+  dylib_loads="$(otool -m -L "$executable")" \
+    || fail "could not inspect dylib dependencies: $executable"
+  if awk '$1 ~ /^\/opt\/homebrew\// { found=1 } END { exit !found }' <<< "$dylib_loads"; then
+    fail "nested code retains a Homebrew dylib dependency: $executable"
+  fi
+  nested_entitlements="$(codesign -d --entitlements - "$executable" 2>&1 || true)"
   if [ "$MODE" = "--distribution" ]; then
     grep -q "^TeamIdentifier=$team_identifier$" <<< "$details" \
       || fail "nested code has a different signing team: $executable"
     grep -q '^Authority=Developer ID Application:' <<< "$details" \
       || fail "nested code is not Developer ID signed: $executable"
+    if grep -Eq 'disable-library-validation|get-task-allow|allow-dyld-environment-variables|disable-executable-page-protection' \
+      <<< "$nested_entitlements"; then
+      fail "distribution nested code contains a forbidden hardened-runtime exception: $executable"
+    fi
+  elif grep -q 'com.apple.security.cs.disable-library-validation' <<< "$nested_entitlements"; then
+    case "$executable" in
+      "$RUNTIME/python/Frameworks/Python.framework/Versions/3.11/bin/python3.11"|\
+      "$RUNTIME/python/Frameworks/Python.framework/Versions/3.11/Resources/Python.app/Contents/MacOS/Python"|\
+      "$RUNTIME/bin/node")
+        ;;
+      *)
+        fail "unexpected beta library-validation exception: $executable"
+        ;;
+    esac
   fi
 done < "$mach_o_list"
 
 node_entitlements="$(codesign -d --entitlements - "$RUNTIME/bin/node" 2>&1 || true)"
 grep -q 'com.apple.security.cs.allow-jit' <<< "$node_entitlements" \
   || fail "Node lacks its required JIT entitlement"
-if grep -Eq 'disable-library-validation|get-task-allow|allow-dyld-environment-variables|disable-executable-page-protection' \
+if grep -Eq 'get-task-allow|allow-dyld-environment-variables|disable-executable-page-protection' \
   <<< "$node_entitlements"; then
   fail "Node contains a forbidden hardened-runtime exception"
+fi
+if [ "$MODE" = "--distribution" ]; then
+  grep -q 'com.apple.security.cs.disable-library-validation' <<< "$node_entitlements" \
+    && fail "distribution Node disables library validation"
+else
+  grep -q 'com.apple.security.cs.disable-library-validation' <<< "$node_entitlements" \
+    || fail "ad-hoc validation Node cannot load packaged native modules"
 fi
 
 codesign --verify --deep --strict --verbose=2 "$APP" >/dev/null \

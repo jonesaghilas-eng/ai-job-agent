@@ -21,6 +21,10 @@ import { openTaskBoundTransientAnswers } from '@/lib/apply/transient-answer';
 import { hashVerifiedCandidateSnapshot } from '@/lib/apply/snapshot-hashes';
 import { submissionDocumentHash } from '@/lib/apply/document-snapshot';
 import { resolveCurrentCvUpload } from '@/lib/apply/cv-artifact';
+import {
+  bindResolvedSubmitPreauthorization,
+  hasExactSubmitAttemptBinding,
+} from '@/lib/apply/submit-waitpoint-binding';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -99,6 +103,7 @@ export async function GET(req: Request) {
 
   const tasks = await prisma.applyTask.findMany({
     where: {
+      user_id: { not: '' },
       status: { in: [ApplyTaskStatus.QUEUED, ApplyTaskStatus.RETRY_SCHEDULED] },
       OR: [{ next_attempt_at: null }, { next_attempt_at: { lte: now } }],
       attempt_count: { lt: APPLY_TOTAL_MAX_ATTEMPTS },
@@ -211,32 +216,80 @@ export async function GET(req: Request) {
     const provider = task.provider || 'Generic';
     if (usedProviders.has(provider)) continue;
     if (task.user_id && usedUsers.has(task.user_id)) continue;
-    const updated = await prisma.applyTask.updateMany({
-      where: {
-        id: task.id,
-        status: {
-          in: [ApplyTaskStatus.QUEUED, ApplyTaskStatus.RETRY_SCHEDULED],
+    const fresh = await prisma.$transaction(async (tx) => {
+      const updated = await tx.applyTask.updateMany({
+        where: {
+          id: task.id,
+          user_id: task.user_id,
+          status: {
+            in: [ApplyTaskStatus.QUEUED, ApplyTaskStatus.RETRY_SCHEDULED],
+          },
+          attempt_count: task.attempt_count,
+          cancel_epoch: task.cancel_epoch,
         },
-        attempt_count: { lt: APPLY_TOTAL_MAX_ATTEMPTS },
-      },
-      data: {
-        status: ApplyTaskStatus.BROWSER_RUNNING,
-        phase: 'CLAIMED',
-        worker_id: workerId,
-        lease_until: new Date(Date.now() + LEASE_MS),
-        phase_started_at: now,
-        phase_deadline_at: new Date(Date.now() + APPLY_PHASE_TIMEOUT_MS),
-        last_progress_at: now,
-        attempt_count: { increment: 1 },
-      },
-    });
-    if (updated.count === 1) {
-      usedProviders.add(provider);
-      if (task.user_id) usedUsers.add(task.user_id);
-      const fresh = await prisma.applyTask.findUnique({
+        data: {
+          status: ApplyTaskStatus.BROWSER_RUNNING,
+          phase: 'CLAIMED',
+          worker_id: workerId,
+          lease_until: new Date(Date.now() + LEASE_MS),
+          phase_started_at: now,
+          phase_deadline_at: new Date(Date.now() + APPLY_PHASE_TIMEOUT_MS),
+          last_progress_at: now,
+          attempt_count: { increment: 1 },
+        },
+      });
+      if (updated.count !== 1) return null;
+
+      const claimedTask = await tx.applyTask.findUnique({
         where: { id: task.id },
       });
-      if (fresh) claimed.push(fresh);
+      if (!claimedTask?.user_id) return null;
+
+      const submitWaitpoints = await tx.waitpoint.findMany({
+        where: {
+          user_id: claimedTask.user_id,
+          job_key: claimedTask.job_id,
+          kind: 'CONFIRM_SUBMIT',
+          status: 'RESOLVED',
+          OR: [{ expires_at: null }, { expires_at: { gt: now } }],
+        },
+        orderBy: { resolved_at: 'desc' },
+        select: { id: true, prompt: true, resolution: true },
+        take: 20,
+      });
+      const binding = {
+        taskId: claimedTask.id,
+        attemptCount: claimedTask.attempt_count,
+        cancelEpoch: claimedTask.cancel_epoch,
+      };
+      for (const waitpoint of submitWaitpoints) {
+        const boundPrompt = bindResolvedSubmitPreauthorization(
+          waitpoint.prompt,
+          waitpoint.resolution,
+          binding,
+        );
+        if (!boundPrompt) continue;
+        if (!hasExactSubmitAttemptBinding(waitpoint.prompt, binding)) {
+          const bound = await tx.waitpoint.updateMany({
+            where: {
+              id: waitpoint.id,
+              user_id: claimedTask.user_id,
+              job_key: claimedTask.job_id,
+              kind: 'CONFIRM_SUBMIT',
+              status: 'RESOLVED',
+            },
+            data: { prompt: boundPrompt as Prisma.InputJsonValue },
+          });
+          if (bound.count !== 1) continue;
+        }
+        break;
+      }
+      return claimedTask;
+    });
+    if (fresh) {
+      usedProviders.add(provider);
+      if (task.user_id) usedUsers.add(task.user_id);
+      claimed.push(fresh);
     }
   }
 
@@ -290,11 +343,13 @@ export async function GET(req: Request) {
     }),
     prisma.waitpoint.findMany({
       where: {
+        user_id: { in: jobs.map((j) => j.user_id) },
         job_key: { in: jobs.map((j) => j.id) },
         status: 'RESOLVED',
         kind: 'CONFIRM_SUBMIT',
+        OR: [{ expires_at: null }, { expires_at: { gt: now } }],
       },
-      select: { job_key: true },
+      select: { job_key: true, prompt: true, resolution: true },
       take: 100,
     }),
   ]);
@@ -303,8 +358,26 @@ export async function GET(req: Request) {
     select: { id: true, autopilot_run_id: true },
   });
   const autopilotRunByApplyRun = new Map(applyRuns.map((run) => [run.id, run.autopilot_run_id]));
-  const confirmed = new Set(confirmedSubmit.map((w) => w.job_key));
   const claimedTaskByJob = new Map(claimed.map((task) => [task.job_id, task]));
+  const confirmed = new Set(
+    confirmedSubmit
+      .filter((waitpoint) => {
+        const task = claimedTaskByJob.get(waitpoint.job_key);
+        return Boolean(
+          task
+          && waitpoint.resolution
+          && typeof waitpoint.resolution === 'object'
+          && !Array.isArray(waitpoint.resolution)
+          && (waitpoint.resolution as Record<string, unknown>).confirmed === true
+          && hasExactSubmitAttemptBinding(waitpoint.prompt, {
+            taskId: task.id,
+            attemptCount: task.attempt_count,
+            cancelEpoch: task.cancel_epoch,
+          }),
+        );
+      })
+      .map((waitpoint) => waitpoint.job_key),
+  );
   const transientAnswersByJob = new Map<string, Record<string, string>>();
   for (const wp of resolvedAnswers) {
     if (transientAnswersByJob.has(wp.job_key)) continue;

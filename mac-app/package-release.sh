@@ -31,7 +31,7 @@ require_tool() {
   command -v "$1" >/dev/null 2>&1 || fail "required tool is missing: $1"
 }
 
-for tool in git npm node swift ditto rsync codesign shasum file rg lipo; do
+for tool in git npm node swift ditto rsync codesign shasum file rg lipo otool install_name_tool; do
   require_tool "$tool"
 done
 
@@ -39,7 +39,12 @@ done
   || fail "this release profile requires $NEXUS_RUNTIME_ARCH"
 
 NODE_SOURCE="${NEXUS_NODE_SOURCE:-$(command -v node)}"
-UV_SOURCE="${NEXUS_UV_SOURCE:-$(command -v uv || true)}"
+if [ -x "$ROOT/bin/uv" ]; then
+  DEFAULT_UV_SOURCE="$ROOT/bin/uv"
+else
+  DEFAULT_UV_SOURCE="$(command -v uv || true)"
+fi
+UV_SOURCE="${NEXUS_UV_SOURCE:-$DEFAULT_UV_SOURCE}"
 [ -x "$UV_SOURCE" ] || fail "pinned uv runtime is missing"
 PYTHON_EXECUTABLE="${NEXUS_PYTHON_SOURCE:-$("$UV_SOURCE" python find "$NEXUS_PYTHON_VERSION")}"
 PYTHON_ROOT="$(cd "$(dirname "$PYTHON_EXECUTABLE")/.." && pwd)"
@@ -221,6 +226,78 @@ cp "$UV_SOURCE" "$RUNTIME/bin/uv"
 ditto "$PYTHON_ROOT" "$RUNTIME/python"
 chmod 755 "$RUNTIME/bin/node" "$RUNTIME/bin/uv"
 
+# Homebrew's Python extension modules link to Homebrew-managed SQLite, XZ,
+# mpdecimal and OpenSSL dylibs. Ship the exact hash-pinned libraries beside
+# the extension modules and rewrite every Homebrew load command to
+# @loader_path so the interpreter remains usable on a Mac without Homebrew.
+PYTHON_DYNLOAD_DIR="$RUNTIME/python/Frameworks/Python.framework/Versions/3.11/lib/python3.11/lib-dynload"
+python_dylibs=(
+  "libcrypto.3.dylib:$NEXUS_PYTHON_LIBCRYPTO_SHA256"
+  "liblzma.5.dylib:$NEXUS_PYTHON_LIBLZMA_SHA256"
+  "libmpdec.4.dylib:$NEXUS_PYTHON_LIBMPDEC_SHA256"
+  "libsqlite3.dylib:$NEXUS_PYTHON_LIBSQLITE_SHA256"
+  "libssl.3.dylib:$NEXUS_PYTHON_LIBSSL_SHA256"
+)
+for dylib_record in "${python_dylibs[@]}"; do
+  dylib_name="${dylib_record%%:*}"
+  expected_hash="${dylib_record#*:}"
+  dylib_source="$SOURCE/bin/python-libs/$dylib_name"
+  [ -f "$dylib_source" ] || fail "pinned Python dylib is missing: $dylib_name"
+  [ "$(shasum -a 256 "$dylib_source" | awk '{print $1}')" = "$expected_hash" ] \
+    || fail "pinned Python dylib hash mismatch: $dylib_name"
+  cp "$dylib_source" "$PYTHON_DYNLOAD_DIR/$dylib_name"
+  chmod 755 "$PYTHON_DYNLOAD_DIR/$dylib_name"
+done
+
+while IFS= read -r python_macho; do
+  while IFS= read -r absolute_load; do
+    [ -n "$absolute_load" ] || continue
+    dependency_name="$(basename "$absolute_load")"
+    [ -f "$PYTHON_DYNLOAD_DIR/$dependency_name" ] \
+      || fail "unpackaged Homebrew Python dependency: $absolute_load"
+    install_name_tool -change "$absolute_load" \
+      "@loader_path/$dependency_name" "$python_macho"
+  done < <(
+    otool -m -L "$python_macho" \
+      | awk '$1 ~ /^\/opt\/homebrew\// { print $1 }'
+  )
+done < <(
+  find "$PYTHON_DYNLOAD_DIR" -maxdepth 1 -type f -print \
+    | while IFS= read -r candidate; do
+        file "$candidate" | grep -q 'Mach-O' && printf '%s\n' "$candidate"
+      done
+)
+for dylib_record in "${python_dylibs[@]}"; do
+  dylib_name="${dylib_record%%:*}"
+  install_name_tool -id "@rpath/$dylib_name" "$PYTHON_DYNLOAD_DIR/$dylib_name"
+done
+
+# Homebrew's framework executables carry an absolute LC_LOAD_DYLIB pointing
+# back into the build machine's Cellar. Rewrite both launchers to the framework
+# copied into the app before signing, otherwise codesign can pass while Python
+# still fails at runtime on another Mac.
+PYTHON_FRAMEWORK="$RUNTIME/python/Frameworks/Python.framework/Versions/3.11"
+PYTHON_FRAMEWORK_BINARY="$PYTHON_FRAMEWORK/Python"
+PYTHON_CLI="$PYTHON_FRAMEWORK/bin/python3.11"
+PYTHON_APP_CLI="$PYTHON_FRAMEWORK/Resources/Python.app/Contents/MacOS/Python"
+for python_binary in "$PYTHON_FRAMEWORK_BINARY" "$PYTHON_CLI" "$PYTHON_APP_CLI"; do
+  [ -f "$python_binary" ] || fail "embedded Python binary is missing: $python_binary"
+done
+PYTHON_ABSOLUTE_LOAD="$(
+  otool -m -L "$PYTHON_CLI" \
+    | awk '$1 ~ /\/Python\.framework\/Versions\/3\.11\/Python$/ { print $1; exit }'
+)"
+[ -n "$PYTHON_ABSOLUTE_LOAD" ] \
+  || fail "could not identify the embedded Python framework load command"
+install_name_tool -id '@rpath/Python' "$PYTHON_FRAMEWORK_BINARY"
+install_name_tool -change "$PYTHON_ABSOLUTE_LOAD" '@executable_path/../Python' "$PYTHON_CLI"
+install_name_tool -change "$PYTHON_ABSOLUTE_LOAD" '@executable_path/../../../../Python' "$PYTHON_APP_CLI"
+
+# Homebrew's installation receipt contains the build machine's absolute cache
+# path and is not required by the embedded interpreter. Keep local paths out of
+# the release artifact so a clean checkout produces machine-independent output.
+rm -f "$RUNTIME/python/INSTALL_RECEIPT.json"
+
 # Homebrew Python embeds a relative symlink to the global site-packages tree.
 # In a packaged runtime the target is outside the bundle and breaks codesign/verify.
 # Skyvern runs in an isolated venv, so an empty site-packages directory is sufficient.
@@ -280,7 +357,7 @@ fi
 # Build identity and manifest hashes are derived after the bundle is copied
 # and signed so the recorded SHA-256 values match the signed binaries.
 
-for forbidden in '.env.local' 'runtime.env' 'nexus-v3.db' 'Cookies' 'Login Data'; do
+for forbidden in '.env.local' 'runtime.env' 'nexus-v3.db' 'Cookies' 'Login Data' 'INSTALL_RECEIPT.json'; do
   if find "$RUNTIME" -name "$forbidden" -print -quit | grep -q .; then
     fail "forbidden local state in bundle: $forbidden"
   fi
@@ -354,6 +431,32 @@ sign_nested_code() {
       --entitlements "$RUNTIME_ENTITLEMENTS" \
       --sign "$SIGN_IDENTITY" "$nested_app"
   done < <(find "$APP/$RUNTIME_REL" -depth -type d -name '*.app' -print)
+
+  # Ad-hoc signatures have no TeamIdentifier. Keep hardened runtime enabled,
+  # but allow only the two embedded Python launchers to load the separately
+  # ad-hoc-signed Python framework in assemble-only beta artifacts. A
+  # Developer ID distribution has one team identity throughout and does not
+  # receive this exception.
+  if [ "$DISTRIBUTION" = "false" ]; then
+    local node_beta_entitlements="$SOURCE/mac-app/entitlements-node-beta.plist"
+    local python_beta_entitlements="$SOURCE/mac-app/entitlements-python-beta.plist"
+    local python_framework="$APP/$RUNTIME_REL/python/Frameworks/Python.framework/Versions/3.11"
+    codesign --force --options runtime \
+      --entitlements "$node_beta_entitlements" \
+      --sign "$SIGN_IDENTITY" "$APP/$RUNTIME_REL/bin/node"
+    codesign --force --options runtime \
+      --entitlements "$python_beta_entitlements" \
+      --sign "$SIGN_IDENTITY" "$python_framework/bin/python3.11"
+    codesign --force --options runtime \
+      --entitlements "$python_beta_entitlements" \
+      --sign "$SIGN_IDENTITY" "$python_framework/Resources/Python.app"
+    # Python.framework's main binary seals the framework resources as part of
+    # its own signature. Re-sign it after both launchers so their final
+    # entitlements and signatures are included in that seal.
+    codesign --force --options runtime \
+      --entitlements "$RUNTIME_ENTITLEMENTS" \
+      --sign "$SIGN_IDENTITY" "$python_framework/Python"
+  fi
 }
 
 if [ "$DISTRIBUTION" = "false" ]; then
@@ -417,6 +520,7 @@ if [ "$DISTRIBUTION" = "false" ]; then
   codesign --force --options runtime --sign - "$APP/Contents/MacOS/NexusDesktop"
   codesign --force --options runtime --sign - "$APP"
   codesign --verify --deep --strict --verbose=2 "$APP"
+  "$SOURCE/mac-app/verify-release-artifact.sh" --assemble-only "$APP"
   echo "Assembled non-distributable validation app: $APP"
   exit 0
 fi
@@ -437,6 +541,8 @@ xcrun stapler staple "$APP"
 xcrun stapler validate "$APP"
 spctl --assess --type execute --verbose=2 "$APP"
 ditto -c -k --keepParent "$APP" "$ZIP"
+shasum -a 256 "$ZIP" > "$ZIP.sha256"
+"$SOURCE/mac-app/verify-release-artifact.sh" --distribution "$APP" "$ZIP"
 
 echo "Signed, notarized and stapled release: $APP"
 echo "Distribution archive: $ZIP"

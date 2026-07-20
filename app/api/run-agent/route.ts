@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
-import { createAutopilotRun, getAutopilotRun } from '@/lib/autopilot/service';
+import { AutopilotRunType, createAutopilotRun, getAutopilotRun } from '@/lib/autopilot/service';
 import { withUser } from '@/lib/with-tenant';
 
 export const runtime = 'nodejs';
@@ -47,7 +47,11 @@ export async function POST(req: Request) {
     }
 
     const active = await prisma.autopilotRun.findFirst({
-      where: { user_id: user.id, status: { in: ['PLANNING', 'RUNNING', 'PAUSED'] } },
+      where: {
+        user_id: user.id,
+        run_type: AutopilotRunType.DISCOVERY,
+        status: { in: ['PLANNING', 'RUNNING', 'PAUSED'] },
+      },
       orderBy: { created_at: 'desc' },
     });
     if (active) {
@@ -61,7 +65,11 @@ export async function POST(req: Request) {
     const instructions = [parsed.data.instructions, queryInstruction].filter(Boolean).join('\n\n') || undefined;
     const durationMinutes = parsed.data.durationMinutes
       ?? Math.max(1, Math.ceil((parsed.data.timeBudgetMs ?? 60 * 60_000) / 60_000));
-    const run = await createAutopilotRun(user, { instructions, durationMinutes });
+    const run = await createAutopilotRun(user, {
+      runType: AutopilotRunType.DISCOVERY,
+      instructions,
+      durationMinutes,
+    });
     if (!run) return NextResponse.json({ success: false, error: 'Kunde inte skapa uppdraget' }, { status: 500 });
     return NextResponse.json(legacyResponse(run, false), { status: 202 });
   });

@@ -17,7 +17,6 @@ import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { MobilePairing } from '@/components/settings/mobile-pairing';
 
 type ApiKey = { id: string; provider: string; label: string | null; masked: string; is_active: boolean };
 type RuntimePolicy = {
@@ -112,10 +111,8 @@ export default function SettingsPage() {
       <PageHeader
         eyebrow="Konfiguration"
         title="Inställningar"
-        description="Hantera krypterade anslutningar, fast modellpolicy, budgettak och privata mobilenheter."
+        description="Hantera krypterade anslutningar, fast modellpolicy och hårda budgettak."
       />
-
-      <MobilePairing />
 
       <Card className="mb-6">
         <CardHeader>

@@ -6,7 +6,7 @@ import { createXai } from '@ai-sdk/xai';
 import type { z } from 'zod';
 import { providerFromModel, type ProviderId } from './providers';
 import { isProviderHealthy, markProviderError } from './provider-health';
-import { reserveBudget, reconcileBudget, releaseBudget } from './budget';
+import { estimateModelCallUsd, reserveBudget, reconcileBudget, releaseBudget } from './budget';
 import { logger } from '@/lib/logger';
 
 /**
@@ -247,7 +247,11 @@ export async function runText(cfg: LlmConfig, opts: CallOptions) {
           runId: opts.budget.runId,
           node: opts.budget.node,
           model: modelId,
-          maxUsd: opts.budget.maxUsd ?? 0.01,
+          maxUsd: opts.budget.maxUsd ?? estimateModelCallUsd({
+            model: modelId,
+            inputChars: opts.system.length + opts.prompt.length,
+            maxOutputTokens: opts.maxTokens ?? 4096,
+          }),
           vision: opts.budget.vision,
         })
       : null;
@@ -277,7 +281,11 @@ export async function runObject<T>(
           runId: opts.budget.runId,
           node: opts.budget.node,
           model: modelId,
-          maxUsd: opts.budget.maxUsd ?? 0.01,
+          maxUsd: opts.budget.maxUsd ?? estimateModelCallUsd({
+            model: modelId,
+            inputChars: opts.system.length + opts.prompt.length,
+            maxOutputTokens: opts.maxTokens ?? 4096,
+          }),
           vision: opts.budget.vision,
         })
       : null;

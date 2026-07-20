@@ -110,7 +110,7 @@ export async function upsertCandidateFact(args: {
   verified?: boolean;
   confidence?: number;
   sensitivity?: string;
-}) {
+}, db: Pick<Prisma.TransactionClient, 'candidateFact'> = prisma) {
   const key = canonicalFactKey(args.key);
   const value = typeof args.value === 'string' ? { text: args.value.trim() } : args.value;
   const verified = effectiveVerified(args.source, args.verified);
@@ -118,13 +118,13 @@ export async function upsertCandidateFact(args: {
   const sensitivity = protectedSensitivity === 'NORMAL'
     ? (args.sensitivity ?? 'NORMAL')
     : protectedSensitivity;
-  const existing = await prisma.candidateFact.findUnique({
+  const existing = await db.candidateFact.findUnique({
     where: { user_id_key: { user_id: args.userId, key } },
   });
   // An unverified resync/proposal must never replace or demote a fact the user
   // has already confirmed.
   if (existing?.verified && !verified) return existing;
-  return prisma.candidateFact.upsert({
+  return db.candidateFact.upsert({
     where: { user_id_key: { user_id: args.userId, key } },
     update: {
       value: value as Prisma.InputJsonValue,

@@ -1,98 +1,79 @@
 # Installera Nexus Job Agent
 
-Nexus är en macOS-app som körs helt lokalt på din dator. Inga molntjänster krävs.
+Nexus v1 är en single-user macOS-app som kör UI, API, SQLite, browserworker,
+Stagehand och valfri lokal Skyvern på samma Mac.
 
 ## Systemkrav
 
-- macOS 14 (Sonoma) eller senare
-- Node.js 22+
-- Python 3.11+ (för Skyvern-fallback)
-- Minst 8 GB RAM, 2 GB ledigt diskutrymme
-- OpenRouter-konto (för AI-modeller) — https://openrouter.ai
+- Apple Silicon Mac med macOS 14 eller senare.
+- Minst 8 GB RAM och 4 GB ledigt utrymme.
+- För utvecklingsbygge: Xcode Command Line Tools, Node och övriga exakt låsta
+  versioner i `mac-app/runtime-versions.env`.
+- OpenRouter är valfritt tills användaren uttryckligen aktiverar den redigerade
+  modellpolicyn i appen.
 
-## Installation
+## Installerbar produkt
 
-### 1. Klona repot
+Den distribuerbara artefakten är `Nexus.app` från den signerade och
+notariserade releasekedjan. Dra appen till `/Applications` och öppna den.
+Runtime skapar:
+
+- data och loggar under `~/.nexus-data/`;
+- hemligheter i macOS Keychain (standardtjänsten är
+  `com.nexus.desktop.secret`; uttryckligen konfigurerade och isolerade
+  verifieringskörningar kan använda en separat tjänst);
+- launchd-tjänsterna `com.nexus.desktop.local` och
+  `com.nexus.agent-cron`.
+
+Inga `.env`-filer med produktionshemligheter ska skapas.
+
+## Första start
+
+Nexus startar fail-closed. Följ onboarding i appen:
+
+1. Bekräfta kandidatfakta och kontaktuppgifter.
+2. Lägg till original-CV; extraherade påståenden är overifierade tills de
+   bekräftats.
+3. Lägg OpenRouter-nyckeln i Keychain via appens inställningar och godkänn den
+   redigerade externa modellpolicyn om Stagehand/Skyvern ska användas.
+4. Aktivera irreversibla rättigheter separat: CV-uppladdning, portalvillkor,
+   konto, e-post och slutlig submit.
+5. Återuppta autonom drift uttryckligen när Diagnostik visar full readiness.
+
+CAPTCHA, BankID, 2FA och saknade sanna uppgifter isolerar endast det berörda
+jobbet.
+
+## Utvecklingsinstallation
+
+Utvecklingsvägen är inte en distributionsartefakt:
 
 ```bash
-git clone https://github.com/your-org/ai-job-agent.git
+git clone <repository-url>
 cd ai-job-agent
+npm ci
+(cd worker && npm ci)
+npx playwright install chromium
+./script/build_and_run.sh --verify
+./script/build_and_run.sh run
 ```
 
-### 2. Installera beroenden
+`--verify` använder isolerad temporär state, port och launchd-labels. `run`
+bygger en ad-hoc-signerad utvecklingsapp i `~/Applications/Nexus.app`.
 
-```bash
-npm install
-cd worker && npm install && cd ..
-```
+## Säker uppgradering
 
-### 3. Konfigurera miljövariabler
+Använd den paketerade `upgrade-local-runtime.sh` eller motsvarande knapp i
+appen. Uppgraderingen dränerar workern, verifierar backup, kör
+checksummeförseglade migreringar, startar den nya versionen och kräver full
+readiness; annars återställs föregående runtime automatiskt.
 
-Kopiera exempelfilerna och fyll i dina värden:
-
-```bash
-cp .env.example .env
-cp worker/.env.example worker/.env
-```
-
-**Obligatoriska variabler:**
-
-| Variabel | Beskrivning |
-|----------|-------------|
-| `NEXUS_LOCAL_USER_EMAIL` | Din e-postadress |
-| `NEXUS_LOCAL_USER_NAME` | Ditt namn |
-| `OPENROUTER_API_KEY` | Din OpenRouter API-nyckel |
-| `NEXUS_DESKTOP_BOOTSTRAP_TOKEN` | En slumpmässig sträng (minst 32 tecken) för lokal autentisering |
-
-**Rekommenderade variabler:**
-
-| Variabel | Standard | Beskrivning |
-|----------|----------|-------------|
-| `NEXUS_DAILY_BUDGET_USD` | `0.03` | Max dagskostnad i USD |
-| `NEXUS_RUN_BUDGET_USD` | `0.01` | Max kostnad per uppdrag |
-| `NEXUS_VISION_BUDGET_USD` | `0.005` | Max kostnad för vision-modellen |
-| `NEXUS_NORMAL_MODEL` | `deepseek/deepseek-v4-flash` | Textmodell |
-| `NEXUS_VISION_MODEL` | `qwen/qwen3-vl-8b-instruct` | Visionmodell |
-
-### 4. Starta Nexus
-
-```bash
-./mac-app/run-local-stack.sh
-```
-
-Första gången körs databasmigreringar automatiskt. Öppna http://127.0.0.1:3210 i din webbläsare.
-
-### 5. (Valfritt) Installera som bakgrundstjänst
-
-```bash
-# Kopiera launchd-plist och ladda
-cp mac-app/com.nexus.desktop-service.plist ~/Library/LaunchAgents/
-launchctl load ~/Library/LaunchAgents/com.nexus.desktop-service.plist
-```
-
-Nexus startar då automatiskt vid inloggning och körs i bakgrunden.
-
-## Uppdatering
-
-```bash
-git pull
-npm install
-cd worker && npm install && cd ..
-./mac-app/run-local-stack.sh
-```
-
-Migreringar körs automatiskt. Backup tas före varje migrering.
+Radera aldrig databasen eller pause-markören som reparationsmetod. Se
+[Migration och rollback](MIGRATION_ROLLBACK.md).
 
 ## Avinstallation
 
-```bash
-# Stoppa bakgrundstjänsten
-launchctl unload ~/Library/LaunchAgents/com.nexus.desktop-service.plist
-rm ~/Library/LaunchAgents/com.nexus.desktop-service.plist
-
-# Radera repot
-rm -rf ai-job-agent
-
-# Data sparas i ~/.nexus-data/ — radera vid behov
-rm -rf ~/.nexus-data
-```
+Stoppa tjänsterna med den paketerade `stop-local-stack.sh` och flytta
+`Nexus.app` till papperskorgen. Datamappen `~/.nexus-data/` (i användarens
+hemkatalog) och Keychain-poster lämnas
+avsiktligt kvar så att avinstallation inte förstör data. Radering av dem är en
+separat, uttrycklig dataåtgärd efter verifierad backup.

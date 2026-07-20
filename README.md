@@ -42,7 +42,9 @@ SwiftUI Nexus.app
 See [NEXUS_V3_ARCHITECTURE.md](docs/NEXUS_V3_ARCHITECTURE.md) for invariants,
 failure handling and operational details. See
 [Local Operations](docs/LOCAL_OPERATIONS.md) for data locations, Gmail health,
-budget guards and safe verification commands.
+budget guards and safe verification commands. The exact verified gates and
+remaining external release evidence are tracked in
+[Production Readiness](docs/PRODUCTION_READINESS.md).
 
 ## Start and verify
 
@@ -92,8 +94,9 @@ skyvern-local/       optional local escalation runtime
 
 ## Security and autonomy boundary
 
-Nexus may search, draft, create ordinary candidate accounts, fill forms, upload
-the user's documents and submit when the user enabled autopilot. It does not
+Nexus may search and draft within the enabled autonomy policy. Candidate
+accounts, document upload, portal terms, email and final submit each require a
+separate version-bound opt-in and a short-lived side-effect grant. It does not
 invent material personal facts, bypass access controls, defeat CAPTCHA, BankID
 or 2FA, or label an application successful without evidence. Missing factual
 data becomes a precise reusable profile question while the rest of the mission

@@ -36,6 +36,8 @@ export async function POST(req: Request) {
       if (typeof body.autoSubmit === 'boolean') {
         patch.auto_submit = body.autoSubmit;
         patch.submit_consent_version = body.autoSubmit ? AUTONOMY_POLICY_VERSION : '';
+        patch.autonomy_mode = body.autoSubmit ? 'AUTONOMOUS' : 'REVIEW_EACH';
+        patch.autonomy_enabled = true;
       }
       if (typeof body.autoApply === 'boolean' || typeof body.autoSubmit === 'boolean') {
         patch.autonomy_policy_version = AUTONOMY_POLICY_VERSION;

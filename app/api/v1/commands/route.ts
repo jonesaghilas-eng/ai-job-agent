@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { POST as runSearchAgent } from '@/app/api/run-agent/route';
 import { prisma } from '@/lib/db';
-import { createAutopilotRun, enqueueJobsIntoAutopilotRun } from '@/lib/autopilot/service';
+import { AutopilotRunType, createAutopilotRun, enqueueJobsIntoAutopilotRun } from '@/lib/autopilot/service';
 import { withUser } from '@/lib/with-tenant';
 
 export const runtime = 'nodejs';
@@ -37,16 +37,27 @@ export async function POST(req: Request) {
   return withUser(async (user) => {
     const jobIds = payload?.jobIds ?? [];
     const active = await prisma.autopilotRun.findFirst({
-      where: { status: { in: ['PLANNING', 'RUNNING', 'PAUSED'] } },
+      where: {
+        user_id: user.id,
+        run_type: AutopilotRunType.APPLICATION,
+        status: { in: ['PLANNING', 'RUNNING', 'PAUSED'] },
+      },
       orderBy: { created_at: 'desc' },
     });
     const result = active
       ? await enqueueJobsIntoAutopilotRun(active.id, jobIds, { manualPriority: true })
-      : { queued: jobIds.length, run: await createAutopilotRun(user, { jobIds, durationMinutes: 60 }) };
+      : {
+          queued: jobIds.length,
+          run: await createAutopilotRun(user, {
+            runType: AutopilotRunType.APPLICATION,
+            jobIds,
+            durationMinutes: 60,
+          }),
+        };
     return NextResponse.json({
       success: true,
       durable: true,
-      missionType: 'AUTOPILOT',
+      missionType: 'APPLICATION',
       run: result.run,
       summary: { queued: result.queued },
     }, { status: 202 });

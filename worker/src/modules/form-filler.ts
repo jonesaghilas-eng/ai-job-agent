@@ -1000,7 +1000,10 @@ export async function requiredStillMissing(page: Page): Promise<MissingField[]> 
     }
     return missing;
   })()`).catch((error) => {
-    log.error('[requiredStillMissing] evaluator failed:', { error: error instanceof Error ? error.message : String(error) });
+    log.error({
+      message: '[requiredStillMissing] evaluator failed',
+      error: error instanceof Error ? error.message : String(error),
+    });
     return [] as MissingField[];
   })));
   return all.flat() as MissingField[];

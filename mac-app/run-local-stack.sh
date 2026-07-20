@@ -28,6 +28,7 @@ if [ "$PACKAGED_RUNTIME" != "true" ] && [ -f "$REPO/.env.local" ]; then
   source "$REPO/.env.local"
   set +a
 fi
+KEYCHAIN_SERVICE="${NEXUS_KEYCHAIN_SERVICE:-com.nexus.desktop.secret}"
 
 LAUNCH_AGENT="${HOME:?}/Library/LaunchAgents/${LAUNCH_LABEL}.plist"
 LEGACY_HUB="${HOME:?}/Library/LaunchAgents/com.nexus.hub.plist"
@@ -135,7 +136,7 @@ export NEXT_PUBLIC_NEXUS_LOCAL_MODE=true
 export WORKER_CONCURRENCY=1
 export NEXUS_DAILY_BUDGET_USD="${NEXUS_DAILY_BUDGET_USD:-0.03}"
 export NEXUS_RUN_BUDGET_USD="${NEXUS_RUN_BUDGET_USD:-0.01}"
-export NEXUS_VISION_BUDGET_USD="${NEXUS_VISION_BUDGET_USD:-0.02}"
+export NEXUS_VISION_BUDGET_USD="${NEXUS_VISION_BUDGET_USD:-0.005}"
 export NEXUS_NORMAL_MODEL="deepseek/deepseek-v4-flash"
 export NEXUS_VISION_MODEL="qwen/qwen3-vl-8b-instruct"
 # shellcheck disable=SC1091
@@ -227,8 +228,13 @@ else
     npm run build > "$STATE_DIR/build.log" 2>&1
 fi
 
-if [ ! -f "$REPO/.next-local/BUILD_ID" ]; then
-  echo 'Local Next.js bundle missing after build. See build.log' >&2
+if [ "$PACKAGED_RUNTIME" = "true" ]; then
+  NEXT_BUILD_ID="$REPO/.next-local/standalone/.next-local/BUILD_ID"
+else
+  NEXT_BUILD_ID="$REPO/.next-local/BUILD_ID"
+fi
+if [ ! -f "$NEXT_BUILD_ID" ]; then
+  echo "Local Next.js bundle missing after build: $NEXT_BUILD_ID. See build.log" >&2
   exit 1
 fi
 
@@ -239,11 +245,19 @@ printf '%s\n' \
 chmod 600 "$release_manifest_tmp"
 mv "$release_manifest_tmp" "$STATE_DIR/release.json"
 
-# Next.js standalone output does not automatically copy static/public into the
-# standalone directory. Without this, all CSS/JS/font requests 404 and the UI
-# renders as unstyled, broken HTML.
+# Development builds must copy static/public into the standalone directory.
+# A packaged runtime already contains those files inside its signed immutable
+# bundle; mutating or looking for build-only source directories there would
+# both break code signing and make the packaged app fail at first launch.
 STANDALONE_DIR="$REPO/.next-local/standalone/.next-local"
-if [ -d "$REPO/.next-local/standalone" ]; then
+if [ "$PACKAGED_RUNTIME" = "true" ]; then
+  [ -d "$STANDALONE_DIR/static" ] \
+    || { echo "Packaged static assets are missing from the immutable runtime." >&2; exit 1; }
+  if [ -d "$REPO/public" ]; then
+    echo "Packaged runtime unexpectedly contains a mutable top-level public directory." >&2
+    exit 1
+  fi
+elif [ -d "$REPO/.next-local/standalone" ]; then
   rm -rf "$STANDALONE_DIR/static" "$REPO/.next-local/standalone/public"
   cp -R "$REPO/.next-local/static" "$STANDALONE_DIR/static"
   if [ -d "$REPO/public" ]; then
@@ -272,6 +286,7 @@ sed \
   -e "s|__NEXUS_LAUNCH_LABEL__|$LAUNCH_LABEL|g" \
   -e "s|__NEXUS_AGENT_CRON_LABEL__|$AGENT_CRON_LABEL|g" \
   -e "s|__NEXUS_ISOLATED_RUNTIME__|$ISOLATED_RUNTIME|g" \
+  -e "s|__NEXUS_KEYCHAIN_SERVICE__|$KEYCHAIN_SERVICE|g" \
   -e "s|__AUTO_SOURCE_ENABLED__|$AUTO_SOURCE_ENABLED|g" \
   -e "s|__AUTO_TRIGGER_EVERY_MS__|$AUTO_TRIGGER_EVERY_MS|g" \
   "$REPO/mac-app/com.nexus.desktop.local.plist" > "$LAUNCH_AGENT"
@@ -284,6 +299,7 @@ sed \
   -e "s|__NEXUS_STATE_DIR__|$STATE_DIR|g" \
   -e "s|__NEXUS_LOCAL_PORT__|$APP_PORT|g" \
   -e "s|__NEXUS_AGENT_CRON_LABEL__|$AGENT_CRON_LABEL|g" \
+  -e "s|__NEXUS_KEYCHAIN_SERVICE__|$KEYCHAIN_SERVICE|g" \
   "$REPO/mac-app/com.nexus.agent-cron.plist" > "$AGENT_CRON_PLIST"
 launchctl bootout "gui/$(id -u)" "$AGENT_CRON_PLIST" >/dev/null 2>&1 || true
 launchctl bootstrap "gui/$(id -u)" "$AGENT_CRON_PLIST"
