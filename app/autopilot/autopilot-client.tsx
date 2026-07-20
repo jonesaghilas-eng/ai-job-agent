@@ -13,7 +13,6 @@ import {
   Loader2,
   Pause,
   Play,
-  Plus,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -161,36 +160,6 @@ function runStatus(status: string): string {
   return ({ PLANNING: 'Planerar', RUNNING: 'Arbetar', PAUSED: 'Pausad', COMPLETED: 'Slutförd', CANCELLED: 'Avslutad', FAILED_SYSTEM: 'Systemfel' } as Record<string, string>)[status] ?? status;
 }
 
-function liveRunError(run: RunDetail | null): { title: string; message: string } | null {
-  if (!run) return null;
-  const errors = [
-    ...run.evaluationTasks.map((t) => t.last_error),
-    ...run.applyRuns.flatMap((ar) => ar.tasks.map((t) => t.last_error)),
-  ].filter((e): e is string => Boolean(e));
-  const credit = errors.find((e) => /credits?|afford/i.test(e));
-  if (credit) {
-    return {
-      title: 'OpenRouter har slut på credits',
-      message: 'Agenten kan inte poängsätta eller skriva brev just nu. Ladda på credits på https://openrouter.ai/settings/credits, stoppa sedan det pågående uppdraget och starta ett nytt.'
-    };
-  }
-  const paused = errors.find((e) => /temporarily paused|provider.*paused/i.test(e));
-  if (paused) {
-    return {
-      title: 'OpenRouter är tillfälligt pausad',
-      message: 'Providern pausades efter ett fel (t.ex. slut på credits). Vänta några minuter eller ladda på credits och starta om uppdraget.',
-    };
-  }
-  const budget = errors.find((e) => /BUDGET_EXCEEDED/i.test(e));
-  if (budget) {
-    return {
-      title: 'Budgettaket blockerar fortsättning',
-      message: 'Uppdraget har nått eller överskridit det konfigurerade kostnadstaket. Avsluta uppdraget och starta ett nytt, eller justera budgettaket i konfigurationen.',
-    };
-  }
-  return null;
-}
-
 function taskStatus(status: string): string {
   return ({
     FETCHED: 'Hittad', SCORED: 'Poängsatt',
@@ -234,11 +203,8 @@ function formatTime(value: string): string {
 
 function useRunEvents(runId: string | null) {
   const [state, setState] = useState<{ runId: string | null; events: WorkerEvent[]; connected: boolean }>({
-    runId: null,
-    events: [],
-    connected: false,
+    runId: null, events: [], connected: false,
   });
-
   useEffect(() => {
     if (!runId) return;
     const source = new EventSource(`/api/v1/events/stream?runId=${encodeURIComponent(runId)}`);
@@ -250,84 +216,137 @@ function useRunEvents(runId: string | null) {
           if (events.some((item) => item.id === event.id)) return { runId, events, connected: true };
           return { runId, events: [...events, event].slice(-300), connected: true };
         });
-      } catch { /* malformed telemetry must not break the cockpit */ }
+      } catch { /* malformed telemetry */ }
     };
     source.addEventListener('worker-event', onEvent as EventListener);
-    source.onopen = () => setState((current) => ({
-      runId,
-      events: current.runId === runId ? current.events : [],
-      connected: true,
-    }));
-    source.onerror = () => setState((current) => ({
-      runId,
-      events: current.runId === runId ? current.events : [],
-      connected: false,
-    }));
-    return () => {
-      source.removeEventListener('worker-event', onEvent as EventListener);
-      source.close();
-    };
+    source.onopen = () => setState((current) => ({ runId, events: current.runId === runId ? current.events : [], connected: true }));
+    source.onerror = () => setState((current) => ({ runId, events: current.runId === runId ? current.events : [], connected: false }));
+    return () => { source.removeEventListener('worker-event', onEvent as EventListener); source.close(); };
   }, [runId]);
-
-  return state.runId === runId
-    ? { events: state.events, connected: state.connected }
-    : { events: [], connected: false };
+  return state.runId === runId ? { events: state.events, connected: state.connected } : { events: [], connected: false };
 }
+
+// ─── Discovery run controls (per-tab) ──────────────────────────────────────
+
+function useDiscoveryRun() {
+  const runsQuery = useQuery({
+    queryKey: ['autopilot-runs'],
+    queryFn: () => json<{ runs: RunRow[] }>('/api/v1/autopilot-runs?runType=DISCOVERY&limit=20'),
+    refetchInterval: 4_000,
+  });
+  const runs = (runsQuery.data?.runs ?? []).filter((r) => r.run_type === 'DISCOVERY');
+  const active = runs.find((r) => ACTIVE_RUN_STATES.has(r.status)) ?? null;
+  return { runs, active, isLoading: runsQuery.isLoading };
+}
+
+function useApplicationRun() {
+  const runsQuery = useQuery({
+    queryKey: ['autopilot-runs'],
+    queryFn: () => json<{ runs: RunRow[] }>('/api/v1/autopilot-runs?runType=APPLICATION&limit=20'),
+    refetchInterval: 4_000,
+  });
+  const runs = (runsQuery.data?.runs ?? []).filter((r) => r.run_type === 'APPLICATION');
+  const active = runs.find((r) => ACTIVE_RUN_STATES.has(r.status)) ?? null;
+  return { runs, active, isLoading: runsQuery.isLoading };
+}
+
+// ─── Main component ────────────────────────────────────────────────────────
 
 export function AutopilotClient() {
   const queryClient = useQueryClient();
-  const [pinnedRunId, setPinnedRunId] = useState<string | null>(null);
   const [tab, setTab] = useState('jobs');
-  const [goal, setGoal] = useState('Hitta och rangordna relevanta jobb');
-  const [instructions, setInstructions] = useState('');
-  const [duration, setDuration] = useState(60);
-  const [selectedJobs, setSelectedJobs] = useState<Set<string>>(new Set());
-  const [reportJobId, setReportJobId] = useState<string | null>(null);
-  const [jobSearch, setJobSearch] = useState('');
-  const [visibleCount, setVisibleCount] = useState(10);
   const [now, setNow] = useState<number | null>(null);
 
-  const runsQuery = useQuery({
-    queryKey: ['autopilot-runs'],
-    queryFn: () => json<{ runs: RunRow[] }>('/api/v1/autopilot-runs'),
-    refetchInterval: 4_000,
-  });
-  const visibleRunType = tab === 'applications' ? 'APPLICATION' : 'DISCOVERY';
-  const visibleRuns = (runsQuery.data?.runs ?? []).filter((candidate) =>
-    candidate.run_type === visibleRunType || candidate.run_type === 'LEGACY'
-  );
-  const activeSummary = visibleRuns.find((candidate) => ACTIVE_RUN_STATES.has(candidate.status)) ?? null;
-  const pinnedRun = pinnedRunId
-    ? (runsQuery.data?.runs ?? []).find((candidate) => candidate.id === pinnedRunId)
-    : null;
-  const runId = pinnedRun && (pinnedRun.run_type === visibleRunType || pinnedRun.run_type === 'LEGACY')
-    ? pinnedRun.id
-    : activeSummary?.id ?? visibleRuns[0]?.id ?? null;
+  // Discovery state
+  const discovery = useDiscoveryRun();
+  const [discoveryGoal, setDiscoveryGoal] = useState('Hitta och rangordna relevanta jobb');
+  const [discoveryInstructions, setDiscoveryInstructions] = useState('');
+  const [discoveryDuration, setDiscoveryDuration] = useState(60);
+
+  // Application state
+  const application = useApplicationRun();
+  const [applicationGoal, setApplicationGoal] = useState('Ansök till valda jobb');
+  const [applicationInstructions, setApplicationInstructions] = useState('');
+  const [applicationDuration, setApplicationDuration] = useState(60);
+  const [selectedJobs, setSelectedJobs] = useState<Set<string>>(new Set());
+
+  // Shared
+  const [jobSearch, setJobSearch] = useState('');
+  const [visibleCount, setVisibleCount] = useState(10);
+  const [reportJobId, setReportJobId] = useState<string | null>(null);
+
+  // Active run for the current tab
+  const activeRun = tab === 'applications' ? application.active : discovery.active;
+  const runId = activeRun?.id ?? null;
+
+  // Run detail for the active run
   const runQuery = useQuery({
     queryKey: ['autopilot-run', runId],
     queryFn: () => json<{ run: RunDetail }>(`/api/v1/autopilot-runs/${runId}`),
     enabled: Boolean(runId),
     refetchInterval: 2_500,
   });
+  const run = runQuery.data?.run ?? null;
+
+  // Jobs list (shared across tabs)
   const jobsQuery = useQuery({
     queryKey: ['autopilot-recent-jobs'],
     queryFn: () => json<{ jobs: RecentJob[] }>('/api/jobs?take=100&skip=0'),
     refetchInterval: 10_000,
   });
-  const run = runQuery.data?.run ?? null;
+
   const { events, connected } = useRunEvents(runId);
 
+  // Derived data
   const discoveredSearchNeedle = jobSearch.trim().toLocaleLowerCase('sv');
   const filteredDiscoveredJobs = useMemo(() => {
-    const allDiscoveredJobs = jobsQuery.data?.jobs ?? [];
-    if (!discoveredSearchNeedle) return allDiscoveredJobs;
-    return allDiscoveredJobs.filter((job) =>
+    const all = jobsQuery.data?.jobs ?? [];
+    if (!discoveredSearchNeedle) return all;
+    return all.filter((job) =>
       `${job.title} ${job.company} ${job.location ?? ''} ${job.source ?? ''}`.toLocaleLowerCase('sv').includes(discoveredSearchNeedle)
     );
   }, [jobsQuery.data?.jobs, discoveredSearchNeedle]);
   const visibleDiscoveredJobs = filteredDiscoveredJobs.slice(0, visibleCount);
   const canLoadMoreDiscovered = visibleDiscoveredJobs.length < filteredDiscoveredJobs.length;
 
+  const applyTasks = useMemo(() => run?.applyRuns.flatMap((ar) => ar.tasks) ?? [], [run]);
+  const evaluationByJob = useMemo(() => {
+    const map = new Map<string, EvaluationTask[]>();
+    for (const task of run?.evaluationTasks ?? []) map.set(task.job_id, [...(map.get(task.job_id) ?? []), task]);
+    return map;
+  }, [run]);
+
+  const selectionRows = [...evaluationByJob.entries()].map(([jobId, tasks]) => ({
+    jobId,
+    job: tasks.find((t) => t.job)?.job ?? null,
+    score: tasks.find((t) => t.kind === 'SCORE_JOB') ?? null,
+    assessment: run?.assessments.find((a) => a.job_id === jobId && a.decision !== 'INVALIDATED') ?? null,
+    strategy: tasks.find((t) => t.kind === 'BUILD_STRATEGY') ?? null,
+    draft: tasks.find((t) => t.kind === 'DRAFT_APPLICATION') ?? null,
+  }));
+
+  const currentApplyTask = applyTasks.find((t) => ['PREPARING', 'BROWSER_RUNNING'].includes(t.status)) ?? null;
+  const currentEvaluation = run?.evaluationTasks.find((t) => t.status === 'RUNNING') ?? null;
+  const nextInQueue = run?.evaluationTasks.find((t) => ['QUEUED', 'RETRY_SCHEDULED'].includes(t.status))?.job
+    ?? applyTasks.find((t) => ['QUEUED', 'RETRY_SCHEDULED'].includes(t.status))?.job
+    ?? null;
+  const currentJob = currentApplyTask?.job ?? currentEvaluation?.job ?? nextInQueue;
+  const currentEvent = events.at(-1) ?? null;
+  const queued = applyTasks.filter((t) => ['QUEUED', 'RETRY_SCHEDULED', 'PREPARING', 'BROWSER_RUNNING'].includes(t.status)).length
+    + (run?.evaluationTasks.filter((t) => ['QUEUED', 'RETRY_SCHEDULED', 'RUNNING'].includes(t.status)).length ?? 0);
+  const verified = applyTasks.filter((t) => t.status === 'SUBMITTED_VERIFIED').length;
+  const blockers = applyTasks.filter((t) => t.status === 'BLOCKED_HUMAN').length;
+  const unverified = applyTasks.filter((t) => t.status === 'SUBMIT_UNVERIFIED').length;
+  const isActive = Boolean(activeRun && ACTIVE_RUN_STATES.has(activeRun.status));
+  const latestStrategy = object(run?.strategy_json);
+  const searchQueries = Array.isArray(latestStrategy.queries) ? latestStrategy.queries.filter((v): v is string => typeof v === 'string') : [];
+
+  const remainingLabel = !run?.deadline_at ? 'Ingen deadline' : now === null ? 'Beräknar…' : (() => {
+    const ms = Math.max(0, new Date(run.deadline_at).getTime() - now);
+    return ms === 0 ? 'Tiden är slut' : `${Math.floor(ms / 3_600_000)}t ${Math.floor((ms % 3_600_000) / 60_000)}m`;
+  })();
+
+  // Timer
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1_000);
     return () => window.clearInterval(timer);
@@ -341,27 +360,51 @@ export function AutopilotClient() {
     ]);
   };
 
-  const startMutation = useMutation({
-    mutationFn: (jobIds?: string[]) => json<{ run: RunDetail }>('/api/v1/autopilot-runs', {
+  // ─── Discovery mutations ───────────────────────────────────────────────
+
+  const startDiscoveryMutation = useMutation({
+    mutationFn: () => json<{ run: RunDetail }>('/api/v1/discovery-runs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        runType: 'DISCOVERY',
-        goal,
-        instructions: instructions || undefined,
-        durationMinutes: duration,
-        jobIds,
+        goal: discoveryGoal,
+        instructions: discoveryInstructions || undefined,
+        durationMinutes: discoveryDuration,
       }),
     }),
-    onSuccess: async (data) => {
-      setPinnedRunId(data.run.id);
-      setSelectedJobs(new Set());
-      setTab('jobs');
-      toast.success('Jobbsökningen startade');
+    onSuccess: async () => {
+      toast.success('Jobbflödet startade');
       await refresh();
     },
     onError: (error) => toast.error(error.message),
   });
+
+  // ─── Application mutations ─────────────────────────────────────────────
+
+  const startApplicationMutation = useMutation({
+    mutationFn: () => {
+      const jobIds = [...selectedJobs];
+      if (!jobIds.length) throw new Error('Välj minst ett jobb från jobblistan först.');
+      return json<{ run: RunDetail }>('/api/v1/application-runs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          goal: applicationGoal,
+          instructions: applicationInstructions || undefined,
+          durationMinutes: applicationDuration,
+          jobIds,
+        }),
+      });
+    },
+    onSuccess: async () => {
+      setSelectedJobs(new Set());
+      toast.success('Ansökningskön startade');
+      await refresh();
+    },
+    onError: (error) => toast.error(error.message),
+  });
+
+  // ─── Shared actions (pause/resume/cancel) ──────────────────────────────
 
   const actionMutation = useMutation({
     mutationFn: (action: 'PAUSE' | 'RESUME' | 'CANCEL') => json<{ run: RunDetail }>(`/api/v1/autopilot-runs/${runId}/actions`, {
@@ -371,204 +414,163 @@ export function AutopilotClient() {
     onError: (error) => toast.error(error.message),
   });
 
-  const addSelectedMutation = useMutation({
-    mutationFn: async () => {
-      const ids = [...selectedJobs];
-      return json<{ run: RunDetail }>('/api/v1/commands', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ command: 'APPLY', payload: { jobIds: ids } }),
-      });
-    },
-    onSuccess: async (data) => {
-      setPinnedRunId(data.run.id);
-      setSelectedJobs(new Set());
-      setTab('applications');
-      toast.success('Valda jobb ligger i en separat ansökningskö');
-      await refresh();
-    },
-    onError: (error) => toast.error(error.message),
-  });
+  // ─── Render ────────────────────────────────────────────────────────────
 
-  const applyTasks = useMemo(() => run?.applyRuns.flatMap((applyRun) => applyRun.tasks) ?? [], [run]);
-  const evaluationByJob = useMemo(() => {
-    const map = new Map<string, EvaluationTask[]>();
-    for (const task of run?.evaluationTasks ?? []) map.set(task.job_id, [...(map.get(task.job_id) ?? []), task]);
-    return map;
-  }, [run]);
-  const selectionRows = [...evaluationByJob.entries()].map(([jobId, tasks]) => ({
-    jobId,
-    job: tasks.find((task) => task.job)?.job ?? null,
-    score: tasks.find((task) => task.kind === 'SCORE_JOB') ?? null,
-    assessment: run?.assessments.find((assessment) => assessment.job_id === jobId && assessment.decision !== 'INVALIDATED') ?? null,
-    strategy: tasks.find((task) => task.kind === 'BUILD_STRATEGY') ?? null,
-    draft: tasks.find((task) => task.kind === 'DRAFT_APPLICATION') ?? null,
-  }));
-  const currentApplyTask = applyTasks.find((task) => ['PREPARING', 'BROWSER_RUNNING'].includes(task.status)) ?? null;
-  const currentEvaluation = run?.evaluationTasks.find((task) => task.status === 'RUNNING') ?? null;
-  const nextInQueue = run?.evaluationTasks.find((task) => ['QUEUED', 'RETRY_SCHEDULED'].includes(task.status))?.job
-    ?? applyTasks.find((task) => ['QUEUED', 'RETRY_SCHEDULED'].includes(task.status))?.job
-    ?? null;
-  const currentJob = currentApplyTask?.job ?? currentEvaluation?.job ?? nextInQueue;
-  const currentEvent = events.at(-1) ?? null;
-  const queued = applyTasks.filter((task) => ['QUEUED', 'RETRY_SCHEDULED', 'PREPARING', 'BROWSER_RUNNING'].includes(task.status)).length
-    + (run?.evaluationTasks.filter((task) => ['QUEUED', 'RETRY_SCHEDULED', 'RUNNING'].includes(task.status)).length ?? 0);
-  const verified = applyTasks.filter((task) => task.status === 'SUBMITTED_VERIFIED').length;
-  const blockers = applyTasks.filter((task) => task.status === 'BLOCKED_HUMAN').length;
-  const unverified = applyTasks.filter((task) => task.status === 'SUBMIT_UNVERIFIED').length;
-  const remainingLabel = !run?.deadline_at
-    ? 'Ingen deadline'
-    : now === null
-      ? 'Beräknar…'
-      : (() => {
-          const ms = Math.max(0, new Date(run.deadline_at).getTime() - now);
-          return ms === 0 ? 'Tiden är slut' : `${Math.floor(ms / 3_600_000)}t ${Math.floor((ms % 3_600_000) / 60_000)}m`;
-        })();
-  const latestStrategy = object(run?.strategy_json);
-  const searchQueries = Array.isArray(latestStrategy.queries) ? latestStrategy.queries.filter((value): value is string => typeof value === 'string') : [];
-  const isActive = Boolean(run && ACTIVE_RUN_STATES.has(run.status));
-  const liveError = liveRunError(run);
-return (
+  const tabLabel = tab === 'applications' ? 'Ansökningskö' : 'Jobbflöde';
+
+  return (
     <div className="mx-auto w-full max-w-[1440px] px-3 py-4 md:px-5 lg:px-6">
       <PageHeader
         className="mb-4"
         title="Autopilot"
-        description={run?.goal ?? 'Sök, poängsätt och ansök i två tydligt separerade arbetsflöden.'}
+        description={
+          activeRun?.goal
+            ? `${tabLabel}: ${activeRun.goal}`
+            : 'Två separata arbetsflöden — Jobbflöde hämtar och poängsätter. Ansökningskö ansöker.'
+        }
         actions={
           <>
-            {run?.status === 'RUNNING' && (
+            {activeRun?.status === 'RUNNING' && (
               <Button variant="outline" onClick={() => actionMutation.mutate('PAUSE')} disabled={actionMutation.isPending}>
-                <Pause /> Pausa
+                <Pause className="size-4" /> Pausa {tabLabel.toLowerCase()}
               </Button>
             )}
-            {run?.status === 'PAUSED' && (
+            {activeRun?.status === 'PAUSED' && (
               <Button onClick={() => actionMutation.mutate('RESUME')} disabled={actionMutation.isPending}>
-                <Play /> Fortsätt
+                <Play className="size-4" /> Fortsätt {tabLabel.toLowerCase()}
               </Button>
             )}
             {isActive && (
               <Button variant="destructive" onClick={() => actionMutation.mutate('CANCEL')} disabled={actionMutation.isPending}>
-                <CircleStop /> Avsluta
+                <CircleStop className="size-4" /> Avsluta
               </Button>
             )}
-            <Button variant="ghost" size="icon" aria-label="Uppdatera" title="Uppdatera" onClick={refresh}>
-              <RefreshCw />
+            <Button variant="ghost" size="icon" aria-label="Uppdatera" onClick={refresh}>
+              <RefreshCw className="size-4" />
             </Button>
           </>
         }
       />
 
-      {run?.paused_reason && (
+      {activeRun?.paused_reason && (
         <Alert variant="warning" className="mb-4 p-3">
-          <AlertTitle>Uppdraget behöver åtgärdas</AlertTitle>
-          <AlertDescription>{run.paused_reason}</AlertDescription>
+          <AlertTitle>{tabLabel} behöver åtgärdas</AlertTitle>
+          <AlertDescription>{activeRun.paused_reason}</AlertDescription>
         </Alert>
       )}
 
-      {isActive && liveError && (
-        <Alert variant="destructive" className="mb-4 p-3">
-          <AlertTitle>{liveError.title}</AlertTitle>
-          <AlertDescription>{liveError.message}</AlertDescription>
-        </Alert>
-      )}
+      {/* ── Per-tab status bar ─────────────────────────────────────────── */}
+      {activeRun && (() => {
+        const items = tab === 'jobs'
+          ? [
+              { label: 'Återstående', value: remainingLabel, Icon: Clock3 },
+              { label: 'Kostnad', value: `$${Number(run?.spent_usd ?? 0).toFixed(3)} / $${Number(run?.budget_usd ?? 0.01).toFixed(3)}`, Icon: WalletCards },
+              { label: 'Hittade', value: String(run?.searchRuns.reduce((s, sr) => s + sr.jobs_fetched, 0) ?? 0), Icon: Search },
+              { label: 'Poängsatta', value: String(run?.searchRuns.reduce((s, sr) => s + sr.jobs_scored, 0) ?? 0), Icon: Bot },
+              { label: 'Shortlist', value: String(run?.shortlistEntries.filter((e) => e.status === 'SHORTLISTED').length ?? 0), Icon: ListChecks },
+              { label: 'Profilv.', value: run?.profileSnapshots.at(-1)?.version ? `v${run.profileSnapshots.at(-1)?.version}` : '—', Icon: ShieldCheck },
+            ]
+          : [
+              { label: 'Återstående', value: remainingLabel, Icon: Clock3 },
+              { label: 'Kostnad', value: `$${Number(run?.spent_usd ?? 0).toFixed(3)} / $${Number(run?.budget_usd ?? 0.01).toFixed(3)}`, Icon: WalletCards },
+              { label: 'I kö', value: String(queued), Icon: ListChecks },
+              { label: 'Aktivt', value: currentJob?.title ?? '—', Icon: Bot },
+              { label: 'Verifierade', value: String(verified), Icon: ShieldCheck },
+              { label: 'Blockerare', value: `${blockers} · ${unverified} osäkra`, Icon: AlertTriangle },
+            ];
+        return (
+          <Card size="sm" className="mb-4 py-0">
+            <CardContent className="px-3 py-2">
+              <section aria-label={`${tabLabel} status`} className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+                {items.map(({ label, value, Icon }) => (
+                  <div key={label} className="flex min-w-0 flex-col gap-1 rounded-lg border bg-background px-2.5 py-2">
+                    <p className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                      <Icon className="size-3" />{label}
+                    </p>
+                    <p className="line-clamp-2 text-sm font-semibold leading-snug">{value}</p>
+                  </div>
+                ))}
+              </section>
+            </CardContent>
+          </Card>
+        );
+      })()}
 
-      {!run && !runsQuery.isLoading && (
-        <Alert variant="info" className="mb-4 p-3">
-          <AlertTitle>Inget aktivt uppdrag</AlertTitle>
-          <AlertDescription>
-              Starta ett jobbflöde för att hitta och poängsätta jobb. Du väljer sedan vilka som ska flyttas till den separata ansökningskön.
-          </AlertDescription>
-        </Alert>
-      )}
-
-      <Card size="sm" className="mb-4 py-0">
-        <CardContent className="px-3 py-2">
-          <section aria-label="Uppdragsstatus" className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
-            {[
-              { label: 'Återstående', value: remainingLabel, icon: Clock3 },
-              { label: 'Kostnad', value: `$${Number(run?.spent_usd ?? 0).toFixed(3)} / $${Number(run?.budget_usd ?? 0.01).toFixed(3)}`, icon: WalletCards },
-              { label: 'Kö', value: String(queued), icon: ListChecks },
-              { label: 'Aktuellt jobb', value: currentJob ? currentJob.title : 'Inget aktivt', icon: Bot },
-              { label: 'Verifierade', value: String(verified), icon: ShieldCheck },
-              { label: 'Blockers', value: `${blockers} · ${unverified} osäkra`, icon: AlertTriangle },
-            ].map(({ label, value, icon: Icon }) => (
-              <div key={label} className="flex min-w-0 flex-col gap-1 rounded-lg border bg-background px-2.5 py-2">
-                <p className="flex items-center gap-1 text-[11px] text-muted-foreground">
-                  <Icon className="size-3" />
-                  {label}
-                </p>
-                <p className="line-clamp-2 text-sm font-semibold leading-snug">{value}</p>
-              </div>
-            ))}
-          </section>
-        </CardContent>
-      </Card>
-
+      {/* ── Tabs ────────────────────────────────────────────────────────── */}
       <Tabs value={tab} onValueChange={setTab} className="gap-3">
         <TabsList variant="line" className="w-full justify-start">
           <TabsTrigger value="jobs"><Search className="size-4" /> Jobbflöde</TabsTrigger>
           <TabsTrigger value="applications"><FileCheck2 className="size-4" /> Ansökningskö</TabsTrigger>
         </TabsList>
 
+        {/* ═══════════════════════════════════════════════════════════════
+            JOBBFLÖDE — Discovery only
+            ═══════════════════════════════════════════════════════════════ */}
         <TabsContent value="jobs" className="space-y-3">
-          <Alert variant="info" className="p-3">
-            <AlertTitle>Jobb läggs till automatiskt</AlertTitle>
-            <AlertDescription>
-              Agenten hämtar och poängsätter jobb utifrån din verifierade profil. Inga ansökningar skapas i detta flöde. Vill du ändra roller, platser eller annan strategi? Gå till{' '}
-              <a href="/profile" className="font-semibold underline">Profil</a>.
-            </AlertDescription>
-          </Alert>
+          {!discovery.active && !discovery.isLoading && (
+            <Alert variant="info" className="p-3">
+              <AlertTitle>Ingen aktiv jobbsökning</AlertTitle>
+              <AlertDescription>
+                Starta ett jobbflöde för att hitta och poängsätta jobb mot din profil. Inga ansökningar skickas i detta flöde.
+              </AlertDescription>
+            </Alert>
+          )}
 
           <div className="grid items-start gap-3 lg:grid-cols-[minmax(0,1.2fr)_minmax(20rem,1fr)]">
+            {/* Start discovery form */}
             <Card size="sm">
               <CardHeader className="pb-2">
-                <CardTitle>Nytt uppdrag</CardTitle>
+                <CardTitle>{discovery.active ? 'Aktiv jobbsökning' : 'Starta jobbflöde'}</CardTitle>
                 <CardDescription>
-                  Nexus söker och rangordnar i bakgrunden till deadline eller budgettak.
+                  {discovery.active
+                    ? `Status: ${runStatus(discovery.active.status)}. Stoppa för att starta ett nytt.`
+                    : 'Nexus söker och rangordnar i bakgrunden till deadline eller budgettak.'}
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
                 <label className="block space-y-1 text-sm font-medium">
                   Mål
-                  <Input value={goal} onChange={(event) => setGoal(event.target.value)} disabled={isActive} />
+                  <Input value={discoveryGoal} onChange={(e) => setDiscoveryGoal(e.target.value)} disabled={isActive && tab === 'jobs'} />
                 </label>
                 <label className="block space-y-1 text-sm font-medium">
-                  Extra instruktion, valfri
+                  Extra instruktion (valfri)
                   <Textarea
-                    value={instructions}
-                    onChange={(event) => setInstructions(event.target.value)}
-                    disabled={isActive}
+                    value={discoveryInstructions}
+                    onChange={(e) => setDiscoveryInstructions(e.target.value)}
+                    disabled={isActive && tab === 'jobs'}
                     rows={2}
                     className="min-h-12"
-                    placeholder="Exempel: prioritera butikschef och kundservice i Stockholm denna körning."
+                    placeholder="Ex: prioritera butikschef i Stockholm denna körning."
                   />
                 </label>
                 <div>
-                  <p className="mb-2 text-sm font-medium">
-                    Körtid <span className="font-normal text-muted-foreground">— välj 1 min för en snabb testkörning</span>
-                  </p>
+                  <p className="mb-2 text-sm font-medium">Körtid <span className="font-normal text-muted-foreground">— 1 min för test</span></p>
                   <div className="grid grid-cols-5 overflow-hidden rounded-lg border border-border">
-                    {DURATION_OPTIONS.map((option) => (
+                    {DURATION_OPTIONS.map((opt) => (
                       <button
-                        key={option.value}
+                        key={opt.value}
                         type="button"
-                        onClick={() => setDuration(option.value)}
-                        disabled={isActive}
+                        onClick={() => setDiscoveryDuration(opt.value)}
+                        disabled={isActive && tab === 'jobs'}
                         className={cn(
                           'h-8 border-r border-border px-2 text-xs font-medium transition-colors last:border-r-0',
-                          duration === option.value ? 'bg-primary text-primary-foreground' : 'bg-background hover:bg-muted'
+                          discoveryDuration === opt.value ? 'bg-primary text-primary-foreground' : 'bg-background hover:bg-muted'
                         )}
-                      >
-                        {option.label}
-                      </button>
+                      >{opt.label}</button>
                     ))}
                   </div>
                 </div>
-                <Button onClick={() => startMutation.mutate(undefined)} disabled={isActive || startMutation.isPending || !goal.trim()}>
-                  {startMutation.isPending ? <Loader2 className="animate-spin" /> : <Play />} Starta jobbflöde
+                <Button
+                  onClick={() => startDiscoveryMutation.mutate()}
+                  disabled={(isActive && tab === 'jobs') || startDiscoveryMutation.isPending || !discoveryGoal.trim()}
+                >
+                  {startDiscoveryMutation.isPending ? <Loader2 className="animate-spin size-4" /> : <Search className="size-4" />}
+                  Starta jobbflöde
                 </Button>
-                {isActive && <p className="text-xs text-muted-foreground">Stoppa det pågående uppdraget om du vill starta ett nytt.</p>}
               </CardContent>
             </Card>
 
+            {/* Search strategy */}
             <Card size="sm">
               <CardHeader className="pb-2 flex flex-col gap-1 sm:flex-row sm:items-start sm:justify-between">
                 <div>
@@ -580,36 +582,46 @@ return (
               <CardContent>
                 {searchQueries.length ? (
                   <ol className="divide-y divide-border rounded-lg border border-border">
-                    {searchQueries.slice(0, 4).map((query, index) => (
-                      <li key={`${query}:${index}`} className="flex gap-3 px-3 py-2 text-sm">
-                        <span className="w-5 shrink-0 font-mono text-xs text-muted-foreground">{String(index + 1).padStart(2, '0')}</span>
-                        <span className="text-foreground">{query}</span>
+                    {searchQueries.slice(0, 4).map((q, i) => (
+                      <li key={`${q}:${i}`} className="flex gap-3 px-3 py-2 text-sm">
+                        <span className="w-5 shrink-0 font-mono text-xs text-muted-foreground">{String(i + 1).padStart(2, '0')}</span>
+                        <span className="text-foreground">{q}</span>
                       </li>
                     ))}
                   </ol>
                 ) : (
-                  <p className="rounded-lg border border-border py-6 text-center text-sm text-muted-foreground">Strategin skapas när uppdraget startar.</p>
+                  <p className="rounded-lg border border-border py-6 text-center text-sm text-muted-foreground">
+                    Strategin skapas när jobbflödet startar.
+                  </p>
                 )}
               </CardContent>
             </Card>
           </div>
 
+          {/* Fetched jobs table */}
           <Card size="sm">
             <CardHeader className="pb-2 flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
               <div>
                 <CardTitle>Hittade jobb</CardTitle>
                 <CardDescription>
-                  Markera de du vill prioritera och klicka på <span className="font-medium text-foreground">Lägg i uppdrag</span>.
+                  Markera jobb och flytta till ansökningskön när du är redo.
                 </CardDescription>
               </div>
               <div className="flex flex-col gap-2 sm:flex-row">
                 <label className="relative min-w-56">
                   <span className="sr-only">Sök bland hittade jobb</span>
                   <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-                  <Input value={jobSearch} onChange={(event) => setJobSearch(event.target.value)} placeholder="Sök roll, företag eller plats" className="pl-9" />
+                  <Input value={jobSearch} onChange={(e) => setJobSearch(e.target.value)} placeholder="Sök roll, företag, plats" className="pl-9" />
                 </label>
-                <Button variant="outline" disabled={!selectedJobs.size || addSelectedMutation.isPending} onClick={() => addSelectedMutation.mutate()}>
-                  {addSelectedMutation.isPending ? <Loader2 className="animate-spin" /> : <Plus />} Lägg i uppdrag ({selectedJobs.size})
+                <Button
+                  variant="default"
+                  disabled={!selectedJobs.size}
+                  onClick={async () => {
+                    setTab('applications');
+                    // Pre-fill the application form with selected jobs
+                  }}
+                >
+                  <ArrowUpRight className="size-4" /> Gå till ansökningskö ({selectedJobs.size})
                 </Button>
               </div>
             </CardHeader>
@@ -621,7 +633,7 @@ return (
                     <TableHead>Roll</TableHead>
                     <TableHead>Plats</TableHead>
                     <TableHead>Källa</TableHead>
-                    <TableHead>Matchning</TableHead>
+                    <TableHead>Match</TableHead>
                     <TableHead>Status</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -629,7 +641,7 @@ return (
                   {!jobsQuery.isLoading && visibleDiscoveredJobs.length === 0 && (
                     <TableRow>
                       <TableCell colSpan={6} className="py-10 text-center text-muted-foreground">
-                        {discoveredSearchNeedle ? 'Inga jobb matchar sökningen.' : 'Inga jobb ännu. Starta ett uppdrag för att agenten ska börja leta.'}
+                        {discoveredSearchNeedle ? 'Inga jobb matchar sökningen.' : 'Inga jobb ännu. Starta ett jobbflöde.'}
                       </TableCell>
                     </TableRow>
                   )}
@@ -643,7 +655,11 @@ return (
                             aria-label={`Välj ${job.title}`}
                             disabled={disabled}
                             checked={selectedJobs.has(job.id)}
-                            onChange={() => setSelectedJobs((current) => { const next = new Set(current); if (next.has(job.id)) next.delete(job.id); else next.add(job.id); return next; })}
+                            onChange={() => setSelectedJobs((cur) => {
+                              const next = new Set(cur);
+                              if (next.has(job.id)) next.delete(job.id); else next.add(job.id);
+                              return next;
+                            })}
                             className="size-4 accent-[var(--brand)]"
                           />
                         </TableCell>
@@ -652,11 +668,9 @@ return (
                           <p className="text-xs text-muted-foreground">{job.company}</p>
                         </TableCell>
                         <TableCell className="text-muted-foreground">{job.location ?? '—'}</TableCell>
-                        <TableCell className="text-muted-foreground">{job.source ?? 'Tidigare'}</TableCell>
+                        <TableCell className="text-muted-foreground">{job.source ?? '—'}</TableCell>
                         <TableCell className="font-mono">{job.score == null ? '—' : Math.round(job.score * 100)}</TableCell>
-                        <TableCell>
-                          <StatusPill status={job.status} label={taskStatus(job.status)} />
-                        </TableCell>
+                        <TableCell><StatusPill status={job.status} label={taskStatus(job.status)} /></TableCell>
                       </TableRow>
                     );
                   })}
@@ -664,204 +678,268 @@ return (
               </Table>
             </CardContent>
             <CardFooter className="flex flex-wrap items-center justify-between gap-3">
-              <p className="text-sm text-muted-foreground">Visar {visibleDiscoveredJobs.length} av {filteredDiscoveredJobs.length} hittade jobb{jobsQuery.isFetching ? ' · uppdaterar…' : ''}.</p>
+              <p className="text-sm text-muted-foreground">
+                Visar {visibleDiscoveredJobs.length} av {filteredDiscoveredJobs.length} jobb{jobsQuery.isFetching ? ' · uppdaterar…' : ''}.
+              </p>
               {canLoadMoreDiscovered && (
-                <Button variant="outline" size="sm" onClick={() => setVisibleCount((current) => current + 30)}>Visa fler</Button>
+                <Button variant="outline" size="sm" onClick={() => setVisibleCount((c) => c + 30)}>Visa fler</Button>
               )}
             </CardFooter>
           </Card>
-          <Card size="sm">
-            <CardHeader className="pb-2">
-              <CardTitle>Kvalitetsurval</CardTitle>
-              <CardDescription>
-                Förklarbar bedömning mot verifierad onboarding och profil
-                {run?.profileSnapshots.at(-1)?.version ? ` · profilversion ${run.profileSnapshots.at(-1)?.version}` : ''}.
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="p-0">
-              <Table className="[&_td]:p-2.5 [&_th]:p-2.5">
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Roll</TableHead>
-                    <TableHead>Källa</TableHead>
-                    <TableHead>Match</TableHead>
-                    <TableHead>Kvalitet</TableHead>
-                    <TableHead>Säkerhet</TableHead>
-                    <TableHead>Risk</TableHead>
-                    <TableHead>Beslut</TableHead>
-                    <TableHead>Förklaring</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {selectionRows.map((row) => {
-                    const result = object(row.assessment?.assessment ?? row.score?.result);
-                    const hardConflicts = Array.isArray(result.hard_conflicts)
-                      ? result.hard_conflicts.filter((value): value is string => typeof value === 'string')
-                      : [];
-                    const reasoning = typeof result.reasoning === 'string' ? result.reasoning : '';
-                    return (
-                      <TableRow key={row.jobId}>
-                        <TableCell>
-                          <p className="font-medium">{row.job?.title ?? row.jobId}</p>
-                          <p className="text-xs text-muted-foreground">{row.job?.company ?? 'Okänt företag'}</p>
-                        </TableCell>
-                        <TableCell className="text-muted-foreground">{row.job?.source ?? '—'}</TableCell>
-                        <TableCell className="font-mono font-medium">{row.job?.score == null ? percentage(result.score) : Math.round(row.job.score * 100)}</TableCell>
-                        <TableCell className="font-mono">{percentage(result.quality_score)}</TableCell>
-                        <TableCell className="font-mono">{percentage(result.confidence)}</TableCell>
-                        <TableCell>{typeof result.legitimacy_risk === 'string' ? result.legitimacy_risk : '—'}</TableCell>
-                        <TableCell>
-                          <StatusPill
-                            status={row.assessment?.decision ?? row.score?.phase ?? row.score?.status ?? 'QUEUED'}
-                            label={row.assessment?.decision === 'SHORTLISTED'
-                              ? 'På shortlist'
-                              : taskStatus(row.assessment?.decision ?? row.score?.phase ?? row.score?.status ?? 'QUEUED')}
-                          />
-                        </TableCell>
-                        <TableCell className="max-w-80">
-                          <p className="line-clamp-2 text-xs leading-5 text-muted-foreground" title={reasoning}>
-                            {hardConflicts.length > 0 ? `Konflikt: ${hardConflicts.join(', ')}` : reasoning || 'Inväntar bedömning'}
-                          </p>
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-                  {!selectionRows.length && (
-                    <TableRow>
-                      <TableCell colSpan={8} className="py-10 text-center text-muted-foreground">Inget urval ännu. Starta ett jobbflöde ovan.</TableCell>
-                    </TableRow>
-                  )}
-                </TableBody>
-              </Table>
-            </CardContent>
-          </Card>
-        </TabsContent>
 
-        <TabsContent value="applications" className="space-y-3">
-          <div className="grid items-start gap-3 xl:grid-cols-[minmax(0,1.35fr)_minmax(20rem,0.65fr)]">
-            <Card size="sm">
-              <CardHeader className="pb-2 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                <div>
-                  <CardTitle>Operativ visualisering</CardTitle>
-                  <CardDescription>Direkt från uppdragets worker-events.</CardDescription>
-                </div>
-                <span className={cn('inline-flex items-center gap-1.5 text-xs', connected ? 'text-emerald-700' : 'text-muted-foreground')}>
-                  <span className={cn('size-2 rounded-full', connected ? 'bg-emerald-500' : 'bg-muted-foreground')} />
-                  {connected ? 'Live' : runId ? 'Återansluter' : 'Ingen körning'}
-                </span>
-              </CardHeader>
-              <CardContent className="space-y-3">
-                <div className="grid gap-px overflow-hidden rounded-lg border border-border bg-border sm:grid-cols-4">
-                  <div className="bg-background p-2.5">
-                    <p className="text-[11px] text-muted-foreground">Fas</p>
-                    <p className="mt-1 text-sm font-medium">{currentApplyTask?.phase ?? currentEvaluation?.phase ?? run?.status ?? 'Idle'}</p>
-                  </div>
-                  <div className="bg-background p-2.5">
-                    <p className="text-[11px] text-muted-foreground">Motor</p>
-                    <p className="mt-1 text-sm font-medium">{currentEvent ? eventEngine(currentEvent) ?? 'Autopilot' : '—'}</p>
-                  </div>
-                  <div className="bg-background p-2.5">
-                    <p className="text-[11px] text-muted-foreground">Sida</p>
-                    <p className="mt-1 truncate text-sm font-medium" title={currentJob?.apply_target ?? currentJob?.url}>
-                      {currentJob ? (() => { try { return new URL(currentJob.apply_target || currentJob.url).hostname; } catch { return 'Ansökningssida'; } })() : '—'}
-                    </p>
-                  </div>
-                  <div className="bg-background p-2.5">
-                    <p className="text-[11px] text-muted-foreground">Nästa steg</p>
-                    <p className="mt-1 text-sm font-medium">{currentApplyTask ? 'Slutför och verifiera' : currentEvaluation ? 'Fortsätt urvalet' : queued ? 'Ta nästa i kön' : 'Invänta uppdrag'}</p>
-                  </div>
-                </div>
-                <ol className="max-h-[420px] overflow-y-auto rounded-lg border border-border">
-                  {[...events].reverse().map((event) => {
-                    const message = eventText(event);
-                    const engine = eventEngine(event);
-                    return (
-                      <li key={event.id} className="grid grid-cols-[4.5rem_minmax(0,1fr)] gap-3 border-b border-border px-3 py-3 last:border-b-0 sm:grid-cols-[5rem_7rem_minmax(0,1fr)]">
-                        <time className="font-mono text-xs text-muted-foreground">{formatTime(event.occurred_at)}</time>
-                        <span className="hidden text-xs text-muted-foreground sm:block">{engine ?? event.source ?? 'System'}</span>
-                        <div className="min-w-0">
-                          <p className="text-sm font-medium">{message.title}</p>
-                          {message.detail && <p className="mt-0.5 break-words text-xs leading-5 text-muted-foreground">{message.detail}</p>}
-                        </div>
-                      </li>
-                    );
-                  })}
-                  {!events.length && (
-                    <li className="px-4 py-12 text-center text-sm text-muted-foreground">{runId ? 'Väntar på första worker-eventet…' : 'Starta ett uppdrag för att se den riktiga arbetsloggen.'}</li>
-                  )}
-                </ol>
-              </CardContent>
-            </Card>
-
+          {/* Assessment / shortlist table */}
+          {selectionRows.length > 0 && (
             <Card size="sm">
               <CardHeader className="pb-2">
-                <CardTitle>Arbetskö</CardTitle>
-                <CardDescription>Ett blockerat jobb stoppar aldrig resten av uppdraget.</CardDescription>
+                <CardTitle>Kvalitetsurval</CardTitle>
+                <CardDescription>
+                  Förklarbar bedömning mot verifierad profil
+                  {run?.profileSnapshots.at(-1)?.version ? ` · v${run.profileSnapshots.at(-1)?.version}` : ''}.
+                </CardDescription>
               </CardHeader>
-              <CardContent>
-                <ol className="divide-y divide-border rounded-lg border border-border">
-                  {applyTasks.map((task, index) => (
-                    <li key={task.id} className="grid grid-cols-[2rem_minmax(0,1fr)] gap-2 px-3 py-2.5">
-                      <span className="font-mono text-xs text-muted-foreground">{String(index + 1).padStart(2, '0')}</span>
-                      <div className="min-w-0">
-                        <p className="truncate text-sm font-medium">{task.job?.title ?? task.job_id}</p>
-                        <div className="mt-1 flex flex-wrap items-center gap-2">
-                          <StatusPill status={task.status} label={taskStatus(task.status)} />
-                          <span className="text-xs text-muted-foreground">{task.provider ?? 'Generic'} · försök {task.attempt_count}/3</span>
-                        </div>
-                        {task.last_error && <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{task.last_error}</p>}
-                      </div>
-                    </li>
-                  ))}
-                  {!applyTasks.length && (
-                    <li className="py-10 text-center text-sm text-muted-foreground">Browserkön är tom.</li>
-                  )}
-                </ol>
+              <CardContent className="p-0">
+                <Table className="[&_td]:p-2.5 [&_th]:p-2.5">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Roll</TableHead>
+                      <TableHead>Källa</TableHead>
+                      <TableHead>Match</TableHead>
+                      <TableHead>Kvalitet</TableHead>
+                      <TableHead>Säkerhet</TableHead>
+                      <TableHead>Risk</TableHead>
+                      <TableHead>Beslut</TableHead>
+                      <TableHead>Förklaring</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {selectionRows.map((row) => {
+                      const result = object(row.assessment?.assessment ?? row.score?.result);
+                      const hardConflicts = Array.isArray(result.hard_conflicts)
+                        ? result.hard_conflicts.filter((v): v is string => typeof v === 'string')
+                        : [];
+                      const reasoning = typeof result.reasoning === 'string' ? result.reasoning : '';
+                      return (
+                        <TableRow key={row.jobId}>
+                          <TableCell>
+                            <p className="font-medium">{row.job?.title ?? row.jobId}</p>
+                            <p className="text-xs text-muted-foreground">{row.job?.company ?? '—'}</p>
+                          </TableCell>
+                          <TableCell className="text-muted-foreground">{row.job?.source ?? '—'}</TableCell>
+                          <TableCell className="font-mono font-medium">{row.job?.score == null ? percentage(result.score) : Math.round(row.job.score * 100)}</TableCell>
+                          <TableCell className="font-mono">{percentage(result.quality_score)}</TableCell>
+                          <TableCell className="font-mono">{percentage(result.confidence)}</TableCell>
+                          <TableCell>{typeof result.legitimacy_risk === 'string' ? result.legitimacy_risk : '—'}</TableCell>
+                          <TableCell>
+                            <StatusPill
+                              status={row.assessment?.decision ?? row.score?.phase ?? row.score?.status ?? 'QUEUED'}
+                              label={row.assessment?.decision === 'SHORTLISTED' ? 'Shortlist' : taskStatus(row.assessment?.decision ?? row.score?.phase ?? row.score?.status ?? 'QUEUED')}
+                            />
+                          </TableCell>
+                          <TableCell className="max-w-80">
+                            <p className="line-clamp-2 text-xs leading-5 text-muted-foreground" title={reasoning}>
+                              {hardConflicts.length > 0 ? `Konflikt: ${hardConflicts.join(', ')}` : reasoning || 'Inväntar bedömning'}
+                            </p>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
               </CardContent>
             </Card>
-          </div>
+          )}
+        </TabsContent>
+
+        {/* ═══════════════════════════════════════════════════════════════
+            ANSÖKNINGSKÖ — Application only
+            ═══════════════════════════════════════════════════════════════ */}
+        <TabsContent value="applications" className="space-y-3">
+          {!application.active && !application.isLoading && (
+            <Alert variant="info" className="p-3">
+              <AlertTitle>Ingen aktiv ansökningskörning</AlertTitle>
+              <AlertDescription>
+                Välj jobb i Jobbflödet först, starta sedan en ansökningskörning här. Inga jobb söks upp i detta flöde.
+              </AlertDescription>
+            </Alert>
+          )}
+
+          {/* Start application form */}
           <Card size="sm">
             <CardHeader className="pb-2">
-              <CardTitle>Resultat per jobb</CardTitle>
-              <CardDescription>Endast portal- eller arbetsgivarbekräftade submits räknas som verifierade.</CardDescription>
+              <CardTitle>{application.active ? 'Aktiv ansökningskörning' : 'Starta ansökningskö'}</CardTitle>
+              <CardDescription>
+                {application.active
+                  ? `Status: ${runStatus(application.active.status)}. Stoppa för att starta en ny.`
+                  : `Ansök till ${selectedJobs.size} valda jobb från Jobbflödet.`}
+              </CardDescription>
             </CardHeader>
-            <CardContent className="p-0">
-              <Table className="[&_td]:p-2.5 [&_th]:p-2.5">
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Jobb</TableHead>
-                    <TableHead>Portal</TableHead>
-                    <TableHead>Status</TableHead>
-                    <TableHead>Försök</TableHead>
-                    <TableHead className="text-right">Rapport</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {applyTasks.filter((task) => !ACTIVE_TASK_STATES.has(task.status)).map((task) => (
-                    <TableRow key={task.id}>
-                      <TableCell>
-                        <p className="font-medium">{task.job?.title ?? task.job_id}</p>
-                        <p className="text-xs text-muted-foreground">{task.job?.company ?? 'Okänt företag'}</p>
-                      </TableCell>
-                      <TableCell className="text-muted-foreground">{task.provider ?? 'Generic'}</TableCell>
-                      <TableCell>
-                        <StatusPill status={task.status} label={taskStatus(task.status)} />
-                      </TableCell>
-                      <TableCell className="font-mono">{task.attempt_count}</TableCell>
-                      <TableCell className="text-right">
-                        <Button size="sm" variant="outline" onClick={() => setReportJobId(task.job_id)}>Öppna <ArrowUpRight /></Button>
-                      </TableCell>
-                    </TableRow>
+            <CardContent className="space-y-3">
+              <label className="block space-y-1 text-sm font-medium">
+                Mål
+                <Input value={applicationGoal} onChange={(e) => setApplicationGoal(e.target.value)} disabled={isActive && tab === 'applications'} />
+              </label>
+              <label className="block space-y-1 text-sm font-medium">
+                Extra instruktion (valfri)
+                <Textarea
+                  value={applicationInstructions}
+                  onChange={(e) => setApplicationInstructions(e.target.value)}
+                  disabled={isActive && tab === 'applications'}
+                  rows={2}
+                  className="min-h-12"
+                  placeholder="Ex: använd det svenska CV:t, nämn inte löneanspråk."
+                />
+              </label>
+              <div>
+                <p className="mb-2 text-sm font-medium">Körtid</p>
+                <div className="grid grid-cols-5 overflow-hidden rounded-lg border border-border">
+                  {DURATION_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setApplicationDuration(opt.value)}
+                      disabled={isActive && tab === 'applications'}
+                      className={cn(
+                        'h-8 border-r border-border px-2 text-xs font-medium transition-colors last:border-r-0',
+                        applicationDuration === opt.value ? 'bg-primary text-primary-foreground' : 'bg-background hover:bg-muted'
+                      )}
+                    >{opt.label}</button>
                   ))}
-                  {!applyTasks.some((task) => !ACTIVE_TASK_STATES.has(task.status)) && (
-                    <TableRow>
-                      <TableCell colSpan={5} className="py-10 text-center text-muted-foreground">Inga slutresultat ännu.</TableCell>
-                    </TableRow>
-                  )}
-                </TableBody>
-              </Table>
+                </div>
+              </div>
+              <Button
+                onClick={() => startApplicationMutation.mutate()}
+                disabled={(isActive && tab === 'applications') || startApplicationMutation.isPending || !selectedJobs.size}
+              >
+                {startApplicationMutation.isPending ? <Loader2 className="animate-spin size-4" /> : <FileCheck2 className="size-4" />}
+                Starta ansökningskö ({selectedJobs.size} jobb)
+              </Button>
+              {!selectedJobs.size && !application.active && (
+                <p className="text-xs text-muted-foreground">
+                  Gå till <button type="button" className="underline" onClick={() => setTab('jobs')}>Jobbflödet</button> och markera jobb först.
+                </p>
+              )}
             </CardContent>
           </Card>
+
+          {/* Worker events + task queue (only when a run is active) */}
+          {runId && (
+            <div className="grid items-start gap-3 xl:grid-cols-[minmax(0,1.35fr)_minmax(20rem,0.65fr)]">
+              {/* Live event log */}
+              <Card size="sm">
+                <CardHeader className="pb-2 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div>
+                    <CardTitle>Operativ logg</CardTitle>
+                    <CardDescription>Direkt från worker-events.</CardDescription>
+                  </div>
+                  <span className={cn('inline-flex items-center gap-1.5 text-xs', connected ? 'text-emerald-700' : 'text-muted-foreground')}>
+                    <span className={cn('size-2 rounded-full', connected ? 'bg-emerald-500' : 'bg-muted-foreground')} />
+                    {connected ? 'Live' : 'Återansluter'}
+                  </span>
+                </CardHeader>
+                <CardContent className="space-y-3">
+                  <div className="grid gap-px overflow-hidden rounded-lg border border-border bg-border sm:grid-cols-4">
+                    {[
+                      { label: 'Fas', value: currentApplyTask?.phase ?? currentEvaluation?.phase ?? run?.status ?? 'Idle' },
+                      { label: 'Motor', value: currentEvent ? eventEngine(currentEvent) ?? 'Autopilot' : '—' },
+                      { label: 'Sida', value: currentJob ? (() => { try { return new URL(currentJob.apply_target || currentJob.url).hostname; } catch { return 'Ansökningssida'; } })() : '—' },
+                      { label: 'Nästa', value: currentApplyTask ? 'Slutför' : currentEvaluation ? 'Fortsätt' : queued ? 'Ta nästa' : 'Väntar' },
+                    ].map(({ label, value }) => (
+                      <div key={label} className="bg-background p-2.5">
+                        <p className="text-[11px] text-muted-foreground">{label}</p>
+                        <p className="mt-1 truncate text-sm font-medium">{value}</p>
+                      </div>
+                    ))}
+                  </div>
+                  <ol className="max-h-[420px] overflow-y-auto rounded-lg border border-border">
+                    {[...events].reverse().map((ev) => {
+                      const msg = eventText(ev);
+                      const engine = eventEngine(ev);
+                      return (
+                        <li key={ev.id} className="grid grid-cols-[4.5rem_minmax(0,1fr)] gap-3 border-b border-border px-3 py-3 last:border-b-0 sm:grid-cols-[5rem_7rem_minmax(0,1fr)]">
+                          <time className="font-mono text-xs text-muted-foreground">{formatTime(ev.occurred_at)}</time>
+                          <span className="hidden text-xs text-muted-foreground sm:block">{engine ?? ev.source ?? 'System'}</span>
+                          <div className="min-w-0">
+                            <p className="text-sm font-medium">{msg.title}</p>
+                            {msg.detail && <p className="mt-0.5 break-words text-xs leading-5 text-muted-foreground">{msg.detail}</p>}
+                          </div>
+                        </li>
+                      );
+                    })}
+                    {!events.length && (
+                      <li className="px-4 py-12 text-center text-sm text-muted-foreground">Väntar på första worker-eventet…</li>
+                    )}
+                  </ol>
+                </CardContent>
+              </Card>
+
+              {/* Task queue */}
+              <Card size="sm">
+                <CardHeader className="pb-2">
+                  <CardTitle>Arbetskö</CardTitle>
+                  <CardDescription>Ett blockerat jobb stoppar inte resten.</CardDescription>
+                </CardHeader>
+                <CardContent>
+                  <ol className="divide-y divide-border rounded-lg border border-border">
+                    {applyTasks.map((task, i) => (
+                      <li key={task.id} className="grid grid-cols-[2rem_minmax(0,1fr)] gap-2 px-3 py-2.5">
+                        <span className="font-mono text-xs text-muted-foreground">{String(i + 1).padStart(2, '0')}</span>
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-medium">{task.job?.title ?? task.job_id}</p>
+                          <div className="mt-1 flex flex-wrap items-center gap-2">
+                            <StatusPill status={task.status} label={taskStatus(task.status)} />
+                            <span className="text-xs text-muted-foreground">{task.provider ?? 'Generic'} · {task.attempt_count}/3</span>
+                          </div>
+                          {task.last_error && <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{task.last_error}</p>}
+                        </div>
+                      </li>
+                    ))}
+                    {!applyTasks.length && (
+                      <li className="py-10 text-center text-sm text-muted-foreground">Kön är tom.</li>
+                    )}
+                  </ol>
+                </CardContent>
+              </Card>
+            </div>
+          )}
+
+          {/* Results per job */}
+          {applyTasks.filter((t) => !ACTIVE_TASK_STATES.has(t.status)).length > 0 && (
+            <Card size="sm">
+              <CardHeader className="pb-2">
+                <CardTitle>Resultat</CardTitle>
+                <CardDescription>Endast portal- eller arbetsgivarbekräftade submits räknas.</CardDescription>
+              </CardHeader>
+              <CardContent className="p-0">
+                <Table className="[&_td]:p-2.5 [&_th]:p-2.5">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Jobb</TableHead>
+                      <TableHead>Portal</TableHead>
+                      <TableHead>Status</TableHead>
+                      <TableHead>Försök</TableHead>
+                      <TableHead className="text-right">Rapport</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {applyTasks.filter((t) => !ACTIVE_TASK_STATES.has(t.status)).map((task) => (
+                      <TableRow key={task.id}>
+                        <TableCell>
+                          <p className="font-medium">{task.job?.title ?? task.job_id}</p>
+                          <p className="text-xs text-muted-foreground">{task.job?.company ?? '—'}</p>
+                        </TableCell>
+                        <TableCell className="text-muted-foreground">{task.provider ?? 'Generic'}</TableCell>
+                        <TableCell><StatusPill status={task.status} label={taskStatus(task.status)} /></TableCell>
+                        <TableCell className="font-mono">{task.attempt_count}</TableCell>
+                        <TableCell className="text-right">
+                          <Button size="sm" variant="outline" onClick={() => setReportJobId(task.job_id)}>Öppna <ArrowUpRight className="size-3" /></Button>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </CardContent>
+            </Card>
+          )}
         </TabsContent>
       </Tabs>
 
