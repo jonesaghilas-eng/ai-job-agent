@@ -128,8 +128,6 @@ type WorkerEvent = {
   occurred_at: string;
 };
 
-type RecentJob = RunJob & { created_at: string; submission_verification?: string };
-
 const ACTIVE_RUN_STATES = new Set(['PLANNING', 'RUNNING', 'PAUSED']);
 const ACTIVE_TASK_STATES = new Set(['QUEUED', 'PREPARING', 'BROWSER_RUNNING', 'RETRY_SCHEDULED']);
 const DURATION_OPTIONS = [
@@ -288,24 +286,28 @@ export function AutopilotClient() {
   });
   const run = runQuery.data?.run ?? null;
 
-  // Jobs list (shared across tabs)
-  const jobsQuery = useQuery({
-    queryKey: ['autopilot-recent-jobs'],
-    queryFn: () => json<{ jobs: RecentJob[] }>('/api/jobs?take=100&skip=0'),
-    refetchInterval: 10_000,
-  });
-
   const { events, connected } = useRunEvents(runId);
 
-  // Derived data
+  // Jobs from the active discovery run (not global /api/jobs)
+  const discoveredJobs = useMemo(() => {
+    const tasks = run?.evaluationTasks ?? [];
+    const seen = new Set<string>();
+    const jobs: (RunJob & { taskStatus: string; taskKind: string })[] = [];
+    for (const t of tasks) {
+      if (!t.job || seen.has(t.job_id)) continue;
+      seen.add(t.job_id);
+      jobs.push({ ...t.job, taskStatus: t.status, taskKind: t.kind });
+    }
+    return jobs;
+  }, [run]);
+
   const discoveredSearchNeedle = jobSearch.trim().toLocaleLowerCase('sv');
   const filteredDiscoveredJobs = useMemo(() => {
-    const all = jobsQuery.data?.jobs ?? [];
-    if (!discoveredSearchNeedle) return all;
-    return all.filter((job) =>
+    if (!discoveredSearchNeedle) return discoveredJobs;
+    return discoveredJobs.filter((job) =>
       `${job.title} ${job.company} ${job.location ?? ''} ${job.source ?? ''}`.toLocaleLowerCase('sv').includes(discoveredSearchNeedle)
     );
-  }, [jobsQuery.data?.jobs, discoveredSearchNeedle]);
+  }, [discoveredJobs, discoveredSearchNeedle]);
   const visibleDiscoveredJobs = filteredDiscoveredJobs.slice(0, visibleCount);
   const canLoadMoreDiscovered = visibleDiscoveredJobs.length < filteredDiscoveredJobs.length;
 
@@ -356,9 +358,25 @@ export function AutopilotClient() {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['autopilot-runs'] }),
       queryClient.invalidateQueries({ queryKey: ['autopilot-run'] }),
-      queryClient.invalidateQueries({ queryKey: ['autopilot-recent-jobs'] }),
     ]);
   };
+
+  // Quick fetch: start a 1-minute discovery run
+  const quickFetchMutation = useMutation({
+    mutationFn: () => json<{ run: RunDetail }>('/api/v1/discovery-runs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        goal: 'Snabb hämtning',
+        durationMinutes: 1,
+      }),
+    }),
+    onSuccess: async () => {
+      toast.success('Hämtar jobb...');
+      await refresh();
+    },
+    onError: (error) => toast.error(error.message),
+  });
 
   // ─── Discovery mutations ───────────────────────────────────────────────
 
@@ -520,14 +538,28 @@ export function AutopilotClient() {
             {/* Start discovery form */}
             <Card size="sm">
               <CardHeader className="pb-2">
-                <CardTitle>{discovery.active ? 'Aktiv jobbsökning' : 'Starta jobbflöde'}</CardTitle>
+                <CardTitle>{discovery.active ? 'Aktiv jobbsökning' : 'Hämta jobb'}</CardTitle>
                 <CardDescription>
                   {discovery.active
-                    ? `Status: ${runStatus(discovery.active.status)}. Stoppa för att starta ett nytt.`
-                    : 'Nexus söker och rangordnar i bakgrunden till deadline eller budgettak.'}
+                    ? `Status: ${runStatus(discovery.active.status)}. Stoppa för att hämta igen.`
+                    : 'Hämta jobb från alla källor och poängsätt mot din profil.'}
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
+                <div className="flex gap-2">
+                  <Button
+                    onClick={() => quickFetchMutation.mutate()}
+                    disabled={(isActive && tab === 'jobs') || quickFetchMutation.isPending}
+                    variant="default"
+                    className="flex-1"
+                  >
+                    {quickFetchMutation.isPending ? <Loader2 className="animate-spin size-4" /> : <Search className="size-4" />}
+                    Hämta nu
+                  </Button>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Eller schemalägg en längre sökning:
+                </p>
                 <label className="block space-y-1 text-sm font-medium">
                   Mål
                   <Input value={discoveryGoal} onChange={(e) => setDiscoveryGoal(e.target.value)} disabled={isActive && tab === 'jobs'} />
@@ -544,7 +576,7 @@ export function AutopilotClient() {
                   />
                 </label>
                 <div>
-                  <p className="mb-2 text-sm font-medium">Körtid <span className="font-normal text-muted-foreground">— 1 min för test</span></p>
+                  <p className="mb-2 text-sm font-medium">Körtid</p>
                   <div className="grid grid-cols-5 overflow-hidden rounded-lg border border-border">
                     {DURATION_OPTIONS.map((opt) => (
                       <button
@@ -563,9 +595,10 @@ export function AutopilotClient() {
                 <Button
                   onClick={() => startDiscoveryMutation.mutate()}
                   disabled={(isActive && tab === 'jobs') || startDiscoveryMutation.isPending || !discoveryGoal.trim()}
+                  variant="outline"
                 >
-                  {startDiscoveryMutation.isPending ? <Loader2 className="animate-spin size-4" /> : <Search className="size-4" />}
-                  Starta jobbflöde
+                  {startDiscoveryMutation.isPending ? <Loader2 className="animate-spin size-4" /> : <Clock3 className="size-4" />}
+                  Schemalägg sökning
                 </Button>
               </CardContent>
             </Card>
@@ -598,30 +631,29 @@ export function AutopilotClient() {
             </Card>
           </div>
 
-          {/* Fetched jobs table */}
+          {/* Fetched jobs table — scoped to active discovery run */}
           <Card size="sm">
             <CardHeader className="pb-2 flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
               <div>
-                <CardTitle>Hittade jobb</CardTitle>
+                <CardTitle>Hämtade jobb</CardTitle>
                 <CardDescription>
-                  Markera jobb och flytta till ansökningskön när du är redo.
+                  {discovery.active
+                    ? `${discoveredJobs.length} jobb i denna körning. Markera och flytta till ansökningskön.`
+                    : 'Klicka på Hämta nu för att se jobb här.'}
                 </CardDescription>
               </div>
               <div className="flex flex-col gap-2 sm:flex-row">
                 <label className="relative min-w-56">
-                  <span className="sr-only">Sök bland hittade jobb</span>
+                  <span className="sr-only">Sök bland hämtade jobb</span>
                   <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
                   <Input value={jobSearch} onChange={(e) => setJobSearch(e.target.value)} placeholder="Sök roll, företag, plats" className="pl-9" />
                 </label>
                 <Button
                   variant="default"
                   disabled={!selectedJobs.size}
-                  onClick={async () => {
-                    setTab('applications');
-                    // Pre-fill the application form with selected jobs
-                  }}
+                  onClick={() => setTab('applications')}
                 >
-                  <ArrowUpRight className="size-4" /> Gå till ansökningskö ({selectedJobs.size})
+                  <ArrowUpRight className="size-4" /> Till ansökningskö ({selectedJobs.size})
                 </Button>
               </div>
             </CardHeader>
@@ -638,10 +670,14 @@ export function AutopilotClient() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {!jobsQuery.isLoading && visibleDiscoveredJobs.length === 0 && (
+                  {!runQuery.isLoading && visibleDiscoveredJobs.length === 0 && (
                     <TableRow>
                       <TableCell colSpan={6} className="py-10 text-center text-muted-foreground">
-                        {discoveredSearchNeedle ? 'Inga jobb matchar sökningen.' : 'Inga jobb ännu. Starta ett jobbflöde.'}
+                        {discovery.active
+                          ? 'Jobbflödet arbetar... väntar på resultat.'
+                          : discoveredSearchNeedle
+                            ? 'Inga jobb matchar sökningen.'
+                            : 'Klicka på Hämta nu för att börja.'}
                       </TableCell>
                     </TableRow>
                   )}
@@ -670,7 +706,7 @@ export function AutopilotClient() {
                         <TableCell className="text-muted-foreground">{job.location ?? '—'}</TableCell>
                         <TableCell className="text-muted-foreground">{job.source ?? '—'}</TableCell>
                         <TableCell className="font-mono">{job.score == null ? '—' : Math.round(job.score * 100)}</TableCell>
-                        <TableCell><StatusPill status={job.status} label={taskStatus(job.status)} /></TableCell>
+                        <TableCell><StatusPill status={job.taskStatus} label={taskStatus(job.taskStatus)} /></TableCell>
                       </TableRow>
                     );
                   })}
@@ -679,7 +715,7 @@ export function AutopilotClient() {
             </CardContent>
             <CardFooter className="flex flex-wrap items-center justify-between gap-3">
               <p className="text-sm text-muted-foreground">
-                Visar {visibleDiscoveredJobs.length} av {filteredDiscoveredJobs.length} jobb{jobsQuery.isFetching ? ' · uppdaterar…' : ''}.
+                Visar {visibleDiscoveredJobs.length} av {filteredDiscoveredJobs.length} jobb{runQuery.isFetching ? ' · uppdaterar…' : ''}.
               </p>
               {canLoadMoreDiscovered && (
                 <Button variant="outline" size="sm" onClick={() => setVisibleCount((c) => c + 30)}>Visa fler</Button>
