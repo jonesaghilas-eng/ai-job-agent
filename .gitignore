@@ -62,3 +62,5 @@ worker/.nexus-data/
 mac-app/.build/
 mac-app/dist/
 mac-app/__pycache__/
+bin/
+mac-app/skyvern-wheelhouse/
