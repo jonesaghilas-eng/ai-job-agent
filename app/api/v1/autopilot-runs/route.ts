@@ -1,5 +1,6 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { AutopilotRunType, createAutopilotRun } from '@/lib/autopilot/service';
 import { withUser } from '@/lib/with-tenant';
@@ -53,9 +54,37 @@ export async function POST(req: Request) {
   });
 }
 
-export async function GET() {
+const listQuerySchema = z.object({
+  runType: z.enum([AutopilotRunType.DISCOVERY, AutopilotRunType.APPLICATION, AutopilotRunType.LEGACY]).optional(),
+  cursor: z.string().optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+});
+
+export async function GET(req: NextRequest) {
+  const params = Object.fromEntries(req.nextUrl.searchParams.entries());
+  const parsed = listQuerySchema.safeParse(params);
+  if (!parsed.success) {
+    return NextResponse.json({ success: false, error: 'Invalid query', issues: parsed.error.flatten() }, { status: 400 });
+  }
   return withUser(async (user) => {
-    const runs = await prisma.autopilotRun.findMany({ where: { user_id: user.id }, orderBy: { created_at: 'desc' }, take: 50 });
-    return NextResponse.json({ success: true, runs }, { headers: { 'Cache-Control': 'no-store' } });
+    const { runType, cursor, limit } = parsed.data;
+    const where: Prisma.AutopilotRunWhereInput = { user_id: user.id };
+    if (runType) where.run_type = runType;
+    if (cursor) where.created_at = { lt: new Date(cursor) };
+
+    const runs = await prisma.autopilotRun.findMany({
+      where,
+      orderBy: { created_at: 'desc' },
+      take: limit + 1,
+    });
+
+    const hasMore = runs.length > limit;
+    const items = hasMore ? runs.slice(0, limit) : runs;
+    const nextCursor = hasMore ? items[items.length - 1].created_at.toISOString() : null;
+
+    return NextResponse.json(
+      { success: true, runs: items, nextCursor },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
   });
 }

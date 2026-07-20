@@ -631,6 +631,30 @@ model ShortlistEntry {
   @@index([user_id, status, created_at])
 }
 
+// REVIEW_EACH creates exactly one SubmissionApproval bound to the exact job,
+// profile, document and form snapshots at the time of the review request.
+// AUTONOMOUS mode skips this entirely when all policy gates pass; the absence
+// of a row is itself a valid policy signal.
+model SubmissionApproval {
+  id                  String    @id @default(uuid())
+  user_id             String
+  application_run_id  String
+  job_id              String
+  assessment_id       String
+  profile_snapshot_id String
+  document_hash       String
+  form_hash           String
+  policy_hash         String
+  status              String    @default("PENDING") // PENDING | APPROVED | REJECTED | EXPIRED
+  approved_at         DateTime?
+  rejected_at         DateTime?
+  created_at          DateTime  @default(now())
+  updated_at          DateTime  @updatedAt
+
+  @@unique([user_id, application_run_id, job_id])
+  @@index([user_id, status, created_at])
+}
+
 // Operational truth. Readiness is based on a fresh successful heartbeat, not
 // on the mere presence of a credential or feature flag.
 model ServiceHeartbeat {
