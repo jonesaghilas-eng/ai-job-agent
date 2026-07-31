@@ -6,6 +6,54 @@
  * would leak into its public type signature.
  */
 export const OPENROUTER_KEYCHAIN_SERVICE = 'com.nexus.desktop.secret';
-export const OPENROUTER_KEYCHAIN_ACCOUNT = 'OPENROUTER_API_KEY';
-export const OPENROUTER_KEYCHAIN_REF = 'KEYCHAIN_REF:OPENROUTER_API_KEY';
+export const LEGACY_OPENROUTER_KEYCHAIN_ACCOUNT = 'OPENROUTER_API_KEY';
+export const LEGACY_OPENROUTER_KEYCHAIN_REF = 'KEYCHAIN_REF:OPENROUTER_API_KEY';
 export const OPENROUTER_CONSENT_VERSION = 'openrouter-redacted-v1';
+
+export function openRouterKeychainAccount(userId: string): string {
+  return `OPENROUTER_API_KEY:${userId}`;
+}
+
+export function openRouterKeychainRef(userId: string): string {
+  return `KEYCHAIN_REF:OPENROUTER_API_KEY:${userId}`;
+}
+
+export interface OpenRouterKeyStatus {
+  label: string;
+  limit: number | null;
+  limitRemaining: number | null;
+  limitReset: string | null;
+  usage: number;
+  usageDaily: number;
+  isFreeTier: boolean;
+  disabled: boolean;
+}
+
+/**
+ * Check OpenRouter key status and remaining budget.
+ * Never logs the raw key or the account name.
+ */
+export async function getOpenRouterKeyStatus(apiKey: string): Promise<OpenRouterKeyStatus | null> {
+  try {
+    const response = await fetch('https://openrouter.ai/api/v1/key', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) return null;
+    const body = (await response.json()) as { data?: Record<string, unknown> };
+    const d = body.data ?? {};
+    return {
+      label: typeof d.label === 'string' ? d.label : '',
+      limit: typeof d.limit === 'number' ? d.limit : null,
+      limitRemaining: typeof d.limit_remaining === 'number' ? d.limit_remaining : null,
+      limitReset: typeof d.limit_reset === 'string' ? d.limit_reset : null,
+      usage: typeof d.usage === 'number' ? d.usage : 0,
+      usageDaily: typeof d.usage_daily === 'number' ? d.usage_daily : 0,
+      isFreeTier: d.is_free_tier === true,
+      disabled: d.disabled === true,
+    };
+  } catch {
+    return null;
+  }
+}

@@ -4,13 +4,13 @@ import { withUser } from '@/lib/with-tenant';
 import { logger } from '@/lib/logger';
 
 /**
- * Approve/reject a drafted application. Transitions are guarded atomically
- * (updateMany with a status condition) so an already-applied or already-rejected
- * job can't be illegally re-transitioned by a stale/duplicate request.
+ * Reject a drafted application. A legacy APPROVE request is intentionally
+ * rejected because only the central submission executor may create submitted
+ * state from qualified evidence.
  */
 export async function POST(req: Request) {
   try {
-    return await withUser(async () => {
+    return await withUser(async (user) => {
     const { jobId, applicationId, action } = await req.json();
 
     if (!jobId || !action) {
@@ -18,30 +18,17 @@ export async function POST(req: Request) {
     }
 
     if (action === 'APPROVE') {
-      // Only an approvable job (DRAFTED/APPROVED) may move to APPLIED.
-      const result = await prisma.job.updateMany({
-        where: { id: jobId, status: { in: ['DRAFTED', 'APPROVED'] } },
-        data: { status: 'APPLIED' },
-      });
-      if (result.count === 0) {
-        return NextResponse.json(
-          { success: false, error: 'Job is not in an approvable state' },
-          { status: 409 },
-        );
-      }
-      if (applicationId) {
-        await prisma.application.update({
-          where: { id: applicationId },
-          data: { status: 'SUBMITTED' },
-        });
-      }
-      return NextResponse.json({ success: true, message: 'Application approved' });
+      return NextResponse.json({
+        success: false,
+        error: 'UNVERIFIED_MANUAL_SUBMIT_STATUS_DISABLED',
+        replacement: '/api/v1/commands (APPLY)',
+      }, { status: 409 });
     }
 
     if (action === 'REJECT') {
       // Reject anything that isn't already terminal.
       const result = await prisma.job.updateMany({
-        where: { id: jobId, status: { notIn: ['APPLIED', 'REJECTED'] } },
+        where: { id: jobId, user_id: user.id, status: { notIn: ['APPLIED', 'REJECTED'] } },
         data: { status: 'REJECTED' },
       });
       if (result.count === 0) {
@@ -52,7 +39,7 @@ export async function POST(req: Request) {
       }
       if (applicationId) {
         await prisma.application.update({
-          where: { id: applicationId },
+          where: { id: applicationId, user_id: user.id },
           data: { status: 'REJECTED' },
         });
       }

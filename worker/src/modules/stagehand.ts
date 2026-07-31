@@ -21,18 +21,21 @@ import {
   externalAgentRunLifecycle,
 } from './external-agent-run.js';
 import { runtimeGate } from './runtime-gate.js';
+import { startStagehandModelGateway, type StagehandModelGateway } from './stagehand-model-gateway.js';
 
 const log = logger('stagehand');
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 const USER_DATA_DIR = process.env.USER_DATA_DIR ?? './nexus-profile';
-const STAGEHAND_ENABLED = process.env.STAGEHAND_ENABLED !== 'false';
+// Stagehand is intentionally opt-in even though it is prepare-only.  The
+// desktop pause protects the current beta, but a resume must not silently
+// enable a model-backed browser engine before its portal gate is approved.
+const STAGEHAND_ENABLED = process.env.STAGEHAND_ENABLED === 'true';
 // The reliable path is Stagehand owning Chromium and Playwright attaching to it.
 const STAGEHAND_LOCAL = process.env.STAGEHAND_LOCAL !== 'false';
 const STAGEHAND_LOCAL_OWNED = process.env.STAGEHAND_LOCAL_OWNED !== 'false';
 // OpenRouter is the only external model gateway in v1. Stagehand uses the
 // locked normal model and never performs an automatic model fallback.
-const STAGEHAND_LLM_BASE_URL = 'https://openrouter.ai/api/v1';
 const STAGEHAND_OPENROUTER_MODEL = 'deepseek/deepseek-v4-flash';
 // Stagehand treats the first path segment as its AI-SDK provider. Prefix the
 // full OpenRouter owner/model id once so @ai-sdk/deepseek receives the complete
@@ -638,6 +641,7 @@ export async function stagehandAssist(args: {
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    log.error({ message: 'Stagehand prepare failed', jobKey: args.item.jobKey, error: message });
     if (isLlmCapacityError(message)) {
       stagehandGlobalCooldownUntil = Date.now() + llmCapacityCooldownMs(message);
       await saveWorkerState('stagehand:cooldown', stagehandGlobalCooldownUntil).catch(() => {});
@@ -718,9 +722,10 @@ export async function stopStagehandProfileBrowser(profileDir: string): Promise<v
 export function stagehandLocalKey(item: QueueItem): string {
   if (!item.userId) return '';
   if (item.modelGatewayAuthorized !== true) return '';
-  // The trusted desktop host loads this value from macOS Keychain. It is never
-  // serialized into a queue item, API response, browser context or child env.
-  return process.env.OPENROUTER_API_KEY?.trim() ?? '';
+  // The worker holds no reusable provider credential. The short-lived local
+  // Stagehand proxy forwards a reservation-bound call to the trusted host,
+  // which resolves this tenant's Keychain account.
+  return 'HOST_MODEL_GATEWAY';
 }
 
 /**
@@ -730,15 +735,15 @@ export function stagehandLocalKey(item: QueueItem): string {
  * agent runs died with MissingLLMConfigurationError. The native "deepseek/<model>"
  * route makes Stagehand build its own v3 client via @ai-sdk/deepseek internally.
  */
-export function stagehandDeepseekModel(item: QueueItem): { modelName: string; apiKey: string; baseURL?: string } {
+export function stagehandDeepseekModel(item: QueueItem, gateway: Pick<StagehandModelGateway, 'url' | 'authToken'>): { modelName: string; apiKey: string; baseURL?: string } {
   return resolveStagehandModel({
-    apiKey: stagehandLocalKey(item),
-    baseUrl: STAGEHAND_LLM_BASE_URL,
+    apiKey: gateway.authToken,
+    baseUrl: gateway.url,
     model: STAGEHAND_LOCAL_MODEL,
     provider: 'openrouter',
   }, {
-    apiKey: stagehandLocalKey(item),
-    baseUrl: STAGEHAND_LLM_BASE_URL,
+    apiKey: gateway.authToken,
+    baseUrl: gateway.url,
     model: STAGEHAND_LOCAL_MODEL,
   });
 }
@@ -767,17 +772,20 @@ export async function acquireStagehandOwnedSession(item: QueueItem, headless: bo
     fs.chmodSync(profileDir, 0o700);
   } catch { /* Stagehand reports actionable failure */ }
   let stagehand: StagehandClient | null = null;
+  let modelGateway: StagehandModelGateway | null = null;
   try {
     ensureStagehandChromePath();
     await stopStagehandProfileBrowser(profileDir);
     const { Stagehand } = await import('@browserbasehq/stagehand');
+    modelGateway = await startStagehandModelGateway(item);
     const config = {
       env: 'LOCAL' as const,
-      model: stagehandDeepseekModel(item),
+      model: stagehandDeepseekModel(item, modelGateway),
       localBrowserLaunchOptions: {
         userDataDir: profileDir,
         preserveUserDataDir: true,
         headless,
+        executablePath: process.env.CHROME_PATH,
         viewport: { width: 1280, height: 900 },
         locale: 'sv-SE',
         acceptDownloads: false,
@@ -787,6 +795,8 @@ export async function acquireStagehandOwnedSession(item: QueueItem, headless: bo
       selfHeal: true,
       enableVisuals: false,
       disablePino: true,
+      experimental: true,
+      disableAPI: true,
       logger: (line: { message?: string }) => {
         if (line?.message && /error|warn|captcha|action|submit/i.test(line.message)) {
           // Stagehand messages may contain DOM text or typed values. Log only a
@@ -812,11 +822,15 @@ export async function acquireStagehandOwnedSession(item: QueueItem, headless: bo
       stagehand,
       close: async () => {
         await stagehand?.close({ force: true }).catch(() => {});
+        await modelGateway?.stop().catch(() => {});
         await sleep(250);
         await stopStagehandProfileBrowser(profileDir);
       },
     };
-  } catch {
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    log.error({ message: 'Stagehand start failed', error: message, jobKey: item.jobKey });
+    await modelGateway?.stop().catch(() => {});
     await stagehand?.close({ force: true }).catch(() => {});
     await stopStagehandProfileBrowser(profileDir);
     await report(item.jobKey, 'Stagehand-browser kunde inte starta', 'stagehand_start_failed');
@@ -1047,6 +1061,7 @@ export async function runLocalStagehandOwnedPreparation(args: {
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    log.error({ message: 'Local Stagehand prepare failed', jobKey: args.item.jobKey, error: message });
     if (isLlmCapacityError(message)) {
       stagehandGlobalCooldownUntil = Date.now() + llmCapacityCooldownMs(message);
       await saveWorkerState('stagehand:cooldown', stagehandGlobalCooldownUntil).catch(() => {});

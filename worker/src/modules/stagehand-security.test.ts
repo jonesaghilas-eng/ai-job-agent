@@ -128,10 +128,10 @@ describe('Stagehand prepare-only security boundary', () => {
     assert.match(serialized, /CredentialRef\(portal\.account\.password\)/);
     assert.match(serialized, /FactRef\(task\.transient\.1\)/);
 
-    const model = stagehandDeepseekModel(item());
+    const model = stagehandDeepseekModel(item(), { url: 'http://127.0.0.1:45678/v1', authToken: 'ephemeral-loopback-token' });
     assert.equal(model.modelName, 'deepseek/deepseek/deepseek-v4-flash');
-    assert.equal(model.baseURL, 'https://openrouter.ai/api/v1');
-    assert.equal(model.apiKey, 'openrouter-host-test-key');
+    assert.equal(model.baseURL, 'http://127.0.0.1:45678/v1');
+    assert.equal(model.apiKey, 'ephemeral-loopback-token');
 
     assert.equal(stagehandLocalKey({ ...item(), modelGatewayAuthorized: false }), '');
   });

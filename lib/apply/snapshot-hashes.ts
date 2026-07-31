@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
+import { verifiedCandidateSnapshot } from '@/lib/profile-memory';
 
 export type VerifiedSnapshotReference = {
   sourceId: string;
@@ -11,16 +12,6 @@ export type VerifiedSnapshotReference = {
 
 function sha256(value: string | Uint8Array): string {
   return createHash('sha256').update(value).digest('hex');
-}
-
-function candidateTextValue(value: unknown): string | null {
-  if (typeof value === 'string') return value.trim() || null;
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
-  for (const key of ['text', 'answer', 'value']) {
-    if (typeof record[key] === 'string' && record[key].trim()) return record[key].trim();
-  }
-  return null;
 }
 
 /**
@@ -48,42 +39,7 @@ export async function verifiedCandidateSnapshotHash(
   tx: Prisma.TransactionClient,
   userId: string,
 ): Promise<string> {
-  const [facts, answers] = await Promise.all([
-    tx.candidateFact.findMany({
-      where: { user_id: userId, verified: true },
-      select: { id: true, key: true, value: true, sensitivity: true },
-    }),
-    tx.candidateAnswer.findMany({
-      where: { user_id: userId, verified: true },
-      select: { id: true, key: true, answer: true, sensitivity: true },
-    }),
-  ]);
-  const references: VerifiedSnapshotReference[] = [];
-  for (const fact of facts) {
-    const value = candidateTextValue(fact.value);
-    if (value) {
-      references.push({
-        sourceId: fact.id,
-        sourceKind: 'VERIFIED_FACT',
-        canonicalKey: fact.key,
-        value,
-        sensitivity: fact.sensitivity,
-      });
-    }
-  }
-  for (const answer of answers) {
-    const value = candidateTextValue(answer.answer);
-    if (value) {
-      references.push({
-        sourceId: answer.id,
-        sourceKind: 'VERIFIED_ANSWER',
-        canonicalKey: answer.key,
-        value,
-        sensitivity: answer.sensitivity,
-      });
-    }
-  }
-  return hashVerifiedCandidateSnapshot(references);
+  return hashVerifiedCandidateSnapshot(await verifiedCandidateSnapshot(userId, tx));
 }
 
 /**

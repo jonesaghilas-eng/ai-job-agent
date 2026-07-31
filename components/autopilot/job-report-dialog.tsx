@@ -22,7 +22,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 
-type Report = {
+export type Report = {
   job: { id: string; title: string; company: string; location: string | null; source: string | null; applyUrl: string; provider: string };
   outcome: string;
   verified: boolean;
@@ -30,8 +30,9 @@ type Report = {
   timing: { startedAt: string; endedAt: string | null; durationMs: number | null };
   score: { total: number | null; assessment: unknown; strategy: unknown };
   application: { status: string; coverLetter: string; critique: unknown; createdAt: string } | null;
-  questionsAndAnswers: Array<{ question: string; answer: string }>;
-  files: Array<{ name: string; mime: string | null; kind: string; source: string }>;
+  downloads: { cv: string | null; coverLetter: string | null };
+  questionsAndAnswers: Array<{ question: string; answer: string; source?: string; grounded?: boolean; sensitivity?: string; occurredAt?: string }>;
+  files: Array<{ name: string; mime: string | null; kind: string; source: string; contentHash?: string; claimToFact?: unknown }>;
   portalAccount: { account_email: string; status: string; last_verified_at: string | null } | null;
   accountEvents: Array<{ at: string; code: string | null; step: string; detail: string | null; engine: string | null; source: string | null }>;
   engineSteps: Array<{ at: string; code: string | null; step: string; detail: string | null; engine: string | null; source: string | null }>;
@@ -39,9 +40,10 @@ type Report = {
   costs: { usd: number; calls: Array<{ node: string; model: string; usd: number }> };
   blockers: Array<{ id: string; kind: string; prompt: unknown; created_at: string }>;
   diagnostics: Array<{ at: string; code: string; message: string | null; diagnostics: unknown }>;
+  audit?: { fieldCount: number; artifactCount: number; reportCount: number; latestReportHash: string | null };
 };
 
-async function loadReport(jobId: string): Promise<Report> {
+export async function loadReport(jobId: string): Promise<Report> {
   const response = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}/report`, { cache: 'no-store' });
   const data = await response.json().catch(() => null) as { success?: boolean; report?: Report; error?: string } | null;
   if (!response.ok || !data?.success || !data.report) throw new Error(data?.error ?? 'Rapporten kunde inte läsas');
@@ -142,7 +144,10 @@ export function JobReportDialog({ jobId, open, onOpenChange }: { jobId: string |
                     {report.questionsAndAnswers.map((row) => (
                       <div key={`${row.question}:${row.answer}`} className="grid gap-1 py-3 sm:grid-cols-[minmax(12rem,0.8fr)_1.2fr] sm:gap-5">
                         <dt className="text-sm font-medium">{row.question}</dt>
-                        <dd className="text-sm text-muted-foreground">{row.answer}</dd>
+                        <dd className="text-sm text-muted-foreground">
+                          <span>{row.answer}</span>
+                          {row.source && <span className="mt-1 block text-xs">{row.source}{row.grounded ? ' · verifierat underlag' : ''}</span>}
+                        </dd>
                       </div>
                     ))}
                   </dl>
@@ -161,6 +166,10 @@ export function JobReportDialog({ jobId, open, onOpenChange }: { jobId: string |
                     ))}
                     {!report.files.length && <li className="py-3 text-sm text-muted-foreground">Ingen fil registrerad.</li>}
                   </ul>
+                  <div className="flex flex-wrap gap-2">
+                    {report.downloads.cv && <Button size="sm" variant="outline" render={<a href={report.downloads.cv} />}>Hämta exakt CV</Button>}
+                    {report.downloads.coverLetter && <Button size="sm" variant="outline" render={<a href={report.downloads.coverLetter} />}>Hämta brev som PDF</Button>}
+                  </div>
                   {report.application?.coverLetter && (
                     <details className="border-b border-border pb-3 text-sm">
                       <summary className="cursor-pointer font-medium">Visa personligt brev</summary>

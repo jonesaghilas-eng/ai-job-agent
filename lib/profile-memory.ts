@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { Prisma, User } from '@prisma/client';
+import { Prisma, type User } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { parsePreferences } from '@/lib/preferences';
 
@@ -27,7 +27,8 @@ const ALIASES: Record<string, string[]> = {
   graduation_year: ['examensar', 'graduation year'],
   employer: ['arbetsgivare', 'senaste arbetsgivare', 'employer'],
   role: ['yrkesroll', 'nuvarande roll', 'job title', 'current role'],
-  experience_years: ['ars erfarenhet', 'years of experience', 'experience years'],
+  experience_years: ['ars erfarenhet', 'years of experience', 'experience years', 'years'],
+  work_description: ['description', 'work description', 'job description'],
   skills: ['kompetenser', 'fardigheter', 'skills'],
   languages: ['sprak', 'languages'],
   age: ['alder', 'ålder', 'age', 'over 18', 'över 18', 'myndig'],
@@ -101,7 +102,27 @@ function effectiveVerified(source: string, requested: boolean | undefined): bool
   return requested === true;
 }
 
-export async function upsertCandidateFact(args: {
+type CandidateMemoryDb = Pick<
+  Prisma.TransactionClient,
+  'candidateFact' | 'candidateAnswer' | 'candidateFactRevision' | 'candidateAnswerRevision'
+>;
+type CandidateSyncDb = CandidateMemoryDb & Pick<Prisma.TransactionClient, 'profileNode'>;
+
+function revisionJson(value: unknown): string {
+  return JSON.stringify(value, (_key, current) => {
+    if (!current || typeof current !== 'object' || Array.isArray(current)) return current;
+    return Object.fromEntries(Object.entries(current as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)));
+  });
+}
+
+function revisionSignature(kind: 'fact' | 'answer', id: string, revision: number, payload: unknown): string {
+  return crypto
+    .createHash('sha256')
+    .update(`${kind}:${id}:${revision}:${revisionJson(payload)}`)
+    .digest('hex');
+}
+
+async function upsertCandidateFactWithRevision(args: {
   userId: string;
   key: string;
   value: unknown;
@@ -110,7 +131,7 @@ export async function upsertCandidateFact(args: {
   verified?: boolean;
   confidence?: number;
   sensitivity?: string;
-}, db: Pick<Prisma.TransactionClient, 'candidateFact'> = prisma) {
+}, db: CandidateMemoryDb) {
   const key = canonicalFactKey(args.key);
   const value = typeof args.value === 'string' ? { text: args.value.trim() } : args.value;
   const verified = effectiveVerified(args.source, args.verified);
@@ -118,20 +139,20 @@ export async function upsertCandidateFact(args: {
   const sensitivity = protectedSensitivity === 'NORMAL'
     ? (args.sensitivity ?? 'NORMAL')
     : protectedSensitivity;
+  const confidence = args.confidence ?? (verified ? 1 : 0.7);
   const existing = await db.candidateFact.findUnique({
     where: { user_id_key: { user_id: args.userId, key } },
   });
-  // An unverified resync/proposal must never replace or demote a fact the user
-  // has already confirmed.
   if (existing?.verified && !verified) return existing;
-  return db.candidateFact.upsert({
+
+  const fact = await db.candidateFact.upsert({
     where: { user_id_key: { user_id: args.userId, key } },
     update: {
       value: value as Prisma.InputJsonValue,
       aliases: [...new Set([...(ALIASES[key] ?? []), ...(args.aliases ?? [])])] as Prisma.InputJsonValue,
       source: args.source,
       verified,
-      confidence: args.confidence ?? (verified ? 1 : 0.7),
+      confidence,
       sensitivity,
     },
     create: {
@@ -141,10 +162,163 @@ export async function upsertCandidateFact(args: {
       aliases: [...new Set([...(ALIASES[key] ?? []), ...(args.aliases ?? [])])] as Prisma.InputJsonValue,
       source: args.source,
       verified,
-      confidence: args.confidence ?? (verified ? 1 : 0.7),
+      confidence,
       sensitivity,
     },
   });
+
+  const latest = await db.candidateFactRevision.findFirst({
+    where: { user_id: args.userId, fact_id: fact.id },
+    orderBy: { revision: 'desc' },
+  });
+  const status = verified ? 'VERIFIED' : 'PROPOSED';
+  const comparable = { key, value, status, source: args.source, confidence, sensitivity };
+  const latestComparable = latest && {
+    key: latest.key,
+    value: latest.value,
+    status: latest.status,
+    source: latest.source,
+    confidence: latest.confidence,
+    sensitivity: latest.sensitivity,
+  };
+  if (latestComparable && revisionJson(latestComparable) === revisionJson(comparable)) return fact;
+
+  const now = new Date();
+  if (latest && ['VERIFIED', 'PROPOSED'].includes(latest.status)) {
+    await db.candidateFactRevision.update({
+      where: { id: latest.id },
+      data: { status: 'SUPERSEDED', valid_to: now },
+    });
+  }
+  const revision = (latest?.revision ?? 0) + 1;
+  await db.candidateFactRevision.create({
+    data: {
+      user_id: args.userId,
+      fact_id: fact.id,
+      revision,
+      key,
+      value: value as Prisma.InputJsonValue,
+      status,
+      source: args.source,
+      confidence,
+      sensitivity,
+      signature: revisionSignature('fact', fact.id, revision, comparable),
+      valid_from: now,
+    },
+  });
+  return fact;
+}
+
+export async function upsertCandidateFact(args: {
+  userId: string;
+  key: string;
+  value: unknown;
+  aliases?: string[];
+  source: string;
+  verified?: boolean;
+  confidence?: number;
+  sensitivity?: string;
+}, db?: CandidateMemoryDb) {
+  if (db) return upsertCandidateFactWithRevision(args, db);
+  return prisma.$transaction((tx) => upsertCandidateFactWithRevision(args, tx));
+}
+
+async function upsertCandidateAnswerWithRevision(args: {
+  userId: string;
+  question: string;
+  answer: unknown;
+  aliases?: string[];
+  source: string;
+  verified?: boolean;
+  confidence?: number;
+  sensitivity?: string;
+}, db: CandidateMemoryDb) {
+  const key = canonicalAnswerKey(args.question);
+  const answer = typeof args.answer === 'string' ? { text: args.answer.trim() } : args.answer;
+  const verified = effectiveVerified(args.source, args.verified);
+  const protectedSensitivity = sensitivityFor(canonicalFactKey(args.question));
+  const sensitivity = protectedSensitivity === 'NORMAL'
+    ? (args.sensitivity ?? 'NORMAL')
+    : protectedSensitivity;
+  const confidence = args.confidence ?? (verified ? 1 : 0.7);
+  const existing = await db.candidateAnswer.findUnique({
+    where: { user_id_key: { user_id: args.userId, key } },
+  });
+  if (existing?.verified && !verified) return existing;
+
+  const candidateAnswer = await db.candidateAnswer.upsert({
+    where: { user_id_key: { user_id: args.userId, key } },
+    update: {
+      canonical_question: args.question.trim(),
+      answer: answer as Prisma.InputJsonValue,
+      aliases: (args.aliases ?? []) as Prisma.InputJsonValue,
+      source: args.source,
+      verified,
+      confidence,
+      sensitivity,
+    },
+    create: {
+      user_id: args.userId,
+      key,
+      canonical_question: args.question.trim(),
+      answer: answer as Prisma.InputJsonValue,
+      aliases: (args.aliases ?? []) as Prisma.InputJsonValue,
+      source: args.source,
+      verified,
+      confidence,
+      sensitivity,
+    },
+  });
+  const latest = await db.candidateAnswerRevision.findFirst({
+    where: { user_id: args.userId, answer_id: candidateAnswer.id },
+    orderBy: { revision: 'desc' },
+  });
+  const status = verified ? 'VERIFIED' : 'PROPOSED';
+  const comparable = {
+    key,
+    canonicalQuestion: args.question.trim(),
+    answer,
+    status,
+    source: args.source,
+    confidence,
+    sensitivity,
+  };
+  const latestComparable = latest && {
+    key: latest.key,
+    canonicalQuestion: latest.canonical_question,
+    answer: latest.answer,
+    status: latest.status,
+    source: latest.source,
+    confidence: latest.confidence,
+    sensitivity: latest.sensitivity,
+  };
+  if (latestComparable && revisionJson(latestComparable) === revisionJson(comparable)) return candidateAnswer;
+
+  const now = new Date();
+  if (latest && ['VERIFIED', 'PROPOSED'].includes(latest.status)) {
+    await db.candidateAnswerRevision.update({
+      where: { id: latest.id },
+      data: { status: 'SUPERSEDED', valid_to: now },
+    });
+  }
+  const revision = (latest?.revision ?? 0) + 1;
+  await db.candidateAnswerRevision.create({
+    data: {
+      user_id: args.userId,
+      answer_id: candidateAnswer.id,
+      revision,
+      key,
+      canonical_question: args.question.trim(),
+      answer: answer as Prisma.InputJsonValue,
+      status,
+      source: args.source,
+      confidence,
+      sensitivity,
+      signature: revisionSignature('answer', candidateAnswer.id, revision, comparable),
+      valid_from: now,
+    },
+  });
+  return candidateAnswer;
 }
 
 export async function upsertCandidateAnswer(args: {
@@ -156,40 +330,122 @@ export async function upsertCandidateAnswer(args: {
   verified?: boolean;
   confidence?: number;
   sensitivity?: string;
-}, db: Pick<Prisma.TransactionClient, 'candidateAnswer'> = prisma) {
-  const key = canonicalAnswerKey(args.question);
-  const answer = typeof args.answer === 'string' ? { text: args.answer.trim() } : args.answer;
-  const verified = effectiveVerified(args.source, args.verified);
-  const protectedSensitivity = sensitivityFor(canonicalFactKey(args.question));
-  const sensitivity = protectedSensitivity === 'NORMAL'
-    ? (args.sensitivity ?? 'NORMAL')
-    : protectedSensitivity;
-  const existing = await db.candidateAnswer.findUnique({
-    where: { user_id_key: { user_id: args.userId, key } },
+}, db?: CandidateMemoryDb) {
+  if (db) return upsertCandidateAnswerWithRevision(args, db);
+  return prisma.$transaction((tx) => upsertCandidateAnswerWithRevision(args, tx));
+}
+
+async function revokeCandidateFactWithRevision(
+  userId: string,
+  factId: string,
+  source: string,
+  db: CandidateMemoryDb,
+) {
+  const fact = await db.candidateFact.findFirst({ where: { id: factId, user_id: userId } });
+  if (!fact) return fact;
+
+  const now = new Date();
+  const latest = await db.candidateFactRevision.findFirst({
+    where: { user_id: userId, fact_id: fact.id },
+    orderBy: { revision: 'desc' },
   });
-  if (existing?.verified && !verified) return existing;
-  return db.candidateAnswer.upsert({
-    where: { user_id_key: { user_id: args.userId, key } },
-    update: {
-      canonical_question: args.question.trim(),
-      answer: answer as Prisma.InputJsonValue,
-      aliases: (args.aliases ?? []) as Prisma.InputJsonValue,
-      source: args.source,
-      verified,
-      confidence: args.confidence ?? (verified ? 1 : 0.7),
-      sensitivity,
+  if (latest && !latest.valid_to) {
+    await db.candidateFactRevision.update({
+      where: { id: latest.id },
+      data: { status: 'SUPERSEDED', valid_to: now },
+    });
+  }
+  const revision = (latest?.revision ?? 0) + 1;
+  const comparable = {
+    key: fact.key,
+    value: fact.value,
+    status: 'REVOKED',
+    source,
+    confidence: 0,
+    sensitivity: fact.sensitivity,
+  };
+  await db.candidateFactRevision.create({
+    data: {
+      user_id: userId,
+      fact_id: fact.id,
+      revision,
+      key: fact.key,
+      value: fact.value === null ? Prisma.JsonNull : fact.value as Prisma.InputJsonValue,
+      status: 'REVOKED',
+      source,
+      confidence: 0,
+      sensitivity: fact.sensitivity,
+      signature: revisionSignature('fact', fact.id, revision, comparable),
+      valid_from: now,
+      valid_to: now,
     },
-    create: {
-      user_id: args.userId,
-      key,
-      canonical_question: args.question.trim(),
-      answer: answer as Prisma.InputJsonValue,
-      aliases: (args.aliases ?? []) as Prisma.InputJsonValue,
-      source: args.source,
-      verified,
-      confidence: args.confidence ?? (verified ? 1 : 0.7),
-      sensitivity,
+  });
+  return db.candidateFact.update({
+    where: { id: fact.id },
+    data: { verified: false, confidence: 0, source },
+  });
+}
+
+export async function rejectCandidateFact(userId: string, key: string, source = 'user_rejected') {
+  return prisma.$transaction(async (tx) => {
+    const fact = await tx.candidateFact.findUnique({
+      where: { user_id_key: { user_id: userId, key: canonicalFactKey(key) } },
+    });
+    if (!fact) return null;
+    return revokeCandidateFactWithRevision(userId, fact.id, source, tx);
+  });
+}
+
+async function revokeCandidateAnswerWithRevision(
+  userId: string,
+  answerId: string,
+  source: string,
+  db: CandidateMemoryDb,
+) {
+  const answer = await db.candidateAnswer.findFirst({ where: { id: answerId, user_id: userId } });
+  if (!answer || !answer.verified) return answer;
+
+  const now = new Date();
+  const latest = await db.candidateAnswerRevision.findFirst({
+    where: { user_id: userId, answer_id: answer.id },
+    orderBy: { revision: 'desc' },
+  });
+  if (latest && !latest.valid_to) {
+    await db.candidateAnswerRevision.update({
+      where: { id: latest.id },
+      data: { status: 'SUPERSEDED', valid_to: now },
+    });
+  }
+  const revision = (latest?.revision ?? 0) + 1;
+  const comparable = {
+    key: answer.key,
+    canonicalQuestion: answer.canonical_question,
+    answer: answer.answer,
+    status: 'REVOKED',
+    source,
+    confidence: 0,
+    sensitivity: answer.sensitivity,
+  };
+  await db.candidateAnswerRevision.create({
+    data: {
+      user_id: userId,
+      answer_id: answer.id,
+      revision,
+      key: answer.key,
+      canonical_question: answer.canonical_question,
+      answer: answer.answer === null ? Prisma.JsonNull : answer.answer as Prisma.InputJsonValue,
+      status: 'REVOKED',
+      source,
+      confidence: 0,
+      sensitivity: answer.sensitivity,
+      signature: revisionSignature('answer', answer.id, revision, comparable),
+      valid_from: now,
+      valid_to: now,
     },
+  });
+  return db.candidateAnswer.update({
+    where: { id: answer.id },
+    data: { verified: false, confidence: 0, source },
   });
 }
 
@@ -197,9 +453,9 @@ export async function upsertCandidateAnswer(args: {
  * extraction become application truth. Only explicit manual nodes and the
  * user's local identity become verified; legacy preference values are retained
  * as proposals that the user can confirm. */
-export async function syncCandidateMemory(user: User) {
+async function syncCandidateMemoryWithDb(user: User, db: CandidateSyncDb) {
   const prefs = parsePreferences(user.preferences_json);
-  const nodes = await prisma.profileNode.findMany({
+  const nodes = await db.profileNode.findMany({
     where: { user_id: user.id },
     orderBy: { updated_at: 'desc' },
   });
@@ -272,19 +528,22 @@ export async function syncCandidateMemory(user: User) {
   const currentManualFactKeys = [...facts.entries()]
     .filter(([, fact]) => fact.source === 'profile_manual')
     .map(([key]) => key);
-  await prisma.candidateFact.updateMany({
+  const staleManualFacts = await db.candidateFact.findMany({
     where: {
       user_id: user.id,
       source: 'profile_manual',
       verified: true,
       ...(currentManualFactKeys.length ? { key: { notIn: currentManualFactKeys } } : {}),
     },
-    data: {
-      verified: false,
-      confidence: 0,
-      source: 'profile_manual_revoked',
-    },
   });
+  for (const fact of staleManualFacts) {
+    await revokeCandidateFactWithRevision(
+      user.id,
+      fact.id,
+      'profile_manual_revoked',
+      db,
+    );
+  }
 
   for (const [key, fact] of facts) {
     await upsertCandidateFact({
@@ -294,7 +553,7 @@ export async function syncCandidateMemory(user: User) {
       source: fact.source,
       verified: fact.verified,
       confidence: fact.verified ? 1 : 0.6,
-    });
+    }, db);
   }
   const manualAnswers = manual.filter((node) => node.kind === 'answer');
   const currentManualAnswerKeys = manualAnswers.flatMap((node) => {
@@ -305,19 +564,22 @@ export async function syncCandidateMemory(user: User) {
     const answer = candidateTextValue(value);
     return question && answer ? [canonicalAnswerKey(question)] : [];
   });
-  await prisma.candidateAnswer.updateMany({
+  const staleManualAnswers = await db.candidateAnswer.findMany({
     where: {
       user_id: user.id,
       source: 'profile_manual',
       verified: true,
       ...(currentManualAnswerKeys.length ? { key: { notIn: currentManualAnswerKeys } } : {}),
     },
-    data: {
-      verified: false,
-      confidence: 0,
-      source: 'profile_manual_revoked',
-    },
   });
+  for (const answer of staleManualAnswers) {
+    await revokeCandidateAnswerWithRevision(
+      user.id,
+      answer.id,
+      'profile_manual_revoked',
+      db,
+    );
+  }
   for (const node of manualAnswers) {
     const value = node.value && typeof node.value === 'object' && !Array.isArray(node.value)
       ? node.value as Record<string, unknown>
@@ -325,9 +587,14 @@ export async function syncCandidateMemory(user: User) {
     const question = String(node.key ?? value.question ?? '').trim();
     const answer = candidateTextValue(value);
     if (!question || !answer) continue;
-    await upsertCandidateAnswer({ userId: user.id, question, answer, source: 'profile_manual', verified: true, confidence: 1 });
+    await upsertCandidateAnswer({ userId: user.id, question, answer, source: 'profile_manual', verified: true, confidence: 1 }, db);
   }
   return { facts: facts.size, answers: manualAnswers.length };
+}
+
+export async function syncCandidateMemory(user: User, db?: CandidateSyncDb) {
+  if (db) return syncCandidateMemoryWithDb(user, db);
+  return prisma.$transaction((tx) => syncCandidateMemoryWithDb(user, tx));
 }
 
 export type VerifiedCandidateValue = {
@@ -350,26 +617,57 @@ export type VerifiedCandidateReference = VerifiedCandidateValue & {
  * `externalModelCandidateSnapshot`, which excludes identity/contact and
  * sensitive facts.
  */
-export async function verifiedCandidateSnapshot(userId: string): Promise<VerifiedCandidateReference[]> {
+export async function verifiedCandidateSnapshot(
+  userId: string,
+  tx?: Prisma.TransactionClient,
+): Promise<VerifiedCandidateReference[]> {
+  const client = tx ?? prisma;
   const [facts, answers] = await Promise.all([
-    prisma.candidateFact.findMany({
+    client.candidateFact.findMany({
       where: { user_id: userId, verified: true },
       orderBy: [{ sensitivity: 'asc' }, { key: 'asc' }],
     }),
-    prisma.candidateAnswer.findMany({
+    client.candidateAnswer.findMany({
       where: { user_id: userId, verified: true },
       orderBy: [{ use_count: 'desc' }, { key: 'asc' }],
     }),
   ]);
 
+  const [factRevisions, answerRevisions] = await Promise.all([
+    facts.length
+      ? client.candidateFactRevision.findMany({
+          where: { user_id: userId, fact_id: { in: facts.map((fact) => fact.id) }, status: 'VERIFIED' },
+          orderBy: [{ fact_id: 'asc' }, { revision: 'desc' }],
+        })
+      : [],
+    answers.length
+      ? client.candidateAnswerRevision.findMany({
+          where: { user_id: userId, answer_id: { in: answers.map((answer) => answer.id) }, status: 'VERIFIED' },
+          orderBy: [{ answer_id: 'asc' }, { revision: 'desc' }],
+        })
+      : [],
+  ]);
+  const latestFactRevision = new Map<string, (typeof factRevisions)[number]>();
+  for (const revision of factRevisions) {
+    if (!latestFactRevision.has(revision.fact_id)) latestFactRevision.set(revision.fact_id, revision);
+  }
+  const latestAnswerRevision = new Map<string, (typeof answerRevisions)[number]>();
+  for (const revision of answerRevisions) {
+    if (!latestAnswerRevision.has(revision.answer_id)) latestAnswerRevision.set(revision.answer_id, revision);
+  }
+
   const result: VerifiedCandidateReference[] = [];
   for (const fact of facts) {
+    const revision = latestFactRevision.get(fact.id);
+    // Application truth must be reproducible. A canonical row without an
+    // immutable verified revision is deliberately not application-ready.
+    if (!revision) continue;
     const value = candidateTextValue(fact.value);
     if (!value) continue;
     result.push({
       value,
       sourceKind: 'VERIFIED_FACT',
-      sourceId: fact.id,
+      sourceId: revision.id,
       canonicalKey: fact.key,
       sensitivity: fact.sensitivity,
       source: fact.source,
@@ -379,12 +677,14 @@ export async function verifiedCandidateSnapshot(userId: string): Promise<Verifie
     });
   }
   for (const answer of answers) {
+    const revision = latestAnswerRevision.get(answer.id);
+    if (!revision) continue;
     const value = candidateTextValue(answer.answer);
     if (!value) continue;
     result.push({
       value,
       sourceKind: 'VERIFIED_ANSWER',
-      sourceId: answer.id,
+      sourceId: revision.id,
       canonicalKey: answer.key,
       sensitivity: answer.sensitivity,
       source: answer.source,

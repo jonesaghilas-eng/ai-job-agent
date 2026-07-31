@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct ContentView: View {
-  @StateObject private var runtime = LocalRuntime()
+  @ObservedObject var runtime: LocalRuntime
 
   var body: some View {
     ZStack {
@@ -77,7 +77,12 @@ struct ContentView: View {
     .animation(.easeInOut(duration: 0.2), value: runtime.browserState)
     .frame(minWidth: 1040, minHeight: 700)
     .toolbar { toolbarContent }
-    .task { runtime.start() }
+    // Both hooks are intentional. `LocalRuntime.startIfNeeded()` is
+    // idempotent; `onAppear` covers restored macOS windows where SwiftUI can
+    // defer the initial `.task`, while the runtime's own fallback covers a
+    // window that is restored without a normal appearance transition.
+    .onAppear { runtime.startIfNeeded() }
+    .task { runtime.startIfNeeded() }
   }
 
   // MARK: - Toolbar
@@ -113,6 +118,11 @@ struct ContentView: View {
       }
 
       Menu {
+        if runtime.executionPaused {
+          Button("Återuppta automation", systemImage: "play.fill") {
+            runtime.resume()
+          }
+        }
         Button("Starta om lokal tjänst", systemImage: "power") {
           runtime.start(forceRestart: true)
         }
@@ -138,7 +148,9 @@ struct ContentView: View {
     case .paused:
       return ("Autonom drift pausad", .orange)
     case .ready:
-      return ("Lokal tjänst redo", Color(red: 0.12, green: 0.55, blue: 0.48))
+      return runtime.executionPaused
+        ? ("Autonom drift pausad", .orange)
+        : ("Lokal tjänst redo", Color(red: 0.12, green: 0.55, blue: 0.48))
     case .unavailable:
       return ("Lokal tjänst saknas", .orange)
     }

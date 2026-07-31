@@ -2,8 +2,8 @@ import type { Waitpoint } from '@prisma/client';
 import { createHash } from 'crypto';
 import { sendViaResend } from './apply/email';
 import { prisma } from './db';
-import { parsePreferences } from './preferences';
 import { sendTelegram } from './telegram';
+import { getActiveTelegramChatId } from './telegram-pairing';
 
 /**
  * Notification subscriber.
@@ -91,15 +91,16 @@ function describe(wp: Waitpoint, context: NotificationContext): { subject: strin
 }
 
 async function notificationContext(wp: Waitpoint, ownerId: string): Promise<NotificationContext | null> {
-  const [job, user] = await Promise.all([
+  const [job, user, chatId] = await Promise.all([
     prisma.job.findFirst({
       where: { id: wp.job_key, user_id: ownerId },
       select: { title: true, company: true },
     }),
     prisma.user.findUnique({
       where: { id: ownerId },
-      select: { email: true, preferences_json: true },
+      select: { email: true },
     }),
+    getActiveTelegramChatId(ownerId),
   ]);
   if (!job || !user) return null;
   return {
@@ -107,7 +108,7 @@ async function notificationContext(wp: Waitpoint, ownerId: string): Promise<Noti
     title: job.title || 'Okänt jobb',
     company: job.company || '',
     email: user.email || null,
-    chatId: parsePreferences(user.preferences_json).telegram_chat_id || null,
+    chatId,
   };
 }
 
@@ -256,8 +257,7 @@ export async function drainNotificationOutbox(limit = 25): Promise<{ claimed: nu
           else if (row.channel === 'telegram') delivered = await deliverTelegram(wp, context);
         }
       } else if (payload.type === 'worker_event' && row.channel === 'telegram') {
-        const user = await prisma.user.findUnique({ where: { id: row.user_id }, select: { preferences_json: true } });
-        const chatId = user ? parsePreferences(user.preferences_json).telegram_chat_id : null;
+        const chatId = await getActiveTelegramChatId(row.user_id);
         if (chatId) {
           const kind = String(payload.kind ?? 'info') as WorkerEventKind;
           const title = typeof payload.title === 'string' ? payload.title : '';

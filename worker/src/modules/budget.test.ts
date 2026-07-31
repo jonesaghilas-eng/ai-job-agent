@@ -32,7 +32,12 @@ describe('vision reservations', () => {
   it('reserves the fixed Qwen vision ceiling before escalation', async () => {
     response = Response.json({ success: true, reservationId: 'reservation-1' });
 
-    const result = await reserveVisionBudget('autopilot-1', 'user-1');
+    const result = await reserveVisionBudget({
+      runId: 'autopilot-1',
+      userId: 'user-1',
+      maxUsd: VISION_MAX_USD,
+      idempotencyKey: 'test-vision-call-1',
+    });
 
     assert.strictEqual(result.reservationId, 'reservation-1');
     assert.deepStrictEqual(fetchBodies[0], {
@@ -43,6 +48,7 @@ describe('vision reservations', () => {
       model: VISION_MODEL,
       maxUsd: VISION_MAX_USD,
       vision: true,
+      idempotencyKey: 'test-vision-call-1',
     });
   });
 

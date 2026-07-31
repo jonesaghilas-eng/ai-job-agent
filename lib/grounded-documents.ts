@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { Job, User } from '@prisma/client';
+import { logger } from './logger';
 import { runObject, type LlmConfig } from './ai';
 import {
   externalModelCandidateSnapshot,
@@ -36,8 +37,13 @@ const groundedResumeSchema = z.object({
   })).max(12),
 });
 
+const coverLetterParagraphSchema = z.object({
+  text: z.string().trim().min(1).max(300),
+  fact_ids: z.array(z.string().trim().min(1)).min(1).max(6),
+});
+
 const groundedLetterSchema = z.object({
-  paragraphs: z.array(claimSchema).min(2).max(6),
+  paragraphs: z.array(coverLetterParagraphSchema).min(2).max(3),
 });
 
 type GroundedClaim = z.infer<typeof claimSchema>;
@@ -369,48 +375,76 @@ export async function generateGroundedCoverLetter(args: {
 
   const publicJobText = jobContent(args.job);
   const promptVersion = 'grounded_cover_letter_v1';
-  const { object, model } = await runObject(args.cfg, {
-    schema: groundedLetterSchema,
-    system: [
-      'Write a concise professional cover letter using ONLY the supplied verified FACT records.',
-      'Every paragraph must cite exact fact_ids that support every candidate claim in that paragraph.',
-      'Never add identity/contact data; the trusted host adds the signature locally.',
-      'Never infer credentials, traits, motivation, availability, language, legal status, numbers or achievements.',
-      'Job-ad facts may shape relevance but may not be presented as candidate facts.',
-    ].join(' '),
-    prompt: [
-      `TARGET JOB:\n${publicJobText.slice(0, 10_000)}`,
-      `STRATEGY (may guide emphasis only):\n${JSON.stringify(args.strategy)}`,
-      `VERIFIED FACTS:\n${modelFactPrompt(modelFacts)}`,
-    ].join('\n\n'),
-    tags: ['cover_letter', promptVersion],
-    budget: { runId: args.runId, node: 'GROUNDED_COVER_LETTER' },
-  });
-
   const factById = new Map(modelFacts.map((fact) => [fact.sourceId, fact]));
-  const mappings = object.paragraphs.map((claim, index) =>
-    validateGroundedClaim(claim, `paragraphs.${index}`, factById, publicJobText),
-  );
-  const signatureName = identityValue(localFacts, 'name');
-  const text = [
-    ...object.paragraphs.map((claim) => claim.text.trim()),
-    signatureName ? `Vänliga hälsningar,\n${signatureName}` : 'Vänliga hälsningar',
-  ].join('\n\n');
-  const documentHash = hash(text);
-  return {
-    text,
-    provenance: {
-      version: 'grounded-document-v1',
-      artifactType: 'COVER_LETTER',
-      jobContentHash: hash(publicJobText),
-      sourceDocumentHash,
-      factSnapshotHash: hashVerifiedCandidateSnapshot(localFacts),
-      model,
-      promptVersion,
-      documentHash,
-      claimToFact: mappings,
-    },
-  };
+
+  let object: z.infer<typeof groundedLetterSchema> | undefined;
+  let model = '';
+  let lastError = '';
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const extra: string[] = [];
+    if (lastError) {
+      extra.push(
+        `PREVIOUS ATTEMPT FAILED with: "${lastError}".`,
+        'Rewrite the letter so it contains NO numbers, years, percentages, counts, dates or quantifiers that are not explicitly present in the cited FACT records.',
+        'Keep each paragraph short and strictly qualitative. If a fact has a number, do not repeat the number unless the same number is also in the fact text.',
+      );
+    }
+    const result = await runObject(args.cfg, {
+      schema: groundedLetterSchema,
+      system: [
+        'Write a concise professional cover letter using ONLY the supplied verified FACT records.',
+        'Every paragraph must cite exact fact_ids that support every candidate claim in that paragraph.',
+        'Cite facts only in the fact_ids array; do NOT include `[FACT ...]` markers or fact ids in the paragraph text.',
+        'Limit the letter to at most 3 short paragraphs. Each paragraph must be under 240 characters (about 40 words).',
+        'Never add identity/contact data; the trusted host adds the signature locally.',
+        'Never infer credentials, traits, motivation, availability, language, legal status, numbers or achievements.',
+        'Job-ad facts may shape relevance but may not be presented as candidate facts.',
+        ...extra,
+      ].join(' '),
+      prompt: [
+        `TARGET JOB:\n${publicJobText.slice(0, 10_000)}`,
+        `STRATEGY (may guide emphasis only):\n${JSON.stringify(args.strategy)}`,
+        `VERIFIED FACTS:\n${modelFactPrompt(modelFacts)}`,
+      ].join('\n\n'),
+      tags: ['cover_letter', `${promptVersion}:${attempt}`],
+      budget: { runId: args.runId, node: 'GROUNDED_COVER_LETTER' },
+    });
+    object = result.object;
+    model = result.model;
+    lastError = '';
+    try {
+      const mappings = object.paragraphs.map((claim, index) =>
+        validateGroundedClaim(claim, `paragraphs.${index}`, factById, publicJobText),
+      );
+      const signatureName = identityValue(localFacts, 'name');
+      const text = [
+        ...object.paragraphs.map((claim) => claim.text.trim()),
+        signatureName ? `Vänliga hälsningar,\n${signatureName}` : 'Vänliga hälsningar',
+      ].join('\n\n');
+      const documentHash = hash(text);
+      return {
+        text,
+        provenance: {
+          version: 'grounded-document-v1',
+          artifactType: 'COVER_LETTER',
+          jobContentHash: hash(publicJobText),
+          sourceDocumentHash,
+          factSnapshotHash: hashVerifiedCandidateSnapshot(localFacts),
+          model,
+          promptVersion,
+          documentHash,
+          claimToFact: mappings,
+        },
+      };
+    } catch (e) {
+      lastError = e instanceof UngroundedDocumentError ? e.message : String(e);
+      logger.warn(`generateGroundedCoverLetter validation failed (attempt ${attempt + 1}):`, { error: lastError, object: JSON.stringify(object), model });
+      if (attempt === 2) throw e;
+    }
+  }
+
+  // Unreachable — loop either returns or throws; kept for type narrowing.
+  throw new UngroundedDocumentError(lastError || 'Cover letter could not be grounded after retries');
 }
 
 export function assertGroundedDocumentProvenance(

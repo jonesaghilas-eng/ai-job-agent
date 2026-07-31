@@ -174,10 +174,20 @@ function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
+const LOCAL_MODE = process.env.NEXUS_LOCAL_MODE === 'true';
+
+function isLoopback(hostname: string): boolean {
+  return hostname === 'localhost'
+    || hostname === '127.0.0.1'
+    || hostname === '[::1]'
+    || hostname.endsWith('.localhost');
+}
+
 function normalizeOrigin(raw: string | null | undefined): string | null {
   try {
     const url = new URL(raw ?? '');
-    if (url.protocol !== 'https:' || url.username || url.password) return null;
+    if (url.username || url.password) return null;
+    if (url.protocol !== 'https:' && !(LOCAL_MODE && url.protocol === 'http:' && isLoopback(url.hostname))) return null;
     return url.origin;
   } catch {
     return null;
@@ -498,6 +508,7 @@ export async function issueSideEffectGrant(
 > {
   try {
     return await prisma.$transaction(async (tx) => {
+      const now = new Date();
       const { snapshot, targetRef } = await buildGrant(tx, jobKey, binding, target);
       const grantId = randomUUID();
       const token = randomBytes(32).toString('base64url');
@@ -526,7 +537,44 @@ export async function issueSideEffectGrant(
         `);
       } catch (error) {
         if (error instanceof Error && /UNIQUE constraint failed/i.test(error.message)) {
-          return { ok: false, reason: 'GRANT_ALREADY_ISSUED' } as const;
+          // Try to reissue an existing non-consumed grant so in-progress jobs can
+          // recover from earlier failed/timed-out side effects (e.g. CV upload).
+          const existing = await tx.$queryRaw<GenericGrantRow[]>(Prisma.sql`
+            SELECT "id", "status", "issued_at", "expires_at"
+            FROM "SideEffectGrant"
+            WHERE "effect_key" = ${snapshot.effect.effectKey}
+              AND "kind" = ${snapshot.effect.kind}
+              AND "job_key" = ${snapshot.jobKey}
+            LIMIT 1
+          `);
+          const row = existing[0];
+          if (!row || asDate(row.expires_at).getTime() <= now.getTime()) {
+            return { ok: false, reason: 'GRANT_ALREADY_EXPIRED' } as const;
+          }
+          if (row.status === 'CONSUMED') {
+            return { ok: false, reason: 'GRANT_ALREADY_CONSUMED' } as const;
+          }
+          const reusedId = row.id;
+          const newToken = randomBytes(32).toString('base64url');
+          await tx.$executeRaw(Prisma.sql`
+            UPDATE "SideEffectGrant"
+            SET
+              "token_hash" = ${sha256(newToken)},
+              "status" = 'ISSUED',
+              "target_ref" = ${targetRef},
+              "target_hash" = ${snapshot.effect.targetHash},
+              "consent_version" = ${snapshot.effect.consentVersion},
+              "snapshot_hash" = ${snapshotHash},
+              "origin" = ${snapshot.origin},
+              "ttl_ms" = ${SIDE_EFFECT_GRANT_TTL_MS},
+              "issued_at" = ${issuedAt},
+              "expires_at" = ${expiresAt},
+              "consumed_at" = NULL,
+              "completed_at" = NULL
+            WHERE "id" = ${reusedId}
+              AND "status" != 'CONSUMED'
+          `);
+          return { ok: true, grant: wireGrant(newToken, reusedId, issuedAt, expiresAt, snapshot) } as const;
         }
         throw error;
       }

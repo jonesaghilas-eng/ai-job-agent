@@ -36,6 +36,7 @@ type ClaimResponse = {
     cancelEpoch?: number | null;
     policyHash?: string;
     factHash?: string | null;
+    jobHash?: string;
     documentHash?: string | null;
     snapshotHash?: string;
     quotaReservationId?: string;
@@ -68,6 +69,7 @@ function parseGrant(claim: ClaimResponse, item: QueueItem, workerId: string): Lo
     || !raw.dayKey
     || !raw.origin
     || !raw.policyHash
+    || !raw.jobHash
     || !raw.snapshotHash) return null;
   if (raw.workerId !== workerId) return null;
   if (raw.fenceGeneration !== item.browserLeaseGeneration
@@ -96,6 +98,7 @@ function parseGrant(claim: ClaimResponse, item: QueueItem, workerId: string): Lo
     cancelEpoch: raw.cancelEpoch ?? null,
     policyHash: raw.policyHash,
     factHash: raw.factHash ?? null,
+    jobHash: raw.jobHash,
     documentHash: raw.documentHash ?? null,
     snapshotHash: raw.snapshotHash,
     quotaReservationId: raw.quotaReservationId,
@@ -130,11 +133,9 @@ async function markPossiblyCommitted(args: {
       evidence: args.evidence,
     }),
   }).catch(() => {});
-  await reportTask(args.item, 'POSSIBLY_COMMITTED', 'POSSIBLY_COMMITTED', {
-    provider: args.provider,
-    stageReport: args.stageReport,
-    lastError: args.reason,
-  });
+  // The server transition above clears the worker lease atomically with the
+  // uncertain state. Do not issue a second fenced task update here: it would
+  // necessarily be stale and could mask the durable safety state.
   await deadLetter(args.item.jobKey, 'possibly_committed', args.reason, await capture(args.page, {
     applyUrl: args.item.applyUrl,
     provider: args.provider,
@@ -247,11 +248,11 @@ export async function executeSubmissionCommit(args: {
   await args.page.waitForLoadState('networkidle', { timeout: 30_000 }).catch(() => {});
   const [networkEvidence, domEvidence] = await Promise.all([
     network.stop(),
-    collectHostSubmissionEvidence(args.page, beforeUrl, args.item.title, args.item.jobKey),
+    collectHostSubmissionEvidence(args.page, beforeUrl, args.item.title, args.item.jobKey, args.item.company),
   ]);
   const evidence = [...networkEvidence, ...domEvidence];
   if (!hasQualifiedSubmissionEvidence(evidence) && (await visibleValidationErrors(args.page)).length === 0) {
-    const portal = await verifyViaApplicationsListEvidence(args.page, args.item.title, args.item.jobKey);
+    const portal = await verifyViaApplicationsListEvidence(args.page, args.item.title, args.item.company, args.item.jobKey);
     if (portal) evidence.push(portal);
   }
   if (!hasQualifiedSubmissionEvidence(evidence)) {

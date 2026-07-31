@@ -86,6 +86,23 @@ function isBuildId(value: string) {
   return /^[a-f0-9]{40}$/i.test(value) || /^assemble-[a-f0-9]{64}$/i.test(value);
 }
 
+export async function collectSchemaIdentity(): Promise<{
+  version: string | null;
+  hash: string | null;
+}> {
+  const migrationRows = await prisma.$queryRawUnsafe<Array<{ name: string; checksum: string | null }>>(
+    'SELECT name, checksum FROM "_nexus_local_migrations" ORDER BY name ASC',
+  );
+  return {
+    version: migrationRows.at(-1)?.name ?? null,
+    hash: migrationRows.length > 0 && migrationRows.every((row) => isSha256(row.checksum ?? ''))
+      ? createHash('sha256')
+          .update(migrationRows.map((row) => `${row.name}:${row.checksum}\n`).join(''))
+          .digest('hex')
+      : null,
+  };
+}
+
 function heartbeatDetails(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
@@ -135,10 +152,17 @@ export function evaluateReadiness(snapshot: ReadinessSnapshot, now = Date.now())
     const heartbeat = latest.get(service);
     const state = heartbeat ? heartbeatState(heartbeat.lastTickAt, heartbeat.status, now) : null;
     const details = heartbeat?.details;
+    const expectedPausedWorker = Boolean(
+      service === 'worker'
+      && snapshot.paused
+      && state?.fresh
+      && state.effectiveStatus === 'DEGRADED'
+      && details?.runtimeGate === 'PAUSED'
+    );
     const matches = Boolean(
       heartbeat
       && state?.fresh
-      && state.effectiveStatus === 'HEALTHY'
+      && (state.effectiveStatus === 'HEALTHY' || expectedPausedWorker)
       && heartbeat.buildSha === snapshot.expected.buildSha
       && heartbeat.configHash === snapshot.expected.configHash
       && details?.releaseId === snapshot.expected.releaseId
@@ -229,7 +253,17 @@ export function evaluateReadiness(snapshot: ReadinessSnapshot, now = Date.now())
     { ...snapshot.storage, requiredBytes: MIN_FREE_DISK_BYTES },
   );
 
-  return { ready: checks.every((check) => check.ok), checks };
+  // The kill switch deliberately stops execution, not the control plane. Keep
+  // it visible as a failed automation check while allowing the desktop UI,
+  // profile editor and operator diagnostics to be ready.
+  const nonBlockingWhilePaused = new Set([
+    'kill_switch',
+    ...(snapshot.paused ? ['worker_heartbeat', 'telegram_heartbeat', 'browser_engine'] : []),
+  ]);
+  return {
+    ready: checks.filter((check) => !nonBlockingWhilePaused.has(check.name)).every((check) => check.ok),
+    checks,
+  };
 }
 
 export async function collectReadinessSnapshot(userId: string): Promise<ReadinessSnapshot> {
@@ -247,7 +281,7 @@ export async function collectReadinessSnapshot(userId: string): Promise<Readines
   const backup = collectBackupReadiness(stateDir, now.getTime());
 
   const [
-    migrationRows,
+    schemaIdentity,
     heartbeats,
     queued,
     inFlight,
@@ -261,9 +295,7 @@ export async function collectReadinessSnapshot(userId: string): Promise<Readines
     expiredReservations,
     unresolvedDeadLetters,
   ] = await Promise.all([
-    prisma.$queryRawUnsafe<Array<{ name: string; checksum: string | null }>>(
-      'SELECT name, checksum FROM "_nexus_local_migrations" ORDER BY name ASC',
-    ),
+    collectSchemaIdentity(),
     prisma.serviceHeartbeat.findMany({
       where: { user_id: userId },
       orderBy: { last_tick_at: 'desc' },
@@ -332,12 +364,8 @@ export async function collectReadinessSnapshot(userId: string): Promise<Readines
       dependencyHash: config.dependencyHash,
       budgets: config.budgets,
     },
-    actualSchemaVersion: migrationRows.at(-1)?.name ?? null,
-    actualSchemaHash: migrationRows.length > 0 && migrationRows.every((row) => isSha256(row.checksum ?? ''))
-      ? createHash('sha256')
-          .update(migrationRows.map((row) => `${row.name}:${row.checksum}\n`).join(''))
-          .digest('hex')
-      : null,
+    actualSchemaVersion: schemaIdentity.version,
+    actualSchemaHash: schemaIdentity.hash,
     heartbeats: heartbeats.map((heartbeat) => ({
       service: heartbeat.service,
       status: heartbeat.status,

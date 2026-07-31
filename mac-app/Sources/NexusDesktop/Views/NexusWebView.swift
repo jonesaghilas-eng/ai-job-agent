@@ -38,6 +38,7 @@ struct NexusWebView: NSViewRepresentable {
     )
     let webView = WKWebView(frame: .zero, configuration: configuration)
     webView.navigationDelegate = context.coordinator
+    webView.uiDelegate = context.coordinator
     webView.allowsMagnification = true
     webView.setValue(false, forKey: "drawsBackground")
     context.coordinator.load(url: url, token: reloadToken, in: webView)
@@ -49,7 +50,8 @@ struct NexusWebView: NSViewRepresentable {
     context.coordinator.load(url: url, token: reloadToken, in: webView)
   }
 
-  final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+  @MainActor
+  final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     var onStateChange: (BrowserState) -> Void
     private let log = Logger(subsystem: "com.nexus.desktop", category: "webview")
     private var loadedURL: URL?
@@ -77,8 +79,43 @@ struct NexusWebView: NSViewRepresentable {
       retryWorkItem?.cancel()
       retryWorkItem = nil
       retryCount = 0
-      log.info("Loaded \(webView.url?.absoluteString ?? "unknown", privacy: .public)")
+      log.info("Loaded \(self.safeURLDescription(webView.url), privacy: .public)")
       onStateChange(.ready)
+    }
+
+    func webView(
+      _ webView: WKWebView,
+      decidePolicyFor navigationAction: WKNavigationAction,
+      decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+    ) {
+      guard let target = navigationAction.request.url else {
+        decisionHandler(.cancel)
+        return
+      }
+      let scheme = target.scheme?.lowercased()
+      let host = target.host?.lowercased()
+      let isExternalWeb = (scheme == "https" || scheme == "http")
+        && host != "127.0.0.1"
+        && host != "localhost"
+        && host != "::1"
+      if isExternalWeb {
+        NSWorkspace.shared.open(target)
+        decisionHandler(.cancel)
+        return
+      }
+      decisionHandler(.allow)
+    }
+
+    func webView(
+      _ webView: WKWebView,
+      createWebViewWith configuration: WKWebViewConfiguration,
+      for navigationAction: WKNavigationAction,
+      windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+      if let target = navigationAction.request.url {
+        NSWorkspace.shared.open(target)
+      }
+      return nil
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -92,14 +129,14 @@ struct NexusWebView: NSViewRepresentable {
       withError error: Error
     ) {
       recordFailure(error, phase: "provisional")
-      log.error("Provisional navigation failed: \(error.localizedDescription, privacy: .public)")
+      log.error("Provisional navigation failed")
       onStateChange(.failed(message: error.localizedDescription))
       scheduleRetry(in: webView)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
       recordFailure(error, phase: "navigation")
-      log.error("Navigation failed: \(error.localizedDescription, privacy: .public)")
+      log.error("Navigation failed")
       onStateChange(.failed(message: error.localizedDescription))
       scheduleRetry(in: webView)
     }
@@ -107,29 +144,31 @@ struct NexusWebView: NSViewRepresentable {
     private func recordFailure(_ error: Error, phase: String) {
       let nsError = error as NSError
       let timestamp = ISO8601DateFormatter().string(from: Date())
-      let line = "[\(timestamp)] \(phase) url=\(loadedURL?.absoluteString ?? "unknown") domain=\(nsError.domain) code=\(nsError.code) message=\(nsError.localizedDescription)\n"
+      let line = "[\(timestamp)] \(phase) url=\(safeURLDescription(loadedURL)) domain=\(nsError.domain) code=\(nsError.code)\n"
       let file = diagnosticsDirectory().appendingPathComponent("webview.log")
       guard let data = line.data(using: .utf8) else { return }
-      if FileManager.default.fileExists(atPath: file.path), let handle = try? FileHandle(forWritingTo: file) {
-        defer { try? handle.close() }
-        _ = try? handle.seekToEnd()
-        try? handle.write(contentsOf: data)
-      } else {
-        try? data.write(to: file, options: .atomic)
-      }
+      DiagnosticLog.append(data, to: file)
     }
 
     private func recordConsole(_ message: String) {
       let timestamp = ISO8601DateFormatter().string(from: Date())
       let file = diagnosticsDirectory().appendingPathComponent("webview-console.log")
-      guard let data = "[\(timestamp)] \(message)\n".data(using: .utf8) else { return }
-      if FileManager.default.fileExists(atPath: file.path), let handle = try? FileHandle(forWritingTo: file) {
-        defer { try? handle.close() }
-        _ = try? handle.seekToEnd()
-        try? handle.write(contentsOf: data)
-      } else {
-        try? data.write(to: file, options: .atomic)
+      // Browser error bodies can contain field values, credentials, URLs with
+      // capabilities or stack traces. Keep the event category for diagnosis,
+      // never the untrusted body.
+      let kind = message.split(separator: ":", maxSplits: 1).first
+        .map(String.init) ?? "event"
+      guard let data = "[\(timestamp)] webview-event=\(kind.prefix(32))\n".data(using: .utf8) else { return }
+      DiagnosticLog.append(data, to: file)
+    }
+
+    private func safeURLDescription(_ url: URL?) -> String {
+      guard var components = url.flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: false) }) else {
+        return "unknown"
       }
+      components.query = nil
+      components.fragment = nil
+      return components.string ?? "redacted-url"
     }
 
     private func diagnosticsDirectory() -> URL {

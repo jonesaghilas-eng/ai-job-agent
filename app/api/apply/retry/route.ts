@@ -22,8 +22,28 @@ export async function POST(req: Request) {
       select: { id: true, status: true, apply_method: true, apply_target: true },
     });
     if (!job) return NextResponse.json({ success: false, error: 'Job not found' }, { status: 404 });
+    if (job.status === 'SUBMIT_UNVERIFIED') {
+      return NextResponse.json({
+        success: false,
+        error: 'Submitutfallet är osäkert. Kontrollera portalen eller invänta verifiering; Nexus får aldrig skicka om ansökan automatiskt.',
+      }, { status: 409 });
+    }
     if (['APPLIED', 'REJECTED', 'DISCARDED'].includes(job.status)) {
       return NextResponse.json({ success: false, error: 'Jobbet är redan avslutat.' }, { status: 409 });
+    }
+    const uncertainIntent = await prisma.submissionIntent.findFirst({
+      where: {
+        user_id: user.id,
+        job_key: job.id,
+        status: { in: ['IN_FLIGHT', 'RECOVERING', 'SUBMIT_UNVERIFIED'] },
+      },
+      select: { id: true },
+    });
+    if (uncertainIntent) {
+      return NextResponse.json({
+        success: false,
+        error: 'En tidigare submit kan ha skett. Ansökan är låst tills den har verifierats eller granskats.',
+      }, { status: 409 });
     }
 
     const deadLetters = await prisma.deadLetter.findMany({
@@ -59,7 +79,7 @@ export async function POST(req: Request) {
       await tx.submissionIntent.updateMany({
         where: {
           idempotency_key: submissionKey(job.id),
-          status: { in: ['IN_FLIGHT', 'RECOVERING', 'FAILED'] },
+          status: 'FAILED',
         },
         data: { status: 'PREPARED', last_error: null, in_flight_at: null },
       });

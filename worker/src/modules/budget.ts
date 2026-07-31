@@ -9,6 +9,8 @@ import { api } from './api-client.js';
 
 export const VISION_MODEL = 'qwen/qwen3-vl-8b-instruct';
 export const VISION_MAX_USD = 0.005;
+export const STAGEHAND_MODEL = 'deepseek/deepseek-v4-flash';
+export const STAGEHAND_CALL_MAX_USD = 0.001;
 
 export interface BudgetStatus {
   withinBudget: boolean;
@@ -23,17 +25,89 @@ export async function checkBudget(runId: string, userId: string): Promise<Budget
   return api<BudgetStatus>(`/api/worker/budget?runId=${encodeURIComponent(runId)}&userId=${encodeURIComponent(userId)}`);
 }
 
-export async function reserveVisionBudget(runId: string, userId: string): Promise<{ reservationId: string }> {
+export async function reserveVisionBudget(args: { runId: string; userId: string; maxUsd: number; idempotencyKey: string }): Promise<{ reservationId: string }> {
+  if (!Number.isFinite(args.maxUsd) || args.maxUsd <= 0 || args.maxUsd > VISION_MAX_USD) throw new Error('INVALID_VISION_CALL_BUDGET');
   return api<{ success: true; reservationId: string }>('/api/worker/budget', {
     method: 'POST',
     body: JSON.stringify({
       action: 'reserve',
-      runId,
-      userId,
+      runId: args.runId,
+      userId: args.userId,
       node: 'VISION_SKYVERN',
       model: VISION_MODEL,
-      maxUsd: VISION_MAX_USD,
+      maxUsd: args.maxUsd,
       vision: true,
+      idempotencyKey: args.idempotencyKey,
+    }),
+  });
+}
+
+export async function reserveStagehandBudget(args: { runId: string; userId: string; maxUsd: number; idempotencyKey: string }): Promise<{ reservationId: string }> {
+  if (!Number.isFinite(args.maxUsd) || args.maxUsd <= 0 || args.maxUsd > STAGEHAND_CALL_MAX_USD) throw new Error('INVALID_STAGEHAND_CALL_BUDGET');
+  return api<{ success: true; reservationId: string }>('/api/worker/budget', {
+    method: 'POST',
+    body: JSON.stringify({
+      action: 'reserve',
+      runId: args.runId,
+      userId: args.userId,
+      node: 'STAGEHAND',
+      model: STAGEHAND_MODEL,
+      maxUsd: args.maxUsd,
+      vision: false,
+      idempotencyKey: args.idempotencyKey,
+    }),
+  });
+}
+
+export async function reconcileStagehandBudget(args: {
+  reservationId: string;
+  userId: string;
+  actualUsd: number;
+  inputTokens?: number;
+  outputTokens?: number;
+}): Promise<void> {
+  await api('/api/worker/budget', {
+    method: 'POST',
+    body: JSON.stringify({
+      action: 'reconcile',
+      reservationId: args.reservationId,
+      userId: args.userId,
+      model: STAGEHAND_MODEL,
+      actualUsd: args.actualUsd,
+      inputTokens: args.inputTokens ?? 0,
+      outputTokens: args.outputTokens ?? 0,
+    }),
+  });
+}
+
+export async function markStagehandBudgetUnknown(
+  reservationId: string,
+  userId: string,
+  errorCode: string,
+): Promise<void> {
+  await api('/api/worker/budget', {
+    method: 'POST',
+    body: JSON.stringify({
+      action: 'unknown',
+      reservationId,
+      userId,
+      errorCode: errorCode.slice(0, 240),
+    }),
+  });
+}
+
+export async function markVisionBudgetUnknown(
+  reservationId: string,
+  userId: string,
+  errorCode: string,
+): Promise<void> {
+  await api('/api/worker/budget', {
+    method: 'POST',
+    body: JSON.stringify({
+      action: 'unknown',
+      reservationId,
+      userId,
+      errorCode: errorCode.slice(0, 240),
     }),
   });
 }

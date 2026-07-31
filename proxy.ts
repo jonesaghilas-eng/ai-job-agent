@@ -8,13 +8,20 @@ import {
 
 const PUBLIC_PATHS = [
   '/pair',
+  '/signin',
   '/api/health',
   '/api/gmail/callback',
+  '/api/v1/auth/google/callback',
+  '/api/v1/auth/google/start',
+  '/api/v1/auth/google/status',
+  '/api/v1/auth/profiles',
+  '/api/local/open-browser',
   '/api/v1/devices/pairing/redeem',
   '/manifest.webmanifest',
   '/sw.js',
   '/nexus-192.png',
   '/nexus-512.png',
+  '/_next',
 ];
 
 // These routes own a separate capability/secret and must never be upgraded to
@@ -69,7 +76,7 @@ export async function proxy(request: NextRequest) {
   if (pathMatches(pathname, MACHINE_CAPABILITY_PATHS)) return NextResponse.next();
 
   if (pathMatches(pathname, PUBLIC_PATHS)) {
-    if (pathname === '/api/v1/devices/pairing/redeem') {
+    if (pathname === '/api/v1/devices/pairing/redeem' || pathname === '/api/local/open-browser') {
       const csrf = checkBrowserMutationSecurity(request);
       if (!csrf.ok) return apiError(403, csrf.reason);
     }
@@ -77,10 +84,11 @@ export async function proxy(request: NextRequest) {
   }
 
   const nativeAuthenticated = hasValidDesktopBootstrap(request.headers);
+  const hasTenantSession = Boolean(request.cookies.get('nexus_user_session')?.value);
   // Single-user v1 has exactly one owner channel: the Keychain-backed native
   // bootstrap. Remote/device sessions remain disabled until a separate
   // multi-user/remote-access threat model and release gate exists.
-  if (!nativeAuthenticated) return unauthenticated(request);
+  if (!nativeAuthenticated && !hasTenantSession) return unauthenticated(request);
 
   const csrf = checkBrowserMutationSecurity(request, { nativeAuthenticated });
   if (!csrf.ok) return apiError(403, csrf.reason);

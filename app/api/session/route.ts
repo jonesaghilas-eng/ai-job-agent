@@ -7,7 +7,8 @@ import { PROVIDERS, isProviderId } from '@/lib/providers';
 import { buildDeterministicSearchPlan } from '@/lib/search-strategy';
 import { resolveLlmForUser } from '@/lib/ai-tasks';
 import { OPENROUTER_CONSENT_VERSION } from '@/lib/openrouter';
-import { AUTONOMY_POLICY_VERSION } from '@/lib/autonomy/policy';
+import { gmailCredentialFor } from '@/lib/gmail-credentials';
+import { openRouterKeychainRef } from '@/lib/openrouter';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -29,7 +30,7 @@ export async function GET() {
         user_id: user.id,
         is_active: true,
         provider: 'openrouter',
-        ciphertext: 'KEYCHAIN_REF:OPENROUTER_API_KEY',
+        ciphertext: openRouterKeychainRef(user.id),
       },
       orderBy: { updated_at: 'desc' },
     });
@@ -51,6 +52,7 @@ export async function GET() {
         : models[0]?.id ?? null;
     const llm = key ? await resolveLlmForUser(user) : null;
 
+    const gmailConnected = Boolean(await gmailCredentialFor(user));
     return NextResponse.json({
       user: {
         name: user.name,
@@ -87,15 +89,15 @@ export async function GET() {
       autonomyMode: prefs.autonomy_mode,
       quietHours: prefs.quiet_hours,
       dailyApplyCap: prefs.daily_apply_cap,
-      gmailConnected: Boolean(user.gmail_refresh_token),
+      gmailConnected,
       canAutoSend:
-        Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET && user.gmail_refresh_token) ||
+        Boolean(process.env.GOOGLE_CLIENT_ID && gmailConnected) ||
         Boolean(process.env.RESEND_API_KEY && process.env.APPLY_FROM_EMAIL),
     });
   });
 }
 
-/** Toggle auto-apply (email) and/or autonomous submit (browser) modes. */
+/** Legacy schedule endpoint. Side-effect rights require the versioned policy API. */
 export async function POST(req: Request) {
   let body: { autoApply?: boolean; autoSubmit?: boolean; autonomyMode?: 'OFF' | 'REVIEW_EACH' | 'AUTONOMOUS'; quietHours?: string; dailyApplyCap?: number };
   try {
@@ -103,27 +105,15 @@ export async function POST(req: Request) {
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid body' }, { status: 400 });
   }
+  if (typeof body.autoApply === 'boolean' || typeof body.autoSubmit === 'boolean' || body.autonomyMode !== undefined) {
+    return NextResponse.json(
+      { success: false, error: 'VERSIONED_AUTONOMY_POLICY_REQUIRED' },
+      { status: 409 },
+    );
+  }
   return withUser(async (user) => {
     const current = parsePreferences(user.preferences_json);
-    const patch: Record<string, boolean | string | number> = {};
-    if (typeof body.autoApply === 'boolean') {
-      patch.auto_apply = body.autoApply;
-    }
-    if (typeof body.autoSubmit === 'boolean') {
-      patch.auto_submit = body.autoSubmit;
-      patch.submit_consent_version = body.autoSubmit ? AUTONOMY_POLICY_VERSION : '';
-      patch.autonomy_mode = body.autoSubmit ? 'AUTONOMOUS' : 'REVIEW_EACH';
-      patch.autonomy_enabled = true;
-    }
-    if (body.autonomyMode === 'OFF' || body.autonomyMode === 'REVIEW_EACH' || body.autonomyMode === 'AUTONOMOUS') {
-      patch.autonomy_mode = body.autonomyMode;
-      patch.autonomy_enabled = body.autonomyMode !== 'OFF';
-      patch.auto_submit = body.autonomyMode === 'AUTONOMOUS';
-      patch.submit_consent_version = body.autonomyMode === 'AUTONOMOUS' ? AUTONOMY_POLICY_VERSION : '';
-    }
-    if (typeof body.autoApply === 'boolean' || typeof body.autoSubmit === 'boolean' || body.autonomyMode) {
-      patch.autonomy_policy_version = AUTONOMY_POLICY_VERSION;
-    }
+    const patch: Record<string, string | number> = {};
     if (typeof body.quietHours === 'string') patch.quiet_hours = body.quietHours;
     if (typeof body.dailyApplyCap === 'number') patch.daily_apply_cap = body.dailyApplyCap;
     const updated = sanitizePreferences(patch, current);

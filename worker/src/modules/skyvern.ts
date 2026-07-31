@@ -22,9 +22,6 @@ import {
 import { startSkyvernActionAdapter, type SkyvernActionAdapter } from './skyvern-action-adapter.js';
 import { startSkyvernModelGateway, type SkyvernModelGateway } from './skyvern-model-gateway.js';
 import {
-  reconcileVisionBudget,
-  releaseVisionBudget,
-  reserveVisionBudget,
   VISION_MAX_USD,
 } from './budget.js';
 import { runtimeGate } from './runtime-gate.js';
@@ -40,6 +37,19 @@ const SKYVERN_HOME = process.env.SKYVERN_HOME ?? path.join(NEXUS_STATE_DIR, 'sky
 const SKYVERN_ENV_FILE = process.env.SKYVERN_ENV_FILE ?? path.join(NEXUS_STATE_DIR, 'skyvern.env');
 const SKYVERN_PYTHON = process.env.SKYVERN_PYTHON ?? path.join(NEXUS_STATE_DIR, 'skyvern-venv', 'bin', 'python');
 const SKYVERN_WRAPPER = path.join(REPO_ROOT, 'mac-app', 'skyvern-nexus-server.py');
+const SKYVERN_TRUSTED_EXECUTABLES = (() => {
+  const paths = new Set<string>([SKYVERN_PYTHON]);
+  try {
+    const resolved = fs.realpathSync(SKYVERN_PYTHON);
+    paths.add(resolved);
+    // Homebrew's framework Python replaces `.../bin/python3.x` with this
+    // launcher after exec. It is derived from the resolved, pinned runtime,
+    // not from an inherited environment value.
+    const frameworkExecutable = path.join(path.dirname(path.dirname(resolved)), 'Resources', 'Python.app', 'Contents', 'MacOS', 'Python');
+    if (fs.existsSync(frameworkExecutable)) paths.add(frameworkExecutable);
+  } catch {}
+  return paths;
+})();
 const SKYVERN_WRAPPER_SHA256 = 'c44b35270cc5c33c0208ad8c2b79aaf70ee26360118cc153d4c39e8a7a384944';
 const SKYVERN_ACTION_HANDLER_SHA256 = '4e94158bff0105781bc7672ae8f5d649c1319806021d86edc6d0b272c0c0ece4';
 const SKYVERN_VERSION = '1.0.46';
@@ -48,7 +58,6 @@ const SKYVERN_PID_FILE = path.join(NEXUS_STATE_DIR, 'skyvern.pid');
 const SKYVERN_LOG_FILE = path.join(NEXUS_STATE_DIR, 'skyvern.log');
 const SKYVERN_DATABASE_FILE = path.join(SKYVERN_HOME, '.skyvern', 'data.db');
 const SKYVERN_API_KEY = process.env.SKYVERN_API_KEY ?? '';
-const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY?.trim() ?? '';
 const configuredBaseUrl = (process.env.SKYVERN_BASE_URL ?? '').trim();
 const externalBaseConfigured = Boolean(configuredBaseUrl && !/^http:\/\/127\.0\.0\.1(?::\d+)?\/?$/i.test(configuredBaseUrl));
 const wrapperHash = (() => {
@@ -58,7 +67,6 @@ const SKYVERN_REQUESTED = process.env.SKYVERN_ENABLED === 'true';
 export const SKYVERN_ENABLED = SKYVERN_REQUESTED
   && SKYVERN_LOCAL_MANAGED
   && Boolean(SKYVERN_API_KEY)
-  && Boolean(OPENROUTER_API_KEY)
   && !externalBaseConfigured
   && wrapperHash === SKYVERN_WRAPPER_SHA256;
 export const SKYVERN_DISABLED_REASON = !SKYVERN_REQUESTED
@@ -69,9 +77,7 @@ export const SKYVERN_DISABLED_REASON = !SKYVERN_REQUESTED
       ? 'external_skyvern_base_url_forbidden'
       : !SKYVERN_API_KEY
         ? 'skyvern_api_key_missing'
-        : !OPENROUTER_API_KEY
-          ? 'openrouter_key_missing'
-          : wrapperHash !== SKYVERN_WRAPPER_SHA256
+        : wrapperHash !== SKYVERN_WRAPPER_SHA256
             ? 'skyvern_adapter_integrity_mismatch'
             : '';
 const SKYVERN_ENGINE = process.env.SKYVERN_ENGINE ?? 'skyvern-2.0';
@@ -79,12 +85,59 @@ const SKYVERN_MAX_STEPS = Math.min(25, Math.max(1, Number(process.env.SKYVERN_MA
 const SKYVERN_TIMEOUT_MS = Math.min(20 * 60 * 1000, Math.max(30_000, Number(process.env.SKYVERN_TIMEOUT_MS ?? String(10 * 60 * 1000))));
 const SKYVERN_POLL_MS = Math.min(30_000, Math.max(2_000, Number(process.env.SKYVERN_POLL_MS ?? '10000')));
 const SKYVERN_LOCAL_IDLE_MS = Number(process.env.SKYVERN_LOCAL_IDLE_MS ?? String(5 * 60 * 1000));
+const SKYVERN_MIN_FREE_MEMORY_BYTES = Math.max(512 * 1024 * 1024, Number(process.env.SKYVERN_MIN_FREE_MEMORY_BYTES ?? String(1024 * 1024 * 1024)));
+// `os.freemem()` reports only immediately unused pages on macOS.  A healthy
+// desktop can keep a large, reclaimable file cache while that value is low, so
+// rejecting every Skyvern run from it alone would make the local fallback
+// unusable on otherwise healthy 8 GB Macs.  We only use the macOS pressure
+// signal as a secondary path, retain a hard immediately-free floor, and fail
+// closed when the OS probe is unavailable or malformed.
+// macOS normally keeps only a small pool of immediately unused pages and
+// reports the rest as reclaimable.  On this 8 GB desktop a 256 MiB raw-free
+// requirement made Skyvern permanently unavailable while `memory_pressure`
+// reported 44% available memory.  Keep a non-zero emergency floor, but use
+// the OS pressure signal as the real capacity gate on macOS.
+// Keep a small, non-negotiable immediate-free floor for process bootstrap.
+// The actual admission decision on macOS remains the OS pressure probe below:
+// macOS often reports only a few dozen MiB as immediately free despite ample
+// reclaimable memory.  48 MiB permits a healthy 8 GB desktop to start the
+// local service without turning a low-pressure system into an unsafe one.
+const SKYVERN_MACOS_HARD_FREE_FLOOR_BYTES = 48 * 1024 * 1024;
+const SKYVERN_MACOS_MIN_AVAILABLE_PERCENT = 40;
 let skyvernIdleTimer: ReturnType<typeof setTimeout> | null = null;
 let skyvernBaseUrl = '';
 let skyvernServerAuth = '';
 let currentSkyvernChild: ChildProcess | null = null;
 
 type SkyvernRunStatus = 'created' | 'queued' | 'running' | 'timed_out' | 'failed' | 'terminated' | 'completed' | 'canceled';
+
+export function macosMemoryFreePercent(): number | null {
+  if (process.platform !== 'darwin') return null;
+  try {
+    const output = execFileSync('/usr/bin/memory_pressure', ['-Q'], {
+      encoding: 'utf8',
+      timeout: 2_000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const match = output.match(/System-wide memory free percentage:\s*(\d+(?:\.\d+)?)%/i);
+    const value = match ? Number(match[1]) : NaN;
+    return Number.isFinite(value) && value >= 0 && value <= 100 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function skyvernMemoryReady(
+  freeBytes = os.freemem(),
+  macosAvailablePercent = macosMemoryFreePercent(),
+): boolean {
+  if (!Number.isFinite(freeBytes)) return false;
+  if (freeBytes >= SKYVERN_MIN_FREE_MEMORY_BYTES) return true;
+  return process.platform === 'darwin'
+    && freeBytes >= SKYVERN_MACOS_HARD_FREE_FLOOR_BYTES
+    && macosAvailablePercent !== null
+    && macosAvailablePercent >= SKYVERN_MACOS_MIN_AVAILABLE_PERCENT;
+}
 type SkyvernRunResponse = {
   run_id?: string;
   status?: SkyvernRunStatus;
@@ -119,12 +172,6 @@ type SkyvernFallbackResult = {
   reason?: string;
   runId?: string;
   appUrl?: string | null;
-};
-type SkyvernUsage = {
-  actualUsd: number;
-  inputTokens: number;
-  outputTokens: number;
-  source: 'timeline' | 'steps';
 };
 type SkyvernPidMetadata = {
   pid: number;
@@ -206,9 +253,11 @@ function pidIdentityMatches(meta: SkyvernPidMetadata): boolean {
   try {
     process.kill(meta.pid, 0);
     const command = execFileSync('/bin/ps', ['-p', String(meta.pid), '-o', 'command='], { encoding: 'utf8', timeout: 2000 }).trim();
-    const expected = `${SKYVERN_PYTHON} ${SKYVERN_WRAPPER} --port ${meta.port} --nonce ${meta.nonce} --parent-pid ${meta.parentPid}`;
-    return command === expected
-      && meta.executable === SKYVERN_PYTHON
+    const match = command.match(/^(\S+)\s+(.+)$/);
+    const expectedArguments = `${SKYVERN_WRAPPER} --port ${meta.port} --nonce ${meta.nonce} --parent-pid ${meta.parentPid}`;
+    return Boolean(match?.[1] && match[2] === expectedArguments)
+      && SKYVERN_TRUSTED_EXECUTABLES.has(match![1])
+      && SKYVERN_TRUSTED_EXECUTABLES.has(meta.executable)
       && meta.wrapperHash === SKYVERN_WRAPPER_SHA256;
   } catch {
     return false;
@@ -240,14 +289,37 @@ async function pickLoopbackPort(): Promise<number> {
   return port;
 }
 
+function smokeHealthDebug(reason: string): void {
+  if (process.env.NEXUS_LOCAL_SKYVERN_SMOKE === 'true') {
+    // Smoke diagnostics deliberately contain no URLs, headers, tokens or
+    // response bodies. They exist only to make a local fail-closed preflight
+    // actionable on a beta Mac.
+    console.log(`SKYVERN_SMOKE_HEALTH ${reason}`);
+  }
+}
+
 async function skyvernHealthy(meta: SkyvernPidMetadata): Promise<boolean> {
-  if (meta.parentPid !== process.pid || !pidIdentityMatches(meta) || !socketIsLoopbackOnly(meta)) return false;
+  if (meta.parentPid !== process.pid) {
+    smokeHealthDebug('parent_pid_mismatch');
+    return false;
+  }
+  if (!pidIdentityMatches(meta)) {
+    smokeHealthDebug('process_identity_mismatch');
+    return false;
+  }
+  if (!socketIsLoopbackOnly(meta)) {
+    smokeHealthDebug('loopback_socket_unverified');
+    return false;
+  }
   const headers = { 'x-nexus-adapter-auth': skyvernServerAuth, 'x-api-key': SKYVERN_API_KEY };
   const response = await fetch(`${skyvernBaseUrl}/nexus/health`, {
     signal: AbortSignal.timeout(2500),
     headers,
   }).catch(() => null);
-  if (!response?.ok) return false;
+  if (!response?.ok) {
+    smokeHealthDebug(`wrapper_health_${response?.status ?? 'unreachable'}`);
+    return false;
+  }
   const body = await response.json().catch(() => null) as {
     status?: string;
     pid?: number;
@@ -263,12 +335,20 @@ async function skyvernHealthy(meta: SkyvernPidMetadata): Promise<boolean> {
     || body.skyvernVersion !== SKYVERN_VERSION
     || body.litellmVersion !== LITELLM_VERSION
     || body.actionHandlerHash !== SKYVERN_ACTION_HANDLER_SHA256
-    || body.actionInterceptorActive !== true) return false;
+    || body.actionInterceptorActive !== true) {
+    smokeHealthDebug('wrapper_attestation_mismatch');
+    return false;
+  }
   const internal = await fetch(`${skyvernBaseUrl}/api/v1/internal/auth/status`, {
     signal: AbortSignal.timeout(2500),
     headers,
   }).catch(() => null);
-  return Boolean(internal?.ok);
+  const internalBody = await internal?.json().catch(() => null) as { status?: string } | null;
+  if (!internal?.ok || internalBody?.status !== 'ok') {
+    smokeHealthDebug(`internal_auth_${internal?.status ?? 'unreachable'}`);
+    return false;
+  }
+  return true;
 }
 
 async function waitForProcessExit(pid: number, timeoutMs: number): Promise<boolean> {
@@ -306,10 +386,10 @@ export async function reconcileLocalSkyvernOrphans(): Promise<void> {
     });
     throw new Error('SKYVERN_ORPHAN_RECONCILIATION_PS_FAILED', { cause: error });
   }
-  const commandPrefix = `${SKYVERN_PYTHON} ${SKYVERN_WRAPPER} --port `;
+  const commandMarker = ` ${SKYVERN_WRAPPER} --port `;
   const managedPids = processTable.split(/\r?\n/).flatMap((line) => {
     const match = line.match(/^\s*(\d+)\s+(.+)$/);
-    if (!match || !match[2].startsWith(commandPrefix)) return [];
+    if (!match || !match[2].includes(commandMarker)) return [];
     const pid = Number(match[1]);
     return Number.isSafeInteger(pid) && pid > 1 ? [pid] : [];
   });
@@ -348,9 +428,24 @@ async function stopLocalSkyvern(): Promise<void> {
   skyvernServerAuth = '';
 }
 
+/**
+ * Stop the managed local Skyvern runtime immediately. This is intentionally
+ * separate from the idle scheduler so controlled shutdowns (for example the
+ * beta smoke check and a desktop-service drain) never leave the Python
+ * process resident until the normal idle deadline.
+ */
+export async function shutdownLocalSkyvern(): Promise<void> {
+  if (skyvernIdleTimer) {
+    clearTimeout(skyvernIdleTimer);
+    skyvernIdleTimer = null;
+  }
+  await stopLocalSkyvern();
+}
+
 export async function ensureLocalSkyvern(
   actionAdapter: SkyvernActionAdapter,
   modelGateway: SkyvernModelGateway,
+  options: { startupTimeoutMs?: number } = {},
 ): Promise<void> {
   if (!SKYVERN_ENABLED) throw new Error(`SKYVERN_DISABLED:${SKYVERN_DISABLED_REASON}`);
   if (skyvernIdleTimer) {
@@ -394,11 +489,22 @@ export async function ensureLocalSkyvern(
       HOME: SKYVERN_HOME,
       PATH: `${path.dirname(SKYVERN_PYTHON)}:/usr/bin:/bin`,
       LANG: process.env.LANG ?? 'en_US.UTF-8',
+      NODE_ENV: process.env.NODE_ENV ?? 'production',
+      // The pinned Skyvern server exposes its local API-key diagnostics only
+      // in its local deployment mode.  This child is loopback-only, SQLite
+      // backed and adapter-authenticated, so the value is explicit rather
+      // than inherited from the desktop environment.
+      ENV: 'local',
       TMPDIR: process.env.TMPDIR ?? '/tmp',
       PYTHONUNBUFFERED: '1',
       NO_PROXY: '127.0.0.1,localhost',
       SKYVERN_ENV_FILE,
       DATABASE_STRING: `sqlite+aiosqlite:///${SKYVERN_DATABASE_FILE}`,
+      // This is Skyvern's dedicated local API credential, not a Nexus or
+      // provider credential. The upstream local server needs it to bind the
+      // worker's request header to the exact SQLite organization record.
+      // Nexus, OAuth, Telegram and encryption secrets remain absent.
+      SKYVERN_API_KEY,
       SKYVERN_TELEMETRY: 'false',
       NEXUS_SKYVERN_ADAPTER_AUTH: serverAuth,
       NEXUS_SKYVERN_ACTION_BROKER_URL: actionAdapter.url,
@@ -417,7 +523,7 @@ export async function ensureLocalSkyvern(
       ENABLE_ANTHROPIC: 'false',
       ENABLE_GEMINI: 'false',
     },
-  });
+  }) as ChildProcess;
   fs.closeSync(logFd);
   if (!child.pid) throw new Error('SKYVERN_LOCAL_START_FAILED: process did not return a pid');
   currentSkyvernChild = child;
@@ -431,7 +537,8 @@ export async function ensureLocalSkyvern(
     if (readPidMetadata()?.pid === child.pid) fs.rmSync(SKYVERN_PID_FILE, { force: true });
     log.error({ message: '[resources] Lokal Skyvern kunde inte starta', error });
   });
-  const deadline = Date.now() + 3 * 60 * 1000;
+  const startupTimeoutMs = Math.min(3 * 60 * 1000, Math.max(5_000, options.startupTimeoutMs ?? 3 * 60 * 1000));
+  const deadline = Date.now() + startupTimeoutMs;
   while (Date.now() < deadline) {
     if (await skyvernHealthy(meta)) return;
     if (child.exitCode !== null) break;
@@ -539,72 +646,6 @@ export function isLlmCapacityError(message: string): boolean {
   return /429|402|503|quota|rate.?limit|resource_exhausted|service.?unavailable|high demand|insufficient balance|accessdenied\.unpurchased/i.test(message);
 }
 
-function finiteNumber(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : 0;
-}
-
-async function skyvernUsage(runId: string): Promise<SkyvernUsage | null> {
-  try {
-    const timeline = await skyvernFetch<Array<Record<string, unknown>>>(
-      `/v1/runs/${encodeURIComponent(runId)}/timeline`,
-      { method: 'GET', signal: AbortSignal.timeout(15_000) },
-    );
-    const thoughts = new Map<string, Record<string, unknown>>();
-    const visit = (value: unknown) => {
-      if (Array.isArray(value)) {
-        value.forEach(visit);
-        return;
-      }
-      if (!value || typeof value !== 'object') return;
-      const row = value as Record<string, unknown>;
-      if (row.type === 'thought' && row.thought && typeof row.thought === 'object') {
-        const thought = row.thought as Record<string, unknown>;
-        const id = String(thought.thought_id ?? thought.observer_thought_id ?? thoughts.size);
-        thoughts.set(id, thought);
-      }
-      if (Array.isArray(row.children)) row.children.forEach(visit);
-    };
-    visit(timeline);
-    if (thoughts.size > 0) {
-      let actualUsd = 0;
-      let inputTokens = 0;
-      let outputTokens = 0;
-      for (const thought of thoughts.values()) {
-        actualUsd += finiteNumber(thought.thought_cost);
-        inputTokens += Math.trunc(finiteNumber(thought.input_token_count));
-        outputTokens += Math.trunc(finiteNumber(thought.output_token_count));
-      }
-      if (actualUsd > 0 || inputTokens > 0 || outputTokens > 0) {
-        return { actualUsd, inputTokens, outputTokens, source: 'timeline' };
-      }
-    }
-  } catch {
-    // Task-v1 runs do not expose a timeline. Fall back to their legacy steps.
-  }
-
-  try {
-    const steps = await skyvernFetch<Array<Record<string, unknown>>>(
-      `/api/v1/tasks/${encodeURIComponent(runId)}/steps`,
-      { method: 'GET', signal: AbortSignal.timeout(15_000) },
-    );
-    const unique = new Map(steps.map((step, index) => [String(step.step_id ?? index), step]));
-    let actualUsd = 0;
-    let inputTokens = 0;
-    let outputTokens = 0;
-    for (const step of unique.values()) {
-      actualUsd += finiteNumber(step.step_cost);
-      inputTokens += Math.trunc(finiteNumber(step.input_token_count));
-      outputTokens += Math.trunc(finiteNumber(step.output_token_count));
-    }
-    if (actualUsd > 0 || inputTokens > 0 || outputTokens > 0) {
-      return { actualUsd, inputTokens, outputTokens, source: 'steps' };
-    }
-  } catch {
-    // A missing usage endpoint must not hide spend; caller books the upper bound.
-  }
-  return null;
-}
-
 // ── Skyvern fallback run ───────────────────────────────────────────────────────
 
 export async function runSkyvernFallback(args: {
@@ -630,6 +671,9 @@ export async function runSkyvernFallback(args: {
   if (!args.browserAddress) {
     return { attempted: false, submitted: false, reason: 'skyvern_same_session_cdp_missing' };
   }
+  if (!skyvernMemoryReady()) {
+    return { attempted: false, submitted: false, reason: 'skyvern_low_memory_guard' };
+  }
   if (args.authoritySignal?.aborted || runtimeGate().blocked) {
     return { attempted: false, submitted: false, reason: 'skyvern_authority_not_active' };
   }
@@ -650,9 +694,9 @@ export async function runSkyvernFallback(args: {
   if (!attemptKey) {
     return { attempted: false, submitted: false, reason: 'external_agent_run_binding_missing' };
   }
+  // Skyvern's model calls reserve individually in the loopback gateway. An
+  // ExternalAgentRun must never hold a reusable whole-run model allowance.
   let reservationId: string | null = null;
-  let providerRequestStarted = false;
-  let providerOutcomeUncertain = false;
   let createdRunId: string | null = null;
   let externalRunId: string | undefined;
   let externalRunStatus: 'COMPLETED' | 'FAILED' | 'CANCELLED' | undefined;
@@ -667,28 +711,19 @@ export async function runSkyvernFallback(args: {
       return { attempted: false, submitted: false, reason: 'vision_budget_tenant_missing' };
     }
     if (priorUncertain?.attemptKey) {
-      providerOutcomeUncertain = true;
       externalRunUncertainStatus = priorUncertain.providerRunId
         ? 'UNKNOWN_EXTERNAL_STATE'
         : 'CREATE_UNCERTAIN';
       externalRunError = 'attempt recovery pending';
       reservationId = priorUncertain.reservationId ?? null;
       externalRunId = priorUncertain.externalRunId;
-      if (priorUncertain.attemptKey !== attemptKey || !reservationId || !externalRunId) {
+      if (priorUncertain.attemptKey !== attemptKey || !externalRunId) {
         return {
           attempted: false,
           submitted: false,
           externalStateUnknown: true,
           reason: `CREATE_UNCERTAIN_BINDING_MISMATCH:${priorUncertain.attemptKey}`,
         };
-      }
-    } else {
-      try {
-        const reservation = await reserveVisionBudget(budgetRunId, args.item.userId);
-        reservationId = reservation.reservationId;
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        return { attempted: false, submitted: false, reason: `vision_budget_blocked:${reason}` };
       }
     }
 
@@ -697,7 +732,8 @@ export async function runSkyvernFallback(args: {
       jobKey: args.item.jobKey,
     });
     modelGateway = await startSkyvernModelGateway({
-      openRouterApiKey: OPENROUTER_API_KEY,
+      userId: args.item.userId,
+      runId: budgetRunId,
       deniedValues: skyvernSensitiveValues(args.item),
     });
     await ensureLocalSkyvern(actionAdapter, modelGateway);
@@ -735,8 +771,6 @@ export async function runSkyvernFallback(args: {
         if (recovered.status !== 'RUNNING') {
           throw new Error('EXTERNAL_AGENT_RUN_RECOVERY_FAILED');
         }
-        providerRequestStarted = true;
-        providerOutcomeUncertain = false;
         externalRunUncertainStatus = undefined;
         externalRunError = undefined;
         await saveWorkerState(uncertainKey, null).catch(() => {});
@@ -782,7 +816,6 @@ export async function runSkyvernFallback(args: {
         return { attempted: false, submitted: false, reason: `external_agent_run_create_failed:${message}` };
       }
 
-      providerRequestStarted = true;
       try {
         run = await skyvernFetch<SkyvernRunResponse>('/v1/run/tasks', {
           method: 'POST',
@@ -819,7 +852,6 @@ export async function runSkyvernFallback(args: {
           }),
         });
       } catch (error) {
-        providerOutcomeUncertain = true;
         externalRunUncertainStatus = 'CREATE_UNCERTAIN';
         externalRunError = error instanceof Error ? error.message : 'create_error';
         await saveWorkerState(uncertainKey, {
@@ -844,7 +876,6 @@ export async function runSkyvernFallback(args: {
     }
     const runId = run.run_id;
     if (!runId) {
-      providerOutcomeUncertain = true;
       externalRunUncertainStatus = 'CREATE_UNCERTAIN';
       externalRunError = 'missing_run_id';
       await saveWorkerState(uncertainKey, {
@@ -873,7 +904,6 @@ export async function runSkyvernFallback(args: {
         });
         if (started.status !== 'RUNNING') throw new Error('EXTERNAL_AGENT_RUN_NOT_RUNNING');
       } catch (error) {
-        providerOutcomeUncertain = true;
         externalRunUncertainStatus = 'UNKNOWN_EXTERNAL_STATE';
         externalRunError = error instanceof Error ? error.message : String(error);
         await saveWorkerState(uncertainKey, {
@@ -926,7 +956,6 @@ export async function runSkyvernFallback(args: {
       return false;
     };
     const markCancellationUncertain = async (why: string): Promise<SkyvernFallbackResult> => {
-      providerOutcomeUncertain = true;
       externalRunUncertainStatus = 'UNKNOWN_EXTERNAL_STATE';
       externalRunError = `Skyvern ${runId} cancellation could not be confirmed: ${why}`;
       await saveWorkerState(uncertainKey, {
@@ -1115,29 +1144,6 @@ export async function runSkyvernFallback(args: {
   } finally {
     if (actionAdapter) await actionAdapter.stop().catch(() => {});
     if (modelGateway) await modelGateway.stop().catch(() => {});
-    if (reservationId && args.item.userId && !providerOutcomeUncertain) {
-      try {
-        if (!providerRequestStarted) {
-          await releaseVisionBudget(reservationId, args.item.userId);
-        } else {
-          const usage = createdRunId ? await skyvernUsage(createdRunId) : null;
-          await reconcileVisionBudget({
-            reservationId,
-            userId: args.item.userId,
-            actualUsd: usage && usage.actualUsd > 0 ? usage.actualUsd : VISION_MAX_USD,
-            inputTokens: usage?.inputTokens ?? 0,
-            outputTokens: usage?.outputTokens ?? 0,
-          });
-        }
-      } catch (error) {
-        log.error({
-          message: 'Kunde inte stämma av Skyvern-reservation',
-          jobKey: args.item.jobKey,
-          error,
-          metadata: { reservationId },
-        });
-      }
-    }
     if (externalRunId && externalRunUncertainStatus) {
       await externalAgentRunLifecycle.markUncertain({
         jobKey: args.item.jobKey,

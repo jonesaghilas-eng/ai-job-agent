@@ -6,6 +6,7 @@ import { checkWorkerAuth } from '@/lib/worker-auth';
 import { parsePreferences } from '@/lib/preferences';
 import { getApplyProfile } from '@/lib/profile';
 import { ensureApplyAccountCredentials, ensurePortalAccountCredentials } from '@/lib/apply-account';
+import { openRouterKeychainRef } from '@/lib/openrouter';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -191,10 +192,9 @@ export async function GET(req: Request) {
       user_id: { in: owners.map((owner) => owner.id) },
       provider: 'openrouter',
       is_active: true,
-      ciphertext: 'KEYCHAIN_REF:OPENROUTER_API_KEY',
     },
-    select: { user_id: true },
-  })).map((row) => row.user_id));
+    select: { user_id: true, ciphertext: true },
+  })).filter((row) => row.ciphertext === openRouterKeychainRef(row.user_id)).map((row) => row.user_id));
   const prefsEntries = await Promise.all(
     owners.map(async (u) => {
       const p = parsePreferences(u.preferences_json);

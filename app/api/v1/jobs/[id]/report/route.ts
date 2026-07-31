@@ -25,12 +25,12 @@ function parseJsonString(value: string | null): unknown {
   try { return JSON.parse(value) as unknown; } catch { return value; }
 }
 
-function answerRows(value: unknown): Array<{ question: string; answer: string }> {
+function answerRows(value: unknown): Array<{ question: string; answer: string; source: string; grounded: boolean }> {
   return array(value).flatMap((entry) => {
     const row = object(entry);
     const question = text(row.q) ?? text(row.question) ?? text(row.label);
     const answer = text(row.a) ?? text(row.answer) ?? text(row.value);
-    return question && answer ? [{ question, answer }] : [];
+    return question && answer ? [{ question, answer, source: 'Historiskt workerunderlag', grounded: false }] : [];
   });
 }
 
@@ -50,7 +50,20 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
     const job = await prisma.job.findFirst({ where: { id, user_id: user.id } });
     if (!job) return NextResponse.json({ success: false, error: 'Jobbet hittades inte' }, { status: 404 });
 
-    const [applications, tasks, intents, waitpoints, events, evaluations, durableAssessments, aiLogs] = await Promise.all([
+    const [
+      applications,
+      tasks,
+      intents,
+      waitpoints,
+      events,
+      evaluations,
+      durableAssessments,
+      aiLogs,
+      fieldAudits,
+      artifactAudits,
+      portalEvents,
+      persistedReports,
+    ] = await Promise.all([
       prisma.application.findMany({ where: { job_id: id, user_id: user.id }, orderBy: { timestamp: 'asc' } }),
       prisma.applyTask.findMany({
         where: { job_id: id, user_id: user.id },
@@ -67,6 +80,22 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
       prisma.evaluationTask.findMany({ where: { job_id: id, user_id: user.id }, orderBy: { created_at: 'asc' } }),
       prisma.jobAssessment.findMany({ where: { job_id: id, user_id: user.id }, orderBy: { created_at: 'asc' } }),
       prisma.aiLog.findMany({ where: { job_id: id, user_id: user.id }, orderBy: { created_at: 'asc' } }),
+      prisma.applicationFieldAudit.findMany({
+        where: { job_id: id, user_id: user.id },
+        orderBy: { occurred_at: 'asc' },
+      }),
+      prisma.applicationArtifactAudit.findMany({
+        where: { job_id: id, user_id: user.id },
+        orderBy: { created_at: 'asc' },
+      }),
+      prisma.portalAccountEvent.findMany({
+        where: { job_id: id, user_id: user.id },
+        orderBy: { occurred_at: 'asc' },
+      }),
+      prisma.applicationReport.findMany({
+        where: { job_id: id, user_id: user.id },
+        orderBy: { created_at: 'asc' },
+      }),
     ]);
 
     const runIds = [...new Set([
@@ -96,12 +125,33 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
     });
     const terminalPayload = object(terminalReportEvent?.payload);
     const terminalData = object(terminalPayload.data);
+    const auditedQuestionsAndAnswers = fieldAudits.map((item) => ({
+      question: item.field_label,
+      answer: item.display_value ?? (item.encrypted_value ? '[SKYDDAT VÄRDE]' : '[VÄRDE EJ LAGRAT]'),
+      source: item.fact_revision_id
+        ? 'Verifierad profilfakta'
+        : item.answer_revision_id
+          ? 'Verifierat återanvänt svar'
+          : 'Lokalt hostvärde',
+      grounded: Boolean(item.fact_revision_id || item.answer_revision_id),
+      sensitivity: item.sensitivity,
+      occurredAt: item.occurred_at,
+    }));
     const questionsAndAnswers = uniqueRows([
+      ...auditedQuestionsAndAnswers,
       ...answerRows(terminalData.answers),
       ...tasks.flatMap((task) => answerRows(object(task.stage_report).answers)),
     ], (row) => `${row.question.toLowerCase()}\u0000${row.answer.toLowerCase()}`);
 
     const files = uniqueRows([
+      ...artifactAudits.map((artifact) => ({
+        name: artifact.kind === 'COVER_LETTER' ? 'Personligt brev' : artifact.kind === 'TAILORED_CV' ? 'Anpassat CV' : 'Original-CV',
+        mime: artifact.kind === 'ORIGINAL_CV' ? user.cv_mime : 'application/pdf',
+        kind: artifact.kind,
+        source: artifact.model ? `Nexus · ${artifact.model}` : 'Nexus host',
+        contentHash: artifact.content_hash,
+        claimToFact: artifact.claim_to_fact,
+      })),
       ...(user.cv_filename ? [{ name: user.cv_filename, mime: user.cv_mime, kind: 'CV', source: 'profile' }] : []),
       ...events.flatMap((event) => {
         const payload = object(event.payload);
@@ -124,9 +174,19 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
       return [{ at: event.occurred_at, code: event.event_code, step, detail, engine, source: event.source }];
     });
 
-    const accountEvents = engineSteps.filter((entry) =>
-      /login|inlogg|konto|verifieringskod|magic-link|gmail/i.test(`${entry.step} ${entry.detail ?? ''}`),
-    );
+    const accountEvents = [
+      ...portalEvents.map((event) => ({
+        at: event.occurred_at,
+        code: event.event_type,
+        step: `${event.event_type}: ${event.status}`,
+        detail: event.terms_url ?? event.origin,
+        engine: 'Nexus host',
+        source: 'portal-account-audit',
+      })),
+      ...engineSteps.filter((entry) =>
+        /login|inlogg|konto|verifieringskod|magic-link|gmail/i.test(`${entry.step} ${entry.detail ?? ''}`),
+      ),
+    ];
     const evidence = intents.flatMap((intent) => [
       ...intent.evidences.map((item) => ({
         type: item.evidence_type,
@@ -200,7 +260,10 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
         },
         outcome,
         verified,
-        summary: text(terminalPayload.detail) ?? terminalData.summary ?? null,
+        summary: text(terminalPayload.detail)
+          ?? text(object(persistedReports.at(-1)?.report).summary)
+          ?? text(terminalData.summary)
+          ?? null,
         timing: {
           startedAt,
           endedAt,
@@ -225,6 +288,14 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
           critique: parseJsonString(latestApplication.critique_json),
           createdAt: latestApplication.timestamp,
         } : null,
+        downloads: {
+          cv: artifactAudits.some((artifact) => artifact.kind === 'TAILORED_CV' || artifact.kind === 'ORIGINAL_CV') || user.cv_file || user.cv_text.trim()
+            ? `/api/v1/jobs/${encodeURIComponent(job.id)}/documents/cv`
+            : null,
+          coverLetter: artifactAudits.some((artifact) => artifact.kind === 'COVER_LETTER') || latestApplication?.cover_letter
+            ? `/api/v1/jobs/${encodeURIComponent(job.id)}/documents/cover-letter`
+            : null,
+        },
         questionsAndAnswers,
         files,
         portalAccount,
@@ -237,6 +308,12 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
         },
         blockers: waitpoints.filter((waitpoint) => waitpoint.status === 'OPEN'),
         diagnostics,
+        audit: {
+          fieldCount: fieldAudits.length,
+          artifactCount: artifactAudits.length,
+          reportCount: persistedReports.length,
+          latestReportHash: persistedReports.at(-1)?.report_hash ?? null,
+        },
         raw: {
           applications,
           tasks,

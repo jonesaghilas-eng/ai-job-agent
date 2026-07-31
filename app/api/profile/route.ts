@@ -23,9 +23,14 @@ export async function GET() {
       profile: {
         id: user.id,
         email: user.email,
+        google_email: user.google_email,
+        google_name: user.google_name,
+        google_picture: user.google_picture,
+        google_verified: Boolean(user.google_sub),
         gmail_email: user.gmail_email,
         name: user.name,
         cv_text: user.cv_text,
+        has_cv_file: Boolean(user.cv_file && user.cv_filename),
         default_provider: user.default_provider,
         default_model: user.default_model,
         premium_model: user.premium_model,
@@ -109,7 +114,8 @@ export async function PUT(req: Request) {
   const cvChanged = typeof body.cv_text === 'string' && body.cv_text !== user.cv_text;
   const compilationPreferencesChanged = [
     'queries', 'locations', 'languages', 'strategy', 'must_have',
-    'exclude_keywords', 'work_authorization', 'must_not_claim', 'tone',
+    'preferred_companies', 'exclude_companies', 'exclude_keywords',
+    'work_authorization', 'must_not_claim', 'tone',
   ].some((key) => JSON.stringify(current[key as keyof typeof current]) !== JSON.stringify(preferences[key as keyof typeof preferences]));
 
   if (cvChanged && !updated.cv_text.trim()) {

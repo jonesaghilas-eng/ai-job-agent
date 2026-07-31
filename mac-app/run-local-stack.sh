@@ -9,8 +9,8 @@ RUNTIME_ENV="$STATE_DIR/runtime.env"
 APP_PORT="${NEXUS_LOCAL_PORT:-3210}"
 APP_URL="http://127.0.0.1:${APP_PORT}"
 DATABASE_URL="file:$STATE_DIR/nexus-v3.db"
-AUTO_SOURCE_ENABLED="${AUTO_SOURCE_ENABLED:-true}"
-AUTO_TRIGGER_EVERY_MS="${AUTO_TRIGGER_EVERY_MS:-3600000}"
+AUTO_SOURCE_ENABLED="${AUTO_SOURCE_ENABLED:-false}"
+AUTO_TRIGGER_EVERY_MS="${AUTO_TRIGGER_EVERY_MS:-0}"
 LAUNCH_LABEL="${NEXUS_LAUNCH_LABEL:-com.nexus.desktop.local}"
 AGENT_CRON_LABEL="${NEXUS_AGENT_CRON_LABEL:-com.nexus.agent-cron}"
 ISOLATED_RUNTIME="${NEXUS_ISOLATED_RUNTIME:-false}"
@@ -39,33 +39,62 @@ umask 077
 
 PAUSE_FILE="$STATE_DIR/paused"
 if [ -f "$PAUSE_FILE" ]; then
-  echo "Nexus is paused by $PAUSE_FILE; refusing to build, migrate, stop, or start services." >&2
-  echo "Resume must be an explicit operator action. The startup path never clears the kill-switch." >&2
-  exit 75
+  echo "Nexus execution is paused by $PAUSE_FILE; control-plane build, migration and startup will continue." >&2
+  echo "The startup path will not clear the kill-switch or start automation." >&2
 fi
 
 BUILD_LOCK="$STATE_DIR/build.lock"
 BUILD_LOCK_TIMEOUT=900
-if [ -f "$BUILD_LOCK" ]; then
-  lock_age=$(($(date +%s) - $(stat -f%m "$BUILD_LOCK" 2>/dev/null || stat -c%Y "$BUILD_LOCK" 2>/dev/null || echo 0)))
-  if [ "$lock_age" -lt "$BUILD_LOCK_TIMEOUT" ]; then
-    echo "Another build is already in progress (lock age ${lock_age}s). Waiting..." >&2
-    for _ in $(seq 1 60); do
-      sleep 5
-      [ -f "$BUILD_LOCK" ] || break
-    done
-    if [ -f "$BUILD_LOCK" ]; then
-      echo "Build lock still held after 5 minutes; removing stale lock." >&2
-      rm -f "$BUILD_LOCK"
-    fi
-  else
-    echo "Removing stale build lock (${lock_age}s old)." >&2
-    rm -f "$BUILD_LOCK"
+BUILD_LOCK_OWNED=false
+
+release_build_lock() {
+  [ "$BUILD_LOCK_OWNED" = "true" ] || return 0
+  [ "$(sed -n '1p' "$BUILD_LOCK" 2>/dev/null || true)" = "$$" ] || return 0
+  rm -f "$BUILD_LOCK"
+}
+
+acquire_build_lock() {
+  local owner_pid lock_age
+
+  # noclobber makes creation atomic. The previous touch-based lock was empty,
+  # so a second desktop shell could not distinguish a live build from stale
+  # state and eventually deleted the first shell's lock mid-build.
+  if (set -C; printf '%s\n' "$$" > "$BUILD_LOCK") 2>/dev/null; then
+    BUILD_LOCK_OWNED=true
+    return 0
   fi
-fi
-touch "$BUILD_LOCK"
+
+  for _ in $(seq 1 60); do
+    owner_pid="$(sed -n '1p' "$BUILD_LOCK" 2>/dev/null || true)"
+    if [[ "$owner_pid" =~ ^[0-9]+$ ]] && kill -0 "$owner_pid" 2>/dev/null; then
+      echo "Another Nexus build is active (pid ${owner_pid}). Waiting..." >&2
+      sleep 5
+      continue
+    fi
+
+    lock_age=$(($(date +%s) - $(stat -f%m "$BUILD_LOCK" 2>/dev/null || stat -c%Y "$BUILD_LOCK" 2>/dev/null || echo 0)))
+    # A freshly-created empty lock can exist for the instant before its owner
+    # writes the PID. Give it one normal polling interval before recovery.
+    if [ "$lock_age" -lt 5 ]; then
+      sleep 5
+      continue
+    fi
+
+    echo "Recovering stale Nexus build lock (pid ${owner_pid:-unknown}, age ${lock_age}s)." >&2
+    rm -f "$BUILD_LOCK"
+    if (set -C; printf '%s\n' "$$" > "$BUILD_LOCK") 2>/dev/null; then
+      BUILD_LOCK_OWNED=true
+      return 0
+    fi
+  done
+
+  echo "Another Nexus build is still active; refusing to replace its lock." >&2
+  return 75
+}
+
+acquire_build_lock
 # shellcheck disable=SC2064
-trap "rm -f '$BUILD_LOCK'" EXIT INT TERM HUP
+trap 'release_build_lock' EXIT INT TERM HUP
 
 if [ ! -f "$RUNTIME_ENV" ]; then
   : > "$RUNTIME_ENV"
@@ -121,11 +150,8 @@ export DATABASE_URL APP_URL WORKER_SECRET APP_ENCRYPTION_KEY NEXUS_DESKTOP_BOOTS
 : "${GOOGLE_CLIENT_ID:=}"
 : "${GOOGLE_CLIENT_SECRET:=}"
 : "${AI_GATEWAY_API_KEY:=}"
-: "${OPENROUTER_API_KEY:=}"
-: "${OPENAI_API_KEY:=}"
 : "${PG_POOL_MAX:=5}"
-export GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET AI_GATEWAY_API_KEY OPENROUTER_API_KEY
-export OPENAI_API_KEY
+export GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET AI_GATEWAY_API_KEY
 export PG_POOL_MAX
 export NEXUS_LOCAL_MODE=true
 export NEXUS_STATE_DIR="$STATE_DIR"
@@ -305,7 +331,11 @@ launchctl bootout "gui/$(id -u)" "$AGENT_CRON_PLIST" >/dev/null 2>&1 || true
 launchctl bootstrap "gui/$(id -u)" "$AGENT_CRON_PLIST"
 
 readiness_path="/api/readiness"
-if [ -f "$STATE_DIR/draining" ] && [ "${NEXUS_UPGRADE_CONFIRMED:-}" = "YES" ]; then
+if [ -f "$STATE_DIR/paused" ]; then
+  # The paused beta still exposes UI and recovery APIs while every execution
+  # worker remains stopped.
+  readiness_path="/api/health"
+elif [ -f "$STATE_DIR/draining" ] && [ "${NEXUS_UPGRADE_CONFIRMED:-}" = "YES" ]; then
   # The upgrade coordinator performs full readiness while this intentional
   # drain hold prevents queue claims, then removes the hold and checks again.
   readiness_path="/api/health"

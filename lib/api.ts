@@ -138,6 +138,7 @@ async function getJSON<T>(url: string): Promise<T> {
 }
 
 type JobsPage = { jobs: Job[]; take: number; skip: number; total: number };
+type JobScope = 'all' | 'applications';
 
 export const useJobs = () =>
   useQuery({
@@ -145,10 +146,10 @@ export const useJobs = () =>
     queryFn: () => getJSON<JobsPage>('/api/jobs?take=500&skip=0'),
   });
 
-export const useJobsInfinite = () =>
+export const useJobsInfinite = (scope: JobScope = 'all') =>
   useInfiniteQuery<JobsPage>({
-    queryKey: ['jobs'],
-    queryFn: ({ pageParam = 0 }) => getJSON<JobsPage>(`/api/jobs?take=200&skip=${pageParam}`),
+    queryKey: ['jobs', scope],
+    queryFn: ({ pageParam = 0 }) => getJSON<JobsPage>(`/api/jobs?take=200&skip=${pageParam}&scope=${scope}`),
     initialPageParam: 0,
     getNextPageParam: (lastPage) =>
       lastPage.jobs.length === lastPage.take ? lastPage.skip + lastPage.take : undefined,

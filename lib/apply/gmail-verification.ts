@@ -105,7 +105,7 @@ function relevant(args: VerificationQuery, text: string): boolean {
 }
 
 export async function findInboxVerification(
-  user: Pick<User, 'gmail_refresh_token'>,
+  user: Pick<User, 'id' | 'google_sub' | 'gmail_refresh_token'>,
   args: VerificationQuery,
 ): Promise<InboxVerificationResult> {
   const seen = new Set<string>();

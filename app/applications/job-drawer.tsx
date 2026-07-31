@@ -80,12 +80,11 @@ export function JobDrawer({
 
   const app = job?.applications?.[0];
   const letter = localLetter ?? (app?.cover_letter?.trim() || '');
-  const isEmail = job?.apply_method === 'EMAIL' && Boolean(job.apply_target);
   const applyHref = job?.apply_target || job?.url || '';
   const canReject = job ? !['REJECTED', 'DISCARDED', 'APPLIED', 'APPROVED'].includes(job.status) : false;
   const hasWorkerProblem = Boolean(job?.latest_error) || job?.status === 'FAILED';
   const submitUnverified = job?.status === 'SUBMIT_UNVERIFIED';
-  const canRetryWorker = Boolean(job && !['APPLIED', 'REJECTED', 'DISCARDED'].includes(job.status) && (hasWorkerProblem || job.status === 'APPROVED'));
+  const canRetryWorker = Boolean(job && !['APPLIED', 'REJECTED', 'DISCARDED', 'SUBMIT_UNVERIFIED'].includes(job.status) && (hasWorkerProblem || job.status === 'APPROVED'));
   const report = latestWorkerReport(job);
   const infoRequestsForJob = missingInfoEvents(job);
   const globalRequestLabels = profileRequests.map((r) => r.label);
@@ -143,39 +142,25 @@ export function JobDrawer({
     }
   };
 
-  // Apply to THIS job: drafts a letter if missing, then sends (email) or queues
-  // it for the browser agent (form/external). One button, any job.
+  // Every apply request enters the same durable, policy-gated queue. Email and
+  // browser delivery are chosen later by the trusted application coordinator.
   const applyOne = async () => {
     if (!job) return;
     setBusy(true);
     const id = toast.loading('Ansöker…');
     try {
-      const res = await fetch(isEmail ? '/api/apply/one' : '/api/v1/commands', {
+      const res = await fetch('/api/v1/commands', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(isEmail
-          ? { jobId: job.id }
-          : { command: 'APPLY', payload: { jobIds: [job.id], mode: 'FULL_AUTOPILOT', speedProfile: 'AGGRESSIVE_HUMAN' } }),
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': `job-drawer-${crypto.randomUUID()}` },
+        body: JSON.stringify({ command: 'APPLY', payload: { jobIds: [job.id], durationMinutes: 60 } }),
       });
       const json = await res.json().catch(() => ({ success: false }));
       if (!res.ok || !json.success) {
         toast.error(json.error ?? 'Kunde inte ansöka.', { id });
-      } else if (isEmail && json.status === 'sent') {
-        toast.success('Ansökan skickad (mejl).', { id });
-        await queryClient.invalidateQueries();
-        onClose();
-      } else if (!isEmail || json.status === 'queued_browser') {
-        toast.success('Autopilot startad — workern fyller, skickar och verifierar.', { id });
-        await queryClient.invalidateQueries();
-        onClose();
-      } else if (json.status === 'needs_email_setup') {
-        toast.error(json.detail ?? 'Anslut Gmail eller aktivera Gmail API för att skicka mejlansökningar.', { id });
-      } else if (json.status === 'no_draft') {
-        toast.error(json.detail ? `Kunde inte skapa utkast: ${json.detail}` : 'Kunde inte skapa utkast.', { id });
-      } else if (json.status === 'skipped') {
-        toast.info('Jobbet är redan hanterat.', { id });
       } else {
-        toast.error(json.detail ?? 'Kunde inte ansöka.', { id });
+        toast.success('Jobbet lades i den säkra ansökningskön.', { id });
+        await queryClient.invalidateQueries();
+        onClose();
       }
     } finally {
       setBusy(false);
@@ -207,17 +192,17 @@ export function JobDrawer({
     }
   };
 
-  const act = async (action: 'APPROVE' | 'REJECT') => {
+  const reject = async () => {
     if (!job) return;
     setBusy(true);
     try {
       const res = await fetch('/api/apply', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jobId: job.id, action, applicationId: app?.id }),
+        body: JSON.stringify({ jobId: job.id, action: 'REJECT', applicationId: app?.id }),
       });
       if (res.ok) {
-        toast.success(action === 'APPROVE' ? 'Marked as applied.' : 'Rejected.');
+        toast.success('Avböjd.');
         await queryClient.invalidateQueries();
         onClose();
       } else {
@@ -336,10 +321,6 @@ export function JobDrawer({
                         Kontrollera portal <ExternalLink className="size-4" aria-hidden="true" />
                       </Button>
                     )}
-                    <Button size="sm" disabled={busy} onClick={retryWorker}>
-                      {busy ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <RotateCcw className="size-4" aria-hidden="true" />}
-                      Försök igen
-                    </Button>
                   </div>
                 </section>
               )}
@@ -473,19 +454,15 @@ export function JobDrawer({
               )}
               <div className="ml-auto flex flex-wrap items-center gap-3">
                 {canReject && (
-                  <Button variant="ghost" size="sm" disabled={busy} onClick={() => act('REJECT')}>
+                  <Button variant="ghost" size="sm" disabled={busy} onClick={reject}>
                     <X aria-hidden="true" /> Avböj
                   </Button>
                 )}
-                {/* Primary: actually apply — drafts if needed, then sends (email) or
-                    hands form/external to the browser agent. */}
-                {!['APPLIED', 'APPROVED', 'REJECTED', 'DISCARDED'].includes(job.status) && (
+                {/* Primary: enqueue through the canonical, policy-gated command path. */}
+                {!['APPLIED', 'APPROVED', 'REJECTED', 'DISCARDED', 'SUBMIT_UNVERIFIED'].includes(job.status) && (
                   <>
-                    <Button variant="ghost" size="sm" disabled={busy} onClick={() => act('APPROVE')} title="Markera som ansökt manuellt">
-                      Markera ansökt
-                    </Button>
                     <Button disabled={busy} onClick={applyOne}>
-                      <Send aria-hidden="true" /> {isEmail ? 'Skicka ansökan' : 'Ansök'}
+                      <Send aria-hidden="true" /> Lägg i ansökningskö
                     </Button>
                   </>
                 )}

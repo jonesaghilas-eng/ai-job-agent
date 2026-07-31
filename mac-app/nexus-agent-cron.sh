@@ -9,10 +9,27 @@ LOG="$STATE_DIR/cron.log"
 URL="http://127.0.0.1:${NEXUS_LOCAL_PORT:-3210}"
 export NEXUS_DESKTOP_RUNTIME=true
 mkdir -p "$STATE_DIR"
+umask 077
+
+rotate_log() {
+  local max_bytes=$((1024 * 1024))
+  local archives=3
+  local size index
+  [ -f "$LOG" ] || return 0
+  size="$(stat -f%z "$LOG" 2>/dev/null || stat -c%s "$LOG" 2>/dev/null || printf '0')"
+  [ "$size" -lt "$max_bytes" ] && return 0
+
+  rm -f "$LOG.$archives"
+  for index in $(seq $((archives - 1)) -1 1); do
+    [ ! -f "$LOG.$index" ] || mv -f "$LOG.$index" "$LOG.$((index + 1))"
+  done
+  mv -f "$LOG" "$LOG.1"
+}
+
+rotate_log
 if [ -f "$STATE_DIR/paused" ] || [ -f "$STATE_DIR/draining" ]; then
-  printf '[%s] cron: runtime gate active; no maintenance, sourcing, or external side effects started\n' \
+  printf '[%s] cron: runtime gate active; backup will run but no maintenance, sourcing, or external side effects start\n' \
     "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$LOG"
-  exit 0
 fi
 
 # Development defaults may provide non-secret settings, but Keychain is loaded
@@ -53,6 +70,14 @@ if backup_path="$("$REPO/mac-app/backup-local-data.sh" 2>> "$LOG")"; then
   echo "[$(ts)] backup: verified $backup_path" >> "$LOG"
 else
   echo "[$(ts)] backup: FAILED; readiness remains closed until a verified backup succeeds" >> "$LOG"
+fi
+
+# Backups are read-only with respect to automation state and must continue
+# during a safety pause. The execution plane, however, remains completely
+# fail-closed until the marker is removed through the explicit resume flow.
+if [ -f "$STATE_DIR/paused" ] || [ -f "$STATE_DIR/draining" ]; then
+  echo "[$(ts)] cron: runtime gate active; maintenance and source trigger skipped" >> "$LOG"
+  exit 0
 fi
 
 MAINTENANCE_RESP=$(curl -fsS --max-time 120 "${AUTH_ARGS[@]}" -H 'content-type: application/json' \

@@ -38,8 +38,8 @@ export async function autoApplyEmail(
   if (!authorization.emailGrantAuthorized) {
     return { applied: false, reason: 'email_grant_required' };
   }
-  const job = await prisma.job.findUnique({
-    where: { id: jobId },
+  const job = await prisma.job.findFirst({
+    where: { id: jobId, user_id: user.id },
     include: { applications: { orderBy: { timestamp: 'desc' }, take: 1 } },
   });
   if (!job) return { applied: false, reason: 'not_found' };
@@ -91,7 +91,7 @@ export async function autoApplyEmail(
   if (plan.method !== 'EMAIL') return { applied: false, reason: 'not_email' };
 
   // Prefer the user's own Gmail; fall back to a shared Resend domain if set.
-  const useGmail = gmailConfigured() && userHasGmail(user);
+  const useGmail = gmailConfigured() && await userHasGmail(user);
   if (!useGmail && !plan.canAutoSend) return { applied: false, reason: 'not_configured' };
 
   let outcome;
@@ -124,12 +124,12 @@ export async function autoApplyEmail(
 
   await prisma.$transaction(async (tx) => {
     await tx.job.updateMany({
-      where: { id: job.id, status: { notIn: ['APPLIED', 'REJECTED'] } },
+      where: { id: job.id, user_id: user.id, status: { notIn: ['APPLIED', 'REJECTED'] } },
       data: { status: outcome.status === 'SUBMIT_UNVERIFIED' ? 'SUBMIT_UNVERIFIED' : 'APPLIED' },
     });
     if (application) {
       await tx.application.update({
-        where: { id: application.id },
+        where: { id: application.id, user_id: user.id },
         data: { status: outcome.status === 'SUBMIT_UNVERIFIED' ? 'SUBMIT_UNVERIFIED' : 'SUBMITTED' },
       });
     }

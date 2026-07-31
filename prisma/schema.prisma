@@ -49,9 +49,17 @@ model User {
   // Identity mapped by email on each request.
   email                 String?   @unique
   image                 String?
+  // ── Nexus beta: Google identity ────────────────────────────────────────
+  // Google `sub` is the permanent identity; email may change but sub is stable.
+  google_sub            String?   @unique
+  google_email          String?
+  google_name           String?
+  google_picture        String?
   // Gmail send-as-user: the connected address + an AES-256-GCM-encrypted Google
   // refresh token (captured at "Connect Gmail" consent) so the agent can send
   // applications from the user's own Gmail. Never stored in plaintext.
+  // NOTE: Nexus beta moves refresh tokens to Keychain; these fields are
+  // retained for migration and become metadata-only references.
   gmail_email           String?
   gmail_refresh_token   String?
   gmail_last_sweep_at   DateTime? // v3: incremental Gmail cursor — only fetch messages newer than this
@@ -60,6 +68,127 @@ model User {
   created_at            DateTime  @default(now())
   updated_at            DateTime  @updatedAt
   apiKeys               ApiKey[]
+  externalIdentities    ExternalIdentity[]
+  sessions              UserSession[]
+  integrationConnections IntegrationConnection[]
+  telegramBindings      TelegramBinding[]
+  profileSectionStates  ProfileSectionState[]
+}
+
+// ── Nexus beta: Google Identity ──────────────────────────────────────────
+// Google `sub` is the permanent identity; email is mutable. One user may have
+// multiple external identities (e.g. personal + work Google accounts).
+model ExternalIdentity {
+  id           String   @id @default(uuid())
+  user_id      String
+  user         User     @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  provider     String   @default("google") // google
+  sub          String   // Google `sub` — permanent, never changes
+  email        String
+  name         String?
+  picture      String?
+  id_token     String?  // latest id_token (ephemeral, cleared after session creation)
+  created_at   DateTime @default(now())
+  last_login_at DateTime?
+  updated_at   DateTime @updatedAt
+
+  @@unique([provider, sub])
+  @@index([user_id])
+}
+
+// Tenant-bound session. Each session is scoped to exactly one user.
+model UserSession {
+  id              String    @id @default(uuid())
+  user_id         String
+  user            User      @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  session_token   String    @unique // opaque session token
+  identity_id     String?   // which ExternalIdentity was used to create this session
+  expires_at      DateTime
+  created_at      DateTime  @default(now())
+  last_active_at  DateTime  @default(now())
+
+  @@index([user_id])
+  @@index([expires_at])
+}
+
+// OAuth PKCE transaction state. Ephemeral — cleaned up after callback or TTL.
+model OAuthTransaction {
+  id              String    @id @default(uuid())
+  user_id         String?   // nullable: may be set before or after callback
+  provider        String    @default("google")
+  state           String    @unique // OAuth state parameter
+  code_verifier   String?   // PKCE code verifier (SHA-256 hashed as code_challenge)
+  nonce           String?   // OIDC nonce
+  redirect_uri    String
+  scope           String    // requested scopes
+  purpose         String    @default("IDENTITY") // IDENTITY | LINK_IDENTITY | GMAIL | BOTH
+  status          String    @default("PENDING") // PENDING | COMPLETED | EXPIRED
+  expires_at      DateTime
+  completed_at    DateTime?
+  created_at      DateTime  @default(now())
+
+  @@index([state])
+  @@index([expires_at])
+}
+
+// Per-integration connection (Gmail, Telegram, etc.). Each connection is
+// independently revocable and scoped to one user + one Google sub.
+model IntegrationConnection {
+  id              String    @id @default(uuid())
+  user_id         String
+  user            User      @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  kind            String    // GMAIL | TELEGRAM
+  provider        String    @default("google") // google | telegram
+  external_sub    String?   // Google sub for Gmail; null for Telegram
+  status          String    @default("PENDING") // PENDING | HEALTHY | DEGRADED | REVOKED | EXPIRED
+  scopes          String    // comma-separated scope list
+  keychain_ref    String?   // macOS Keychain reference (e.g. "gmail:<userId>:<googleSub>")
+  metadata        Json?     // provider-specific metadata
+  last_health_check_at DateTime?
+  last_error      String?
+  created_at      DateTime  @default(now())
+  updated_at      DateTime  @updatedAt
+
+  @@unique([user_id, kind, external_sub])
+  @@index([user_id, kind, status])
+}
+
+// Cryptographic Telegram pairing code with TTL and unique profile binding.
+model TelegramBinding {
+  id              String    @id @default(uuid())
+  user_id         String
+  user            User      @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  pairing_code    String    @unique // cryptographic random code with TTL
+  chat_id         String?   @unique // one Telegram chat can belong to only one profile
+  status          String    @default("PENDING") // PENDING | ACTIVE | REVOKED | EXPIRED
+  device_name     String?
+  correlation_key String?   // signed correlation to profile, job, task, waitpoint
+  expires_at      DateTime
+  activated_at    DateTime?
+  last_seen_at    DateTime?
+  created_at      DateTime  @default(now())
+  updated_at      DateTime  @updatedAt
+
+  @@index([user_id, status])
+  @@index([pairing_code])
+  @@index([expires_at])
+}
+
+// Durable CAS state for onboarding/profile editors. ProfileNode remains a UI
+// projection; CandidateFact/CandidateAnswer revisions remain application truth.
+model ProfileSectionState {
+  id          String   @id @default(uuid())
+  user_id     String
+  user        User     @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  section     String
+  revision    Int      @default(1)
+  data        Json
+  completed   Boolean  @default(false)
+  created_at  DateTime @default(now())
+  updated_at  DateTime @updatedAt
+
+  @@unique([user_id, section])
+  @@index([user_id, completed])
 }
 
 model ApiKey {
@@ -472,6 +601,7 @@ model ExternalAgentRun {
 model AutopilotRun {
   id                   String           @id @default(uuid())
   user_id              String           @default("")
+  automation_session_id String?
   run_type             String           @default("LEGACY") // DISCOVERY | APPLICATION | LEGACY
   status               String           @default("PLANNING") // PLANNING | RUNNING | PAUSED | COMPLETED | CANCELLED | FAILED_SYSTEM
   goal                 String
@@ -496,7 +626,277 @@ model AutopilotRun {
   evaluationTasks      EvaluationTask[]
 
   @@index([user_id, run_type, status, created_at])
+  @@index([user_id, automation_session_id, created_at])
   @@index([deadline_at])
+}
+
+// A user-started, time-bounded unit of autonomous work. FETCH and APPLY remain
+// independent and are joined only through the explicit application queue.
+model AutomationSession {
+  id                   String    @id @default(uuid())
+  user_id              String
+  mode                 String // FETCH | APPLY
+  status               String    @default("CREATED") // CREATED | RUNNING | PAUSED | COMPLETED | COMPLETED_WITH_BLOCKERS | INTERRUPTED | CANCELLED | FAILED
+  duration_minutes     Int       @default(60)
+  deadline_at          DateTime
+  policy_hash          String
+  profile_snapshot_id  String?
+  daily_verified_limit Int       @default(3)
+  budget_usd           Float     @default(0.01)
+  vision_budget_usd    Float     @default(0.005)
+  spent_usd            Float     @default(0)
+  cancel_epoch         Int       @default(0)
+  capabilities         Json
+  started_at           DateTime?
+  ended_at             DateTime?
+  created_at           DateTime  @default(now())
+  updated_at           DateTime  @updatedAt
+
+  @@index([user_id, status, created_at])
+  @@index([deadline_at])
+}
+
+// Discovery output crosses into application work only through this durable
+// queue. A row survives UI reloads and process restarts.
+model ApplicationQueueItem {
+  id                 String   @id @default(uuid())
+  user_id            String
+  job_id             String
+  discovery_run_id   String?
+  assessment_id      String?
+  application_run_id String?
+  position           Int      @default(0)
+  status             String   @default("QUEUED") // QUEUED | NEEDS_REVIEW | PREPARING | READY_FOR_COMMIT | BLOCKED_HUMAN | POSSIBLY_COMMITTED | VERIFIED | FAILED | CANCELLED
+  readiness          Json
+  added_at           DateTime @default(now())
+  updated_at         DateTime @updatedAt
+
+  @@unique([user_id, job_id])
+  @@index([user_id, status, position])
+  @@index([application_run_id])
+}
+
+model PreparedBrowserAction {
+  id                       String    @id @default(uuid())
+  user_id                  String
+  apply_task_id             String
+  external_agent_run_id     String?
+  attempt_key               String
+  engine                    String
+  kind                      String
+  semantic_locator          Json
+  current_origin            String
+  expected_dom_fingerprint  String
+  field_ref                 String?
+  purpose                   String
+  evidence_hash             String
+  risk_class                String
+  status                    String    @default("PROPOSED") // PROPOSED | ALLOWED | DENIED | HOST_HANDLED | EXECUTED | FAILED | STALE
+  worker_id                 String
+  lease_id                  String
+  fence_token_hash          String
+  fence_generation          Int
+  cancel_epoch              Int
+  expires_at                DateTime
+  created_at                DateTime  @default(now())
+  updated_at                DateTime  @updatedAt
+
+  @@unique([user_id, attempt_key, evidence_hash])
+  @@index([user_id, apply_task_id, status])
+}
+
+model BrowserActionReceipt {
+  id                 String   @id @default(uuid())
+  user_id            String
+  proposal_id        String
+  decision           String // ALLOW | DENY | HOST_HANDLED
+  execution_status   String
+  resulting_origin   String?
+  dom_fingerprint    String?
+  progress_hash      String?
+  evidence_hash      String
+  error_code         String?
+  executed_at        DateTime @default(now())
+
+  @@unique([user_id, proposal_id])
+  @@index([user_id, executed_at])
+}
+
+model ModelCallAttempt {
+  id                    String    @id @default(uuid())
+  user_id               String
+  run_id                String
+  call_attempt_key      String
+  task_kind             String
+  model                 String
+  provider              String    @default("openrouter")
+  status                String    @default("RESERVED") // RESERVED | DISPATCHED | RECONCILED | UNKNOWN_COST | BLOCKED
+  reservation_id        String?
+  reserved_usd          Float
+  actual_usd            Float?
+  provider_request_id   String?
+  provider_reported_model String?
+  input_tokens          Int       @default(0)
+  output_tokens         Int       @default(0)
+  dispatched_at         DateTime?
+  reconciled_at         DateTime?
+  error_code            String?
+  created_at            DateTime  @default(now())
+  updated_at            DateTime  @updatedAt
+
+  @@unique([user_id, call_attempt_key])
+  @@index([user_id, status, created_at])
+  @@index([run_id])
+}
+
+model CandidateFactRevision {
+  id          String    @id @default(uuid())
+  user_id     String
+  fact_id     String
+  revision    Int
+  key         String
+  value       Json?
+  ciphertext  String?
+  scope       String    @default("GLOBAL")
+  scope_key   String    @default("")
+  status      String    @default("PROPOSED") // PROPOSED | VERIFIED | CONFLICT | SUPERSEDED | REVOKED
+  source      String
+  confidence  Float     @default(0.5)
+  sensitivity String    @default("NORMAL")
+  signature   String
+  use_count   Int       @default(0)
+  last_used_at DateTime?
+  valid_from  DateTime  @default(now())
+  valid_to    DateTime?
+  created_at  DateTime  @default(now())
+
+  @@unique([user_id, fact_id, revision])
+  @@unique([user_id, signature])
+  @@index([user_id, key, status])
+}
+
+model CandidateAnswerRevision {
+  id                 String    @id @default(uuid())
+  user_id            String
+  answer_id          String
+  revision           Int
+  key                String
+  canonical_question String
+  answer              Json?
+  ciphertext          String?
+  scope               String    @default("GLOBAL")
+  scope_key           String    @default("")
+  status              String    @default("PROPOSED")
+  source              String
+  confidence          Float     @default(0.5)
+  sensitivity         String    @default("NORMAL")
+  signature           String
+  use_count           Int       @default(0)
+  last_used_at        DateTime?
+  valid_from          DateTime  @default(now())
+  valid_to            DateTime?
+  created_at          DateTime  @default(now())
+
+  @@unique([user_id, answer_id, revision])
+  @@unique([user_id, signature])
+  @@index([user_id, key, status])
+}
+
+model ApplicationFieldAudit {
+  id                 String   @id @default(uuid())
+  user_id            String
+  job_id             String
+  apply_task_id       String
+  attempt_key         String
+  field_fingerprint   String
+  field_label         String
+  display_value       String?
+  encrypted_value     String?
+  answer_hash         String
+  fact_revision_id    String?
+  answer_revision_id  String?
+  sensitivity         String  @default("NORMAL")
+  action              String
+  worker_id           String
+  fence_generation    Int
+  occurred_at         DateTime @default(now())
+
+  @@unique([user_id, apply_task_id, attempt_key, field_fingerprint])
+  @@index([user_id, job_id, occurred_at])
+}
+
+model ApplicationArtifactAudit {
+  id                    String   @id @default(uuid())
+  user_id               String
+  job_id                String
+  apply_task_id          String?
+  kind                   String // ORIGINAL_CV | TAILORED_CV | COVER_LETTER
+  content_hash           String
+  job_content_hash       String
+  profile_snapshot_id    String?
+  model                  String?
+  prompt_version         String?
+  claim_to_fact          Json
+  content                String?
+  encrypted_content      String?
+  created_at             DateTime @default(now())
+
+  @@unique([user_id, job_id, kind, content_hash])
+  @@index([user_id, job_id, created_at])
+}
+
+model PortalAccountEvent {
+  id               String   @id @default(uuid())
+  user_id          String
+  job_id           String?
+  apply_task_id     String?
+  origin            String
+  account_email     String?
+  event_type        String
+  status            String
+  terms_url         String?
+  terms_hash        String?
+  evidence_hash     String?
+  occurred_at       DateTime @default(now())
+
+  @@index([user_id, origin, occurred_at])
+  @@index([user_id, job_id])
+}
+
+model ApplicationReport {
+  id              String   @id @default(uuid())
+  user_id         String
+  job_id          String
+  apply_task_id    String?
+  report_key       String
+  version          Int      @default(1)
+  outcome          String
+  verified         Boolean  @default(false)
+  report_hash      String
+  report           Json
+  created_at       DateTime @default(now())
+
+  @@unique([user_id, report_key])
+  @@index([user_id, job_id, created_at])
+}
+
+model JobSourceConfig {
+  id               String    @id @default(uuid())
+  user_id          String
+  source            String
+  display_name      String
+  base_url          String?
+  board_identifier  String?
+  enabled           Boolean   @default(true)
+  verified_origin   String?
+  config_hash       String
+  last_health       String    @default("UNKNOWN")
+  last_checked_at   DateTime?
+  created_at        DateTime  @default(now())
+  updated_at        DateTime  @updatedAt
+
+  @@unique([user_id, source, config_hash])
+  @@index([user_id, enabled, source])
 }
 
 // Leased AI work. Scoring, strategy and drafting no longer depend on a browser

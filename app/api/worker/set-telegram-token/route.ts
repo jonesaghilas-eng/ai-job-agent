@@ -6,9 +6,8 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 /**
- * Operator-only: store the Telegram bot token in the DB (encrypted) so the app can
- * use it without a redeploy/env change. Worker-secret protected. Rotate anytime by
- * posting a new token (the old row is replaced).
+ * Operator-only: store the Telegram bot token in macOS Keychain. SQLite receives
+ * metadata only. Worker-secret protected.
  */
 export async function POST(req: Request) {
   const unauthorized = checkWorkerAuth(req);

@@ -50,6 +50,45 @@ function transactionBody(source) {
   return lines.join('\n');
 }
 
+/**
+ * SQLite has no portable `ADD COLUMN IF NOT EXISTS`. A few Nexus releases used
+ * `prisma db push` during beta development, so an installed database can
+ * already contain a column that a clean checkout still needs to create.
+ *
+ * Migration files may therefore declare an idempotent preflight directive:
+ *   -- nexus:add-column User google_sub TEXT
+ *
+ * The runner inspects the live schema and injects the required ALTER statement
+ * into the same transaction as the migration and ledger insert. Existing
+ * columns are left untouched; missing columns remain reproducible in fresh
+ * test and release databases.
+ */
+function expandAddColumnDirectives(source, migrationName) {
+  const statements = [];
+  for (const line of source.replaceAll('\r\n', '\n').split('\n')) {
+    const match = /^\s*--\s*nexus:add-column\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s+(.+?)\s*$/.exec(line);
+    if (!match) continue;
+    const [, table, column, definition] = match;
+    const tableExists = execute(
+      `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=${quote(table)};`,
+      `inspect table ${table} for ${migrationName}`,
+    ) === '1';
+    if (!tableExists) {
+      throw new Error(`${migrationName}: nexus:add-column references missing table ${table}`);
+    }
+    const columns = new Set(
+      execute(`PRAGMA table_info("${table}");`, `inspect ${table} columns for ${migrationName}`)
+        .split('\n')
+        .filter(Boolean)
+        .map((row) => row.split('|')[1]),
+    );
+    if (!columns.has(column)) {
+      statements.push(`ALTER TABLE "${table}" ADD COLUMN "${column}" ${definition};`);
+    }
+  }
+  return statements.length > 0 ? `${statements.join('\n')}\n${source}` : source;
+}
+
 fs.mkdirSync(path.dirname(databasePath), { recursive: true, mode: 0o700 });
 if (!fs.existsSync(databasePath)) fs.closeSync(fs.openSync(databasePath, 'wx', 0o600));
 
@@ -153,7 +192,10 @@ COMMIT;
     continue;
   }
 
-  let body = transactionBody(source);
+  // Strip a migration-owned BEGIN/COMMIT before prepending generated ALTER
+  // statements; otherwise the prepended statements make transactionBody think
+  // the migration contains meaningful work outside its transaction wrapper.
+  let body = expandAddColumnDirectives(transactionBody(source), name);
   let foreignKeysOff = false;
   if (/^\s*PRAGMA\s+foreign_keys\s*=\s*OFF\s*;/im.test(body)) {
     foreignKeysOff = true;

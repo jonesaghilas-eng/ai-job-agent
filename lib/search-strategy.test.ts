@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DEFAULT_PREFERENCES, type Preferences } from './preferences';
-import { buildDeterministicSearchPlan, evaluateSourceJob } from './search-strategy';
+import { DEFAULT_PREFERENCES, parsePreferences, type Preferences } from './preferences';
+import { buildDeterministicSearchPlan, evaluateSourceJob, sourceLevelFilter } from './search-strategy';
 
 function preferences(patch: Partial<Preferences>): Preferences {
   return { ...DEFAULT_PREFERENCES, ...patch };
@@ -46,4 +46,35 @@ test('does not hard-ban a category unless the user explicitly configured it', ()
 
   const explicit = preferences({ queries: ['säljare'], exclude_keywords: ['telefonförsäljning'] });
   assert.equal(evaluateSourceJob(explicit, buildDeterministicSearchPlan(explicit), job, true).allow, false);
+});
+
+test('the real Fetch prefilter removes only unambiguous low-quality sales funnels before model spend', () => {
+  const prefs = preferences({ queries: ['säljare'] });
+  const allow = sourceLevelFilter(prefs);
+  assert.equal(allow({
+    title: 'Telefonförsäljare - 100% provision',
+    company: 'Volymrekrytering AB',
+    description: 'Ren provision och kalla samtal hela dagen.',
+    url: 'https://example.test/phone',
+    canonicalUrl: 'https://example.test/phone',
+    location: 'Stockholm',
+    applyMethod: 'FORM',
+    applyTarget: 'https://example.test/apply',
+    source: 'platsbanken',
+  }), false);
+  assert.equal(allow({
+    title: 'Butikssäljare hemelektronik',
+    company: 'Power',
+    description: 'Konkret butiksroll med fast lön, kundrådgivning, tydliga arbetstider och utvecklingsmöjligheter.',
+    url: 'https://example.test/retail',
+    canonicalUrl: 'https://example.test/retail',
+    location: 'Stockholm',
+    applyMethod: 'FORM',
+    applyTarget: 'https://example.test/apply',
+    source: 'platsbanken',
+  }), true);
+});
+
+test('legacy profiles never become autonomy-enabled by omission', () => {
+  assert.equal(parsePreferences(JSON.stringify({ queries: ['säljare'] })).autonomy_enabled, false);
 });

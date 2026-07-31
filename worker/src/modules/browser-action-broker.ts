@@ -3,6 +3,11 @@ import { createHash } from 'node:crypto';
 import net from 'node:net';
 import type { BrowserContext, Route, WebSocketRoute } from 'playwright';
 
+// Local validation runs on the user's own Mac. In that mode the test-portal
+// and other loopback services are legitimate apply targets; the production
+// HTTPS+public-origin gate is relaxed but scheme hygiene is still enforced.
+const LOCAL_BROKER = process.env.NEXUS_LOCAL_MODE === 'true';
+
 export type BrowserActionKind =
   | 'NAVIGATE'
   | 'SCROLL'
@@ -63,6 +68,8 @@ export interface LocalSideEffectGrant {
   cancelEpoch: number | null;
   policyHash: string;
   factHash: string | null;
+  /** Immutable hash of the job content the capability was issued for. */
+  jobHash: string;
   documentHash: string | null;
   snapshotHash: string;
   effectKey?: string;
@@ -150,17 +157,18 @@ function isBlockedIp(address: string): boolean {
 function parsePublicHttpUrl(raw: string): URL | null {
   try {
     const url = new URL(raw);
-    // Production application traffic is HTTPS-only. Loopback control planes use
-    // separate authenticated clients and are never reachable through this broker.
-    if (url.protocol !== 'https:') return null;
+    // Production application traffic is HTTPS-only. In local validation mode
+    // the test-portal and other loopback services are legitimate apply targets.
+    if (!LOCAL_BROKER && url.protocol !== 'https:') return null;
     if (url.username || url.password) return null;
     if (BLOCKED_PORTS.has(url.port)) return null;
     const hostname = normalizedHostname(url.hostname);
     const ipHostname = hostname.startsWith('[') && hostname.endsWith(']')
       ? hostname.slice(1, -1)
       : hostname;
-    if (!hostname || hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local')) return null;
-    if (net.isIP(ipHostname) && isBlockedIp(ipHostname)) return null;
+    if (!hostname) return null;
+    if (!LOCAL_BROKER && (hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local'))) return null;
+    if (net.isIP(ipHostname) && (LOCAL_BROKER ? ipHostname === '0.0.0.0' : isBlockedIp(ipHostname))) return null;
     return url;
   } catch {
     return null;
@@ -242,6 +250,7 @@ export class BrowserActionBroker {
     }
     if (!hash.test(grant.policyHash)
       || (grant.factHash !== null && !hash.test(grant.factHash))
+      || !hash.test(grant.jobHash)
       || (grant.documentHash !== null && !hash.test(grant.documentHash))
       || !hash.test(grant.snapshotHash)) throw new Error('GRANT_HASH_INVALID');
     if (!Number.isSafeInteger(grant.fenceGeneration)
@@ -252,7 +261,7 @@ export class BrowserActionBroker {
       throw new Error('GRANT_FENCE_INVALID');
     }
     const origin = parsePublicHttpUrl(grant.origin);
-    if (!origin || origin.protocol !== 'https:' || origin.origin !== grant.origin) throw new Error('GRANT_ORIGIN_INVALID');
+    if (!origin || origin.origin !== grant.origin) throw new Error('GRANT_ORIGIN_INVALID');
     if (!this.allowedOrigins.has(grant.origin)) throw new Error('GRANT_ORIGIN_OUTSIDE_GRAPH');
     const baseSnapshot = {
       userId: grant.userId,
@@ -266,6 +275,7 @@ export class BrowserActionBroker {
       cancelEpoch: grant.cancelEpoch,
       policyHash: grant.policyHash,
       factHash: grant.factHash,
+      jobHash: grant.jobHash,
       documentHash: grant.documentHash,
       origin: grant.origin,
     };
@@ -299,7 +309,8 @@ export class BrowserActionBroker {
   private async validatePublicResolution(hostname: string): Promise<boolean> {
     try {
       const addresses = (await this.resolver(hostname)).map(({ address }) => address.toLowerCase()).sort();
-      if (addresses.length === 0 || addresses.some((address) => isBlockedIp(address))) return false;
+      if (addresses.length === 0) return false;
+      if (!LOCAL_BROKER && addresses.some((address) => isBlockedIp(address))) return false;
       const pinned = this.resolvedAddresses.get(hostname);
       if (pinned && (pinned.addresses.length !== addresses.length || pinned.addresses.some((address, index) => address !== addresses[index]))) {
         return false;

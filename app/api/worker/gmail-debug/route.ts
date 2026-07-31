@@ -2,6 +2,8 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { accessTokenFor } from '@/lib/apply/gmail';
 import { checkWorkerAuth } from '@/lib/worker-auth';
+import { gmailCredentialFor } from '@/lib/gmail-credentials';
+import { runAsOperator } from '@/lib/tenant';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -24,15 +26,16 @@ export async function GET(req: Request) {
 
   const user = await prisma.user.findFirst({
     where: { OR: [{ email }, { gmail_email: email }] },
-    select: { id: true, email: true, gmail_email: true, gmail_refresh_token: true },
+    select: { id: true, google_sub: true, email: true, gmail_email: true, gmail_refresh_token: true },
   });
 
-  if (!user?.gmail_refresh_token) {
+  const credential = user ? await runAsOperator(() => gmailCredentialFor(user)) : null;
+  if (!user || !credential) {
     return NextResponse.json({ success: true, user: user ?? null, connected: false });
   }
 
   try {
-    const accessToken = await accessTokenFor(user.gmail_refresh_token);
+    const accessToken = await accessTokenFor(credential.refreshToken);
     const tokenInfo = await fetch(`https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`);
     const tokenText = await tokenInfo.text();
     const tokenJson = (() => {

@@ -9,6 +9,8 @@ import { LOCAL_MODE } from '@/lib/local-mode';
 import { withUser } from '@/lib/with-tenant';
 import { heartbeatState } from '@/lib/ops/heartbeats';
 import { runtimeConfig } from '@/lib/runtime-config';
+import { gmailCredentialFor } from '@/lib/gmail-credentials';
+import { localSkyvernPid } from '@/lib/skyvern-pid';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -47,8 +49,8 @@ async function containerStats() {
 async function localSkyvernProcess() {
   const pidFile = path.join(process.env.NEXUS_STATE_DIR || path.join(os.homedir(), '.nexus-data'), 'skyvern.pid');
   try {
-    const pid = Number(await fs.promises.readFile(pidFile, 'utf8'));
-    if (!Number.isInteger(pid) || pid <= 1) return null;
+    const pid = localSkyvernPid(await fs.promises.readFile(pidFile, 'utf8'));
+    if (!pid) return null;
     process.kill(pid, 0);
     const { stdout } = await exec('/bin/ps', ['-o', 'rss=', '-p', String(pid)], { timeout: 3000 });
     const rssBytes = Math.max(0, Number(stdout.trim()) || 0) * 1024;
@@ -63,6 +65,8 @@ export async function GET() {
   return withUser(async (user) => {
     const config = runtimeConfig();
     const stateDir = process.env.NEXUS_STATE_DIR || path.join(os.homedir(), '.nexus-data');
+    const paused = fs.existsSync(path.join(stateDir, 'paused'));
+    const draining = fs.existsSync(path.join(stateDir, 'draining'));
     const [stats, skyvernProcess, browserBytes, counts, heartbeats] = await Promise.all([
       containerStats(),
       localSkyvernProcess(),
@@ -102,8 +106,24 @@ export async function GET() {
     const telegram = service('telegram');
     const gmail = service('gmail');
     const legacySkyvern = stats.find((row) => row.name === 'skyvern-local-skyvern-1');
+    const workerHealthy = worker.status === 'HEALTHY' && worker.fresh;
+    const executionState = paused ? 'PAUSED' : draining ? 'DRAINING' : workerHealthy ? 'READY' : 'ATTENTION';
+    const gmailConnected = Boolean(await gmailCredentialFor(user));
     return NextResponse.json({
       success: true,
+      status: {
+        controlPlane: { state: 'READY', label: 'Appen är redo' },
+        executionPlane: {
+          state: executionState,
+          label: paused ? 'Autonom drift pausad' : draining ? 'Arbete dräneras' : workerHealthy ? 'Automation redo' : 'Automation behöver kontroll',
+          paused,
+          draining,
+        },
+        integrations: {
+          state: telegram.status === 'HEALTHY' || gmail.status === 'HEALTHY' ? 'PARTIAL' : 'OPTIONAL',
+          label: 'Integrationer är valfria för kontrollplanet',
+        },
+      },
       runtime: {
         mode: config.mode,
         releaseId: config.releaseId,
@@ -134,7 +154,7 @@ export async function GET() {
         gmailOAuth: process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET ? 'configured' : 'missing',
         gmail: {
           ...gmail,
-          connected: Boolean(user.gmail_refresh_token),
+          connected: gmailConnected,
           email: user.gmail_email,
           lastSweepAt: user.gmail_last_sweep_at,
         },

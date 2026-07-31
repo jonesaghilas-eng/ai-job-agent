@@ -8,7 +8,7 @@
 import type { Page } from 'playwright';
 import type { QueueItem, StageReport, FilledField, MissingField, Session, SkyvernFallbackResult } from './types.js';
 import { api } from './api-client.js';
-import { report, reportTask, reportSkipped, deadLetter, capture } from './reporter.js';
+import { report, reportTask, deadLetter, capture } from './reporter.js';
 import { sleep, pageRoots } from './browser-session.js';
 import {
   bodyText,
@@ -26,9 +26,8 @@ import {
 } from './form-filler.js';
 import { findAction } from './form-extractor.js';
 import { canCreatePortalAccount } from './autonomy-policy.js';
-import { providerForUrl, normalizeApplyUrl, isJobClosedText } from './url-utils.js';
+import { providerForUrl } from './url-utils.js';
 import { isHardVerificationBlockerText, continueWithInboxVerification, fillInboxCode } from './verification.js';
-import { runLocalStagehandOwnedPreparation } from './stagehand.js';
 import type { BrowserActionBroker, LocalSideEffectGrant } from './browser-action-broker.js';
 import { acquireHostSideEffectGrant, completeHostSideEffectGrant, issueHostSideEffectGrant } from './side-effect-grants.js';
 import { acceptRequiredPortalTerms } from './terms-handler.js';
@@ -434,13 +433,11 @@ export async function clickSubmit(
   if (authorizeDispatch && !(await authorizeDispatch().catch(() => false))) {
     return { clicked: false, strategy: 'authority_lost_before_dispatch' };
   }
-  // This is the sole dispatch attempt. A navigation can destroy the execution
-  // context before Playwright acknowledges the return value; do not interpret
-  // that as permission to try a second element.
-  await candidate.evaluate((element) => {
-    (element as HTMLElement).click();
-    return true;
-  }).catch(() => {});
+  // This is the sole dispatch attempt. A real pointer click on the concrete
+  // submit control is more reliable than a programmatic click() because some
+  // forms only submit on trusted pointer events; navigation tearing the
+  // execution context is expected and must not trigger a second attempt.
+  await candidate.click({ timeout: 5000 }).catch(() => {});
   return { clicked: true, strategy: 'single_application_control_dispatch' };
 }
 
@@ -643,79 +640,15 @@ export async function softEscalate(args: {
     });
     return;
   }
-  // CAPTCHA phases stay IN the retry chain. Only identity walls (BankID,
-  // missing truthful facts, email verification) bypass the engines.
+  // Stagehand is invoked only through the leased Playwright session during the
+  // normal form loop. It must never spin up its own fallback browser here: a
+  // second session would break the action/fence boundary. Skyvern can now be
+  // asked for a broker-intercepted prepare pass after that session is stopped.
   if (!/BANKID|MISSING_TRUTHFUL|EMAIL_|SUBMIT_CONFIRMATION_REQUIRED/i.test(args.phase)) {
-    const stagehandOwned = await runLocalStagehandOwnedPreparation({
-      item: args.item,
-      provider: args.provider,
-      stageReport: args.stageReport,
-      reason: `${args.phase}: ${args.reason}`,
-      session: args.session,
-    });
-    if (/UNKNOWN_EXTERNAL_STATE/i.test(stagehandOwned.reason ?? '')) {
-      await reportTask(args.item, 'SUBMIT_UNVERIFIED', 'UNKNOWN_EXTERNAL_STATE', {
-        provider: args.provider,
-        stageReport: args.stageReport,
-        lastError: stagehandOwned.reason,
-      });
-      await report(args.item.jobKey, 'Stagehand kunde inte bekräftas stoppad', 'Browserprofilen är karantänsatt och Skyvern startas inte.');
-      return;
-    }
-    if (stagehandOwned.submitted) return;
-    // Duplicate-apply guard: if Stagehand already CLICKED a submit without a
-    // verified failure, the application may have landed — never launch another
-    // full-apply engine on the same job. Mark unverified and stop.
-    if (stagehandOwned.clickedSubmit) {
-      await api('/api/worker/unverified-submission', {
-        method: 'POST',
-        body: JSON.stringify({
-          jobKey: args.item.jobKey,
-          externalRef: normalizeApplyUrl(args.item.applyUrl),
-          reason: stagehandOwned.reason ?? 'local Stagehand clicked submit but no portal confirmation was detected',
-        }),
-      }).catch(() => {});
-      await reportTask(args.item, 'SUBMIT_UNVERIFIED', 'LOCAL_STAGEHAND_SUBMIT_UNVERIFIED', {
-        provider: args.provider,
-        stageReport: args.stageReport,
-        lastError: stagehandOwned.reason ?? 'local Stagehand clicked submit but no portal confirmation was detected',
-      });
-      await report(args.item.jobKey, 'Lokal Stagehand klickade submit men verifierade inte', 'Stoppar agentkedjan för att undvika dubbelansökan.');
-      return;
-    }
-    if (stagehandOwned.attempted) {
-      await report(
-        args.item.jobKey,
-        'Lokal Stagehand gav tillbaka kontrollen',
-        stagehandOwned.reason ?? 'Fortsätter med normal retry/diagnostik.',
-      );
-    }
-    if (isJobClosedText(stagehandOwned.reason)) {
-      const detail = stagehandOwned.reason ?? 'Portalen säger att jobbet är stängt eller tillsatt.';
-      await report(args.item.jobKey, 'Jobbet är stängt — autopilot går vidare', detail);
-      await reportSkipped(args.item.jobKey, 'JOB_CLOSED', detail);
-      await reportTask(args.item, 'SKIPPED', 'JOB_CLOSED', {
-        provider: args.provider,
-        stageReport: args.stageReport,
-        lastError: 'job_closed_not_accepting_applications',
-      });
-      return;
-    }
-    if (isHardVerificationBlockerText(stagehandOwned.reason)) {
-      await stopForHardVerificationBlocker({
-        item: args.item,
-        page: args.page,
-        provider: args.provider,
-        stageReport: args.stageReport,
-        reason: stagehandOwned.reason ?? args.reason,
-        phase: 'EMAIL_OR_HUMAN_VERIFICATION_REQUIRED',
-      });
-      return;
-    }
     const skyvern = await args.runSkyvern?.({
       provider: args.provider,
       stageReport: args.stageReport,
-      reason: `${args.phase}: ${stagehandOwned.reason || args.reason}`,
+      reason: `${args.phase}: ${args.reason}`,
     });
     if (skyvern?.submitted) return;
     if (skyvern?.clickedSubmit) return;

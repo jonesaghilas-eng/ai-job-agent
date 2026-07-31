@@ -164,6 +164,10 @@ async function preauthorizeBrowserJobs(
       return {
         job_key: job.id,
         kind: WaitpointKind.CONFIRM_SUBMIT,
+        reason_code: WaitpointKind.CONFIRM_SUBMIT,
+        scope_type: 'JOB',
+        scope_key: job.id,
+        resource_hash: '',
         status: autoSubmit ? 'RESOLVED' : 'OPEN',
         resolution: autoSubmit ? { confirmed: true, mode: 'full_autopilot_run' } : undefined,
         resolved_at: autoSubmit ? new Date() : undefined,
@@ -191,8 +195,8 @@ export async function createApplyRun(args: {
 }) {
   const maxJobs = Math.min(Math.max(args.maxJobs ?? 100, 1), 100);
   const where = args.jobIds?.length
-    ? { id: { in: args.jobIds }, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED', 'SUBMIT_UNVERIFIED'] } }
-    : { status: { in: ['DRAFTED', 'SCORED', 'RANKED', 'FAILED'] } };
+    ? { user_id: args.user.id, id: { in: args.jobIds }, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED', 'SUBMIT_UNVERIFIED'] } }
+    : { user_id: args.user.id, status: { in: ['DRAFTED', 'SCORED', 'RANKED', 'FAILED'] } };
 
   const jobs = await prisma.job.findMany({
     where,
@@ -239,7 +243,7 @@ export async function createApplyRun(args: {
       // SQLite serializes writers; the partial unique index installed by the
       // local migration is the final cross-command duplicate guard.
       const existing = await tx.applyTask.findFirst({
-        where: { job_id: job.id, status: { in: ACTIVE_OR_UNCERTAIN_TASK_STATUSES } },
+        where: { user_id: args.user.id, job_id: job.id, status: { in: ACTIVE_OR_UNCERTAIN_TASK_STATUSES } },
         select: { id: true },
       });
       if (existing) continue;

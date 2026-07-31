@@ -5,6 +5,7 @@ import { withJobOwner } from '@/lib/worker-scope';
 import { findInboxVerification } from '@/lib/apply/gmail-verification';
 import { GmailSendError } from '@/lib/apply/gmail';
 import { logger } from '@/lib/logger';
+import { gmailCredentialFor } from '@/lib/gmail-credentials';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -26,14 +27,14 @@ export async function POST(req: Request) {
       const [user, job] = await Promise.all([
         prisma.user.findUnique({
           where: { id: userId },
-          select: { gmail_refresh_token: true, email: true, gmail_email: true },
+          select: { id: true, google_sub: true, gmail_refresh_token: true, email: true, gmail_email: true },
         }),
         prisma.job.findUnique({
           where: { id: body.jobKey },
           select: { title: true, company: true, apply_target: true, url: true },
         }),
       ]);
-      if (!user?.gmail_refresh_token) {
+      if (!user || !(await gmailCredentialFor(user))) {
         return { found: false as const, reason: 'gmail_not_connected' };
       }
       return await findInboxVerification(user, {

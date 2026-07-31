@@ -1,22 +1,38 @@
 import { execSync } from 'node:child_process';
 import os from 'node:os';
-import { prisma } from '../lib/db';
-import { createApplyRun } from '../lib/apply/run';
-import { mapFormFields } from '../lib/forms';
-import { budgetStatus } from '../lib/budget';
-import { encryptSecret, maskSecret } from '../lib/crypto';
-import { runWithTenant } from '../lib/tenant';
 import type { FormField } from '../lib/forms';
 import { requireLiveDatabaseTestOptIn } from './live-db-test-guard';
 
 const _REPO_ROOT = '/Users/zina/ai-job-agent';
 void _REPO_ROOT;
-const DB_URL = `file:${os.homedir()}/.nexus-data/nexus-v3.db`;
+const DB_URL = process.env.DATABASE_URL ?? `file:${os.homedir()}/.nexus-data/nexus-v3.db`;
 
 requireLiveDatabaseTestOptIn('test-budget-killswitch', DB_URL);
+if (process.env.NEXUS_ALLOW_PAID_MODEL_TESTS !== 'true') {
+  throw new Error('test-budget-killswitch requires NEXUS_ALLOW_PAID_MODEL_TESTS=true');
+}
 process.env.DATABASE_URL = DB_URL;
 process.env.NEXUS_RUN_USD_CAP = '0.00005';
 process.env.NEXUS_DAY_USD_CAP = '0.00005';
+
+// The intentionally live model-cost probe must not initialize Prisma or
+// encryption helpers before the explicit database opt-in has been checked.
+let prisma: typeof import('../lib/db').prisma;
+let createApplyRun: typeof import('../lib/apply/run').createApplyRun;
+let mapFormFields: typeof import('../lib/forms').mapFormFields;
+let budgetStatus: typeof import('../lib/budget').budgetStatus;
+let encryptSecret: typeof import('../lib/crypto').encryptSecret;
+let maskSecret: typeof import('../lib/crypto').maskSecret;
+let runWithTenant: typeof import('../lib/tenant').runWithTenant;
+
+async function loadBudgetProbeDependencies() {
+  ({ prisma } = await import('../lib/db'));
+  ({ createApplyRun } = await import('../lib/apply/run'));
+  ({ mapFormFields } = await import('../lib/forms'));
+  ({ budgetStatus } = await import('../lib/budget'));
+  ({ encryptSecret, maskSecret } = await import('../lib/crypto'));
+  ({ runWithTenant } = await import('../lib/tenant'));
+}
 
 function loadKeychainSecrets() {
   const service = 'com.nexus.desktop.secret';
@@ -70,6 +86,7 @@ async function cleanup(keyId: string | null, runId: string, jobId: string, userI
 
 async function main() {
   loadKeychainSecrets();
+  await loadBudgetProbeDependencies();
 
   const user = await prisma.user.findUnique({ where: { email: 'test@example.com' } });
   if (!user) throw new Error('Test user not found');

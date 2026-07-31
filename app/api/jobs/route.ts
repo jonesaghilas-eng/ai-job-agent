@@ -12,13 +12,24 @@ export async function GET(req: Request) {
       const url = new URL(req.url);
       const take = Math.min(Math.max(Number(url.searchParams.get('take') ?? DEFAULT_TAKE), 1), MAX_TAKE);
       const skip = Math.max(Number(url.searchParams.get('skip') ?? 0), 0);
+      const applicationsOnly = url.searchParams.get('scope') === 'applications';
+      const applicationJobIds = applicationsOnly
+        ? new Set((await Promise.all([
+            prisma.application.findMany({ where: { user_id: user.id }, select: { job_id: true } }),
+            prisma.applyTask.findMany({ where: { user_id: user.id }, select: { job_id: true } }),
+            prisma.submissionIntent.findMany({ where: { user_id: user.id }, select: { job_key: true } }),
+          ])).flatMap((rows) => rows.map((row) => 'job_id' in row ? row.job_id : row.job_key)))
+        : null;
+      const jobWhere = applicationsOnly
+        ? { user_id: user.id, id: { in: [...(applicationJobIds ?? new Set<string>())] } }
+        : { user_id: user.id };
 
       // Only select columns needed for the list view — full `description` is
       // fetched on demand by the job drawer. This keeps the payload small
       // (was 3.3MB with 954 jobs, now ~200KB).
       const [jobs, total] = await Promise.all([
         prisma.job.findMany({
-          where: { user_id: user.id },
+          where: jobWhere,
           select: {
             id: true,
             user_id: true,
@@ -43,11 +54,11 @@ export async function GET(req: Request) {
           skip,
           take,
         }),
-        prisma.job.count({ where: { user_id: user.id } }),
+        prisma.job.count({ where: jobWhere }),
       ]);
 
       const jobKeys = jobs.map((job) => job.id);
-      const [latestErrors, recentEvents, latestReports, verifiedTasks, verifiedIntents, verifiedEvents] = await Promise.all([
+      const [latestErrors, recentEvents, latestReports, verifiedTasks, verifiedIntents] = await Promise.all([
         prisma.jobEvent.findMany({
           where: { user_id: user.id, job_key: { in: jobKeys }, type: 'ERROR' },
           orderBy: [{ job_key: 'asc' }, { occurred_at: 'desc' }],
@@ -74,23 +85,10 @@ export async function GET(req: Request) {
           where: { job_key: { in: jobKeys }, status: 'VERIFIED' },
           select: { job_key: true },
         }),
-        prisma.jobEvent.findMany({
-          where: {
-            job_key: { in: jobKeys },
-            OR: [
-              { type: 'SUBMITTED' },
-              { source: 'gmail-confirmation' },
-            ],
-          },
-          orderBy: [{ job_key: 'asc' }, { occurred_at: 'desc' }],
-          distinct: ['job_key'],
-          select: { job_key: true },
-        }),
       ]);
       const verifiedJobKeys = new Set([
         ...verifiedTasks.map((task) => task.job_id),
         ...verifiedIntents.map((intent) => intent.job_key),
-        ...verifiedEvents.map((event) => event.job_key),
       ]);
       const recentByJob = new Map<string, typeof recentEvents>();
       for (const event of recentEvents) {

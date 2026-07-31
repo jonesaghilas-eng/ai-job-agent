@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
-import { execSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { execFileSync, execSync } from 'node:child_process';
+import { cpSync, mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -322,19 +322,28 @@ test('upgrade revokes implicit side-effect consents and requires explicit re-opt
 test('apply-local-migrations is safe against SQL injection in migration filenames', () => {
   const tmp = mkdtempSync(path.join(tmpdir(), 'nexus-mig-sqli-'));
   const dbPath = path.join(tmp, 'nexus-v3.db');
-  const migrationsDir = path.join(REPO, 'prisma', 'sqlite-migrations');
+  // Never mutate the shared repository migration directory: the Node test
+  // runner executes files concurrently and another migration test may be
+  // reading it at this exact moment.
+  const migrationsDir = path.join(tmp, 'sqlite-migrations');
   const evilFile = path.join(migrationsDir, "999_test'inject.sql");
-  const safeAfter = path.join(migrationsDir, "999_test'inject.sql.bak");
   try {
+    cpSync(path.join(REPO, 'prisma', 'sqlite-migrations'), migrationsDir, { recursive: true });
     writeFileSync(evilFile, 'SELECT 1;');
-    runMigrations(dbPath);
+    execFileSync(process.execPath, [
+      path.join(REPO, 'mac-app', 'apply-sqlite-migrations.mjs'),
+      dbPath,
+      migrationsDir,
+    ], {
+      env: { ...process.env, NEXUS_RELEASE_ID: 'migration-test' },
+      stdio: 'pipe',
+    });
 
     // The injection filename should be recorded as a literal string, not cause an error.
     const recorded = sqlite(dbPath, 'SELECT name FROM "_nexus_local_migrations" WHERE name LIKE "999%" ORDER BY name;');
     assert.strictEqual(recorded, "999_test'inject.sql");
   } finally {
-    if (existsSync(evilFile)) rmSync(evilFile);
-    if (existsSync(safeAfter)) rmSync(safeAfter);
+    rmSync(tmp, { recursive: true, force: true });
   }
 });
 

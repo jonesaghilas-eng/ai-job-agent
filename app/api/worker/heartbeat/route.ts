@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
-import { getCurrentUser } from '@/lib/auth';
 import { checkWorkerAuth } from '@/lib/worker-auth';
-import { runWithTenant } from '@/lib/tenant';
+import { prisma } from '@/lib/db';
+import { runAsOperator, runWithTenant } from '@/lib/tenant';
 import { upsertHeartbeat, type HeartbeatInput } from '@/lib/ops/heartbeats';
 
 export const runtime = 'nodejs';
@@ -14,7 +14,13 @@ export async function POST(req: Request) {
   if (!body?.service || !body.instanceId || !body.status) {
     return NextResponse.json({ success: false, error: 'INVALID_HEARTBEAT' }, { status: 400 });
   }
-  const user = await getCurrentUser();
-  await runWithTenant(user.id, () => upsertHeartbeat(user.id, body));
-  return NextResponse.json({ success: true });
+  // Worker and Telegram are installation services, not browser sessions. Store
+  // one tenant-scoped heartbeat for every available profile so readiness never
+  // depends on whichever person happened to use the UI last.
+  const users = await runAsOperator(() => prisma.user.findMany({
+    where: { is_quarantined: false },
+    select: { id: true },
+  }));
+  await Promise.all(users.map((user) => runWithTenant(user.id, () => upsertHeartbeat(user.id, body))));
+  return NextResponse.json({ success: true, profiles: users.length });
 }

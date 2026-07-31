@@ -2,8 +2,9 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { AutopilotRunType, createAutopilotRun } from '@/lib/autopilot/service';
+import { AutopilotRunType } from '@/lib/autopilot/service';
 import { withUser } from '@/lib/with-tenant';
+import { POST as dispatchCommand } from '@/app/api/v1/commands/route';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -30,25 +31,14 @@ export async function POST(req: Request) {
   if (!parsed.success) {
     return NextResponse.json({ success: false, error: 'Ogiltiga ansökningsinställningar', issues: parsed.error.flatten() }, { status: 400 });
   }
-  return withUser(async (user) => {
-    const active = await prisma.autopilotRun.findFirst({
-      where: {
-        user_id: user.id,
-        run_type: AutopilotRunType.APPLICATION,
-        status: { in: ['PLANNING', 'RUNNING', 'PAUSED'] },
-      },
-      orderBy: { created_at: 'desc' },
-    });
-    if (active) {
-      return NextResponse.json({ success: false, error: 'En aktiv ansökningskörning finns redan', runId: active.id }, { status: 409 });
-    }
-    const run = await createAutopilotRun(user, {
-      ...parsed.data,
-      runType: AutopilotRunType.APPLICATION,
-      deadlineAt: parsed.data.deadlineAt ? new Date(parsed.data.deadlineAt) : undefined,
-    });
-    return NextResponse.json({ success: true, run }, { status: 201 });
-  });
+  return dispatchCommand(new Request(req.url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Idempotency-Key': req.headers.get('idempotency-key') || `compat-application-${crypto.randomUUID()}`,
+    },
+    body: JSON.stringify({ command: 'APPLY', payload: parsed.data }),
+  }));
 }
 
 const listQuerySchema = z.object({

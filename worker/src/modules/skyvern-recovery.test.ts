@@ -1,8 +1,21 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { selectSkyvernAttemptRun } from './skyvern.js';
+import { selectSkyvernAttemptRun, skyvernMemoryReady } from './skyvern.js';
 
 describe('Skyvern uncertain-create recovery', () => {
+  it('blocks Skyvern before process startup when free memory is below the safety floor', () => {
+    assert.equal(skyvernMemoryReady((48 * 1024 * 1024) - 1), false);
+    assert.equal(skyvernMemoryReady(4 * 1024 * 1024 * 1024), true);
+  });
+
+  it('accepts reclaimable macOS memory only above the emergency floor and healthy-pressure threshold', () => {
+    const hardFloor = 48 * 1024 * 1024;
+    if (process.platform === 'darwin') {
+      assert.equal(skyvernMemoryReady(hardFloor - 1, 100), false);
+      assert.equal(skyvernMemoryReady(hardFloor, 39), false);
+      assert.equal(skyvernMemoryReady(hardFloor, 40), true);
+    }
+  });
   const attemptKey = 'a'.repeat(64);
   const exactTitle = `NEXUS_ATTEMPT_${attemptKey}`;
 

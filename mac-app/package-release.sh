@@ -57,6 +57,8 @@ PYTHON_ROOT="$(cd "$(dirname "$PYTHON_EXECUTABLE")/.." && pwd)"
   || fail "Python version mismatch"
 [ "$(node -p "require('$ROOT/worker/node_modules/playwright/package.json').version")" = "$NEXUS_PLAYWRIGHT_VERSION" ] \
   || fail "Playwright version mismatch"
+[ "$(node -p "require('$ROOT/node_modules/playwright/package.json').version")" = "$NEXUS_PLAYWRIGHT_VERSION" ] \
+  || fail "Next/runtime Playwright version mismatch"
 [ "$(node -p "require('$ROOT/worker/node_modules/playwright-core/browsers.json').browsers.find((b) => b.name === 'chromium').revision")" = "$NEXUS_CHROMIUM_REVISION" ] \
   || fail "Chromium revision mismatch"
 
@@ -172,6 +174,16 @@ mkdir -p "$RUNTIME/.next-local/standalone/.next-local"
 ditto "$SOURCE/.next-local/static" "$RUNTIME/.next-local/standalone/.next-local/static"
 [ ! -d "$SOURCE/public" ] || ditto "$SOURCE/public" "$RUNTIME/.next-local/standalone/public"
 
+# Next's file tracer follows Playwright's JavaScript imports but does not retain
+# the package-level browser registry loaded dynamically by coreBundle.js. The
+# server imports Playwright for readiness diagnostics, so a missing registry can
+# make even the control plane fail at startup in the signed app.
+mkdir -p "$RUNTIME/.next-local/standalone/node_modules/playwright-core"
+cp "$SOURCE/node_modules/playwright-core/browsers.json" \
+  "$RUNTIME/.next-local/standalone/node_modules/playwright-core/browsers.json"
+[ -s "$RUNTIME/.next-local/standalone/node_modules/playwright-core/browsers.json" ] \
+  || fail "standalone Playwright browser registry is missing"
+
 # Next records its tracing root in generated server metadata. The field is not
 # used by a production standalone server, but retaining the developer's
 # absolute source path would make the artifact machine-specific.
@@ -204,7 +216,7 @@ runtime_scripts=(
   com.nexus.agent-cron.plist com.nexus.desktop.local.plist
   import-recovery-export.mjs load-keychain-secrets.sh load-release-identity.sh
   migrate-secrets-to-keychain.sh nexus-agent-cron.sh nexus-desktop-service.sh
-  restore-local-data.sh resume-nexus.sh run-local-stack.sh runtime-versions.env setup-local-skyvern.sh
+  restore-local-data.sh resume-nexus.sh run-local-stack.sh runtime-tree-hash.mjs runtime-versions.env setup-local-skyvern.sh
   skyvern-nexus-server.py skyvern-requirements.in skyvern-requirements.lock
   skyvern-sqlite-bootstrap.py
   stop-local-stack.sh upgrade-local-runtime.sh
@@ -422,7 +434,12 @@ sign_nested_code() {
     find "$APP/$RUNTIME_REL" -type f \
       \( -perm -111 -o -name '*.node' -o -name '*.dylib' -o -name '*.so' \) \
       -print | while IFS= read -r candidate; do
-        file "$candidate" | grep -q 'Mach-O' && printf '%s\n' "$candidate"
+        # Most executable files under node_modules are scripts rather than
+        # Mach-O binaries. Treat them as an ordinary non-match so `set -e`
+        # cannot silently stop the signing input stream.
+        if file "$candidate" | grep -q 'Mach-O'; then
+          printf '%s\n' "$candidate"
+        fi
       done | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
   )
 
@@ -493,23 +510,10 @@ cat > "$FINAL_RUNTIME/runtime-manifest.json" <<EOF
 {"formatVersion":2,"commitId":"$BUILD_SHA","dependencyHash":"$DEPENDENCY_HASH","architecture":"$NEXUS_RUNTIME_ARCH","node":{"version":"$NEXUS_NODE_VERSION","sha256":"$NODE_SHA"},"python":{"version":"$NEXUS_PYTHON_VERSION","sha256":"$PYTHON_SHA"},"uv":{"version":"$NEXUS_UV_VERSION","sha256":"$UV_SHA"},"playwright":{"version":"$NEXUS_PLAYWRIGHT_VERSION","chromiumRevision":"$NEXUS_CHROMIUM_REVISION","chromiumVersion":"$NEXUS_CHROMIUM_VERSION","chromiumExecutable":{"path":"$chromium_relative","sha256":"$CHROMIUM_SHA"},"headlessShell":{"path":"$headless_relative","sha256":"$HEADLESS_SHA"},"ffmpeg":{"path":"$ffmpeg_relative","sha256":"$FFMPEG_SHA"}}}
 EOF
 
-# Verify-style runtime tree hash (files + symlinks, sorted, with symlink targets).
-# Computed on the final runtime so it includes the manifest and identity marker.
-RUNTIME_TREE_HASH="$(
-  cd "$FINAL_RUNTIME"
-  find . \( -type f -o -type l \) -print \
-    | LC_ALL=C sort \
-    | while IFS= read -r entry; do
-        relative="${entry#./}"
-        if [ -L "$entry" ]; then
-          printf 'L:%s:%s\n' "$relative" "$(readlink "$entry")"
-        else
-          printf 'F:%s:' "$relative"
-          shasum -a 256 "$entry" | awk '{print $1}'
-        fi
-      done \
-    | shasum -a 256 | awk '{print $1}'
-)"
+# Verify-style runtime tree hash (files + symlinks, sorted, with symlink
+# targets). The helper streams file contents in one Node process rather than
+# spawning a shell process for every package file.
+RUNTIME_TREE_HASH="$(node "$SOURCE/mac-app/runtime-tree-hash.mjs" "$FINAL_RUNTIME")"
 
 cat > "$APP/Contents/Resources/release-manifest.json" <<EOF
 {"formatVersion":1,"commitId":"$BUILD_SHA","schemaVersion":"$NEXUS_SCHEMA_VERSION","schemaHash":"$NEXUS_SCHEMA_HASH","dependencyHash":"$DEPENDENCY_HASH","releaseId":"$NEXUS_RELEASE_ID","configHash":"$NEXUS_CONFIG_HASH","configHashMode":"installation-runtime-bound","runtimeTreeHash":"$RUNTIME_TREE_HASH","playwrightVersion":"$NEXUS_PLAYWRIGHT_VERSION","chromiumRevision":"$NEXUS_CHROMIUM_REVISION"}

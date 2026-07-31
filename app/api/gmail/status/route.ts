@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
 import { accessTokenFor, gmailConfigured } from '@/lib/apply/gmail';
+import { deleteGmailRefreshToken, gmailCredentialFor } from '@/lib/gmail-credentials';
 import { mutatePreferences } from '@/lib/preferences-store';
 import { runWithTenant } from '@/lib/tenant';
 import { upsertHeartbeat } from '@/lib/ops/heartbeats';
@@ -32,17 +33,19 @@ async function reportGmailStatus(
 
 export async function GET() {
   const user = await getCurrentUser();
+  return runWithTenant(user.id, async () => {
   if (!gmailConfigured()) {
     await reportGmailStatus(user.id, 'DEGRADED', false, 'GOOGLE_OAUTH_NOT_CONFIGURED', { configured: false });
     return NextResponse.json({ success: true, configured: false, connected: false, healthy: false });
   }
-  if (!user.gmail_refresh_token) {
+  const credential = await gmailCredentialFor(user);
+  if (!credential) {
     await reportGmailStatus(user.id, 'DEGRADED', false, 'GMAIL_NOT_CONNECTED', { configured: true, connected: false });
     return NextResponse.json({ success: true, configured: true, connected: false, healthy: false });
   }
 
   try {
-    const accessToken = await accessTokenFor(user.gmail_refresh_token);
+    const accessToken = await accessTokenFor(credential.refreshToken);
     const [tokenInfoResponse, profileResponse] = await Promise.all([
       fetch(`https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`, { cache: 'no-store' }),
       fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
@@ -114,11 +117,24 @@ export async function GET() {
       checkedAt: new Date().toISOString(),
     });
   }
+  });
 }
 
 export async function DELETE() {
   const user = await getCurrentUser();
+  return runWithTenant(user.id, async () => {
+  const connections = await prisma.integrationConnection.findMany({
+    where: { user_id: user.id, kind: 'GMAIL' },
+  });
+  for (const connection of connections) {
+    await deleteGmailRefreshToken(connection.keychain_ref).catch(() => {});
+  }
+  await prisma.integrationConnection.updateMany({
+    where: { user_id: user.id, kind: 'GMAIL' },
+    data: { status: 'REVOKED', last_error: 'USER_DISCONNECTED' },
+  });
   await prisma.user.update({ where: { id: user.id }, data: { gmail_refresh_token: null, gmail_email: null } });
   await reportGmailStatus(user.id, 'STOPPED', false, 'GMAIL_DISCONNECTED', { configured: gmailConfigured(), connected: false });
   return NextResponse.json({ success: true });
+  });
 }

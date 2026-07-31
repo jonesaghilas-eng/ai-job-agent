@@ -133,8 +133,12 @@ export interface FieldAnswer {
 }
 
 export interface FilledField {
+  name?: string;
   label: string;
   value: string;
+  sourceKind?: FieldAnswer['sourceKind'];
+  sourceId?: string;
+  canonicalKey?: string;
 }
 
 export interface MissingField {

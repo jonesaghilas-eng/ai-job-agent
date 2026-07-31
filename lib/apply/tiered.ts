@@ -31,8 +31,8 @@ export interface TierResult {
 }
 
 export async function applyTiered(user: User, jobId: string): Promise<TierResult> {
-  const job = await prisma.job.findUnique({
-    where: { id: jobId },
+  const job = await prisma.job.findFirst({
+    where: { id: jobId, user_id: user.id },
     include: { applications: { orderBy: { timestamp: 'desc' }, take: 1 } },
   });
   if (!job) return { status: 'not_found' };
@@ -78,11 +78,11 @@ export async function applyTiered(user: User, jobId: string): Promise<TierResult
   // an email side effect here; the worker isolates it as a per-job waitpoint.
   await prisma.$transaction(async (tx) => {
     await tx.job.updateMany({
-      where: { id: jobId, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED'] } },
+      where: { id: jobId, user_id: user.id, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED'] } },
       data: { status: 'APPROVED' },
     });
     const latest = await tx.application.findFirst({
-      where: { job_id: jobId },
+      where: { user_id: user.id, job_id: jobId },
       orderBy: { timestamp: 'desc' },
       select: { id: true },
     });
@@ -90,11 +90,12 @@ export async function applyTiered(user: User, jobId: string): Promise<TierResult
       await tx.application.update({ where: { id: latest.id }, data: { status: 'APPROVED' } });
     }
     await tx.waitpoint.updateMany({
-      where: { job_key: jobId, kind: WaitpointKind.CONFIRM_SUBMIT, status: 'OPEN' },
+      where: { user_id: user.id, job_key: jobId, kind: WaitpointKind.CONFIRM_SUBMIT, status: 'OPEN' },
       data: { status: 'EXPIRED' },
     });
     await tx.waitpoint.create({
       data: {
+        user_id: user.id,
         job_key: jobId,
         kind: WaitpointKind.CONFIRM_SUBMIT,
         status: 'RESOLVED',

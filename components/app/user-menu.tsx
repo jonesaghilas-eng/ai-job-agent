@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { useRouter } from 'next/navigation';
 
 interface SessionUser {
   name?: string | null;
@@ -9,6 +10,7 @@ interface SessionUser {
 
 /** Sidebar footer: shows the local desktop user. */
 export function UserMenu() {
+  const router = useRouter();
   const [currentUser, setCurrentUser] = useState<SessionUser>({});
 
   useEffect(() => {
@@ -33,7 +35,7 @@ export function UserMenu() {
   const label = currentUser.name || currentUser.email || 'Användare';
 
   return (
-    <div data-slot="user-menu" className="mt-auto flex items-center gap-2 px-2 pt-4">
+    <button type="button" onClick={async () => { await fetch('/api/v1/auth/logout', { method: 'POST' }); router.replace('/signin'); router.refresh(); }} title="Byt profil" data-slot="user-menu" className="mt-auto flex w-full items-center gap-2 rounded-lg px-2 pt-4 text-left hover:opacity-80">
       <span className="grid size-7 shrink-0 place-items-center rounded-full bg-accent text-xs font-medium">
         {label.slice(0, 1).toUpperCase()}
       </span>
@@ -41,6 +43,6 @@ export function UserMenu() {
         <p className="truncate text-sm font-medium">{label}</p>
         {currentUser.email && currentUser.name && <p className="truncate text-xs text-muted-foreground">{currentUser.email}</p>}
       </div>
-    </div>
+    </button>
   );
 }

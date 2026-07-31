@@ -58,7 +58,10 @@ export function runtimeConfig(): RuntimeConfig {
     userEmail: process.env.NEXUS_LOCAL_USER_EMAIL || null,
     browser: {
       concurrency: 1 as const,
-      stagehandEnabled: bool(process.env.STAGEHAND_ENABLED, true),
+      // Semantic browser assistance is a gated, prepare-only capability.  It
+      // must never become active merely because a desktop runtime is resumed;
+      // real-portal validation explicitly enables it for a reviewed pilot.
+      stagehandEnabled: bool(process.env.STAGEHAND_ENABLED, false),
       stagehandOwned: bool(process.env.STAGEHAND_LOCAL_OWNED, true),
       skyvernEnabled: bool(process.env.SKYVERN_ENABLED, false),
       headless: bool(process.env.HEADLESS, true),

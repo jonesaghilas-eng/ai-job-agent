@@ -148,7 +148,14 @@ export async function fill(
           });
         }
       }
-      filled.push({ label, value: a.value });
+      filled.push({
+        name: field.name,
+        label,
+        value: a.value,
+        sourceKind: a.sourceKind,
+        sourceId: a.sourceId,
+        canonicalKey: a.canonicalKey,
+      });
     } catch {
       if (field.required) missing.push({ label, name: field.name, reason: 'fill_failed', required: true });
     }
@@ -165,7 +172,11 @@ export async function clickAction(
   purpose: NonNullable<ProposedBrowserAction['purpose']>,
 ): Promise<boolean> {
   const h = await findAction(page, labels);
-  if (!h) return false;
+  if (!h) {
+    // eslint-disable-next-line no-console
+    console.error('clickAction no element', { labels, purpose });
+    return false;
+  }
   const metadata = await h.evaluate((element) => {
     const html = element as HTMLElement;
     const input = element as HTMLInputElement;
@@ -195,9 +206,9 @@ export async function clickAction(
       hasVerificationControl: Boolean(scope?.querySelector(
         'input[autocomplete="one-time-code"], input[name*="otp" i], input[id*="otp" i], input[name*="code" i], input[id*="code" i], input[name*="verif" i], input[id*="verif" i]',
       )),
-      hasStepIndicator: Boolean(scope?.querySelector(
-        '[role="progressbar"], [aria-current="step"], [data-step], [data-testid*="step" i], ol[class*="step" i], ul[class*="step" i]',
-      )),
+      hasStepIndicator: Boolean(
+        scope?.closest?.('[role="progressbar"], [aria-current="step"], [data-step], [data-testid*="step" i], ol[class*="step" i], ul[class*="step" i]'),
+      ),
     };
   }).catch(() => null);
   if (!metadata) return false;
@@ -214,12 +225,21 @@ export async function clickAction(
     hasStepIndicator: metadata.hasStepIndicator,
     purpose,
   });
-  if (authorization === 'DENY') return false;
+  if (authorization === 'DENY') {
+    // eslint-disable-next-line no-console
+    console.error('clickAction DENIED', { label: metadata.label, isFormSubmit: metadata.isFormSubmit, hasStepIndicator: metadata.hasStepIndicator, purpose });
+    return false;
+  }
   await h.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
   // One dispatch attempt only. If navigation destroys the execution context,
   // the action is still treated as dispatched so callers never retry a
   // potentially state-changing control in the same phase.
-  await h.evaluate((el) => (el as HTMLElement).click()).catch(() => {});
+  const clickResult = await h.evaluate((el) => (el as HTMLElement).click()).catch((err) => err instanceof Error ? err.message : String(err));
+  if (typeof clickResult === 'string') {
+    log.warn({ message: 'click dispatch failed', metadata: { label: metadata.label }, error: clickResult });
+  } else {
+    log.info({ message: 'click dispatched', metadata: { label: metadata.label, isFormSubmit: metadata.isFormSubmit } });
+  }
   return true;
 }
 
@@ -890,7 +910,7 @@ export async function requiredStillMissing(page: Page): Promise<MissingField[]> 
     const visible = (el) => {
       const rect = el.getBoundingClientRect();
       const style = window.getComputedStyle(el);
-      return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+      return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none' && parseFloat(style.opacity) > 0 && style.pointerEvents !== 'none' && el.getAttribute('aria-hidden') !== 'true';
     };
     // Name/id (e.g. "radio_40806") is a technical identifier, not a question —
     // it must never be presented to the user as if it were one. Only fall back

@@ -1,4 +1,4 @@
-import type { Preferences } from './preferences';
+import { isLowQualityJob, type Preferences } from './preferences';
 import type { RawJob } from './sources/types';
 
 export interface SearchRoleFamily {
@@ -209,6 +209,7 @@ export function buildDeterministicSearchPlan(prefs: Preferences): IntelligentSea
   const positiveSignals = dedupe([
     ...prefs.must_have,
     ...prefs.industries,
+    ...prefs.preferred_companies,
     ...prefs.seniority,
     ...prefs.employment_types,
   ], 24);
@@ -339,6 +340,7 @@ export function sourceLevelFilter(prefs: Preferences): (job: RawJob) => boolean 
   return (job: RawJob) => {
     const company = job.company.toLowerCase();
     if (excludeCompanies.some((c) => company.includes(c))) return false;
+    if (isLowQualityJob(job.title, job.description)) return false;
     const haystack = `${job.title} ${job.description}`.toLowerCase();
     if (excludeKeywords.some((k) => haystack.includes(k))) return false;
     return true;

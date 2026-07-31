@@ -46,6 +46,20 @@ enum RuntimeEnvironment {
     infoKey: "NexusKeychainService"
   ) ?? "com.nexus.desktop.secret"
 
+  /// A release bundle contains a complete immutable runtime.  It must never
+  /// inherit a development `NEXUS_REPO` path from the process that opened the
+  /// app: doing so would make a supposedly standalone beta start code from an
+  /// arbitrary working copy instead of its signed Resources/runtime payload.
+  static let isPackagedRuntime: Bool = {
+    guard let resources = Bundle.main.resourceURL else { return false }
+    return FileManager.default.fileExists(
+      atPath: resources
+        .appendingPathComponent("runtime", isDirectory: true)
+        .appendingPathComponent(".nexus-packaged-runtime")
+        .path
+    )
+  }()
+
   /// Development verification may receive one disposable bootstrap capability
   /// through an inherited pipe. Release Info.plist files never contain this
   /// key, so production always uses Keychain directly.
@@ -61,6 +75,9 @@ enum RuntimeEnvironment {
 
   static var recoveryProcessEnvironment: [String: String] {
     var environment = processEnvironment
+    if isPackagedRuntime {
+      environment.removeValue(forKey: "NEXUS_REPO")
+    }
     environment["NEXUS_STATE_DIR"] = stateDirectoryURL.path
     environment["NEXUS_LOCAL_PORT"] = String(localPort)
     environment["NEXUS_LAUNCH_LABEL"] = launchLabel

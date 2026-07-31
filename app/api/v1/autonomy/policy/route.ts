@@ -18,7 +18,7 @@ const updateSchema = z.object({
   mode: z.enum(['OFF', 'REVIEW_EACH', 'AUTONOMOUS']).optional(),
   enabled: z.boolean().optional(),
   paused: z.boolean().optional(),
-  maxDailySubmits: z.number().int().min(0).max(10).optional(),
+  maxDailySubmits: z.number().int().min(0).max(3).optional(),
   minScoreThreshold: z.number().int().min(0).max(100).optional(),
   budgetDayUsd: z.number().min(0).max(0.03).optional(),
   budgetMissionUsd: z.number().min(0).max(0.01).optional(),
@@ -64,14 +64,27 @@ export async function PUT(req: Request) {
     if (parsed.data.budgetDayUsd !== undefined) input.budget_day_usd = parsed.data.budgetDayUsd;
     if (parsed.data.budgetMissionUsd !== undefined) input.budget_mission_usd = parsed.data.budgetMissionUsd;
     if (parsed.data.budgetVisionUsd !== undefined) input.budget_vision_usd = parsed.data.budgetVisionUsd;
-    if (parsed.data.submitConsent === true) input.submit_consent_version = AUTONOMY_POLICY_VERSION;
-    if (parsed.data.emailSendConsent === true) input.email_send_consent_version = AUTONOMY_POLICY_VERSION;
-    if (parsed.data.portalAccountConsent === true) input.portal_account_consent_version = AUTONOMY_POLICY_VERSION;
-    if (parsed.data.cvUploadConsent === true) input.cv_upload_consent_version = AUTONOMY_POLICY_VERSION;
-    if (parsed.data.termsConsent === true) input.terms_consent_version = AUTONOMY_POLICY_VERSION;
+    if (parsed.data.submitConsent !== undefined) {
+      input.submit_consent_version = parsed.data.submitConsent ? AUTONOMY_POLICY_VERSION : '';
+      if (!parsed.data.submitConsent) await expirePendingApprovals(user.id);
+    }
+    if (parsed.data.emailSendConsent !== undefined) {
+      input.email_send_consent_version = parsed.data.emailSendConsent ? AUTONOMY_POLICY_VERSION : '';
+    }
+    if (parsed.data.portalAccountConsent !== undefined) input.portal_account_consent_version = parsed.data.portalAccountConsent ? AUTONOMY_POLICY_VERSION : '';
+    if (parsed.data.cvUploadConsent !== undefined) input.cv_upload_consent_version = parsed.data.cvUploadConsent ? AUTONOMY_POLICY_VERSION : '';
+    if (parsed.data.termsConsent !== undefined) input.terms_consent_version = parsed.data.termsConsent ? AUTONOMY_POLICY_VERSION : '';
 
     // Always pin the policy version so mismatches are detectable.
     input.autonomy_policy_version = AUTONOMY_POLICY_VERSION;
+
+    // Consent records a right; choosing AUTONOMOUS activates it. Onboarding
+    // may pre-consent rights while remaining REVIEW_EACH, which must never
+    // silently turn on legacy auto-submit/auto-email switches.
+    input.auto_submit = input.autonomy_mode === 'AUTONOMOUS'
+      && input.submit_consent_version === AUTONOMY_POLICY_VERSION;
+    input.auto_apply = input.autonomy_mode === 'AUTONOMOUS'
+      && input.email_send_consent_version === AUTONOMY_POLICY_VERSION;
 
     // Merge input over existing preferences JSON.
     const existing: Record<string, unknown> = (() => {

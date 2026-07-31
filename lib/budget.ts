@@ -1,6 +1,8 @@
 import { prisma } from './db';
 import { logger } from './logger';
 import { randomUUID } from 'node:crypto';
+import { getAutonomyPolicy } from './autonomy/policy';
+import { parsePreferences } from './preferences';
 
 /**
  * Runtime cost guard.
@@ -33,6 +35,7 @@ const PRICES: { match: RegExp; price: Price }[] = [
   { match: /deepseek[-_. ]*r1/i, price: { in: 1.5, out: 5 } },
   { match: /deepseek/i, price: { in: 0.28, out: 0.42 } },
   // Qwen via OpenRouter/Alibaba — cheap vision-capable models.
+  { match: /qwen[-_. ]*3[-_. ]*vl[-_. ]*8b[-_. ]*instruct/i, price: { in: 0.117, out: 0.455 } },
   { match: /qwen[-_. ]*3\.?7[-_. ]*max/i, price: { in: 1.25, out: 3.75 } },
   { match: /qwen[-_. ]*3\.?7[-_. ]*plus/i, price: { in: 0.32, out: 1.28 } },
   { match: /qwen[-_. ]*3\.?6[-_. ]*plus/i, price: { in: 0.325, out: 1.95 } },
@@ -53,6 +56,16 @@ const DEFAULT_PRICE: Price = { in: 3, out: 15 };
 
 export function priceFor(model: string): Price {
   return PRICES.find((p) => p.match.test(model))?.price ?? DEFAULT_PRICE;
+}
+
+/**
+ * Version-bound OpenRouter max_price envelope for the pinned models.
+ * Used as a fail-closed routing cap: if no provider is priced at or below
+ * these per-million-token values, the call is rejected before it spends.
+ */
+export function maxPriceFor(model: string): { prompt: number; completion: number } {
+  const p = priceFor(model);
+  return { prompt: p.in, completion: p.out };
 }
 
 /**
@@ -252,6 +265,8 @@ export async function reserveBudget(args: {
   model: string;
   maxUsd: number;
   vision?: boolean;
+  /** Stable provider-call identity. Replays must reuse the original reservation. */
+  idempotencyKey?: string;
 }) {
   if (!Number.isFinite(args.maxUsd) || args.maxUsd <= 0) {
     throw new Error('INVALID_BUDGET_RESERVATION_AMOUNT');
@@ -263,6 +278,16 @@ export async function reserveBudget(args: {
   if (dayCap() <= 0) throw new BudgetExceededError('day', dayCap());
   if (args.vision && scope.visionCapUsd <= 0) throw new BudgetExceededError('vision', scope.visionCapUsd);
   return prisma.$transaction(async (tx) => {
+    const idempotencyKey = args.idempotencyKey?.trim() || randomUUID();
+    const existing = args.idempotencyKey
+      ? await tx.budgetReservation.findUnique({ where: { idempotency_key: idempotencyKey } })
+      : null;
+    if (existing) {
+      if (existing.user_id !== args.userId || existing.run_id !== scope.canonicalRunId || existing.model !== args.model || existing.max_usd !== args.maxUsd) {
+        throw new Error('BUDGET_RESERVATION_IDEMPOTENCY_CONFLICT');
+      }
+      return existing;
+    }
     const protectedReservations = await tx.externalAgentRun.findMany({
       where: {
         user_id: args.userId,
@@ -292,34 +317,57 @@ export async function reserveBudget(args: {
       data: { status: 'EXPIRED' },
     });
     const { start: dayStart, end: dayEnd } = stockholmBudgetWindow(now);
-    const [runActual, dayActual, runReserved, dayReserved, visionReserved] = await Promise.all([
+    const [user, runActual, installationDayActual, userDayActual, runReserved, installationReserved, userReserved, visionActual, visionReserved] = await Promise.all([
+      tx.user.findUnique({ where: { id: args.userId }, select: { preferences_json: true } }),
       tx.runCost.aggregate({ where: { user_id: args.userId, run_id: { in: scope.aliasRunIds } }, _sum: { usd: true } }),
+      // The product cap is an installation-wide safety ceiling, not a per-profile allowance.
+      tx.runCost.aggregate({ where: { occurred_at: { gte: dayStart, lt: dayEnd } }, _sum: { usd: true } }),
       tx.runCost.aggregate({ where: { user_id: args.userId, occurred_at: { gte: dayStart, lt: dayEnd } }, _sum: { usd: true } }),
       tx.budgetReservation.aggregate({
         where: { user_id: args.userId, run_id: { in: scope.aliasRunIds }, status: 'RESERVED', expires_at: { gte: now } },
         _sum: { max_usd: true },
       }),
       tx.budgetReservation.aggregate({
-        where: { user_id: args.userId, status: 'RESERVED', expires_at: { gte: now }, created_at: { gte: dayStart, lt: dayEnd } },
+        // A call made before midnight can still be in flight. Count every live
+        // reservation rather than reopening headroom at a date boundary.
+        where: { status: 'RESERVED', expires_at: { gte: now } },
         _sum: { max_usd: true },
+      }),
+      tx.budgetReservation.aggregate({
+        where: { user_id: args.userId, status: 'RESERVED', expires_at: { gte: now } },
+        _sum: { max_usd: true },
+      }),
+      // A reconciled Skyvern call remains part of this mission's vision
+      // allowance. Counting only live reservations would let a sequence of
+      // individually cheap vision calls bypass the $0.005 cumulative cap.
+      tx.runCost.aggregate({
+        where: {
+          user_id: args.userId,
+          run_id: { in: scope.aliasRunIds },
+          node: { startsWith: 'VISION_' },
+        },
+        _sum: { usd: true },
       }),
       tx.budgetReservation.aggregate({
         where: { user_id: args.userId, run_id: { in: scope.aliasRunIds }, status: 'RESERVED', expires_at: { gte: now }, node: { startsWith: 'VISION_' } },
         _sum: { max_usd: true },
       }),
     ]);
+    if (!user) throw new Error('BUDGET_TENANT_REQUIRED');
+    const userDayCap = Math.min(dayCap(), getAutonomyPolicy(parsePreferences(user.preferences_json)).budgets.dayUsd);
     const nextRun = (runActual._sum.usd ?? 0) + (runReserved._sum.max_usd ?? 0) + args.maxUsd;
-    const nextDay = (dayActual._sum.usd ?? 0) + (dayReserved._sum.max_usd ?? 0) + args.maxUsd;
-    const nextVision = (visionReserved._sum.max_usd ?? 0) + (args.vision ? args.maxUsd : 0);
+    const nextInstallationDay = (installationDayActual._sum.usd ?? 0) + (installationReserved._sum.max_usd ?? 0) + args.maxUsd;
+    const nextUserDay = (userDayActual._sum.usd ?? 0) + (userReserved._sum.max_usd ?? 0) + args.maxUsd;
+    const nextVision = (visionActual._sum.usd ?? 0) + (visionReserved._sum.max_usd ?? 0) + (args.vision ? args.maxUsd : 0);
     if (nextRun > scope.runCapUsd) throw new BudgetExceededError('run', scope.runCapUsd);
-    if (nextDay > dayCap()) throw new BudgetExceededError('day', dayCap());
+    if (nextInstallationDay > dayCap() || nextUserDay > userDayCap) throw new BudgetExceededError('day', userDayCap);
     if (args.vision && nextVision > scope.visionCapUsd) throw new BudgetExceededError('vision', scope.visionCapUsd);
     return tx.budgetReservation.create({
       data: {
         user_id: args.userId,
         run_id: scope.canonicalRunId,
-        idempotency_key: randomUUID(),
-        node: args.vision ? `VISION_${args.node}` : args.node,
+        idempotency_key: idempotencyKey,
+        node: args.vision && !args.node.startsWith('VISION_') ? `VISION_${args.node}` : args.node,
         model: args.model,
         max_usd: args.maxUsd,
         expires_at: expiresAt,
@@ -391,8 +439,60 @@ export async function reconcileBudgetAmount(
         reconciled_at: new Date(),
       },
     });
+    await tx.modelCallAttempt.updateMany({
+      where: { reservation_id: reservation.id, status: { in: ['RESERVED', 'DISPATCHED', 'UNKNOWN_COST'] } },
+      data: {
+        status: 'RECONCILED',
+        actual_usd: cost.usd,
+        input_tokens: cost.input,
+        output_tokens: cost.output,
+        reconciled_at: new Date(),
+      },
+    });
     return cost;
   }, { timeout: 10_000, maxWait: 5_000 });
+}
+
+export async function recordModelDispatch(args: {
+  userId: string;
+  runId: string;
+  reservationId: string;
+  node: string;
+  model: string;
+  reservedUsd: number;
+  callAttemptKey?: string;
+}) {
+  return prisma.modelCallAttempt.upsert({
+    where: { user_id_call_attempt_key: { user_id: args.userId, call_attempt_key: args.callAttemptKey ?? `reservation:${args.reservationId}` } },
+    update: {},
+    create: {
+      user_id: args.userId,
+      run_id: args.runId,
+      call_attempt_key: args.callAttemptKey ?? `reservation:${args.reservationId}`,
+      task_kind: args.node,
+      model: args.model,
+      status: 'DISPATCHED',
+      reservation_id: args.reservationId,
+      reserved_usd: args.reservedUsd,
+      dispatched_at: new Date(),
+    },
+  });
+}
+
+/** Provider outcome is unknown: retain the reservation and fail closed until operator reconciliation. */
+export async function markModelCostUnknown(reservationId: string, error: unknown) {
+  const errorCode = error instanceof Error ? error.message.slice(0, 240) : String(error).slice(0, 240);
+  const holdUntil = new Date(Date.now() + 365 * 24 * 60 * 60_000);
+  await prisma.$transaction([
+    prisma.budgetReservation.updateMany({
+      where: { id: reservationId, status: 'RESERVED' },
+      data: { expires_at: holdUntil },
+    }),
+    prisma.modelCallAttempt.updateMany({
+      where: { reservation_id: reservationId, status: { in: ['RESERVED', 'DISPATCHED'] } },
+      data: { status: 'UNKNOWN_COST', error_code: errorCode },
+    }),
+  ]);
 }
 
 export async function releaseBudget(reservationId: string) {

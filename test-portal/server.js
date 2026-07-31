@@ -4,7 +4,9 @@ import path from 'node:path';
 import querystring from 'node:querystring';
 
 const PORT = process.env.PORT || 3999;
-const UPLOAD_DIR = path.join(process.cwd(), 'uploads');
+// Test automation supplies a temporary directory so browser E2E runs never
+// write fixtures or uploads into the repository checkout.
+const UPLOAD_DIR = process.env.UPLOAD_DIR || path.join(process.cwd(), 'uploads');
 const ALLOWED_UPLOADS = new Set(['.pdf', '.doc', '.docx', '.txt']);
 const VALID_CREDENTIALS = { email: 'test@example.com', password: 'password' };
 const MFA_CODE = '123456';
@@ -254,8 +256,10 @@ function handleLogin(req, res, session) {
   redirect(res, '/profile');
 }
 
+const isGuestMode = (req) => req.query.guest === 'true';
+
 function requireLogin(req, res, session) {
-  if (!session.user) {
+  if (!session.user && !isGuestMode(req)) {
     redirect(res, '/login');
     return false;
   }
@@ -293,25 +297,31 @@ function handleProfile(req, res, session) {
   profilePage(req, res, session, 'Profile saved.');
 }
 
+function applyUrl(step, guest) {
+  return guest ? `?step=${step}&guest=true` : `?step=${step}`;
+}
+
 function applyPage(req, res, session, error = '') {
   if (!requireLogin(req, res, session)) return;
   const step = parseInt(req.query.step || '1', 10);
-  if (step < 1 || step > 5) return redirect(res, '/apply?step=1');
+  if (step < 1 || step > 5) return redirect(res, applyUrl(1, isGuestMode(req)));
 
   const a = session.apply || {};
   const personal = a.personal || {};
   const experience = a.experience || [];
   const education = a.education || {};
+  const guest = isGuestMode(req);
+  const guestQuery = guest ? '&guest=true' : '';
   const errorHtml = error ? `<div class="error">${error}</div>` : '';
-  const progress = `<div class="progress">Step ${step} of 5</div>`;
+  const progress = `<div class="progress" data-step="${step}">Step ${step} of 5</div>`;
 
   let form = '';
   if (step === 1) {
     form = `
       <h2>Personal information</h2>
+      <form id="main-form" data-step="${step}" method="POST" action="/apply?step=1${guestQuery}">
       ${progress}
       ${errorHtml}
-      <form id="main-form" method="POST" action="/apply?step=1">
         <div class="field"><label for="firstName">First name *</label><input type="text" id="firstName" name="firstName" value="${escapeHtml(personal.firstName || '')}" required></div>
         <div class="field"><label for="lastName">Last name *</label><input type="text" id="lastName" name="lastName" value="${escapeHtml(personal.lastName || '')}" required></div>
         <div class="field"><label for="email">Email *</label><input type="email" id="email" name="email" value="${escapeHtml(personal.email || '')}" required></div>
@@ -336,9 +346,9 @@ function applyPage(req, res, session, error = '') {
     }).join('');
     form = `
       <h2>Experience</h2>
+      <form id="main-form" data-step="${step}" method="POST" action="/apply?step=2${guestQuery}">
       ${progress}
       ${errorHtml}
-      <form id="main-form" method="POST" action="/apply?step=2">
         <div id="experience-rows">${rows || '<div class="experience-row" data-index="1"><div class="field"><label>Employer *</label><input type="text" name="employer_1" required></div><div class="field"><label>Role *</label><input type="text" name="role_1" required></div><div class="field"><label>Years *</label><input type="number" name="years_1" required></div><div class="field"><label>Description</label><textarea name="description_1"></textarea></div><button type="button" class="remove-row">Remove</button></div>'}</div>
         <button type="button" id="add-experience">Add experience</button>
         <button type="submit">Continue</button>
@@ -347,9 +357,7 @@ function applyPage(req, res, session, error = '') {
   } else if (step === 3) {
     form = `
       <h2>Education and skills</h2>
-      ${progress}
-      ${errorHtml}
-      <form id="main-form" method="POST" action="/apply?step=3">
+      <form id="main-form" data-step="${step}" method="POST" action="/apply?step=3${guestQuery}">
         <div class="field"><label for="degree">Degree *</label><input type="text" id="degree" name="degree" value="${escapeHtml(education.degree || '')}" required></div>
         <div class="field"><label for="school">School *</label><input type="text" id="school" name="school" value="${escapeHtml(education.school || '')}" required></div>
         <div class="field"><label for="graduationYear">Graduation year *</label><input type="number" id="graduationYear" name="graduationYear" value="${escapeHtml(education.graduationYear || '')}" required></div>
@@ -364,9 +372,7 @@ function applyPage(req, res, session, error = '') {
     const uploads = a.uploads || {};
     form = `
       <h2>Upload documents</h2>
-      ${progress}
-      ${errorHtml}
-      <form id="main-form" method="POST" action="/apply?step=4" enctype="multipart/form-data">
+      <form id="main-form" data-step="${step}" method="POST" action="/apply?step=4${guestQuery}" enctype="multipart/form-data">
         <div class="field"><label for="cv">CV * (.pdf, .doc, .docx, .txt)</label><input type="file" id="cv" name="cv" accept=".pdf,.doc,.docx,.txt" required></div>
         <p class="file-status">${uploads.cv ? `Uploaded: ${escapeHtml(uploads.cv)}` : ''}</p>
         <div class="field"><label for="cover">Cover letter</label><input type="file" id="cover" name="cover" accept=".pdf,.doc,.docx,.txt"></div>
@@ -381,9 +387,7 @@ function applyPage(req, res, session, error = '') {
     const ups = a.uploads || {};
     form = `
       <h2>Review and submit</h2>
-      ${progress}
-      ${errorHtml}
-      <form id="main-form" method="POST" action="/apply?step=5">
+      <form id="main-form" data-step="${step}" method="POST" action="/apply?step=5${guestQuery}">
         <section class="review">
           <h3>Personal</h3>
           <p><strong>${escapeHtml(p.firstName || '')} ${escapeHtml(p.lastName || '')}</strong></p>
@@ -423,7 +427,8 @@ function applyPage(req, res, session, error = '') {
 function handleApply(req, res, session) {
   if (!requireLogin(req, res, session)) return;
   const step = parseInt(req.query.step || '1', 10);
-  if (step < 1 || step > 5) return redirect(res, '/apply?step=1');
+  const guest = isGuestMode(req);
+  if (step < 1 || step > 5) return redirect(res, applyUrl(1, guest));
 
   if (step !== 4 && injection.missingFields) {
     injection.missingFields = false;
@@ -456,7 +461,7 @@ function handleApply(req, res, session) {
       address: fields.address,
       city: fields.city,
     };
-    return redirect(res, '/apply?step=2');
+    return redirect(res, applyUrl(2, guest));
   }
 
   if (step === 2) {
@@ -481,7 +486,7 @@ function handleApply(req, res, session) {
     }
     session.apply = session.apply || {};
     session.apply.experience = experience;
-    return redirect(res, '/apply?step=3');
+    return redirect(res, applyUrl(3, guest));
   }
 
   if (step === 3) {
@@ -498,7 +503,7 @@ function handleApply(req, res, session) {
       graduationYear: fields.graduationYear,
     };
     session.apply.skills = Array.isArray(fields.skills) ? fields.skills : (fields.skills ? [fields.skills] : []);
-    return redirect(res, '/apply?step=4');
+    return redirect(res, applyUrl(4, guest));
   }
 
   if (step === 4) {
@@ -538,7 +543,7 @@ function handleApply(req, res, session) {
 
     session.apply = session.apply || {};
     session.apply.uploads = saved;
-    return redirect(res, '/apply?step=5');
+    return redirect(res, applyUrl(5, guest));
   }
 
   if (step === 5) {

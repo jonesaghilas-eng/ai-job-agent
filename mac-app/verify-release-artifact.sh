@@ -113,22 +113,7 @@ dependency_hash="$(
   } | shasum -a 256 | awk '{print $1}'
 )"
 
-tree_hash="$(
-  (
-    cd "$RUNTIME"
-    find . \( -type f -o -type l \) -print \
-      | LC_ALL=C sort \
-      | while IFS= read -r entry; do
-          relative="${entry#./}"
-          if [ -L "$entry" ]; then
-            printf 'L:%s:%s\n' "$relative" "$(readlink "$entry")"
-          else
-            printf 'F:%s:' "$relative"
-            shasum -a 256 "$entry" | awk '{print $1}'
-          fi
-        done
-  ) | shasum -a 256 | awk '{print $1}'
-)"
+tree_hash="$(node "$RUNTIME/mac-app/runtime-tree-hash.mjs" "$RUNTIME")"
 
 node - "$MODE" "$RUNTIME" "$RUNTIME_MANIFEST" "$RELEASE_MANIFEST" \
   "$schema_version" "$schema_hash" "$dependency_hash" "$tree_hash" <<'NODE'
@@ -218,7 +203,12 @@ trap cleanup EXIT INT TERM HUP
 find "$APP" -type f \( -perm -111 -o -name '*.node' -o -name '*.dylib' -o -name '*.so' \) \
   -print \
   | while IFS= read -r candidate; do
-      file "$candidate" | grep -q 'Mach-O' && printf '%s\n' "$candidate"
+      # A non-Mach-O executable (for example a JavaScript CLI) is expected in
+      # node_modules. Do not let its negative grep result trip `set -e` and
+      # abort the verifier before it can inspect the actual native code.
+      if file "$candidate" | grep -q 'Mach-O'; then
+        printf '%s\n' "$candidate"
+      fi
     done > "$mach_o_list"
 [ -s "$mach_o_list" ] || fail "bundle contains no Mach-O code"
 

@@ -5,10 +5,8 @@ import { recordEvent, JobEventType } from '../events';
 import { hasResolvedWaitpoint, WaitpointKind } from '../waitpoint';
 import { parsePreferences } from '../preferences';
 import { getAutonomyPolicy, canPerformRight, policyHash as autonomyPolicyHash } from '../autonomy/policy';
-import {
-  jobSnapshotHash,
-  verifiedCandidateSnapshotHash,
-} from './snapshot-hashes';
+import { jobSnapshotHash, hashVerifiedCandidateSnapshot } from './snapshot-hashes';
+import { verifiedCandidateSnapshot } from '../profile-memory';
 import { submissionDocumentHash } from './document-snapshot';
 import { resolveCurrentCvUpload } from './cv-artifact';
 
@@ -778,7 +776,7 @@ async function buildSnapshot(
   const autoSubmit = prefs.auto_submit === true;
   const autonomyPolicy = getAutonomyPolicy(prefs);
   const policyHash = autonomyPolicyHash(autonomyPolicy);
-  const factHash = await verifiedCandidateSnapshotHash(tx, job.user_id);
+  const factHash = hashVerifiedCandidateSnapshot(await verifiedCandidateSnapshot(job.user_id));
   const jobHash = jobSnapshotHash({
     id: job.id,
     title: job.title,
@@ -1157,7 +1155,7 @@ async function validateGrantSnapshot(
   const autonomyPolicy = getAutonomyPolicy(prefs);
   const policyHash = autonomyPolicyHash(autonomyPolicy);
   if (policyHash !== grant.policy_hash) return false;
-  const factHash = await verifiedCandidateSnapshotHash(tx, grant.user_id);
+  const factHash = hashVerifiedCandidateSnapshot(await verifiedCandidateSnapshot(grant.user_id));
   if (factHash !== grant.fact_hash) return false;
   const currentCv = await resolveCurrentCvUpload(
     tx,

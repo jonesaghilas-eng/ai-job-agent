@@ -13,12 +13,15 @@ export const dynamic = 'force-dynamic';
  */
 export async function POST(req: Request) {
   const expectedSecret = await webhookSecret();
-  if (expectedSecret) {
-    const got = req.headers.get('x-telegram-bot-api-secret-token');
-    if (got !== expectedSecret) return NextResponse.json({ ok: true });
-  }
+  if (!expectedSecret) return NextResponse.json({ ok: false }, { status: 503 });
+  const got = req.headers.get('x-telegram-bot-api-secret-token');
+  if (got !== expectedSecret) return NextResponse.json({ ok: true });
   const update = await req.json().catch(() => null);
-  logger.info('[Telegram Webhook] Received update:', { update });
+  logger.info('[Telegram Webhook] Received update:', {
+    updateId: update && typeof update === 'object' && 'update_id' in update ? update.update_id : null,
+    hasMessage: Boolean(update && typeof update === 'object' && ('message' in update || 'edited_message' in update)),
+    hasCallback: Boolean(update && typeof update === 'object' && 'callback_query' in update),
+  });
   if (!update) return NextResponse.json({ ok: true });
   setOperator();
 

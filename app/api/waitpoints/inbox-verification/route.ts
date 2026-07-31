@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { withUser } from '@/lib/with-tenant';
 import { findInboxVerification } from '@/lib/apply/gmail-verification';
+import { gmailCredentialFor } from '@/lib/gmail-credentials';
 import { GmailSendError } from '@/lib/apply/gmail';
 import { resolveWaitpoint, WaitpointNotOpenError } from '@/lib/waitpoint';
 import { ApplyTaskStatus, REQUEUE_AFTER_INPUT_STATUSES, refreshApplyRunCounts, resumeParentAutopilotRuns } from '@/lib/apply/run';
@@ -85,7 +86,7 @@ export async function POST(req: Request) {
         where: { id: wp.job_key },
         select: { title: true, company: true, apply_target: true, url: true },
       });
-      if (!user.gmail_refresh_token) {
+      if (!(await gmailCredentialFor(user))) {
         return NextResponse.json({
           success: true,
           verification: { found: false, reason: 'gmail_not_connected' },

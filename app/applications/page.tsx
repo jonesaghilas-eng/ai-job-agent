@@ -59,7 +59,7 @@ function formatDate(value: string): string {
 }
 
 export default function ResultsPage() {
-  const jobsQuery = useJobsInfinite();
+  const jobsQuery = useJobsInfinite('applications');
   const profileQuery = useProfile();
   const queryClient = useQueryClient();
   const [search, setSearch] = useState('');
@@ -198,8 +198,8 @@ export default function ResultsPage() {
       ) : jobs.length === 0 ? (
         <EmptyState
           icon={FileCheck2}
-          title="Inga jobb på det här kontot"
-          description={`Inloggad som ${profile?.email ?? profile?.gmail_email ?? 'okänt konto'}. Profiler hålls helt separerade.`}
+          title="Inga ansökningar ännu"
+          description={`Inloggad som ${profile?.email ?? profile?.gmail_email ?? 'okänt konto'}. Hämta, granska och lägg jobb i ansökningskön först.`}
         />
       ) : (
         <Card>

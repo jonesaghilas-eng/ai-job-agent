@@ -1,11 +1,17 @@
 import http from 'node:http';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
+import { api } from './api-client.js';
+import { markVisionBudgetUnknown, reconcileVisionBudget, reserveVisionBudget, VISION_MAX_USD } from './budget.js';
 
-const OPENROUTER_BASE = 'https://openrouter.ai/api/v1';
 const VISION_MODEL = 'qwen/qwen3-vl-8b-instruct';
-const MAX_REQUEST_BYTES = 12 * 1024 * 1024;
+// Every byte is conservatively treated as prompt content when reserving. This
+// deliberately rejects giant screenshot payloads instead of allowing an
+// unbounded vision bill.
+const MAX_REQUEST_BYTES = 12 * 1024;
 const MAX_RESPONSE_BYTES = 12 * 1024 * 1024;
+const MAX_CALLS = 2;
+const MAX_OUTPUT_TOKENS = 128;
 
 export type SkyvernModelGateway = {
   url: string;
@@ -32,12 +38,38 @@ function containsDeniedValue(serialized: string, deniedValues: string[]): boolea
  * trusted worker and is never placed in Skyvern's env, config or database.
  */
 export async function startSkyvernModelGateway(args: {
-  openRouterApiKey: string;
+  userId: string;
+  runId: string;
   deniedValues: string[];
 }): Promise<SkyvernModelGateway> {
-  if (!args.openRouterApiKey.trim()) throw new Error('OPENROUTER_KEY_MISSING');
+  if (!args.userId || !args.runId) throw new Error('SKYVERN_MODEL_GATEWAY_BINDING_MISSING');
   const authToken = randomBytes(32).toString('base64url');
-  const deniedValues = [...new Set([...args.deniedValues, args.openRouterApiKey].filter(Boolean))].slice(0, 200);
+  const deniedValues = [...new Set(args.deniedValues.filter(Boolean))].slice(0, 200);
+  let callsStarted = 0;
+
+  const reserveForRequest = async (serialized: string) => {
+    if (callsStarted >= MAX_CALLS) throw new Error('SKYVERN_MODEL_CALL_CAP_REACHED');
+    const body = JSON.parse(serialized) as Record<string, unknown>;
+    const rawTokens = typeof body.max_tokens === 'number' ? body.max_tokens : Number(body.max_tokens);
+    const maxTokens = Number.isFinite(rawTokens) ? Math.min(MAX_OUTPUT_TOKENS, Math.max(1, Math.floor(rawTokens))) : MAX_OUTPUT_TOKENS;
+    const inputTokens = Math.ceil(Buffer.byteLength(serialized) / 3);
+    const estimated = ((inputTokens * 0.5) + (maxTokens * 1.5)) / 1_000_000;
+    const maxUsd = Math.max(0.000001, Math.ceil(estimated * 1.25 * 1_000_000) / 1_000_000);
+    if (maxUsd > VISION_MAX_USD) throw new Error('SKYVERN_MODEL_REQUEST_BUDGET_EXCEEDED');
+    const reservation = await reserveVisionBudget({
+      runId: args.runId,
+      userId: args.userId,
+      maxUsd,
+      idempotencyKey: `skyvern:${args.runId}:${randomUUID()}`,
+    });
+    callsStarted += 1;
+    body.model = VISION_MODEL;
+    body.stream = false;
+    body.max_tokens = maxTokens;
+    delete body.models;
+    delete body.fallback_models;
+    return { body, reservationId: reservation.reservationId };
+  };
   const server = http.createServer((req, res) => {
     const remote = req.socket.remoteAddress ?? '';
     const bearer = String(req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
@@ -58,6 +90,7 @@ export async function startSkyvernModelGateway(args: {
     });
     req.on('end', () => {
       void (async () => {
+        let reservationId: string | null = null;
         try {
           const serialized = Buffer.concat(chunks).toString('utf8');
           if (containsDeniedValue(serialized, deniedValues)) {
@@ -65,30 +98,46 @@ export async function startSkyvernModelGateway(args: {
             res.end(JSON.stringify({ error: { message: 'NEXUS_MODEL_DATA_REDUCTION_BLOCK' } }));
             return;
           }
-          const body = JSON.parse(serialized) as Record<string, unknown>;
-          body.model = VISION_MODEL;
-          body.stream = false;
-          delete body.models;
-          delete body.fallback_models;
-          const upstream = await fetch(`${OPENROUTER_BASE}/chat/completions`, {
+          const reserved = await reserveForRequest(serialized);
+          reservationId = reserved.reservationId;
+          const upstream = await api<{ success: true; upstreamStatus: number; body: Record<string, unknown> }>('/api/worker/model-gateway', {
             method: 'POST',
-            signal: AbortSignal.timeout(120_000),
-            headers: {
-              Authorization: `Bearer ${args.openRouterApiKey}`,
-              'Content-Type': 'application/json',
-              'HTTP-Referer': 'https://nexus.local',
-              'X-Title': 'Nexus Job Agent',
-            },
-            body: JSON.stringify(body),
+            timeoutMs: 130_000,
+            body: JSON.stringify({
+              userId: args.userId,
+              runId: args.runId,
+              reservationId: reserved.reservationId,
+              kind: 'vision',
+              request: reserved.body,
+            }),
           });
-          const responseBody = Buffer.from(await upstream.arrayBuffer());
+          const responseBody = Buffer.from(JSON.stringify(upstream.body));
           if (responseBody.length > MAX_RESPONSE_BYTES) throw new Error('MODEL_RESPONSE_TOO_LARGE');
-          res.writeHead(upstream.status, {
-            'Content-Type': upstream.headers.get('content-type') ?? 'application/json',
+          if (upstream.upstreamStatus < 200 || upstream.upstreamStatus >= 300) {
+            await markVisionBudgetUnknown(reserved.reservationId, args.userId, `SKYVERN_PROVIDER_HTTP_${upstream.upstreamStatus}`);
+            throw new Error(`SKYVERN_PROVIDER_HTTP_${upstream.upstreamStatus}`);
+          }
+          const usage = upstream.body.usage as { prompt_tokens?: unknown; completion_tokens?: unknown } | undefined;
+          const inputTokens = Number(usage?.prompt_tokens ?? 0);
+          const outputTokens = Number(usage?.completion_tokens ?? 0);
+          if (!Number.isFinite(inputTokens) || !Number.isFinite(outputTokens) || inputTokens < 0 || outputTokens < 0) {
+            await markVisionBudgetUnknown(reserved.reservationId, args.userId, 'SKYVERN_PROVIDER_USAGE_MISSING');
+            throw new Error('SKYVERN_PROVIDER_USAGE_MISSING');
+          }
+          await reconcileVisionBudget({
+            reservationId: reserved.reservationId,
+            userId: args.userId,
+            actualUsd: (inputTokens * 0.5 + outputTokens * 1.5) / 1_000_000,
+            inputTokens,
+            outputTokens,
+          });
+          res.writeHead(upstream.upstreamStatus, {
+            'Content-Type': 'application/json',
             'Cache-Control': 'no-store',
           });
           res.end(responseBody);
         } catch {
+          if (reservationId) await markVisionBudgetUnknown(reservationId, args.userId, 'SKYVERN_PROVIDER_RESULT_UNKNOWN').catch(() => {});
           if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
           if (!res.writableEnded) res.end(JSON.stringify({ error: { message: 'NEXUS_MODEL_GATEWAY_FAILED' } }));
         }

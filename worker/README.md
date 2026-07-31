@@ -33,7 +33,7 @@ Se `worker/.env.example` för alla variabler. De viktigaste:
 | `APP_URL` | `http://127.0.0.1:3210` | Nexus API-adress |
 | `WORKER_SECRET` | (krävs) | Delad hemlighet för worker-autentisering |
 | `HEADLESS` | `true` | Kör browser i headless-läge |
-| `STAGEHAND_ENABLED` | `true` | Aktivera Stagehand-escalering |
+| `STAGEHAND_ENABLED` | `false` | Aktivera den prepare-only Stagehand-escalering som uttryckligen godkänts för pilot |
 | `SKYVERN_ENABLED` | `false` | Aktivera Skyvern-fallback |
 
 ## Lokal körning

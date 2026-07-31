@@ -2,9 +2,10 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { parsePreferences } from '@/lib/preferences';
-import { getCurrentUser } from '@/lib/auth';
-import { runWithTenant } from '@/lib/tenant';
-import { POST as dispatchCommand } from '@/app/api/v1/commands/route';
+import { getAutonomyPolicy } from '@/lib/autonomy/policy';
+import { runAsOperator, runWithTenant } from '@/lib/tenant';
+import { createAutomationSession } from '@/lib/autopilot/sessions';
+import { isGlobalPauseActive } from '@/lib/runtime-pause';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -38,13 +39,18 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: true, triggered: false, reason: 'automatic_sourcing_disabled' });
   }
 
-  const user = await getCurrentUser();
-  // Tenant models require an explicit request context — getCurrentUser alone
-  // isn't enough outside runWithTenant.
-  return runWithTenant(user.id, async () => {
+  if (isGlobalPauseActive()) {
+    return NextResponse.json({ ok: true, triggered: false, reason: 'global_pause_active' });
+  }
+
+  const users = await runAsOperator(() => prisma.user.findMany({ where: { is_quarantined: false } }));
+  const results: Array<{ userId: string; triggered: boolean; reason?: string }> = [];
+  for (const user of users) await runWithTenant(user.id, async () => {
     const prefs = parsePreferences(user.preferences_json);
-    if (prefs.auto_apply === false) {
-      return NextResponse.json({ ok: true, triggered: false, reason: 'autopilot_off' });
+    const policy = getAutonomyPolicy(prefs);
+    if (!policy.enabled || policy.paused || policy.budgets.dayUsd <= 0 || policy.budgets.missionUsd <= 0) {
+      results.push({ userId: user.id, triggered: false, reason: 'autopilot_off' });
+      return;
     }
 
     // Only source when the queue is actually hungry — the trigger must never
@@ -53,7 +59,8 @@ export async function POST(req: Request) {
       where: { user_id: user.id, status: { in: ['QUEUED', 'RETRY_SCHEDULED', 'BROWSER_RUNNING'] } },
     });
     if (runnable >= QUEUE_LOW_WATERMARK) {
-      return NextResponse.json({ ok: true, triggered: false, reason: 'queue_not_hungry', runnable });
+      results.push({ userId: user.id, triggered: false, reason: 'queue_not_hungry' });
+      return;
     }
 
     const lastRun = await prisma.agentRun.findFirst({
@@ -62,17 +69,18 @@ export async function POST(req: Request) {
       select: { started_at: true },
     });
     if (lastRun && Date.now() - lastRun.started_at.getTime() < MIN_SOURCING_INTERVAL_MS) {
-      return NextResponse.json({ ok: true, triggered: false, reason: 'sourced_recently', lastRunAt: lastRun.started_at });
+      results.push({ userId: user.id, triggered: false, reason: 'sourced_recently' });
+      return;
     }
 
-    // Delegate to the real pipeline. Same request shape the UI sends.
-    const inner = new Request(new URL('/api/v1/commands', req.url), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ command: 'SEARCH', payload: { source: 'worker_auto_trigger' } }),
+    await createAutomationSession({
+      user,
+      mode: 'FETCH',
+      durationMinutes: 60,
+      goal: 'Automatisk schemalagd jobbhämtning',
+      idempotencyKey: `worker-auto-fetch:${user.id}:${new Date().toISOString().slice(0, 13)}`,
     });
-    const res = await dispatchCommand(inner);
-    const body = await res.json().catch(() => ({}));
-    return NextResponse.json({ ok: res.ok, triggered: true, runAgent: body });
+    results.push({ userId: user.id, triggered: true });
   });
+  return NextResponse.json({ ok: true, triggered: results.some((result) => result.triggered), profiles: results });
 }

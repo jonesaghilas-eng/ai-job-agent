@@ -6,6 +6,7 @@ import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
 import { getApplyProfile } from '@/lib/profile';
 import { recordEvent, JobEventType } from '@/lib/events';
 import { sendTelegram } from '@/lib/telegram';
+import { getActiveTelegramChatId } from '@/lib/telegram-pairing';
 import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
@@ -63,12 +64,13 @@ export async function POST(req: Request) {
       await prisma.user.update({ where: { id: userId }, data: { preferences_json: JSON.stringify(next) } });
       // Ask her on Telegram right away — she can just reply with the answer and the
       // AI agent saves it + the job continues. No need to open the app.
-      if (prefs.telegram_chat_id) {
+      const chatId = await getActiveTelegramChatId(userId);
+      if (chatId) {
         const question = additions.length === 1
           ? `Jag behöver ett svar på följande fråga för att fortsätta ansökan:`
           : `Jag behöver svar på följande ${additions.length} frågor för att fortsätta ansökan:`;
         await sendTelegram(
-          prefs.telegram_chat_id,
+          chatId,
           [
             `*Hej!* ${question}`,
             jobLine ? `Ansökan: _${jobLine}_` : '',

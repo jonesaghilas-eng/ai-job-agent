@@ -1,6 +1,7 @@
 import type { User } from '@prisma/client';
-import { decryptSecret } from '../crypto';
+import { createHash } from 'node:crypto';
 import type { EmailPackage } from './email';
+import { gmailCredentialFor } from '../gmail-credentials';
 
 /**
  * Send applications from the user's OWN Gmail via the Gmail HTTPS API (robust on
@@ -11,11 +12,13 @@ import type { EmailPackage } from './email';
  */
 
 export function gmailConfigured(): boolean {
-  return Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
+  return Boolean(process.env.GOOGLE_CLIENT_ID);
 }
 
-export function userHasGmail(user: Pick<User, 'gmail_refresh_token'>): boolean {
-  return Boolean(user.gmail_refresh_token);
+type GmailCredentialUser = Pick<User, 'id' | 'google_sub' | 'gmail_refresh_token'>;
+
+export async function userHasGmail(user: GmailCredentialUser): Promise<boolean> {
+  return Boolean(await gmailCredentialFor(user));
 }
 
 const accessTokenCache = new Map<string, { token: string; expiresAt: number }>();
@@ -43,18 +46,18 @@ export function gmailErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'Gmail send failed';
 }
 
-export async function accessTokenFor(refreshTokenCipher: string): Promise<string> {
-  const cached = accessTokenCache.get(refreshTokenCipher);
+export async function accessTokenFor(refreshToken: string): Promise<string> {
+  const cacheKey = createHash('sha256').update(refreshToken).digest('hex');
+  const cached = accessTokenCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now() + 60_000) return cached.token;
 
-  const refresh_token = decryptSecret(refreshTokenCipher);
   const res = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
       client_id: process.env.GOOGLE_CLIENT_ID!,
-      client_secret: process.env.GOOGLE_CLIENT_SECRET!,
-      refresh_token,
+      ...(process.env.GOOGLE_CLIENT_SECRET ? { client_secret: process.env.GOOGLE_CLIENT_SECRET } : {}),
+      refresh_token: refreshToken,
       grant_type: 'refresh_token',
     }),
     signal: AbortSignal.timeout(20_000),
@@ -64,7 +67,7 @@ export async function accessTokenFor(refreshTokenCipher: string): Promise<string
   }
   const json = (await res.json()) as { access_token?: string; expires_in?: number };
   if (!json.access_token) throw new Error('Gmail token refresh returned no access_token');
-  accessTokenCache.set(refreshTokenCipher, {
+  accessTokenCache.set(cacheKey, {
     token: json.access_token,
     expiresAt: Date.now() + Math.max(60, json.expires_in ?? 3600) * 1000,
   });
@@ -117,11 +120,12 @@ function buildMime(from: string, pkg: EmailPackage): string {
 
 /** Send the application from the user's Gmail. Throws on failure. */
 export async function sendViaGmail(
-  user: Pick<User, 'gmail_refresh_token' | 'gmail_email' | 'email' | 'name'>,
+  user: Pick<User, 'id' | 'google_sub' | 'gmail_refresh_token' | 'gmail_email' | 'email' | 'name'>,
   pkg: EmailPackage,
 ): Promise<{ id: string }> {
-  if (!user.gmail_refresh_token) throw new Error('No Gmail connection for this user');
-  const accessToken = await accessTokenFor(user.gmail_refresh_token);
+  const credential = await gmailCredentialFor(user);
+  if (!credential) throw new Error('No healthy Keychain-backed Gmail connection for this user');
+  const accessToken = await accessTokenFor(credential.refreshToken);
   const fromAddr = user.gmail_email || user.email || '';
   const from = user.name ? `${user.name} <${fromAddr}>` : fromAddr;
   const raw = base64url(Buffer.from(buildMime(from, pkg), 'utf8'));
@@ -154,12 +158,13 @@ type GmailPayloadPart = {
 };
 
 async function gmailGet<T>(
-  user: Pick<User, 'gmail_refresh_token'>,
+  user: GmailCredentialUser,
   path: string,
   params?: URLSearchParams,
 ): Promise<T> {
-  if (!user.gmail_refresh_token) throw new Error('No Gmail connection for this user');
-  const accessToken = await accessTokenFor(user.gmail_refresh_token);
+  const credential = await gmailCredentialFor(user);
+  if (!credential) throw new Error('No healthy Keychain-backed Gmail connection for this user');
+  const accessToken = await accessTokenFor(credential.refreshToken);
   const url = new URL(`https://gmail.googleapis.com/gmail/v1/users/me/${path}`);
   if (params) {
     for (const [key, value] of params.entries()) url.searchParams.append(key, value);
@@ -173,7 +178,7 @@ async function gmailGet<T>(
 }
 
 export async function searchGmailMessages(
-  user: Pick<User, 'gmail_refresh_token'>,
+  user: GmailCredentialUser,
   query: string,
   maxResults = 10,
 ): Promise<{ id: string; threadId?: string }[]> {
@@ -183,7 +188,7 @@ export async function searchGmailMessages(
 }
 
 export async function getGmailMessageSummary(
-  user: Pick<User, 'gmail_refresh_token'>,
+  user: GmailCredentialUser,
   id: string,
 ): Promise<GmailMessageSummary> {
   const params = new URLSearchParams({ format: 'metadata' });
@@ -214,7 +219,7 @@ function collectTextParts(part: GmailPayloadPart | undefined, out: string[] = []
 }
 
 export async function getGmailMessageText(
-  user: Pick<User, 'gmail_refresh_token'>,
+  user: GmailCredentialUser,
   id: string,
 ): Promise<GmailMessageSummary & { text: string }> {
   const params = new URLSearchParams({ format: 'full' });

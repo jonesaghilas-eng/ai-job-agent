@@ -5,9 +5,9 @@ import { buildApplyPlan } from '@/lib/apply';
 import { autoApplyEmail } from '@/lib/apply/auto';
 import { cvAttachment } from '@/lib/cv';
 
-async function loadJob(jobId: string) {
-  return prisma.job.findUnique({
-    where: { id: jobId },
+async function loadJob(jobId: string, userId: string) {
+  return prisma.job.findFirst({
+    where: { id: jobId, user_id: userId },
     include: { applications: { orderBy: { timestamp: 'desc' }, take: 1 } },
   });
 }
@@ -19,7 +19,7 @@ export async function GET(req: Request) {
     return NextResponse.json({ success: false, error: 'Missing jobId' }, { status: 400 });
   }
   return withUser(async (user) => {
-    const job = await loadJob(jobId);
+    const job = await loadJob(jobId, user.id);
     if (!job) {
       return NextResponse.json({ success: false, error: 'Job not found' }, { status: 404 });
     }

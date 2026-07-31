@@ -1,11 +1,20 @@
-import { runWithTenant } from '../lib/tenant';
-import { prisma } from '../lib/db';
 import { requireLiveDatabaseTestOptIn } from './live-db-test-guard';
 import os from 'node:os';
 
 const DB_URL = process.env.DATABASE_URL ?? `file:${os.homedir()}/.nexus-data/nexus-v3.db`;
 requireLiveDatabaseTestOptIn('cleanup-test', DB_URL);
+process.env.DATABASE_URL = DB_URL;
+
+let prisma: typeof import('../lib/db').prisma;
+let runWithTenant: typeof import('../lib/tenant').runWithTenant;
+
+async function loadCleanupDependencies() {
+  ({ prisma } = await import('../lib/db'));
+  ({ runWithTenant } = await import('../lib/tenant'));
+}
+
 async function main() {
+  await loadCleanupDependencies();
   const user = await prisma.user.findUnique({ where: { email: 'test@example.com' } });
   if (!user) { console.log('no user'); return; }
   await runWithTenant(user.id, async () => {

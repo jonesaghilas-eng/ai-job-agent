@@ -1,13 +1,13 @@
 import { prisma } from './db';
 import { runAsOperator, runWithTenant } from './tenant';
-import { parsePreferences, sanitizePreferences } from './preferences';
+import { parsePreferences } from './preferences';
 import { sendTelegram, answerCallbackQuery, sendChatAction } from './telegram';
 import { resolveWaitpoint } from './waitpoint';
 import { runTelegramAgent } from './telegram-agent';
 import { handleTelegramAnswer } from './apply/telegram-answer';
 import { transcribeVoice } from './transcribe';
 import { appendTelegramContext } from './telegram-context';
-import { mutatePreferences } from './preferences-store';
+import { activateTelegramPairing } from './telegram-pairing';
 
 // Loop-prevention guards: rate limit, dedup identical messages, and detect repeated bot replies.
 const lastUserMessageAt = new Map<string, number>();
@@ -73,8 +73,11 @@ export interface TelegramUpdate {
 }
 
 async function userForChat(chatId: string): Promise<{ id: string } | null> {
-  const users = await prisma.user.findMany({ select: { id: true, preferences_json: true } });
-  return users.find((u) => parsePreferences(u.preferences_json).telegram_chat_id === chatId) ?? null;
+  const binding = await prisma.telegramBinding.findFirst({
+    where: { chat_id: chatId, status: 'ACTIVE' },
+    select: { user_id: true },
+  });
+  return binding ? { id: binding.user_id } : null;
 }
 
 export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
@@ -140,7 +143,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       await sendChatAction(chatId, 'record_voice');
       const result = await transcribeVoice(voiceFileId);
       if (!result) {
-        await sendTelegram(chatId, 'Kunde inte transkribera röstmeddelandet. Lägg till en OpenAI- eller Google-nyckel i Inställningar, eller skriv text istället.');
+        await sendTelegram(chatId, 'Röstmeddelanden skickas inte till externa transkriberingstjänster i den säkra betan. Skriv svaret som text istället.');
         return;
       }
       await sendTelegram(chatId, `*Hörde:* ${result.text}`);
@@ -161,11 +164,8 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
     const startMatch = text.match(/^\/start\s+(\S+)/);
     if (startMatch) {
       const code = startMatch[1];
-      const users = await prisma.user.findMany({ select: { id: true, preferences_json: true } });
-      const target = users.find((u) => parsePreferences(u.preferences_json).telegram_link_code === code);
-      if (target) {
-        await mutatePreferences(target.id, (prefs) =>
-          sanitizePreferences({ telegram_chat_id: chatId, telegram_link_code: '' }, prefs));
+      const paired = await activateTelegramPairing(code, chatId);
+      if (paired.success) {
         await sendTelegram(chatId, '*Nexus är kopplat.* Härifrån kan du svara på frågor och godkänna direkt i chatten. Jag meddelar dig när något behöver dig.');
       } else {
         await sendTelegram(chatId, 'Kopplingskoden hittades inte eller har gått ut. Starta om från Profil → Telegram i appen.');
@@ -202,13 +202,11 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         return;
       }
       if (command === '/help') {
-        await sendTelegram(chatId, 'Tillgängliga kommandon:\n/status – aktuellt läge\n/pending – vad som väntar på dig\n/apply – godkänn fler jobb att söka\nDu kan också svara på väntande frågor eller skicka röstmeddelanden.');
+        await sendTelegram(chatId, 'Tillgängliga kommandon:\n/status – aktuellt läge\n/pending – vad som väntar på dig\n/pause – pausa automation\nDu kan också svara med text på väntande frågor. Aktivering och ansökningskö hanteras i Nexus-appen.');
         return;
       }
       if (command === '/apply') {
-        await sendChatAction(chatId, 'typing');
-        const reply = await runTelegramAgent(full, 'Godkänn de 10 högst rankade jobben att söka.');
-        await sendTelegram(chatId, isLoopingReply(chatId, reply) ? deLoopMessage() : reply);
+        await sendTelegram(chatId, 'Öppna Nexus → Autopilot → Ansök för att välja jobb och starta en versionsbunden ansökningssession. Telegram kan inte ge submit-behörighet.');
         return;
       }
     }

@@ -5,7 +5,7 @@ import test from 'node:test';
 
 const repo = path.resolve(import.meta.dirname, '../..');
 
-test('desktop startup fails closed and never clears the pause kill-switch', () => {
+test('desktop startup preserves the pause kill-switch while bringing up the control plane', () => {
   const script = fs.readFileSync(path.join(repo, 'mac-app/run-local-stack.sh'), 'utf8');
   const pauseGuard = script.indexOf('if [ -f "$PAUSE_FILE" ]; then');
   const firstServiceMutation = script.indexOf('launchctl bootout');
@@ -13,22 +13,25 @@ test('desktop startup fails closed and never clears the pause kill-switch', () =
   assert.ok(pauseGuard >= 0, 'startup must check the pause marker');
   assert.ok(firstServiceMutation > pauseGuard, 'pause must be checked before service mutation');
   assert.doesNotMatch(script, /\b(?:rm|mv)\s+(?:-[^\n]+\s+)*["']?\$STATE_DIR\/paused\b/);
-  assert.match(script, /exit 75/);
+  assert.match(script, /readiness_path="\/api\/health"/);
 });
 
-test('desktop service waits while paused instead of starting children', () => {
+test('desktop service keeps the API available while paused and never starts execution children', () => {
   const script = fs.readFileSync(path.join(repo, 'mac-app/nexus-desktop-service.sh'), 'utf8');
   const runPair = script.indexOf('run_pair() {');
-  const pauseWait = script.indexOf('\nwait_while_paused\n');
-  const startChildren = script.indexOf('\n  start_poller\n', runPair);
-  const runtimePause = script.indexOf('Pause observed during runtime');
-  const supervisorPause = script.lastIndexOf('\n  wait_while_paused\n');
+  const startExecution = script.indexOf('start_execution_plane() {');
+  const pauseGate = script.indexOf('[ -f "$PAUSE_FILE" ] && return 0', startExecution);
+  const startWorker = script.indexOf('start_worker', pauseGate);
+  const startPoller = script.indexOf('start_poller', pauseGate);
+  const apiHealth = script.indexOf('if ! wait_for_api; then', runPair);
+  const invokeExecution = script.indexOf('\n  start_execution_plane\n', apiHealth);
+  const runtimePause = script.indexOf('Execution pause observed', invokeExecution);
 
   assert.ok(runPair >= 0, 'service must define its child execution body');
-  assert.ok(pauseWait >= 0, 'service must invoke the pause wait before startup');
-  assert.ok(startChildren > pauseWait, 'pause wait must happen before child startup');
-  assert.ok(runtimePause > startChildren, 'service must stop already-running children when pause appears');
-  assert.ok(supervisorPause > runtimePause, 'supervisor must re-enter the pause wait before restarting children');
+  assert.ok(startExecution >= 0 && pauseGate > startExecution, 'execution plane must be gated by the pause marker');
+  assert.ok(startWorker > pauseGate && startPoller > pauseGate, 'the pause gate must run before either execution child starts');
+  assert.ok(apiHealth > runPair && invokeExecution > apiHealth, 'the API control plane must become healthy before execution is considered');
+  assert.ok(runtimePause > invokeExecution, 'service must stop already-running execution children when pause appears');
 });
 
 test('desktop service self-heals a missing non-secret runtime identity', () => {
@@ -198,9 +201,14 @@ test('release packaging is repo-independent, version-pinned, and notarization is
   assert.match(script, /@loader_path/);
   assert.match(script, /entitlements-node-beta\.plist/);
   assert.match(script, /verify-release-artifact\.sh" --assemble-only/);
+  assert.match(script, /runtime-tree-hash\.mjs runtime-versions\.env/);
+  assert.match(script, /node "\$SOURCE\/mac-app\/runtime-tree-hash\.mjs" "\$FINAL_RUNTIME"/);
   const verifier = fs.readFileSync(path.join(repo, 'mac-app/verify-release-artifact.sh'), 'utf8');
   assert.match(verifier, /ad-hoc validation Node cannot load packaged native modules/);
   assert.match(verifier, /distribution Node disables library validation/);
+  assert.match(verifier, /node "\$RUNTIME\/mac-app\/runtime-tree-hash\.mjs" "\$RUNTIME"/);
+  assert.ok(fs.existsSync(path.join(repo, 'mac-app/runtime-tree-hash.mjs')),
+    'the runtime hash helper must be packaged with and used by the verifier');
 });
 
 test('Skyvern offline install keeps entrypoint shebangs at the final venv path', () => {

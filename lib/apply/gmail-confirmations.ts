@@ -7,6 +7,7 @@ import { confirmSubmittedFromExternal } from './submission';
 import { ApplyTaskStatus, refreshApplyRunCounts } from './run';
 import { upsertHeartbeat } from '@/lib/ops/heartbeats';
 import { runtimeConfig } from '@/lib/runtime-config';
+import { gmailCredentialFor } from '@/lib/gmail-credentials';
 
 type CandidateJob = {
   id: string;
@@ -164,7 +165,7 @@ function scoreMessage(job: CandidateJob, message: { headers: Record<string, stri
 const PER_JOB_GMAIL_DEADLINE_MS = 8_000;
 
 export async function findGmailConfirmationForJob(
-  user: Pick<User, 'gmail_refresh_token'>,
+  user: Pick<User, 'id' | 'google_sub' | 'gmail_refresh_token'>,
   job: CandidateJob,
 ): Promise<GmailConfirmationMatch | null> {
   const deadline = Date.now() + PER_JOB_GMAIL_DEADLINE_MS;
@@ -190,7 +191,7 @@ export async function findGmailConfirmationForJob(
 }
 
 async function findGmailConfirmationsForJobs(
-  user: Pick<User, 'gmail_refresh_token' | 'gmail_last_sweep_at'>,
+  user: Pick<User, 'id' | 'google_sub' | 'gmail_refresh_token' | 'gmail_last_sweep_at'>,
   jobs: CandidateJob[],
 ): Promise<Map<string, GmailConfirmationMatch>> {
   const matches = new Map<string, GmailConfirmationMatch>();
@@ -391,7 +392,7 @@ export async function sweepGmailConfirmations(args: {
   const users = await runAsOperator(async () =>
     await prisma.user.findMany({
       where: { id: { in: [...new Set(candidates.map((job) => job.user_id))] } },
-      select: { id: true, email: true, gmail_email: true, gmail_refresh_token: true, gmail_last_sweep_at: true },
+      select: { id: true, google_sub: true, email: true, gmail_email: true, gmail_refresh_token: true, gmail_last_sweep_at: true },
     }),
   );
   const byUser = new Map(users.map((user) => [user.id, user]));
@@ -406,7 +407,7 @@ export async function sweepGmailConfirmations(args: {
 
   for (const [userId, userJobs] of jobsByUser) {
     const user = byUser.get(userId);
-    if (!user?.gmail_refresh_token) {
+    if (!user || !(await runWithTenant(userId, () => gmailCredentialFor(user)))) {
       result.checked += userJobs.length;
       result.skippedNoGmail += userJobs.length;
       await reportSweepHeartbeat(userId, 'DEGRADED', false, 'GMAIL_NOT_CONNECTED', { checked: userJobs.length, verified: 0 });

@@ -5,7 +5,8 @@ import { prisma } from './db';
 import { logger } from './logger';
 import { parsePreferences, QUALITY_BASELINE } from './preferences';
 import { NEXUS_NORMAL_MODEL, NEXUS_VISION_MODEL } from './runtime-config';
-import { OPENROUTER_KEYCHAIN_REF, OPENROUTER_CONSENT_VERSION } from './openrouter';
+import { OPENROUTER_CONSENT_VERSION, OPENROUTER_KEYCHAIN_SERVICE, openRouterKeychainAccount, openRouterKeychainRef } from './openrouter';
+import { readKeychainSecret } from './keychain';
 import {
   runObject,
   runText,
@@ -114,12 +115,12 @@ export async function resolveLlmForUser(
       user_id: user.id,
       provider: 'openrouter',
       is_active: true,
-      ciphertext: OPENROUTER_KEYCHAIN_REF,
+      ciphertext: openRouterKeychainRef(user.id),
     },
     select: { id: true },
   });
   if (!keyMetadata) return null;
-  const apiKey = process.env.OPENROUTER_API_KEY?.trim() ?? '';
+  const apiKey = (await readKeychainSecret(OPENROUTER_KEYCHAIN_SERVICE, openRouterKeychainAccount(user.id)))?.trim() ?? '';
   if (!apiKey) return null;
   const provider: ProviderId = 'openrouter';
 

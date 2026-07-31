@@ -10,7 +10,7 @@ Profile Management is now implemented and the profile is the single source of tr
 - A Profile Completeness Report is available in the UI (`/profile`) and via `/api/profile/completeness`.
 
 ## 3. Target Portal & Listing
-- **Portal:** One of the supported, locally-tested ATS/portals (e.g. LinkedIn Easy Apply, Indeed, Workday, Greenhouse, Teamtailor). Choose a portal that requires only username/password and does **not** use a CAPTCHA on every login.
+- **Portal:** One supported portal with a documented sandbox/test flow first (Workday, Teamtailor, Greenhouse/Lever or the Nexus test portal). Nexus v1 uses only its locally managed browser and local Skyvern runtime; Browserbase and external Skyvern services are not supported.
 - **Listing:** A real, currently open job that the pilot user genuinely wants or is neutral to. Start with **one job** and one run.
 - **Profile:** The pilot account must have `auto_submit = false` so the worker pauses at the `CONFIRM_SUBMIT` waitpoint before any final submit.
 
@@ -19,16 +19,18 @@ Profile Management is now implemented and the profile is the single source of tr
 |---------|---------|
 | `auto_submit` preference | `false` for the pilot user |
 | `CONFIRM_SUBMIT` waitpoint | `OPEN` per apply run; user resolves only after reviewing the filled form in the live preview |
-| Budget kill-switch | `NEXUS_BUDGET_RUN_CAP_USD` set to a small cap, e.g. `$0.10` per run |
+| Installation/day budget | `$0.01` for the first supervised test session; hard product maximum remains `$0.03` per Stockholm day |
+| Mission budget | `$0.003` for the first supervised test mission; hard product maximum `$0.01` |
+| Vision budget | `$0.0015` for the first supervised test mission; hard product maximum `$0.005` |
 | Daily apply cap | `DAILY_APPLY_CAP=1` during the pilot |
-| Browser mode | `local` (default); escalate to `browserbase` only if a local attempt fails |
+| Browser mode | One locally managed browser only; Playwright → Stagehand prepare-only → local Skyvern prepare-only |
 | Worker concurrency | `WORKER_CONCURRENCY=1` |
 | `apply_account` credentials | Pre-filled in Profile → Apply account for the target portal |
 
 ## 5. Cost
-- **LLM mapping:** One `map-fields` call per form step. With `auto_submit=false` the worker still fills the form; each step calls the user’s configured cheapest capable model.
-- **Hard cap:** The `NEXUS_BUDGET_RUN_CAP_USD` will abort the run if exceeded.
-- **Estimated cost per run:** well under `$0.05` if using a cheap OpenRouter/Qwen/DeepSeek model.
+- **LLM mapping:** Every model dispatch receives its own durable reservation and a pinned model. Text uses DeepSeek V4 Flash; vision uses Qwen3 VL 8B only through the local Skyvern gateway.
+- **Hard cap:** Installation, profile, mission and vision caps are checked atomically before every dispatch. Unknown provider outcomes retain their reservation and halt further paid work.
+- **Estimated cost per first supervised run:** at most `$0.003` text and `$0.0015` vision by policy; no automatic model fallback or retry is allowed.
 - **No duplicate submission risk:** `claimSubmit`/`SubmissionIntent` two-phase commit prevents double-submit across retries.
 
 ## 6. Human Interventions
@@ -57,7 +59,7 @@ The worker will pause and ask for help in the following cases:
 - [ ] User confirms the target portal and exact job URL.
 - [ ] Apply account credentials are saved and the portal login works manually in a browser.
 - [ ] `auto_submit` is set to `false` for the pilot user.
-- [ ] `NEXUS_BUDGET_RUN_CAP_USD` is set and a payment key is loaded.
+- [ ] The policy shows `$0.01` daily / `$0.003` mission / `$0.0015` vision and the OpenRouter key metadata check succeeds.
 - [ ] The user is available to resolve the `CONFIRM_SUBMIT` waitpoint within the pilot window.
 
 ## 10. Execution Receipt (pre-flight)
@@ -69,7 +71,7 @@ The worker will pause and ask for help in the following cases:
 | **Portal** | *[to be confirmed by user]* |
 | **Exact job URL** | *[to be confirmed by user]* |
 | **Estimated runtime** | 2–5 minutes for a 3–5 step form; up to 10 minutes if login/MFA/CAPTCHA is encountered |
-| **Estimated cost** | ~$0.00–$0.05 using a cheap OpenRouter/Qwen/DeepSeek model; hard-capped by `NEXUS_BUDGET_RUN_CAP_USD` |
+| **Estimated cost** | First supervised session: at most `$0.003` text + `$0.0015` vision, subject to the stricter live reservation checks |
 | **Expected manual interventions** | `CONFIRM_SUBMIT` pause (required before Submit), `LOGIN_HANDOFF`, `CAPTCHA_HANDOFF`, `ANSWER_QUESTION` / missing required fields |
 | **Rollback conditions** | Stop on duplicate-submit risk, `SUBMITTED_UNVERIFIED`, budget cap, any irreversible or unclear step, or user request |
 | **Success criteria** | Worker reaches `BLOCKED_HUMAN` / `CONFIRM_SUBMIT` with all required fields correctly filled, no duplicates, no invented data, cost within cap, all milestones logged/screenshotted, then `SUBMITTED_VERIFIED` after explicit approval |

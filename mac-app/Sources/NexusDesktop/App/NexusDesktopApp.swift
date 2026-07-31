@@ -13,10 +13,15 @@ private final class NexusApplicationDelegate: NSObject, NSApplicationDelegate {
 struct NexusDesktopApp: App {
   @NSApplicationDelegateAdaptor(NexusApplicationDelegate.self)
   private var applicationDelegate
+  // The runtime must outlive any particular restored window. On macOS a
+  // restored scene can be absent or delayed at launch; keeping this at the App
+  // level guarantees that the local service bootstrap is requested whenever
+  // the Nexus process starts.
+  @StateObject private var runtime = LocalRuntime()
 
   var body: some Scene {
     WindowGroup("Nexus") {
-      ContentView()
+      ContentView(runtime: runtime)
     }
     .defaultSize(width: 1320, height: 840)
     .windowResizability(.contentMinSize)

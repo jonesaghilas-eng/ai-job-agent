@@ -233,28 +233,73 @@ function findProviderReference(value: unknown, depth = 0): string | null {
 }
 
 /** Begin host-side network observation immediately before the single submit click. */
+function submissionSuccessKeywords(): RegExp {
+  return /(tack|tack för|thank|thanks|success|received|mottagits|mottagen|mottagit|skickats|skickad|inskickad|registrerats|registrerad|tagits emot|tagit emot|complete|completed|bekräftelse|confirmation|ansökan skickad|application (received|submitted|sent|complete))/i;
+}
+
+function confirmationUrlKeywords(): RegExp {
+  return /(thank|tack|success|received|confirmation|submitted|complete|bekräftelse|mottagen|skickad|finished)/i;
+}
+
 export function observeSubmissionNetworkEvidence(page: Page, jobKey: string): { stop: () => Promise<HostSubmissionEvidence[]> } {
   const pending = new Set<Promise<void>>();
   const found = new Map<string, HostSubmissionEvidence>();
   const onResponse = (response: Response) => {
     const request = response.request();
-    if (request.method() === 'GET' || response.status() < 200 || response.status() >= 300) return;
-    if (!/(apply|application|submit|candidate|recruit|career|job)/i.test(response.url())) return;
+    const method = request.method();
+    const status = response.status();
+    const url = response.url();
     const contentType = response.headers()['content-type'] ?? '';
-    if (!/json/i.test(contentType)) return;
-    const work = response.json().then((body: unknown) => {
-      const reference = findProviderReference(body);
+    const isSubmitLike = /(apply|application|submit|candidate|recruit|career|job)/i.test(url);
+
+    // Capture the actual submission dispatch and any final confirmation page.
+    if (method === 'GET' && !confirmationUrlKeywords().test(url)) return;
+    if (status < 200 || status >= 400) return;
+    if (!isSubmitLike && !confirmationUrlKeywords().test(url)) return;
+
+    if (/json/i.test(contentType)) {
+      const work = response.json().then((body: unknown) => {
+        const reference = findProviderReference(body);
+        if (reference) {
+          const item = evidence('STRONG', 'HOST_NETWORK', 'SUBMISSION_RECEIPT', `${url}:${reference}`, evidenceHash(jobKey));
+          found.set(`${item.source}:${item.type}:${item.hash}`, item);
+          return;
+        }
+        const compact = JSON.stringify(body).slice(0, 20_000);
+        if (/"?(?:success|submitted|received|complete|status)"?\s*[:=]\s*(?:true|"(?:success|submitted|received|complete|completed)")/i.test(compact)) {
+          const item = evidence('MEDIUM', 'HOST_NETWORK', 'SUBMISSION_RESPONSE', `${url}:${compact}`, evidenceHash(jobKey));
+          found.set(`${item.source}:${item.type}:${item.hash}`, item);
+        }
+      }).catch(() => {});
+      pending.add(work);
+      void work.finally(() => pending.delete(work));
+      return;
+    }
+
+    // Non-JSON (HTML, empty, redirect): capture Location header and/or body snippet.
+    const work = (async () => {
+      const location = response.headers()['location'] ?? '';
+      let body = '';
+      if (/(text\/html|application\/xhtml|text\/plain)/i.test(contentType) || !contentType) {
+        try { body = await response.text(); } catch { /* ignore */ }
+      }
+      const reference = findProviderReference(body) || findProviderReference({ location });
       if (reference) {
-        const item = evidence('STRONG', 'HOST_NETWORK', 'SUBMISSION_RECEIPT', `${response.url()}:${reference}`, evidenceHash(jobKey));
+        const item = evidence('STRONG', 'HOST_NETWORK', 'SUBMISSION_RECEIPT', `${url}:${reference}`, evidenceHash(jobKey));
         found.set(`${item.source}:${item.type}:${item.hash}`, item);
         return;
       }
-      const compact = JSON.stringify(body).slice(0, 20_000);
-      if (/"(?:success|submitted|received|complete|status)"\s*:\s*(?:true|"(?:success|submitted|received|complete|completed)")/i.test(compact)) {
-        const item = evidence('MEDIUM', 'HOST_NETWORK', 'SUBMISSION_RESPONSE', `${response.url()}:${compact}`, evidenceHash(jobKey));
+      if (location && confirmationUrlKeywords().test(location)) {
+        const item = evidence('MEDIUM', 'HOST_NETWORK', 'SUBMISSION_RESPONSE', `${url}:${status}:location:${location}`, evidenceHash(jobKey));
+        found.set(`${item.source}:${item.type}:${item.hash}`, item);
+        return;
+      }
+      const compact = body.replace(/\s+/g, ' ').trim().slice(0, 1000);
+      if (method !== 'GET' && submissionSuccessKeywords().test(compact)) {
+        const item = evidence('MEDIUM', 'HOST_NETWORK', 'SUBMISSION_RESPONSE', `${url}:${status}:${compact.slice(0, 200)}`, evidenceHash(jobKey));
         found.set(`${item.source}:${item.type}:${item.hash}`, item);
       }
-    }).catch(() => {});
+    })();
     pending.add(work);
     void work.finally(() => pending.delete(work));
   };
@@ -268,6 +313,26 @@ export function observeSubmissionNetworkEvidence(page: Page, jobKey: string): { 
   };
 }
 
+function buildSignificantWords(values: string[]): string[] {
+  const common = new Set(['nordic', 'group', 'services', 'solutions', 'consulting', 'ab', 'hb', 'oy', 'as', 'aps', ' GmbH', 'inc', 'llc', 'ltd', 'söker', 'sökes', 'arbetare', 'medarbetare', 'medarbetare', 'employee', 'worker', 'work', 'till', 'hos', 'för']);
+  const words = new Set<string>();
+  for (const v of values) {
+    for (const w of (v || '').toLowerCase().split(/\s+/)) {
+      const clean = w.replace(/[^\wöäåéáíóúüß-]/gi, '').replace(/^-+|-+$/g, '');
+      if (clean.length >= 5 && !common.has(clean)) words.add(clean);
+    }
+  }
+  return [...words].sort();
+}
+
+function hasSignificantWord(text: string, words: string[]): boolean {
+  if (!words.length) return false;
+  const normalized = text.toLowerCase();
+  return words.some((w) => normalized.includes(w));
+}
+
+const DOM_SUCCESS_REGEX = /(tack för din ansökan|tack för att du ansökte|tack.*vi (har )?(tagit emot|mottagit)|tack,.*ansökan|tack.*skicka.*ansökan|tack.*för.*ansökan|ansökan (har )?(skickats|mottagits|registrerats|tagits emot)|din ansökan är (skickad|mottagen|registrerad)|vi har (tagit emot|mottagit) din ansökan|din ansökan har (skickats|mottagits)|vi har sparat din ansökan|vi har mottagit|vi har tagit emot|tack så mycket.*ansökan|thank you for (your )?appl|thanks for applying|application (was )?(received|submitted|sent|complete)|your application has been|we('|’)?ve received your application|we have received your application|your application is (submitted|complete)|we have saved your application|application sent successfully|ansökan skickad|din ansökan har skickats)/i;
+
 /**
  * Collect host-observed evidence without trusting model output. Generic success
  * copy and URL changes remain weak; they can never verify a submission alone.
@@ -277,28 +342,28 @@ export async function collectHostSubmissionEvidence(
   beforeUrl: string,
   jobTitle = '',
   jobKey = jobTitle,
+  company = '',
 ): Promise<HostSubmissionEvidence[]> {
-  const deadline = Date.now() + 15_000;
+  const deadline = Date.now() + 30_000;
   const found = new Map<string, HostSubmissionEvidence>();
-  const titleNeedle = jobTitle.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 32);
+  const significantWords = buildSignificantWords([jobTitle, company]);
   while (Date.now() < deadline) {
     const url = page.url();
-    if (url !== beforeUrl && /thank|tack\b|success|received|confirmation|submitted/i.test(url)) {
+    if (url !== beforeUrl && /thank|tack\b|success|received|confirmation|submitted|complete|mottagen|skickad|finished/i.test(url)) {
       const item = evidence('WEAK', 'HOST_DOM', 'CONFIRMATION_URL', url, 'navigation');
       found.set(`${item.source}:${item.type}:${item.hash}`, item);
     }
     let text = '';
     try { text = await page.locator('body').innerText({ timeout: 3000 }); } catch { /* ignore */ }
     const normalized = text.replace(/\s+/g, ' ').trim();
-    const success = /(tack för din ansökan|tack för att du ansökte|tack.*vi (har )?(tagit emot|mottagit)|ansökan (har )?(skickats|mottagits|registrerats|tagits emot)|din ansökan är (skickad|mottagen|registrerad)|vi har (tagit emot|mottagit) din ansökan|thank you for (your )?appl|thanks for applying|application (was )?(received|submitted|sent|complete)|your application has been|we('|’)ve received your application|we have received your application)/i;
-    const successMatch = normalized.match(success);
+    const successMatch = normalized.match(DOM_SUCCESS_REGEX);
     if (successMatch) {
       const reference = normalized.match(/(?:application|ansökan|confirmation|bekräftelse|reference|referens|receipt|kvitto)(?:\s+(?:number|nummer|id|nr))?\s*[:#-]?\s*([A-Z0-9][A-Z0-9_-]{5,})/i);
       if (reference?.[1]) {
-        const item = evidence('MEDIUM', 'HOST_DOM', 'THANK_YOU_PAGE', `${successMatch[0]}:${reference[1]}`, evidenceHash(jobKey));
+        const item = evidence('STRONG', 'HOST_DOM', 'THANK_YOU_PAGE', `${successMatch[0]}:${reference[1]}`, evidenceHash(jobKey));
         found.set(`${item.source}:${item.type}:${item.hash}`, item);
-      } else if (titleNeedle.length >= 6 && normalized.toLowerCase().includes(titleNeedle)) {
-        const item = evidence('MEDIUM', 'HOST_DOM', 'THANK_YOU_PAGE', `${successMatch[0]}:${titleNeedle}`, evidenceHash(jobKey));
+      } else if (hasSignificantWord(normalized, significantWords)) {
+        const item = evidence('MEDIUM', 'HOST_DOM', 'THANK_YOU_PAGE', `${successMatch[0]}:${significantWords.join(',')}`, evidenceHash(jobKey));
         found.set(`${item.source}:${item.type}:${item.hash}`, item);
       } else {
         const item = evidence('WEAK', 'HOST_DOM', 'GENERAL_TEXT', successMatch[0], 'generic-copy');
@@ -306,7 +371,7 @@ export async function collectHostSubmissionEvidence(
       }
     }
     if (hasQualifiedSubmissionEvidence([...found.values()])) break;
-    await page.waitForTimeout(1000);
+    await page.waitForTimeout(800);
   }
   return [...found.values()];
 }
@@ -316,8 +381,8 @@ export async function collectHostSubmissionEvidence(
  * URL patterns or confirmation copy (SV/EN). Returns false when we can't tell, so
  * the caller can flag it for review instead of silently claiming success.
  */
-export async function verifySubmitted(page: Page, beforeUrl: string): Promise<boolean> {
-  return hasQualifiedSubmissionEvidence(await collectHostSubmissionEvidence(page, beforeUrl));
+export async function verifySubmitted(page: Page, beforeUrl: string, jobTitle = '', company = ''): Promise<boolean> {
+  return hasQualifiedSubmissionEvidence(await collectHostSubmissionEvidence(page, beforeUrl, jobTitle, '', company));
 }
 
 /**
@@ -390,7 +455,7 @@ export async function verifyViaApplicationsList(page: Page, jobTitle: string): P
   return Boolean(await verifyViaApplicationsListEvidence(page, jobTitle));
 }
 
-export async function verifyViaApplicationsListEvidence(page: Page, jobTitle: string, jobKey = jobTitle): Promise<HostSubmissionEvidence | null> {
+export async function verifyViaApplicationsListEvidence(page: Page, jobTitle: string, company = '', jobKey = jobTitle): Promise<HostSubmissionEvidence | null> {
   try {
     const link = await findAction(page, ['mina ansökningar', 'my applications', 'mina sidor', 'application status', 'ansökningsstatus', 'candidate home']);
     if (!link) return null;
@@ -398,17 +463,19 @@ export async function verifyViaApplicationsListEvidence(page: Page, jobTitle: st
     await link.click({ timeout: 5000 }).catch(() => {});
     await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
     await page.waitForTimeout(1500);
-    const needle = jobTitle.trim().slice(0, 24).toLowerCase();
-    const matchedRow = needle.length >= 6 ? await page.evaluate((titlePrefix) => {
-      const status = /(skickad|inskickad|mottagen|under granskning|received|submitted|in review|applied)/i;
-      const selectors = 'tr, li, [role="row"], article, [data-testid*="application" i], [class*="application" i], [class*="job" i]';
-      const rows = Array.from(document.querySelectorAll(selectors));
-      for (const row of rows) {
-        const text = (row.textContent || '').replace(/\s+/g, ' ').trim();
-        if (text.toLowerCase().includes(titlePrefix) && status.test(text)) return text.slice(0, 500);
-      }
-      return '';
-    }, needle).catch(() => '') : '';
+    const significantWords = buildSignificantWords([jobTitle, company]);
+    const matchedRow = significantWords.length
+      ? await page.evaluate((words) => {
+          const status = /(skickad|inskickad|mottagen|under granskning|received|submitted|in review|applied)/i;
+          const selectors = 'tr, li, [role="row"], article, [data-testid*="application" i], [class*="application" i], [class*="job" i]';
+          const rows = Array.from(document.querySelectorAll(selectors));
+          for (const row of rows) {
+            const text = (row.textContent || '').replace(/\s+/g, ' ').trim();
+            if (status.test(text) && words.some((w) => text.toLowerCase().includes(w))) return text.slice(0, 500);
+          }
+          return '';
+        }, significantWords).catch(() => '')
+      : '';
     if (matchedRow) {
       return evidence('STRONG', 'PORTAL_APPLICATION_LIST', 'PORTAL_APPLICATION_ID', matchedRow, evidenceHash(jobKey));
     }

@@ -116,6 +116,34 @@ test('readiness fails closed for pause, uncertain work, stale leases, budgets, a
   }
 });
 
+test('pause keeps the control plane ready while the worker reports an expected execution stop', () => {
+  const healthy = healthySnapshot();
+  const snapshot: ReadinessSnapshot = {
+    ...healthy,
+    paused: true,
+    heartbeats: healthy.heartbeats.map((heartbeat) => heartbeat.service === 'worker'
+      ? { ...heartbeat, status: 'DEGRADED', details: { ...heartbeat.details!, runtimeGate: 'PAUSED' } }
+      : heartbeat),
+  };
+  const result = evaluateReadiness(snapshot, now);
+  assert.equal(result.ready, true);
+  assert.equal(result.checks.find((check) => check.name === 'kill_switch')?.ok, false);
+  assert.equal(result.checks.find((check) => check.name === 'worker_heartbeat')?.ok, true);
+});
+
+test('pause keeps the control plane ready when execution-plane heartbeats stop', () => {
+  const healthy = healthySnapshot();
+  const snapshot: ReadinessSnapshot = {
+    ...healthy,
+    paused: true,
+    heartbeats: healthy.heartbeats.filter((heartbeat) => heartbeat.service === 'api'),
+  };
+  const result = evaluateReadiness(snapshot, now);
+  assert.equal(result.ready, true);
+  assert.equal(result.checks.find((check) => check.name === 'worker_heartbeat')?.ok, false);
+  assert.equal(result.checks.find((check) => check.name === 'telegram_heartbeat')?.ok, false);
+});
+
 test('zero budgets mean disabled and stale heartbeats are not healthy', () => {
   const healthy = healthySnapshot();
   const snapshot: ReadinessSnapshot = {

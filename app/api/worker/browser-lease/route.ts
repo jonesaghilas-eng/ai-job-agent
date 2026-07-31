@@ -11,6 +11,15 @@ export const dynamic = 'force-dynamic';
 const LEASE_MS = 2 * 60 * 1000;
 const MAX_ACQUIRE_CAS_ATTEMPTS = 3;
 const ENGINES = new Set(['STAGEHAND', 'PLAYWRIGHT', 'SKYVERN']);
+// Browser profiles remain tenant-owned, but the desktop product deliberately
+// runs exactly one Chromium process at a time. This separate, durable row
+// makes that installation-wide limit survive worker restarts and fences a
+// second worker before it can touch a profile.
+const INSTALLATION_BROWSER_USER_ID = '__nexus_installation__';
+const INSTALLATION_BROWSER_PROFILE_KEY = '__primary_browser__';
+
+class AcquireRetry extends Error {}
+class LeaseMutationRollback extends Error {}
 
 type LeaseAction = 'ACQUIRE' | 'RENEW' | 'SET_ENGINE' | 'RELEASE';
 
@@ -100,6 +109,20 @@ export async function POST(req: Request) {
         const fenceToken = randomBytes(32).toString('base64url');
         try {
           const result = await prisma.$transaction(async (tx) => {
+            const installationWhere = {
+              user_id_profile_key: {
+                user_id: INSTALLATION_BROWSER_USER_ID,
+                profile_key: INSTALLATION_BROWSER_PROFILE_KEY,
+              },
+            };
+            const installationLease = await tx.browserLease.findUnique({ where: installationWhere });
+            const installationHeldByOther = installationLease
+              && installationLease.status === 'ACTIVE'
+              && installationLease.lease_until > now
+              && installationLease.owner_task_id !== ownerTaskId;
+            if (installationHeldByOther) {
+              return { kind: 'busy' as const, retryAt: installationLease.lease_until };
+            }
             const where = {
               user_id_profile_key: {
                 user_id: userId,
@@ -113,6 +136,41 @@ export async function POST(req: Request) {
               && existing.owner_task_id !== ownerTaskId;
             if (heldByOther) {
               return { kind: 'busy' as const, retryAt: existing.lease_until };
+            }
+
+            // Acquire the durable installation lock and the tenant profile
+            // fence in one transaction. A CAS miss rolls the whole operation
+            // back; returning normally here would accidentally commit one
+            // half of the paired lease acquisition.
+            const installationFenceToken = randomBytes(32).toString('base64url');
+            if (!installationLease) {
+              await tx.browserLease.create({
+                data: {
+                  user_id: INSTALLATION_BROWSER_USER_ID,
+                  profile_key: INSTALLATION_BROWSER_PROFILE_KEY,
+                  owner_task_id: ownerTaskId,
+                  fence_token: installationFenceToken,
+                  generation: 1,
+                  engine: body.engine ?? 'STAGEHAND',
+                  status: 'ACTIVE',
+                  cdp_url: null,
+                  lease_until: leaseUntil,
+                },
+              });
+            } else {
+              const installationUpdated = await tx.browserLease.updateMany({
+                where: { id: installationLease.id, generation: installationLease.generation },
+                data: {
+                  owner_task_id: ownerTaskId,
+                  fence_token: installationFenceToken,
+                  generation: installationLease.generation + 1,
+                  engine: body.engine ?? installationLease.engine ?? 'STAGEHAND',
+                  status: 'ACTIVE',
+                  cdp_url: null,
+                  lease_until: leaseUntil,
+                },
+              });
+              if (installationUpdated.count !== 1) throw new AcquireRetry();
             }
 
             if (!existing) {
@@ -148,7 +206,7 @@ export async function POST(req: Request) {
                 lease_until: leaseUntil,
               },
             });
-            if (updated.count !== 1) return { kind: 'retry' as const };
+            if (updated.count !== 1) throw new AcquireRetry();
             const lease = await tx.browserLease.findUniqueOrThrow({ where: { id: existing.id } });
             return { kind: 'acquired' as const, lease };
           });
@@ -160,7 +218,6 @@ export async function POST(req: Request) {
               retryAt: result.retryAt.toISOString(),
             }, { status: 409 });
           }
-          if (result.kind === 'retry') continue;
           return NextResponse.json({
             success: true,
             lease: {
@@ -174,6 +231,7 @@ export async function POST(req: Request) {
           // A concurrent first acquisition may win the compound profile key.
           // Re-read and apply the same busy/CAS decision instead of converting
           // a normal fencing race into a 500 response.
+          if (error instanceof AcquireRetry) continue;
           if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') continue;
           throw error;
         }
@@ -191,44 +249,60 @@ export async function POST(req: Request) {
     const generation = body.generation!;
     const now = new Date();
 
-    if (body.action === 'RELEASE') {
-      const released = await prisma.browserLease.updateMany({
-        where: {
-          id: leaseId,
-          user_id: userId,
-          profile_key: profileKey,
-          owner_task_id: ownerTaskId,
-          fence_token: fenceToken,
-          generation,
-          status: 'ACTIVE',
-        },
-        data: { status: 'RELEASED', lease_until: now, cdp_url: null },
-      });
-      if (released.count !== 1) return fenceRejected();
-      return NextResponse.json({ success: true, released: true });
-    }
-
     const leaseUntil = new Date(now.getTime() + LEASE_MS);
-    if (!(await taskAuthorityActive(now))) return fenceRejected();
-    const renewed = await prisma.browserLease.updateMany({
-      where: {
-        id: leaseId,
-        user_id: userId,
-        profile_key: profileKey,
-        owner_task_id: ownerTaskId,
-        fence_token: fenceToken,
-        generation,
-        status: 'ACTIVE',
-        lease_until: { gt: now },
-      },
-      data: {
-        lease_until: leaseUntil,
-        ...(body.action === 'SET_ENGINE'
-          ? { engine: body.engine!, cdp_url: body.cdpUrl ?? null }
-          : {}),
-      },
-    });
-    if (renewed.count !== 1) return fenceRejected();
+    if (body.action !== 'RELEASE' && !(await taskAuthorityActive(now))) return fenceRejected();
+    try {
+      const mutated = await prisma.$transaction(async (tx) => {
+        const actual = await tx.browserLease.updateMany({
+          where: {
+            id: leaseId,
+            user_id: userId,
+            profile_key: profileKey,
+            owner_task_id: ownerTaskId,
+            fence_token: fenceToken,
+            generation,
+            status: 'ACTIVE',
+            ...(body.action === 'RELEASE' ? {} : { lease_until: { gt: now } }),
+          },
+          data: body.action === 'RELEASE'
+            ? { status: 'RELEASED', lease_until: now, cdp_url: null }
+            : {
+                lease_until: leaseUntil,
+                ...(body.action === 'SET_ENGINE'
+                  ? { engine: body.engine!, cdp_url: body.cdpUrl ?? null }
+                  : {}),
+              },
+        });
+        if (actual.count !== 1) return false;
+
+        const installation = await tx.browserLease.updateMany({
+          where: {
+            user_id: INSTALLATION_BROWSER_USER_ID,
+            profile_key: INSTALLATION_BROWSER_PROFILE_KEY,
+            owner_task_id: ownerTaskId,
+            status: 'ACTIVE',
+            ...(body.action === 'RELEASE' ? {} : { lease_until: { gt: now } }),
+          },
+          data: body.action === 'RELEASE'
+            ? { status: 'RELEASED', lease_until: now, cdp_url: null }
+            : {
+                lease_until: leaseUntil,
+                ...(body.action === 'SET_ENGINE' ? { engine: body.engine! } : {}),
+              },
+        });
+        // Releasing a legacy profile fence without an installation row is
+        // harmless and prevents it from occupying a profile for two minutes.
+        // Renewals/handoffs must have the paired global row and therefore
+        // remain fail-closed.
+        if (installation.count !== 1 && body.action !== 'RELEASE') throw new LeaseMutationRollback();
+        return true;
+      });
+      if (!mutated) return fenceRejected();
+    } catch (error) {
+      if (error instanceof LeaseMutationRollback) return fenceRejected();
+      throw error;
+    }
+    if (body.action === 'RELEASE') return NextResponse.json({ success: true, released: true });
     return NextResponse.json({
       success: true,
       lease: { id: leaseId, fenceToken, generation, leaseUntil: leaseUntil.toISOString() },

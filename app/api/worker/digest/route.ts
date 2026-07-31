@@ -4,6 +4,7 @@ import { checkWorkerAuth } from '@/lib/worker-auth';
 import { runAsOperator, setOperator } from '@/lib/tenant';
 import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
 import { sendTelegram, telegramConfigured } from '@/lib/telegram';
+import { getActiveTelegramChatId } from '@/lib/telegram-pairing';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -27,7 +28,9 @@ export async function POST(req: Request) {
     const users = await prisma.user.findMany({ select: { id: true, preferences_json: true } });
     for (const user of users) {
       const prefs = parsePreferences(user.preferences_json);
-      if (!prefs.telegram_chat_id || prefs.telegram_last_digest === today) continue;
+      if (prefs.telegram_last_digest === today) continue;
+      const chatId = await getActiveTelegramChatId(user.id);
+      if (!chatId) continue;
 
       const [appliedToday, unverified, blocked, queued] = await Promise.all([
         prisma.job.count({ where: { user_id: user.id, status: 'APPLIED', updated_at: { gte: dayStart } } }),
@@ -51,7 +54,7 @@ export async function POST(req: Request) {
         blocked > 0 ? `🔔 *Behöver dig: ${blocked}*${base ? ` → [öppna](${base}/applications)` : ''}` : '',
         blocked === 0 ? `Inget som behöver dig just nu. 👍` : '',
       ].filter(Boolean);
-      if (await sendTelegram(prefs.telegram_chat_id, lines.join('\n'))) sent++;
+      if (await sendTelegram(chatId, lines.join('\n'))) sent++;
       await prisma.user.update({ where: { id: user.id }, data: { preferences_json: JSON.stringify(sanitizePreferences({ telegram_last_digest: today }, prefs)) } });
     }
   });

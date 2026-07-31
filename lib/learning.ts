@@ -7,9 +7,9 @@ import { JobEventType } from './events';
  * strategy so the agent leans toward the kinds of roles that converted and away
  * from those that didn't — making the loop self-improving over time, per user.
  */
-export async function buildOutcomeSummary(limit = 40): Promise<string> {
+export async function buildOutcomeSummary(userId: string, limit = 40): Promise<string> {
   const events = await prisma.jobEvent.findMany({
-    where: { type: JobEventType.OUTCOME_RECORDED },
+    where: { user_id: userId, type: JobEventType.OUTCOME_RECORDED },
     orderBy: { occurred_at: 'desc' },
     take: limit,
     select: { job_key: true, payload: true },
@@ -18,7 +18,7 @@ export async function buildOutcomeSummary(limit = 40): Promise<string> {
 
   const jobKeys = [...new Set(events.map((e) => e.job_key))];
   const jobs = await prisma.job.findMany({
-    where: { id: { in: jobKeys } },
+    where: { user_id: userId, id: { in: jobKeys } },
     select: { id: true, title: true, company: true },
   });
   const jobMap = new Map(jobs.map((j) => [j.id, j]));

@@ -4,6 +4,7 @@ import { runtimeConfig } from '@/lib/runtime-config';
 import { runWithTenant } from '@/lib/tenant';
 import { upsertHeartbeat } from '@/lib/ops/heartbeats';
 import { logger } from '@/lib/logger';
+import { collectSchemaIdentity } from '@/lib/ops/readiness';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -18,6 +19,9 @@ export async function GET() {
   try {
     await prisma.$queryRawUnsafe('SELECT 1');
     const config = runtimeConfig();
+    const actualSchema = await collectSchemaIdentity();
+    const controlPlaneReady = actualSchema.version === config.schemaVersion
+      && actualSchema.hash === config.schemaHash;
     let apiHeartbeat = false;
     const email = process.env.NEXUS_LOCAL_USER_EMAIL;
     if (email) {
@@ -52,6 +56,10 @@ export async function GET() {
       commitId: config.buildSha,
       schemaVersion: config.schemaVersion,
       schemaHash: config.schemaHash,
+      actualSchemaVersion: actualSchema.version,
+      actualSchemaHash: actualSchema.hash,
+      controlPlaneReady,
+      automationReady: false,
       configHash: config.configHash,
     });
   } catch (error) {

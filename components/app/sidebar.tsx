@@ -30,9 +30,10 @@ function NavLink({ href, label, icon: Icon, pathname }: typeof NAV_ITEMS[number]
 
 export function Sidebar() {
   const pathname = usePathname();
-  const workspace = NAV_ITEMS.filter((i) => i.group === 'workspace');
-  const activity = NAV_ITEMS.filter((i) => i.group === 'activity');
-  const account = NAV_ITEMS.filter((i) => i.group === 'account');
+  const autopilot = NAV_ITEMS.filter((i) => i.group === 'autopilot');
+  const applications = NAV_ITEMS.filter((i) => i.group === 'applications');
+  const profile = NAV_ITEMS.filter((i) => i.group === 'profile');
+  const system = NAV_ITEMS.filter((i) => i.group === 'system');
 
   return (
     <aside data-slot="app-sidebar" className="hidden h-screen w-[236px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar px-3 py-4 md:flex">
@@ -41,18 +42,23 @@ export function Sidebar() {
       </Link>
 
       <nav data-slot="sidebar-nav" className="flex flex-1 flex-col gap-1" aria-label="Huvudnavigering">
-        <p data-slot="nav-label" className="mb-1 px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70">Arbetsyta</p>
-        {workspace.map((item) => (
+        <p data-slot="nav-label" className="mb-1 px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70">Autopilot</p>
+        {autopilot.map((item) => (
           <NavLink key={item.href} {...item} pathname={pathname} />
         ))}
 
-        <p data-slot="nav-label" className="mb-1 mt-6 px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70">Uppföljning</p>
-        {activity.map((item) => (
+        <p data-slot="nav-label" className="mb-1 mt-6 px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70">Ansökningar</p>
+        {applications.map((item) => (
           <NavLink key={item.href} {...item} pathname={pathname} />
         ))}
 
-        <p data-slot="nav-label" className="mb-1 mt-6 px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70">Konto</p>
-        {account.map((item) => (
+        <p data-slot="nav-label" className="mb-1 mt-6 px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70">Profil</p>
+        {profile.map((item) => (
+          <NavLink key={item.href} {...item} pathname={pathname} />
+        ))}
+
+        <p data-slot="nav-label" className="mb-1 mt-6 px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70">System</p>
+        {system.map((item) => (
           <NavLink key={item.href} {...item} pathname={pathname} />
         ))}
       </nav>

@@ -21,9 +21,6 @@ function replaceEnv(source: string, updates: Record<string, string>) {
 }
 
 async function main() {
-  if (!process.env.OPENROUTER_API_KEY?.trim()) {
-    throw new Error('OpenRouter key must be loaded from macOS Keychain into the trusted host process');
-  }
   const stateDir = process.env.NEXUS_STATE_DIR ?? path.join(os.homedir(), '.nexus-data');
   const target = process.env.SKYVERN_ENV_FILE ?? path.join(stateDir, 'skyvern.env');
   const existing = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : '';

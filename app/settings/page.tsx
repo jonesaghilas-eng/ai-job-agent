@@ -5,7 +5,7 @@ import { useForm, Controller } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { toast } from 'sonner';
-import { Trash2, Plus, KeyRound, ExternalLink, CheckCircle2, Circle, Cpu, Gauge } from 'lucide-react';
+import { Trash2, Plus, KeyRound, ExternalLink, CheckCircle2, Circle, Cpu, Gauge, Bot, ShieldCheck, Loader2 } from 'lucide-react';
 import { PROVIDERS, type ProviderId } from '@/lib/providers';
 import { PageHeader } from '@/components/ui/page-header';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
@@ -20,9 +20,20 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 
 type ApiKey = { id: string; provider: string; label: string | null; masked: string; is_active: boolean };
 type RuntimePolicy = {
+  status?: { executionPlane?: { paused?: boolean; label?: string } };
   runtime?: {
     models?: { normal?: string; vision?: string };
     budgets?: { dailyUsd?: number; runUsd?: number; visionUsd?: number };
+  };
+};
+type AutonomyPolicyResponse = {
+  policy: {
+    enabled: boolean;
+    paused: boolean;
+    mode: 'OFF' | 'REVIEW_EACH' | 'AUTONOMOUS';
+    maxDailySubmits: number;
+    minScoreThreshold: number;
+    consents: Record<'submit' | 'email_send' | 'portal_account_create' | 'cv_upload' | 'terms_accept', string>;
   };
 };
 
@@ -36,6 +47,8 @@ type KeyValues = z.infer<typeof keySchema>;
 export default function SettingsPage() {
   const [keys, setKeys] = useState<ApiKey[]>([]);
   const [runtimePolicy, setRuntimePolicy] = useState<RuntimePolicy | null>(null);
+  const [autonomy, setAutonomy] = useState<AutonomyPolicyResponse['policy'] | null>(null);
+  const [savingAutonomy, setSavingAutonomy] = useState(false);
   const [loading, setLoading] = useState(true);
 
   const { register, handleSubmit, control, watch, reset, formState: { errors, isSubmitting } } =
@@ -47,12 +60,14 @@ export default function SettingsPage() {
 
   const load = async () => {
     try {
-      const [k, system] = await Promise.all([
+      const [k, system, autonomyResponse] = await Promise.all([
         fetch('/api/keys').then((r) => r.json()),
         fetch('/api/local/system', { cache: 'no-store' }).then((r) => r.json()),
+        fetch('/api/v1/autonomy/policy', { cache: 'no-store' }).then((r) => r.json()),
       ]);
       if (k.success) setKeys(k.keys);
       if (system.success) setRuntimePolicy(system);
+      if (autonomyResponse.success) setAutonomy(autonomyResponse.policy);
     } catch {
       toast.error('Kunde inte ladda inställningar.');
     } finally {
@@ -106,6 +121,42 @@ export default function SettingsPage() {
     await load();
   };
 
+  const saveAutonomy = async () => {
+    if (!autonomy) return;
+    setSavingAutonomy(true);
+    try {
+      const consented = (right: keyof AutonomyPolicyResponse['policy']['consents']) => autonomy.consents[right] === 'nexus-autonomy-v1';
+      const response = await fetch('/api/v1/autonomy/policy', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: autonomy.mode !== 'OFF',
+          paused: autonomy.paused,
+          mode: autonomy.mode,
+          maxDailySubmits: autonomy.maxDailySubmits,
+          minScoreThreshold: autonomy.minScoreThreshold,
+          submitConsent: consented('submit'),
+          emailSendConsent: consented('email_send'),
+          portalAccountConsent: consented('portal_account_create'),
+          cvUploadConsent: consented('cv_upload'),
+          termsConsent: consented('terms_accept'),
+        }),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.success) throw new Error(data?.error ?? 'Kunde inte spara policyn');
+      setAutonomy(data.policy);
+      toast.success('Autopilot-policyn sparades för den här versionen.');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Kunde inte spara policyn.');
+    } finally {
+      setSavingAutonomy(false);
+    }
+  };
+
+  const setConsent = (right: keyof AutonomyPolicyResponse['policy']['consents'], enabled: boolean) => {
+    setAutonomy((current) => current ? { ...current, consents: { ...current.consents, [right]: enabled ? 'nexus-autonomy-v1' : '' } } : current);
+  };
+
   return (
     <div className="mx-auto max-w-3xl px-5 py-10 sm:px-8">
       <PageHeader
@@ -113,6 +164,47 @@ export default function SettingsPage() {
         title="Inställningar"
         description="Hantera krypterade anslutningar, fast modellpolicy och hårda budgettak."
       />
+
+      <Card className="mb-6 border-primary/15">
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2"><Bot className="size-4 text-brand" /> Autopilot-policy</CardTitle>
+          <CardDescription>Ett versionsbundet beslut ersätter återkommande frågor. Hela appens säkerhetspaus är separat och kan inte kringgås här.</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-5">
+          {runtimePolicy?.status?.executionPlane?.paused && (
+            <Alert variant="warning"><AlertTitle>Autonom drift är säkerhetspausad</AlertTitle><AlertDescription>Du kan konfigurera policyn nu, men inga pass startar förrän pausen uttryckligen hävs i macOS-appen.</AlertDescription></Alert>
+          )}
+          {!autonomy ? <Skeleton className="h-44 w-full" /> : <>
+            <div className="grid gap-2 sm:grid-cols-3">
+              {([
+                ['OFF', 'Av', 'Ingen hämtning eller ansökningsbearbetning.'],
+                ['REVIEW_EACH', 'Granskningsläge', 'Hämtar, bedömer och förbereder utan autonoma sidoeffekter.'],
+                ['AUTONOMOUS', 'Autonomt', 'Använder endast de separata rättigheter du markerar nedan.'],
+              ] as const).map(([mode, label, description]) => <button key={mode} type="button" onClick={() => setAutonomy((current) => current ? { ...current, mode, enabled: mode !== 'OFF' } : current)} className={`rounded-lg border p-3 text-left transition-colors ${autonomy.mode === mode ? 'border-primary bg-primary/5' : 'hover:bg-muted/40'}`}><span className="text-sm font-medium">{label}</span><span className="mt-1 block text-xs leading-5 text-muted-foreground">{description}</span></button>)}
+            </div>
+
+            {autonomy.mode === 'AUTONOMOUS' && <div className="rounded-lg border p-4">
+              <div className="mb-3 flex items-center gap-2"><ShieldCheck className="size-4 text-primary" /><p className="text-sm font-medium">Permanenta rättigheter för nexus-autonomy-v1</p></div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {([
+                  ['cv_upload', 'Ladda upp verifierat CV'],
+                  ['portal_account_create', 'Skapa konto på verifierad ATS'],
+                  ['terms_accept', 'Godkänn obligatoriska portalvillkor'],
+                  ['email_send', 'Skicka till verifierad e-postmottagare'],
+                  ['submit', 'Gör ett deterministiskt slutklick'],
+                ] as const).map(([right, label]) => <label key={right} className="flex items-start gap-3 rounded-md border px-3 py-2.5 text-sm"><input type="checkbox" className="mt-0.5 size-4 accent-[var(--brand)]" checked={autonomy.consents[right] === 'nexus-autonomy-v1'} onChange={(event) => setConsent(right, event.target.checked)} /><span>{label}</span></label>)}
+              </div>
+              <p className="mt-3 text-xs leading-5 text-muted-foreground">Marknadsföring, CAPTCHA, BankID, 2FA och saknade sanningsuppgifter omfattas aldrig.</p>
+            </div>}
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <label className="space-y-1.5 text-sm"><span className="font-medium">Max verifierade ansökningar per Stockholmsdygn</span><Input type="number" min={0} max={3} value={autonomy.maxDailySubmits} onChange={(event) => setAutonomy((current) => current ? { ...current, maxDailySubmits: Math.min(3, Math.max(0, Number(event.target.value))) } : current)} /></label>
+              <label className="space-y-1.5 text-sm"><span className="font-medium">Minsta matchningspoäng</span><Input type="number" min={0} max={100} value={autonomy.minScoreThreshold} onChange={(event) => setAutonomy((current) => current ? { ...current, minScoreThreshold: Math.min(100, Math.max(0, Number(event.target.value))) } : current)} /></label>
+            </div>
+            <div className="flex justify-end"><Button onClick={saveAutonomy} disabled={savingAutonomy}>{savingAutonomy ? <Loader2 className="animate-spin" /> : <ShieldCheck />} Spara Autopilot-policy</Button></div>
+          </>}
+        </CardContent>
+      </Card>
 
       <Card className="mb-6">
         <CardHeader>
@@ -222,15 +314,15 @@ export default function SettingsPage() {
               </TableRow>
               <TableRow>
                 <TableCell className="flex items-center gap-1.5 text-muted-foreground"><Gauge className="size-3.5" aria-hidden="true" /> Dagstak</TableCell>
-                <TableCell className="font-mono font-medium">${(runtimePolicy?.runtime?.budgets?.dailyUsd ?? 0.5).toFixed(2)}</TableCell>
+                <TableCell className="font-mono font-medium">${(runtimePolicy?.runtime?.budgets?.dailyUsd ?? 0.03).toFixed(2)}</TableCell>
               </TableRow>
               <TableRow>
                 <TableCell className="text-muted-foreground">Tak per uppdrag</TableCell>
-                <TableCell className="font-mono font-medium">${(runtimePolicy?.runtime?.budgets?.runUsd ?? 0.15).toFixed(2)}</TableCell>
+                <TableCell className="font-mono font-medium">${(runtimePolicy?.runtime?.budgets?.runUsd ?? 0.01).toFixed(2)}</TableCell>
               </TableRow>
               <TableRow>
                 <TableCell className="text-muted-foreground">Tak per visionseskalering</TableCell>
-                <TableCell className="font-mono font-medium">${(runtimePolicy?.runtime?.budgets?.visionUsd ?? 0.03).toFixed(2)}</TableCell>
+                <TableCell className="font-mono font-medium">${(runtimePolicy?.runtime?.budgets?.visionUsd ?? 0.005).toFixed(3)}</TableCell>
               </TableRow>
             </TableBody>
           </Table>

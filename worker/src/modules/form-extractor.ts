@@ -95,7 +95,7 @@ export async function extractFieldCandidates(
             : (e.type || 'text');
       const style = window.getComputedStyle(e);
       const rect = e.getBoundingClientRect();
-      const visible = rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+      const visible = rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none' && parseFloat(style.opacity) > 0 && style.pointerEvents !== 'none' && e.getAttribute('aria-hidden') !== 'true';
       // File upload widgets are often hidden behind custom dropzones (Recman,
       // Workday, Teamtailor). Keep hidden file inputs so uploadCv() can attach
       // the CV directly; hide/visibility only disqualifies ordinary fields.
@@ -107,7 +107,12 @@ export async function extractFieldCandidates(
         .filter(Boolean)
         .join(' ');
       const idLabel = e.id ? text(document.querySelector('label[for="' + CSS.escape(e.id) + '"]')) : '';
-      const parentText = text(e.closest('label') || e.closest('[data-testid], .field, .form-group, .form-field, .form-row, .row, p, div'));
+      const parent = e.closest('label') || e.closest('[data-testid], .field, .form-group, .form-field, .form-row, .row, p, div');
+      let parentText = parent ? text(parent) : '';
+      const ownText = text(e);
+      if (ownText && parentText.includes(ownText)) {
+        parentText = parentText.split(ownText).join('').replace(/\s+/g, ' ').trim();
+      }
       const placeholder = e.getAttribute('placeholder') || '';
       const placeholderLooksLikeExample = /(@|https?:\/\/|\b\d{2,}[-\s]?\d{2,}|\bxxx+\b|example|exempel)/i.test(placeholder);
       const label =
@@ -142,9 +147,9 @@ export async function extractFieldCandidates(
       } else {
         value = e.value || '';
       }
-      return { type, label, options, required, value };
+      return { type, label, options, required, value, id: e.id, name: e.getAttribute('name') || '' };
     });
-  })()`) as ({ type: string; label: string; options?: string[]; required?: boolean; value?: string } | null)[];
+  })()`) as ({ type: string; label: string; options?: string[]; required?: boolean; value?: string; id?: string; name?: string } | null)[];
   return { handles, metas };
 }
 
@@ -169,7 +174,7 @@ export async function extractFields(
         continue;
       }
       if (meta.type === 'file') {
-        const label = meta.label.toLowerCase();
+        const label = `${meta.label} ${(meta as { id?: string }).id ?? ''} ${(meta as { name?: string }).name ?? ''}`.toLowerCase();
         // Never attach the CV to an unlabeled/generic file control: it may be a
         // photo, portfolio or cover-letter slot. Ambiguity becomes a waitpoint.
         if (isCvUploadLabel(label)) fileHandles.push(h);
@@ -280,12 +285,16 @@ export async function classifyPage(page: Page): Promise<PageClassification> {
 
   const blockers: string[] = [];
   if (hasCaptcha) blockers.push('captcha');
-  if (hasPassword) blockers.push('login');
+  // A page with a password field and very few other fields is a portal login.
+  // Portals that combine account creation with the apply form have many other
+  // fields and should be classified as the apply form itself.
+  const isLogin = hasPassword && fillableCount <= 3;
+  if (isLogin) blockers.push('login');
 
   let pageKind: PageClassification['pageKind'] = 'unknown';
   if (looksConfirmed) pageKind = 'confirmation';
   else if (hasCaptcha) pageKind = 'captcha';
-  else if (hasPassword) pageKind = 'login';
+  else if (isLogin) pageKind = 'login';
   else if (fillableCount > 0) pageKind = 'form';
   else if (/ansök|apply|application|career|jobb|job/.test(haystack)) pageKind = 'external_listing';
 

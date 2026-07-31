@@ -3,16 +3,14 @@ import { prisma } from '@/lib/db';
 import { checkWorkerAuth } from '@/lib/worker-auth';
 import { runAsOperator, setOperator } from '@/lib/tenant';
 import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
-import { AUTONOMY_POLICY_VERSION } from '@/lib/autonomy/policy';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 /**
- * Operator toggle for the autonomy flags (auto_apply = email sends, auto_submit
- * = browser submits + auto-enqueue of new drafts). Worker-secret only — lets the
- * operator enable seamless mode on the user's explicit request without a UI
- * session, and the Telegram agent can be wired to it later.
+ * Emergency operator shutdown for autonomy flags. Enabling irreversible
+ * rights is intentionally unavailable over the worker channel; it requires
+ * the authenticated desktop UI and version-bound consent.
  */
 export async function POST(req: Request) {
   const unauthorized = checkWorkerAuth(req);
@@ -23,6 +21,9 @@ export async function POST(req: Request) {
   if (typeof body.autoApply !== 'boolean' && typeof body.autoSubmit !== 'boolean') {
     return NextResponse.json({ success: false, error: 'Nothing to set' }, { status: 400 });
   }
+  if (body.autoApply === true || body.autoSubmit === true) {
+    return NextResponse.json({ success: false, error: 'CONSENT_REQUIRED_IN_DESKTOP_UI' }, { status: 403 });
+  }
 
   const result = await runAsOperator(async () => {
     const users = await prisma.user.findMany({ select: { id: true, preferences_json: true } });
@@ -31,16 +32,13 @@ export async function POST(req: Request) {
       const current = parsePreferences(u.preferences_json);
       const patch: Record<string, boolean | string> = {};
       if (typeof body.autoApply === 'boolean') {
-        patch.auto_apply = body.autoApply;
+        patch.auto_apply = false;
       }
       if (typeof body.autoSubmit === 'boolean') {
-        patch.auto_submit = body.autoSubmit;
-        patch.submit_consent_version = body.autoSubmit ? AUTONOMY_POLICY_VERSION : '';
-        patch.autonomy_mode = body.autoSubmit ? 'AUTONOMOUS' : 'REVIEW_EACH';
-        patch.autonomy_enabled = true;
-      }
-      if (typeof body.autoApply === 'boolean' || typeof body.autoSubmit === 'boolean') {
-        patch.autonomy_policy_version = AUTONOMY_POLICY_VERSION;
+        patch.auto_submit = false;
+        patch.submit_consent_version = '';
+        patch.autonomy_mode = 'OFF';
+        patch.autonomy_enabled = false;
       }
       const updated = sanitizePreferences(patch, current);
       await prisma.user.update({ where: { id: u.id }, data: { preferences_json: JSON.stringify(updated) } });

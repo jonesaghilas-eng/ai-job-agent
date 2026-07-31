@@ -38,6 +38,7 @@ export interface Preferences {
   min_salary: number | null;
   currency: string;
   industries: string[]; // target sectors
+  preferred_companies: string[]; // positive examples, never a hard allow-list
   exclude_companies: string[]; // never apply here
   must_have: string[]; // keywords that should be present
   exclude_keywords: string[]; // dealbreakers
@@ -114,6 +115,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   min_salary: null,
   currency: 'SEK',
   industries: [],
+  preferred_companies: [],
   exclude_companies: [],
   must_have: [],
   exclude_keywords: [],
@@ -142,7 +144,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   email_send_consent_version: '',
   cv_upload_consent_version: '',
   terms_consent_version: '',
-  autonomy_enabled: true,
+  autonomy_enabled: false,
   autonomy_paused: false,
   autonomy_mode: 'REVIEW_EACH',
   engine_order: ['playwright', 'stagehand', 'skyvern'],
@@ -319,6 +321,7 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     min_salary: typeof p.min_salary === 'number' && Number.isFinite(p.min_salary) ? p.min_salary : null,
     currency: typeof p.currency === 'string' && p.currency.trim() ? p.currency.trim() : 'SEK',
     industries: strArray(p.industries),
+    preferred_companies: strArray(p.preferred_companies),
     exclude_companies: strArray(p.exclude_companies),
     must_have: strArray(p.must_have),
     exclude_keywords: strArray(p.exclude_keywords),
@@ -350,7 +353,7 @@ export function parsePreferences(json: string | null | undefined): Preferences {
     email_send_consent_version: typeof p.email_send_consent_version === 'string' ? p.email_send_consent_version.trim() : '',
     cv_upload_consent_version: typeof p.cv_upload_consent_version === 'string' ? p.cv_upload_consent_version.trim() : '',
     terms_consent_version: typeof p.terms_consent_version === 'string' ? p.terms_consent_version.trim() : '',
-    autonomy_enabled: p.autonomy_enabled !== false,
+    autonomy_enabled: p.autonomy_enabled === true,
     autonomy_paused: p.autonomy_paused === true,
     autonomy_mode: AUTONOMY_MODES.includes(p.autonomy_mode as AutonomyMode)
       ? p.autonomy_mode as AutonomyMode
@@ -388,6 +391,7 @@ export function sanitizePreferences(incoming: unknown, current: Preferences): Pr
           : current.min_salary,
     currency: pick(p.currency, current.currency, (x) => typeof x === 'string' && x.trim() !== ''),
     industries: Array.isArray(p.industries) ? strArray(p.industries) : current.industries,
+    preferred_companies: Array.isArray(p.preferred_companies) ? strArray(p.preferred_companies) : current.preferred_companies,
     exclude_companies: Array.isArray(p.exclude_companies) ? strArray(p.exclude_companies) : current.exclude_companies,
     must_have: Array.isArray(p.must_have) ? strArray(p.must_have) : current.must_have,
     exclude_keywords: Array.isArray(p.exclude_keywords) ? strArray(p.exclude_keywords) : current.exclude_keywords,
@@ -477,6 +481,7 @@ export function preferenceSummary(p: Preferences): string {
   if (p.seniority.length) lines.push(`Seniority: ${p.seniority.join(', ')}`);
   if (p.min_salary) lines.push(`Minimum salary: ${p.min_salary} ${p.currency}`);
   if (p.industries.length) lines.push(`Preferred industries: ${p.industries.join(', ')}`);
+  if (p.preferred_companies.length) lines.push(`Positive employer examples (soft signal only): ${p.preferred_companies.join(', ')}`);
   if (p.must_have.length) lines.push(`Must-have (strongly prefer present): ${p.must_have.join(', ')}`);
   if (p.exclude_keywords.length) lines.push(`Dealbreakers (avoid): ${p.exclude_keywords.join(', ')}`);
   if (p.exclude_companies.length) lines.push(`Avoid these companies: ${p.exclude_companies.join(', ')}`);
@@ -508,6 +513,7 @@ export function externalPreferenceSummary(p: Preferences): string {
   if (p.employment_types.length) lines.push(`Preferred employment types: ${p.employment_types.join(', ')}`);
   if (p.seniority.length) lines.push(`Target seniority: ${p.seniority.join(', ')}`);
   if (p.industries.length) lines.push(`Preferred industries: ${p.industries.join(', ')}`);
+  if (p.preferred_companies.length) lines.push(`Positive employer examples (soft signal only): ${p.preferred_companies.join(', ')}`);
   if (p.must_have.length) lines.push(`Desired vacancy attributes: ${p.must_have.join(', ')}`);
   if (p.exclude_keywords.length) lines.push(`Avoid vacancy attributes: ${p.exclude_keywords.join(', ')}`);
   if (p.exclude_companies.length) lines.push(`Avoid employers: ${p.exclude_companies.join(', ')}`);

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
-import { Plus, Trash2, Save, FileText, ShieldCheck, AlertCircle, User, Contact, GraduationCap, Briefcase, Star, Languages, FileArchive, PenTool, MessageSquare } from 'lucide-react';
+import { Plus, Trash2, Save, FileText, ShieldCheck, AlertCircle, User, Contact, GraduationCap, Briefcase, Star, Languages, FileArchive, PenTool, MessageSquare, ClipboardCheck } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -69,6 +69,7 @@ export function ProfileSections() {
         <TabsList className="h-auto w-full flex-wrap justify-start gap-1 bg-transparent p-0" variant="line">
           <TabsTrigger value="personal" className="h-9 px-3"><User className="size-4" /> Personligt</TabsTrigger>
           <TabsTrigger value="contact" className="h-9 px-3"><Contact className="size-4" /> Kontakt</TabsTrigger>
+          <TabsTrigger value="facts" className="h-9 px-3"><ClipboardCheck className="size-4" /> Fakta</TabsTrigger>
           <TabsTrigger value="education" className="h-9 px-3"><GraduationCap className="size-4" /> Utbildning</TabsTrigger>
           <TabsTrigger value="work" className="h-9 px-3"><Briefcase className="size-4" /> Erfarenhet</TabsTrigger>
           <TabsTrigger value="skills" className="h-9 px-3"><Star className="size-4" /> Kompetenser</TabsTrigger>
@@ -87,6 +88,12 @@ export function ProfileSections() {
         <TabsContent value="contact" className="space-y-4">
           <SectionCard title="Kontaktuppgifter" description="E-post, telefon, LinkedIn, GitHub och portfolio.">
             <ObjectForm value={sections.contact} defaults={emptyContact} onSave={(v) => save({ contact: v })} saving={saving} />
+          </SectionCard>
+        </TabsContent>
+
+        <TabsContent value="facts" className="space-y-4">
+          <SectionCard title="Sparad profilfakta" description="Verifierade uppgifter och information du lämnat i onboarding. Nexus använder bara verifierade fakta i ansökningar.">
+            <ProfileFacts facts={sections.facts ?? []} />
           </SectionCard>
         </TabsContent>
 
@@ -142,6 +149,27 @@ export function ProfileSections() {
           </SectionCard>
         </TabsContent>
       </Tabs>
+    </div>
+  );
+}
+
+function ProfileFacts({ facts }: { facts: NonNullable<Profile['facts']> }) {
+  if (facts.length === 0) {
+    return <Alert><AlertCircle className="size-4" /><AlertTitle>Inga sparade fakta ännu</AlertTitle><AlertDescription>Slutför onboarding eller granska fakta för att bygga din ansökningsprofil.</AlertDescription></Alert>;
+  }
+  return (
+    <div className="space-y-3">
+      {facts.map((fact) => (
+        <div key={`${fact.origin}:${fact.key}`} className="rounded-lg border px-4 py-3">
+          <div className="flex items-center justify-between gap-3">
+            <p className="text-sm font-medium capitalize">{fact.key.replace(/_/g, ' ')}</p>
+            <Badge variant={fact.origin === 'VERIFIED_FACT' ? 'default' : 'secondary'}>
+              {fact.origin === 'VERIFIED_FACT' ? 'Verifierad' : 'Onboarding'}
+            </Badge>
+          </div>
+          <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{fact.value}</p>
+        </div>
+      ))}
     </div>
   );
 }

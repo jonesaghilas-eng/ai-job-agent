@@ -1,44 +1,20 @@
-import { PrismaClient } from '@prisma/client'
+import { Prisma, PrismaClient } from '@prisma/client'
 import { PrismaBetterSqlite3 } from '@prisma/adapter-better-sqlite3'
 import os from 'node:os'
 import { tenantStore, type TenantStore } from './tenant'
 
-// Models that carry a `user_id` and must be isolated per tenant.
-const TENANT_MODELS = new Set([
-  'Job',
-  'AgentRun',
-  'Application',
-  'AiLog',
-  'JobEvent',
-  'Waitpoint',
-  'SubmissionIntent',
-  'ApplyRun',
-  'ApplyTask',
-  'ExternalAgentRun',
-  'ProfileNode',
-  'RunCost',
-  'DeadLetter',
-  'SourceRun',
-  'SourceCursorState',
-  'SourceCircuitState',
-  'DeliveryOutbox',
-  'SubmissionEvidence',
-  'SideEffectGrant',
-  'SubmitQuotaReservation',
-  'AutopilotRun',
-  'EvaluationTask',
-  'CandidateFact',
-  'CandidateAnswer',
-  'CandidateProfileSnapshot',
-  'JobAssessment',
-  'ShortlistEntry',
-  'ServiceHeartbeat',
-  'BudgetReservation',
-  'BrowserLease',
-  'PortalCredential',
-  'TelegramUpdate',
-  'DevicePairing',
-])
+// Derive the isolation boundary from the generated Prisma model rather than a
+// hand-maintained allow-list. Adding a table with `user_id` now makes it
+// fail-closed automatically (including ApiKey and AutomationSession).
+const TENANT_MODELS = new Set(
+  Prisma.dmmf.datamodel.models
+    .filter((model) => model.fields.some((field) => field.name === 'user_id'))
+    .map((model) => model.name),
+)
+
+export function tenantScopedModelNames(): readonly string[] {
+  return [...TENANT_MODELS].sort()
+}
 
 // Operations whose `where` we scope by user_id. (findUnique is safe on its own
 // globally-unique key; upsert's where is a unique selector the caller supplies.)
@@ -237,9 +213,8 @@ function createPrismaClient() {
               ? data.map((d) => ({ ...d, user_id: userId }))
               : { ...data, user_id: userId }
           } else if (operation === 'upsert') {
+            a.where = { ...(a.where as object | undefined), user_id: userId }
             a.create = { ...(a.create as object | undefined), user_id: userId }
-            // upsert.where is a unique selector supplied by the caller (must
-            // already include user_id via a compound unique).
           } else {
             a.data = { ...(a.data as object | undefined), user_id: userId }
           }

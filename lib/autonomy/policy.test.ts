@@ -17,7 +17,7 @@ import {
 describe('AutonomyPolicy', () => {
   it('defaults to disabled submit rights until consented', () => {
     const policy = getAutonomyPolicy({});
-    assert.equal(policy.enabled, true);
+    assert.equal(policy.enabled, false);
     assert.equal(policy.mode, 'REVIEW_EACH');
     assert.equal(policy.paused, false);
     assert.equal(canSubmit(policy, true), false);
@@ -39,6 +39,7 @@ describe('AutonomyPolicy', () => {
   it('grants submit when the policy version and consent match', () => {
     const policy = getAutonomyPolicy({
       autonomy_policy_version: AUTONOMY_POLICY_VERSION,
+      autonomy_enabled: true,
       autonomy_mode: 'AUTONOMOUS',
       submit_consent_version: AUTONOMY_POLICY_VERSION,
       auto_submit: true,
@@ -50,6 +51,7 @@ describe('AutonomyPolicy', () => {
   it('grants email send when consented and auto_apply is true', () => {
     const policy = getAutonomyPolicy({
       autonomy_policy_version: AUTONOMY_POLICY_VERSION,
+      autonomy_enabled: true,
       autonomy_mode: 'AUTONOMOUS',
       email_send_consent_version: AUTONOMY_POLICY_VERSION,
       auto_apply: true,
@@ -83,6 +85,7 @@ describe('AutonomyPolicy', () => {
     assert.equal(off.enabled, false);
     const review = getAutonomyPolicy({
       autonomy_mode: 'REVIEW_EACH',
+      autonomy_enabled: true,
       autonomy_policy_version: AUTONOMY_POLICY_VERSION,
       submit_consent_version: AUTONOMY_POLICY_VERSION,
     });

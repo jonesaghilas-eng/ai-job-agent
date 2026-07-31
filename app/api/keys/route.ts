@@ -1,32 +1,35 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
+import { runWithTenant } from '@/lib/tenant';
 import { maskSecret } from '@/lib/crypto';
 import { isProviderId } from '@/lib/ai';
 import { deleteKeychainSecret, writeKeychainSecret } from '@/lib/keychain';
 import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
 import {
   OPENROUTER_KEYCHAIN_SERVICE,
-  OPENROUTER_KEYCHAIN_ACCOUNT,
-  OPENROUTER_KEYCHAIN_REF,
+  openRouterKeychainAccount,
+  openRouterKeychainRef,
   OPENROUTER_CONSENT_VERSION,
 } from '@/lib/openrouter';
 
 /** List the current user's LLM keys — masked only, ciphertext never leaves the server. */
 export async function GET() {
   const user = await getCurrentUser();
+  return runWithTenant(user.id, async () => {
   // Only real LLM-provider keys; the ApiKey table also holds internal secrets
   // (Telegram token, session cookies, apply-account password) that aren't user keys.
   const keys = await prisma.apiKey.findMany({
     where: {
       user_id: user.id,
       provider: 'openrouter',
-      ciphertext: OPENROUTER_KEYCHAIN_REF,
+      ciphertext: openRouterKeychainRef(user.id),
     },
     orderBy: { created_at: 'desc' },
     select: { id: true, provider: true, label: true, masked: true, is_active: true, created_at: true },
   });
   return NextResponse.json({ success: true, keys });
+  });
 }
 
 /** Store the v1 OpenRouter credential in Keychain; SQLite keeps metadata only. */
@@ -45,6 +48,7 @@ export async function POST(req: Request) {
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid JSON body' }, { status: 400 });
   }
+  return runWithTenant(user.id, async () => {
 
   const provider = body.provider?.trim();
   const apiKey = body.apiKey?.trim();
@@ -63,7 +67,7 @@ export async function POST(req: Request) {
   }
 
   try {
-    await writeKeychainSecret(OPENROUTER_KEYCHAIN_SERVICE, OPENROUTER_KEYCHAIN_ACCOUNT, apiKey);
+    await writeKeychainSecret(OPENROUTER_KEYCHAIN_SERVICE, openRouterKeychainAccount(user.id), apiKey);
   } catch {
     return NextResponse.json(
       { success: false, error: 'macOS Keychain är inte tillgänglig.' },
@@ -78,7 +82,7 @@ export async function POST(req: Request) {
         user_id: user.id,
         provider,
         label: body.label?.trim() || 'macOS Keychain',
-        ciphertext: OPENROUTER_KEYCHAIN_REF,
+        ciphertext: openRouterKeychainRef(user.id),
         masked: maskSecret(apiKey),
         is_active: true,
       },
@@ -93,6 +97,7 @@ export async function POST(req: Request) {
   });
 
   return NextResponse.json({ success: true, key: created }, { status: 201 });
+  });
 }
 
 /** Activate/deactivate a key. */
@@ -110,9 +115,10 @@ export async function PATCH(req: Request) {
   if (body.is_active && body.consentVersion !== OPENROUTER_CONSENT_VERSION) {
     return NextResponse.json({ success: false, error: 'Versionsbundet OpenRouter-samtycke krävs.' }, { status: 409 });
   }
+  return runWithTenant(user.id, async () => {
 
   const existing = await prisma.apiKey.findFirst({ where: { id: body.id, user_id: user.id }, select: { provider: true, ciphertext: true } });
-  if (body.is_active && (existing?.provider !== 'openrouter' || existing.ciphertext !== OPENROUTER_KEYCHAIN_REF)) {
+  if (body.is_active && (existing?.provider !== 'openrouter' || existing.ciphertext !== openRouterKeychainRef(user.id))) {
     return NextResponse.json({ success: false, error: 'Legacydatabasnycklar kan inte återaktiveras; spara nyckeln i Keychain igen.' }, { status: 409 });
   }
   const result = await prisma.$transaction(async (tx) => {
@@ -134,6 +140,7 @@ export async function PATCH(req: Request) {
     return NextResponse.json({ success: false, error: 'Key not found' }, { status: 404 });
   }
   return NextResponse.json({ success: true });
+  });
 }
 
 /** Delete a key. */
@@ -143,6 +150,7 @@ export async function DELETE(req: Request) {
   if (!id) {
     return NextResponse.json({ success: false, error: 'Missing id' }, { status: 400 });
   }
+  return runWithTenant(user.id, async () => {
   const existing = await prisma.apiKey.findFirst({ where: { id, user_id: user.id }, select: { provider: true, is_active: true } });
   const result = await prisma.$transaction(async (tx) => {
     const deleted = await tx.apiKey.deleteMany({ where: { id, user_id: user.id } });
@@ -157,7 +165,8 @@ export async function DELETE(req: Request) {
     return NextResponse.json({ success: false, error: 'Key not found' }, { status: 404 });
   }
   if (existing?.provider === 'openrouter' && existing.is_active) {
-    await deleteKeychainSecret(OPENROUTER_KEYCHAIN_SERVICE, OPENROUTER_KEYCHAIN_ACCOUNT);
+    await deleteKeychainSecret(OPENROUTER_KEYCHAIN_SERVICE, openRouterKeychainAccount(user.id));
   }
   return NextResponse.json({ success: true });
+  });
 }

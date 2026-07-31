@@ -65,6 +65,7 @@ import {
   acceptConsent,
   classifyPage,
   extractFields,
+  findAction,
   hasAction,
   hasSubmitCandidate,
   NEXT_ACTIONS,
@@ -108,6 +109,7 @@ import {
 // ── CV handler ─────────────────────────────────────────────────────────────
 import { uploadCv, stabilizeAfterCvUpload, cleanupCvTempFiles } from './modules/cv-handler.js';
 import { acceptRequiredPortalTerms } from './modules/terms-handler.js';
+import { recordFilledFieldAudits } from './modules/field-audit.js';
 
 // ── Submit & auth ──────────────────────────────────────────────────────────
 import {
@@ -162,33 +164,6 @@ let sharedSession: Session | null = null;
 let shutdownPromise: Promise<number> | null = null;
 
 // ── Discreet mode: quiet hours ─────────────────────────────────────────────
-let QUIET_HOURS = process.env.QUIET_HOURS ?? '23-7';
-let lastSettingsFetch = 0;
-const stockholmHour = (d: Date): number =>
-  Number(new Intl.DateTimeFormat('sv-SE', { hour: '2-digit', hour12: false, timeZone: 'Europe/Stockholm' }).format(d));
-
-function inQuietHours(d = new Date()): boolean {
-  const m = QUIET_HOURS.match(/^(\d{1,2})\s*-\s*(\d{1,2})$/);
-  if (!m) return false;
-  const start = Number(m[1]) % 24, end = Number(m[2]) % 24;
-  const h = stockholmHour(d);
-  return start <= end ? h >= start && h < end : h >= start || h < end;
-}
-
-async function refreshRuntimeSettingsIfDue(): Promise<void> {
-  const now = Date.now();
-  if (now - lastSettingsFetch < 5 * 60 * 1000) return;
-  lastSettingsFetch = now;
-  try {
-    const s = await api<{ quietHours?: string }>('/api/worker/settings');
-    const prevQ = QUIET_HOURS;
-    if (typeof s.quietHours === 'string') QUIET_HOURS = s.quietHours;
-    if (QUIET_HOURS !== prevQ) {
-      log.info(`[settings] Uppdaterat från appen: tysta timmar="${QUIET_HOURS || '24/7'}"`);
-    }
-  } catch { /* settings poll is best-effort; keep current values */ }
-}
-
 // ── Idle logging ───────────────────────────────────────────────────────────
 let lastIdleLog = 0;
 function idleLog(msg: string): void {
@@ -639,11 +614,8 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
             reason: 'confirmation_page_seen_without_bound_submission_grant',
           }),
         }).catch(() => {});
-        await reportTask(item, 'POSSIBLY_COMMITTED', 'POSSIBLY_COMMITTED', {
-          provider,
-          stageReport,
-          lastError: 'confirmation_page_seen_without_bound_submission_grant',
-        });
+        // The server endpoint atomically parks the task and clears its lease.
+        // A follow-up fenced task update would be stale by design.
         await report(item.jobKey, 'Möjlig tidigare ansökan upptäckt', 'Ingen ny submit görs och jobbet parkeras tills mottagandet kan korreleras.');
         return;
       }
@@ -1078,6 +1050,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
       }
 
       let fillResult = await fill(handles, fields, answers, actionBroker, page.url());
+      await recordFilledFieldAudits(item, fillResult.filled);
       let sweepCount = await autonomousDomSweep(page, item);
       if (sweepCount) await report(item.jobKey, 'Autonom efterfyllning', `${sweepCount} standardfält/samtycken/dropdowns`);
       const termsAccepted = await acceptRequiredPortalTerms({ page, item, broker: actionBroker });
@@ -1097,6 +1070,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
         const localAnswers = localBestEffortAnswers(item, fields);
         const localFill = await fill(handles, fields, localAnswers, actionBroker, page.url());
         if (localFill.filled.length) {
+          await recordFilledFieldAudits(item, localFill.filled);
           fillResult.filled.push(...localFill.filled);
           allFilled.push(...localFill.filled.map((f) => ({ ...f, label: `Steg ${step} lokal fallback: ${f.label}` })));
           await report(item.jobKey, 'Lokal superagent fyllde fallbackfält', summarizeFilled(localFill.filled) ?? `${localFill.filled.length} av ${fields.length} fält`);
@@ -1143,6 +1117,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
           if (retryMapped?.answers?.length) {
             fillResult = await fill(handles, fields, retryMapped.answers, actionBroker, page.url());
             if (fillResult.filled.length) {
+              await recordFilledFieldAudits(item, fillResult.filled);
               allFilled.push(...fillResult.filled.map((f) => ({ ...f, label: `Steg ${step} retry: ${f.label}` })));
               await report(item.jobKey, 'Fyllde efter agentåterhämtning', `${fillResult.filled.length} av ${fields.length} fält`);
             }
@@ -1153,20 +1128,23 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
         }
       }
 
-      if (fileHandles.length > 0 && await stopIfRuntimePaused('CV_UPLOAD')) return;
-      const cvUploaded = await uploadCv(item, fileHandles, page, actionBroker).catch(() => 0);
-      if (cvUploaded) {
-        allFilled.push({ label: `Steg ${step}: CV`, value: 'uppladdat' });
-        await report(item.jobKey, 'Laddade upp CV', `${cvUploaded}/${fileHandles.length} fält`);
-        const cvReady = await stabilizeAfterCvUpload(page, actionBroker);
-        await report(
-          item.jobKey,
-          cvReady.nextReady ? 'CV-steg klart — nästa är aktiv' : 'CV uppladdat men nästa blev inte aktiv',
-          `${cvReady.radioChecked} radio/samtycke valt`,
-        );
-      }
-      if (fileHandles.length > 0 && cvUploaded === 0) {
-        allMissing.push({ label: 'CV', reason: 'cv_upload_failed_or_missing', required: true });
+      let cvUploaded = 0;
+      if (fileHandles.length > 0) {
+        if (await stopIfRuntimePaused('CV_UPLOAD')) return;
+        cvUploaded = await uploadCv(item, fileHandles, page, actionBroker).catch(() => 0);
+        if (cvUploaded) {
+          allFilled.push({ label: `Steg ${step}: CV`, value: 'uppladdat' });
+          await report(item.jobKey, 'Laddade upp CV', `${cvUploaded}/${fileHandles.length} fält`);
+          const cvReady = await stabilizeAfterCvUpload(page, actionBroker);
+          await report(
+            item.jobKey,
+            cvReady.nextReady ? 'CV-steg klart — nästa är aktiv' : 'CV uppladdat men nästa blev inte aktiv',
+            `${cvReady.radioChecked} radio/samtycke valt`,
+          );
+        }
+        if (cvUploaded === 0) {
+          allMissing.push({ label: 'CV', reason: 'cv_upload_failed_or_missing', required: true });
+        }
       }
 
       if (stagehand && !requiresHumanTruth(domMissing)) {
@@ -1305,8 +1283,13 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
       }
       if (hasNext) {
         await report(item.jobKey, `Steg ${step} klart — fortsätter`);
-        await clickAction(page, NEXT_ACTIONS, actionBroker, 'NEXT_STEP');
+        const nextEl = await findAction(page, NEXT_ACTIONS);
+        const nextLabel = nextEl ? await nextEl.evaluate((el) => (el as HTMLElement).innerText?.trim()).catch(() => '?') : null;
+        await report(item.jobKey, `findAction next`, `found=${Boolean(nextEl)}, label=${nextLabel ?? 'null'}`);
+        const clicked = await clickAction(page, NEXT_ACTIONS, actionBroker, 'NEXT_STEP');
         await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
+        await page.waitForTimeout(1200);
+        await report(item.jobKey, `clickAction result`, `clicked=${clicked}, url=${page.url()}`);
         continue;
       }
 
@@ -1523,7 +1506,7 @@ export async function tick(shared: Session | null): Promise<Session | null> {
         inFlight,
         runtimeGate: gate.mode,
         browserExecutableReady: browserExecutableReady(),
-        stagehandEnabled: process.env.STAGEHAND_ENABLED !== 'false',
+        stagehandEnabled: process.env.STAGEHAND_ENABLED === 'true',
         stagehandOwned: process.env.STAGEHAND_LOCAL_OWNED !== 'false',
         skyvernEnabled: SKYVERN_ENABLED,
       },
@@ -1549,8 +1532,6 @@ export async function tick(shared: Session | null): Promise<Session | null> {
     void sweepGmailConfirmationsIfDue();
     void sendDigestIfDue();
     void triggerAgentIfDue();
-    await refreshRuntimeSettingsIfDue();
-    if (inQuietHours()) { idleLog(`[discreet] Tysta timmar (${QUIET_HOURS}) — pausar ansökningar, jobb ligger kvar i kön.`); return shared; }
     let queue: QueueItem[] = [];
     try {
       const claimed = await api<{ queue: QueueItem[] }>(`/api/worker/apply-tasks/claim?limit=${WORKER_CONCURRENCY}`, {
@@ -1647,7 +1628,7 @@ export async function tick(shared: Session | null): Promise<Session | null> {
       details: {
         inFlight,
         concurrency: WORKER_CONCURRENCY,
-        stagehandEnabled: process.env.STAGEHAND_ENABLED !== 'false',
+        stagehandEnabled: process.env.STAGEHAND_ENABLED === 'true',
         stagehandOwned: process.env.STAGEHAND_LOCAL_OWNED !== 'false',
         stagehandOwnedFirst: false,
         skyvernEnabled: SKYVERN_ENABLED,

@@ -14,6 +14,7 @@ import {
   upsertCandidateAnswer,
   upsertCandidateFact,
   verifiedApplicationProfile,
+  verifiedCandidateSnapshot,
 } from './profile-memory';
 import { mapVerifiedFormAnswers } from './forms';
 import { answerWaitpoint } from './apply/answer-waitpoint';
@@ -55,6 +56,57 @@ test('canonical fact keys do not collapse internal ids or partial field names', 
   assert.equal(canonicalFactKey('work_authorization'), 'work_authorization');
   assert.equal(canonicalFactKey('Username'), 'username');
   assert.equal(canonicalFactKey('Your email address'), 'email');
+});
+
+test('verified candidate facts and answers keep immutable revision history', async () => {
+  const candidate = await prisma.user.create({
+    data: { name: 'Revision History', email: 'history@example.com', cv_text: '' },
+  });
+  await runWithTenant(candidate.id, async () => {
+    const fact = await upsertCandidateFact({
+      userId: candidate.id,
+      key: 'city',
+      value: 'Stockholm',
+      source: 'profile_manual',
+      verified: true,
+    });
+    const answer = await upsertCandidateAnswer({
+      userId: candidate.id,
+      question: 'Kan du arbeta kvällar?',
+      answer: 'Ja',
+      source: 'profile_manual',
+      verified: true,
+    });
+    await upsertCandidateFact({
+      userId: candidate.id,
+      key: 'city',
+      value: 'Uppsala',
+      source: 'profile_manual',
+      verified: true,
+    });
+
+    const factRevisions = await prisma.candidateFactRevision.findMany({
+      where: { user_id: candidate.id, fact_id: fact.id },
+      orderBy: { revision: 'asc' },
+    });
+    const answerRevisions = await prisma.candidateAnswerRevision.findMany({
+      where: { user_id: candidate.id, answer_id: answer.id },
+      orderBy: { revision: 'asc' },
+    });
+    assert.deepEqual(factRevisions.map((entry) => [entry.revision, entry.status]), [
+      [1, 'SUPERSEDED'],
+      [2, 'VERIFIED'],
+    ]);
+    assert.ok(factRevisions[0]?.valid_to);
+    assert.deepEqual(answerRevisions.map((entry) => [entry.revision, entry.status]), [[1, 'VERIFIED']]);
+
+    const snapshot = await verifiedCandidateSnapshot(candidate.id);
+    const city = snapshot.find((entry) => entry.canonicalKey === 'city');
+    const evening = snapshot.find((entry) => entry.canonicalKey === answer.key);
+    assert.equal(city?.value, 'Uppsala');
+    assert.equal(city?.sourceId, factRevisions[1]?.id);
+    assert.equal(evening?.sourceId, answerRevisions[0]?.id);
+  });
 });
 
 test('a stale task waitpoint cannot promote an answer to verified truth', async () => {
@@ -269,6 +321,30 @@ test('getProfile and getApplyProfile read from ProfileNode and User', async () =
   });
 });
 
+test('getProfile projects verified facts and legacy onboarding notes without promoting proposals', async () => {
+  const candidate = await prisma.user.create({
+    data: { name: 'Profile Projection', email: 'projection@example.com', cv_text: '' },
+  });
+  await runWithTenant(candidate.id, async () => {
+    await upsertCandidateFact({ userId: candidate.id, key: 'city', value: 'Stockholm', source: 'onboarding_manual', verified: true });
+    await upsertCandidateFact({ userId: candidate.id, key: 'skills', value: 'Försäljning, CRM', source: 'onboarding_manual', verified: true });
+    await upsertCandidateFact({ userId: candidate.id, key: 'salary_expectation', value: '35 000 kr', source: 'profile_proposal', verified: false });
+    await prisma.profileNode.createMany({
+      data: [
+        { user_id: candidate.id, kind: 'preference', key: 'Desired roles', value: { text: 'Account Manager' }, source: 'onboarding' },
+        { user_id: candidate.id, kind: 'fact', key: 'Current role', value: { text: 'Säljare' }, source: 'onboarding' },
+      ],
+    });
+
+    const profile = await getProfile(candidate);
+    assert.equal(profile.personal.city, 'Stockholm');
+    assert.deepEqual(profile.skills.map((skill) => skill.name), ['Försäljning', 'CRM']);
+    assert.ok(profile.facts?.some((fact) => fact.key === 'city' && fact.origin === 'VERIFIED_FACT'));
+    assert.ok(profile.facts?.some((fact) => fact.key === 'Desired roles' && fact.origin === 'ONBOARDING_NOTE'));
+    assert.ok(!profile.facts?.some((fact) => fact.key === 'salary_expectation'));
+  });
+});
+
 test('getProfileByUserId throws for missing user', async () => {
   await assert.rejects(getProfileByUserId('nonexistent-user'));
 });
@@ -462,6 +538,21 @@ test('removing a manual profile fact or answer revokes its canonical truth', asy
     assert.equal(fact.source, 'profile_manual_revoked');
     assert.equal(savedAnswer.verified, false);
     assert.equal(savedAnswer.source, 'profile_manual_revoked');
+    const [factRevisions, answerRevisions] = await Promise.all([
+      prisma.candidateFactRevision.findMany({
+        where: { user_id: candidate.id, fact_id: fact.id },
+        orderBy: { revision: 'asc' },
+      }),
+      prisma.candidateAnswerRevision.findMany({
+        where: { user_id: candidate.id, answer_id: savedAnswer.id },
+        orderBy: { revision: 'asc' },
+      }),
+    ]);
+    assert.deepEqual(factRevisions.map((entry) => entry.status), ['SUPERSEDED', 'REVOKED']);
+    assert.deepEqual(answerRevisions.map((entry) => entry.status), ['SUPERSEDED', 'REVOKED']);
+    assert.equal((await verifiedCandidateSnapshot(candidate.id)).some((entry) => (
+      entry.canonicalKey === 'city' || entry.canonicalKey === savedAnswer.key
+    )), false);
   });
 });
 

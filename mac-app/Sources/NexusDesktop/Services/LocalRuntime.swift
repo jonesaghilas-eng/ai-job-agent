@@ -6,6 +6,7 @@ import OSLog
 final class LocalRuntime: ObservableObject {
   @Published private(set) var state: RuntimeState = .starting(message: "Kontrollerar den lokala tjänsten")
   @Published private(set) var browserState: BrowserState = .idle
+  @Published private(set) var executionPaused = false
   @Published private(set) var reloadToken = UUID()
   @Published private(set) var currentURL: URL
 
@@ -18,11 +19,20 @@ final class LocalRuntime: ObservableObject {
   private var recoveryProcess: Process?
   private var healthTask: Task<Void, Never>?
   private var monitorTask: Task<Void, Never>?
+  private var initialStartRequested = false
   private var recoveryStartedAt: Date?
   private var consecutiveHealthFailures = 0
 
   init() {
-    currentURL = browserBaseURL.appendingPathComponent("applications")
+    currentURL = browserBaseURL
+    // Window restoration can delay or skip a view modifier's first `.task`
+    // during a cold app launch. Schedule the same idempotent bootstrap as a
+    // runtime-owned fallback so opening Nexus can never depend on restored
+    // SwiftUI view timing.
+    Task { @MainActor [weak self] in
+      await Task.yield()
+      self?.startIfNeeded()
+    }
   }
 
   deinit {
@@ -30,7 +40,14 @@ final class LocalRuntime: ObservableObject {
     monitorTask?.cancel()
   }
 
+  func startIfNeeded() {
+    guard !initialStartRequested else { return }
+    initialStartRequested = true
+    start()
+  }
+
   func start(forceRestart: Bool = false) {
+    initialStartRequested = true
     healthTask?.cancel()
     monitorTask?.cancel()
     browserState = .idle
@@ -40,10 +57,12 @@ final class LocalRuntime: ObservableObject {
     healthTask = Task { [weak self] in
       guard let self else { return }
 
-      guard await waitWhileOperatorPaused() else { return }
-
       if forceRestart {
-        await runRecoveryCommand(launchAgentIsCurrent ? .kickstart : .bootstrap)
+        // A plist can remain on disk after `launchctl bootout`. In that state a
+        // kickstart fails immediately even though `launchAgentIsCurrent` looks
+        // true. Bootstrap is idempotent and reinstalls the service, so it is
+        // the only reliable recovery operation for an unhealthy runtime.
+        await runRecoveryCommand(.bootstrap)
       }
 
       if await isHealthy() {
@@ -52,7 +71,7 @@ final class LocalRuntime: ObservableObject {
       }
 
       state = .starting(message: "Väcker den lokala tjänsten")
-      await runRecoveryCommand(launchAgentIsCurrent ? .kickstart : .bootstrap)
+      await runRecoveryCommand(.bootstrap)
       await waitUntilHealthy()
     }
   }
@@ -97,7 +116,6 @@ final class LocalRuntime: ObservableObject {
 
     while attempt < 90 {
       guard !Task.isCancelled else { return }
-      guard await waitWhileOperatorPaused() else { return }
       attempt += 1
 
       if await isHealthy() {
@@ -126,6 +144,7 @@ final class LocalRuntime: ObservableObject {
 
   private func becomeReady() {
     log.info("Local runtime is ready")
+    executionPaused = isOperatorPaused
     state = .ready
     browserState = .loading
     reloadToken = UUID()
@@ -142,18 +161,7 @@ final class LocalRuntime: ObservableObject {
         try? await Task.sleep(for: .seconds(10))
         guard !Task.isCancelled else { return }
 
-        if isOperatorPaused {
-          guard await waitWhileOperatorPaused() else { return }
-          state = .starting(message: "Återansluter efter operatörens paus")
-          recoveryStartedAt = Date()
-          if !(await isHealthy()) {
-            await runRecoveryCommand(launchAgentIsCurrent ? .kickstart : .bootstrap)
-            await waitUntilHealthy()
-          } else {
-            state = .ready
-          }
-          continue
-        }
+        executionPaused = isOperatorPaused
 
         if await isHealthy() {
           consecutiveHealthFailures = 0
@@ -206,13 +214,7 @@ final class LocalRuntime: ObservableObject {
     let file = directory.appendingPathComponent("runtime.log")
     let data = "[\(timestamp)] \(message)\n".data(using: .utf8)
     guard let data else { return }
-    if FileManager.default.fileExists(atPath: file.path), let handle = try? FileHandle(forWritingTo: file) {
-      defer { try? handle.close() }
-      _ = try? handle.seekToEnd()
-      try? handle.write(contentsOf: data)
-    } else {
-      try? data.write(to: file, options: .atomic)
-    }
+    DiagnosticLog.append(data, to: file)
   }
 
   private enum RecoveryCommand {
@@ -259,28 +261,20 @@ final class LocalRuntime: ObservableObject {
     }
   }
 
-  private var launchAgentIsCurrent: Bool {
-    let plist = FileManager.default.homeDirectoryForCurrentUser
-      .appendingPathComponent("Library/LaunchAgents/\(RuntimeEnvironment.launchLabel).plist")
-    guard let contents = try? String(contentsOf: plist, encoding: .utf8) else { return false }
-    let expectedService = repositoryURL.appendingPathComponent("mac-app/nexus-desktop-service.sh").path
-    return contents.contains(expectedService)
-      && contents.contains(RuntimeEnvironment.stateDirectoryURL.path)
-      && contents.contains(RuntimeEnvironment.launchLabel)
-      && contents.contains(String(RuntimeEnvironment.localPort))
-  }
-
   private var repositoryURL: URL {
-    if let configured = ProcessInfo.processInfo.environment["NEXUS_REPO"], !configured.isEmpty {
-      return URL(fileURLWithPath: configured, isDirectory: true)
-    }
-
+    // A packaged beta is self-contained. Prefer its signed runtime before any
+    // inherited environment variable so `open Nexus.app` cannot accidentally
+    // (or maliciously) launch a service from a developer checkout.
     if let resources = Bundle.main.resourceURL {
       let packagedRuntime = resources.appendingPathComponent("runtime", isDirectory: true)
       let marker = packagedRuntime.appendingPathComponent(".nexus-packaged-runtime")
       if FileManager.default.fileExists(atPath: marker.path) {
         return packagedRuntime
       }
+    }
+
+    if let configured = ProcessInfo.processInfo.environment["NEXUS_REPO"], !configured.isEmpty {
+      return URL(fileURLWithPath: configured, isDirectory: true)
     }
 
     // Development-only compatibility for old ad-hoc bundles. Release packages
@@ -306,24 +300,6 @@ final class LocalRuntime: ObservableObject {
     )
   }
 
-  /// The UI may observe a kill-switch, but it never removes it. Once an
-  /// operator explicitly removes the marker, the existing startup task may
-  /// continue without requiring the user to relaunch the app.
-  private func waitWhileOperatorPaused() async -> Bool {
-    guard isOperatorPaused else { return true }
-    log.notice("Runtime kill-switch is active; startup is waiting for an explicit operator resume")
-    state = .paused(
-      message: "Autonom drift är säkert pausad av operatörens kill-switch. Nexus skickar ingenting och ändrar inte pausen automatiskt."
-    )
-    while isOperatorPaused {
-      guard !Task.isCancelled else { return false }
-      try? await Task.sleep(for: .milliseconds(500))
-    }
-    state = .starting(message: "Operatörspausen är hävd — kontrollerar lokal tjänst")
-    recoveryStartedAt = Date()
-    return !Task.isCancelled
-  }
-
   private func performResume() async {
     let script = repositoryURL.appendingPathComponent("mac-app/resume-nexus.sh")
     guard FileManager.default.fileExists(atPath: script.path) else {
@@ -334,7 +310,7 @@ final class LocalRuntime: ObservableObject {
       return
     }
 
-    state = .starting(message: "Återupptar Nexus — tar bort operatörspaus")
+    executionPaused = true
 
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/bin/bash")
@@ -357,7 +333,7 @@ final class LocalRuntime: ObservableObject {
       } catch {
         recoveryProcess = nil
         log.error("Resume command failed: \(error.localizedDescription, privacy: .public)")
-        state = .paused(message: "Kunde inte starta återupptagning: \(error.localizedDescription)")
+        log.error("Could not launch explicit resume command: \(error.localizedDescription, privacy: .public)")
         continuation.resume()
       }
     }
@@ -365,6 +341,7 @@ final class LocalRuntime: ObservableObject {
     // Once the script has removed the pause and kickstarted the service,
     // restart the local health watch so the UI becomes ready as soon as
     // the server answers.
-    start()
+    executionPaused = isOperatorPaused
+    reload()
   }
 }

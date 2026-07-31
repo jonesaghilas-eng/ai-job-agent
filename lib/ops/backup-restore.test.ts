@@ -105,10 +105,10 @@ test('restore drill rejects a backup whose bytes no longer match its checksum', 
   }
 });
 
-test('backup rejects an unsealed migration ledger without retaining a partial set', {
+test('restore drill rejects backup metadata that no longer binds to its database', {
   skip: !fs.existsSync(sqlite),
 }, () => {
-  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-backup-ledger-'));
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-backup-manifest-tamper-'));
   try {
     const database = path.join(state, 'nexus-v3.db');
     assert.equal(run(process.execPath, [
@@ -116,6 +116,40 @@ test('backup rejects an unsealed migration ledger without retaining a partial se
       database,
       path.join(repo, 'prisma/sqlite-migrations'),
     ], { NEXUS_RELEASE_ID: 'backup-test' }).status, 0);
+    const backup = run(path.join(repo, 'mac-app/backup-local-data.sh'), [], {
+      NEXUS_REPO: repo,
+      NEXUS_STATE_DIR: state,
+    });
+    assert.equal(backup.status, 0, backup.stderr);
+    const backupPath = backup.stdout.trim();
+    const manifestPath = `${backupPath}.manifest.json`;
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+    manifest.schemaHash = '0'.repeat(64);
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+
+    const drill = run(path.join(repo, 'mac-app/restore-local-data.sh'), ['--drill', backupPath], {
+      NEXUS_REPO: repo,
+      NEXUS_STATE_DIR: state,
+    });
+    assert.notEqual(drill.status, 0);
+    assert.match(drill.stderr, /Backup manifest validation failed: schema identity mismatch/);
+  } finally {
+    fs.rmSync(state, { recursive: true, force: true });
+  }
+});
+
+test('backup rejects an unsealed migration ledger without retaining a partial set', {
+  skip: !fs.existsSync(sqlite),
+}, () => {
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-backup-ledger-'));
+  try {
+    const database = path.join(state, 'nexus-v3.db');
+    const migrate = run(process.execPath, [
+      path.join(repo, 'mac-app/apply-sqlite-migrations.mjs'),
+      database,
+      path.join(repo, 'prisma/sqlite-migrations'),
+    ], { NEXUS_RELEASE_ID: 'backup-test' });
+    assert.equal(migrate.status, 0, migrate.stderr || migrate.stdout);
     assert.equal(
       run(sqlite, [
         database,

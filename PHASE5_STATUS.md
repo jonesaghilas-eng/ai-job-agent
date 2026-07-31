@@ -1,6 +1,6 @@
 # Phase 5 — Local Pilot Validation
 
-Status: **local validation completed, real-portal pilot plan prepared, ready for human go/no-go.**
+Status: **local test-portal recovery matrix completed at $0, real-portal pilot plan prepared, ready for human go/no-go.**
 
 ---
 
@@ -21,6 +21,8 @@ Status: **local validation completed, real-portal pilot plan prepared, ready for
 ### 1.2 Scenario harness
 - `scripts/run-scenarios.ts` automates the test matrix:
   - resets/injects the portal, creates a fresh `ApplyRun`/`ApplyTask`, runs a worker, waits for terminal state, prints results.
+  - now passes `guest=true` in `apply_target`/`url` and sets `NEXUS_LOCAL_MODE=true` so the local broker authorizes the test portal origin.
+  - uses the keychain `WORKER_SECRET` and an optional `USER_ID` env so it can target the live `~/.nexus-data/nexus-v3.db` test user.
 - `scripts/cleanup-test.ts` removes test jobs/tasks from the local DB.
 
 ---
@@ -46,17 +48,17 @@ Status: **local validation completed, real-portal pilot plan prepared, ready for
 
 ### 3.2 Failure scenario harness
 
-All seven scenarios recovered and completed:
+All seven scenarios recovered and completed with `auto_submit=false` (worker parks at the final `CONFIRM_SUBMIT` gate; all reported runs cost $0.000000):
 
 | Scenario | Result |
 |---|---|
-| missing-fields | `SUBMITTED_VERIFIED` |
-| slow-loading | `SUBMITTED_VERIFIED` |
-| dom-changes | `SUBMITTED_VERIFIED` |
-| upload-fail | `SUBMITTED_VERIFIED` |
-| network | `SUBMITTED_VERIFIED` |
-| captcha | `SUBMITTED_VERIFIED` after CAPTCHA retry cleared |
-| mfa | `SUBMITTED_VERIFIED` because apply flow does not currently hit `/login` |
+| missing-fields | `CONFIRM_SUBMIT` |
+| slow-loading | `CONFIRM_SUBMIT` |
+| dom-changes | `CONFIRM_SUBMIT` |
+| upload-fail | `CONFIRM_SUBMIT` |
+| network | `CONFIRM_SUBMIT` |
+| captcha | `CAPTCHA_HANDOFF` |
+| mfa | `CONFIRM_SUBMIT` |
 
 Note: MFA recovery was not actually exercised because the test portal does not require login before `/apply`. This is a known real-world gap (see blockers).
 

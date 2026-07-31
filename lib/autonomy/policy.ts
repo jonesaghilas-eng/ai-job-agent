@@ -46,7 +46,7 @@ export interface AutonomyPolicy {
 export const DEFAULT_AUTONOMY_POLICY: AutonomyPolicy = {
   version: AUTONOMY_POLICY_VERSION,
   mode: 'REVIEW_EACH',
-  enabled: true,
+  enabled: false,
   paused: false,
   maxDailySubmits: 3,
   maxConcurrentBrowsers: 1,
@@ -189,7 +189,13 @@ export function policyHash(policy: AutonomyPolicy): string {
 }
 
 export function canPerformRight(policy: AutonomyPolicy, right: AutonomyRight): boolean {
-  if (!policy.enabled || policy.paused || policy.mode !== 'AUTONOMOUS') return false;
+  if (!policy.enabled || policy.paused) return false;
+  // FINAL_SUBMIT and EMAIL_SEND are the irreversible boundary-crossing actions;
+  // they require the user to be in AUTONOMOUS mode.  Other consented side effects
+  // (CV upload, terms accept, portal account create) are part of the prepare/fill
+  // chain and may run in REVIEW_EACH, where the final click is still gated by a
+  // CONFIRM_SUBMIT waitpoint.
+  if ((right === 'submit' || right === 'email_send') && policy.mode !== 'AUTONOMOUS') return false;
   return policy.consents[right] === AUTONOMY_POLICY_VERSION;
 }
 

@@ -40,6 +40,7 @@ function makeGrant(overrides: Partial<LocalSideEffectGrant> = {}): LocalSideEffe
     cancelEpoch: null,
     policyHash: 'a'.repeat(64),
     factHash: 'b'.repeat(64),
+    jobHash: 'd'.repeat(64),
     documentHash: 'c'.repeat(64),
     snapshotHash: '',
     quotaReservationId: 'quota-1',
@@ -64,6 +65,7 @@ function makeGrant(overrides: Partial<LocalSideEffectGrant> = {}): LocalSideEffe
     cancelEpoch: grant.cancelEpoch,
     policyHash: grant.policyHash,
     factHash: grant.factHash,
+    jobHash: grant.jobHash,
     documentHash: grant.documentHash,
     origin: grant.origin,
     quota: {
@@ -95,6 +97,7 @@ function makeGenericGrant(
     cancelEpoch: 0,
     policyHash: 'a'.repeat(64),
     factHash: 'b'.repeat(64),
+    jobHash: 'd'.repeat(64),
     documentHash: 'c'.repeat(64),
     snapshotHash: '',
     effectKey: 'e'.repeat(64),
@@ -117,6 +120,7 @@ function makeGenericGrant(
     cancelEpoch: grant.cancelEpoch,
     policyHash: grant.policyHash,
     factHash: grant.factHash,
+    jobHash: grant.jobHash,
     documentHash: grant.documentHash,
     origin: grant.origin,
     effect: {

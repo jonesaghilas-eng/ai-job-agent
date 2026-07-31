@@ -344,13 +344,7 @@ final class LocalServerSchemeHandler: NSObject, WKURLSchemeHandler {
     guard let data = "[\(ISO8601DateFormatter().string(from: Date()))] \(message)\n".data(using: .utf8) else { return }
     // Serialize file writes through the same queue to avoid interleaved output.
     taskQueue.async {
-      if FileManager.default.fileExists(atPath: file.path), let handle = try? FileHandle(forWritingTo: file) {
-        defer { try? handle.close() }
-        _ = try? handle.seekToEnd()
-        try? handle.write(contentsOf: data)
-      } else {
-        try? data.write(to: file, options: .atomic)
-      }
+      DiagnosticLog.append(data, to: file)
     }
   }
 }

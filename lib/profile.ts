@@ -67,14 +67,18 @@ export const contactValueSchema = z.object({
 export const educationValueSchema = z.object({
   school: nonemptyString,
   degree: nonemptyString,
-  graduation_year: nonemptyString,
-  level: nonemptyString,
+  // A CV often names a school and programme but omits dates or formal level.
+  // Preserve that absence instead of forcing the person to invent a value
+  // merely to confirm a locally extracted CV draft.
+  graduation_year: z.string().optional().default(''),
+  level: z.string().optional().default(''),
 });
 
 export const workValueSchema = z.object({
   employer: nonemptyString,
   role: nonemptyString,
-  years: nonemptyString,
+  // Periods are likewise optional source evidence, never defaulted or guessed.
+  years: z.string().optional().default(''),
   description: z.string().optional(),
 });
 
@@ -116,6 +120,16 @@ export type ProfileDocument = z.infer<typeof documentValueSchema> & { id: string
 export type ProfileCoverLetter = z.infer<typeof coverLetterValueSchema> & { id: string };
 export type ProfileAnswer = { question: string; answer: string };
 
+/** A read-only, user-owned view of the canonical facts and legacy onboarding
+ * notes that do not fit one of the structured profile forms yet.  This is a
+ * projection only: CandidateFact remains the application source of truth. */
+export type ProfileFact = {
+  key: string;
+  value: string;
+  origin: 'VERIFIED_FACT' | 'ONBOARDING_NOTE';
+  sensitivity: string;
+};
+
 export interface Profile {
   user: {
     id: string;
@@ -135,6 +149,8 @@ export interface Profile {
   documents: ProfileDocument[];
   coverLetters: ProfileCoverLetter[];
   answers: ProfileAnswer[];
+  /** Visible in the profile's “Fakta” view. Kept optional for API compatibility. */
+  facts?: ProfileFact[];
 }
 
 export type ApplyProfile = Record<string, string>;
@@ -354,23 +370,33 @@ function parseSafe<T extends z.ZodTypeAny>(schema: T, value: unknown): z.infer<T
   return parsed.success ? parsed.data : undefined;
 }
 
-function mergePersonal(user: User, nodeValue?: ProfilePersonal): ProfilePersonal {
+function mergePersonal(
+  user: User,
+  nodeValue?: ProfilePersonal,
+  verifiedValues: Partial<ProfilePersonal> = {},
+): ProfilePersonal {
   const base = personalValueSchema.parse({});
   const fromNode = parseSafe(personalValueSchema, nodeValue) ?? {};
   return {
     ...base,
+    ...verifiedValues,
     ...fromNode,
-    name: fromNode.name ?? user.name ?? '',
+    name: fromNode.name ?? verifiedValues.name ?? user.name ?? '',
   };
 }
 
-function mergeContact(user: User, nodeValue?: ProfileContact): ProfileContact {
+function mergeContact(
+  user: User,
+  nodeValue?: ProfileContact,
+  verifiedValues: Partial<ProfileContact> = {},
+): ProfileContact {
   const base = contactValueSchema.parse({});
   const fromNode = parseSafe(contactValueSchema, nodeValue) ?? {};
   return {
     ...base,
+    ...verifiedValues,
     ...fromNode,
-    email: fromNode.email ?? user.email ?? '',
+    email: fromNode.email ?? verifiedValues.email ?? user.email ?? '',
   };
 }
 
@@ -450,23 +476,84 @@ function documentFromUserCv(user: User): ProfileDocument | undefined {
 }
 
 export async function getProfile(user: User): Promise<Profile> {
-  const nodes = await getProfileNodes(user.id);
+  const [nodes, verifiedFacts] = await Promise.all([
+    getProfileNodes(user.id),
+    prisma.candidateFact.findMany({
+      where: { user_id: user.id, verified: true },
+      orderBy: [{ confidence: 'desc' }, { key: 'asc' }],
+    }),
+  ]);
   const personalNode = firstNodeOfKind(nodes, ProfileKind.PERSONAL);
   const contactNode = firstNodeOfKind(nodes, ProfileKind.CONTACT);
+
+  const factValues = new Map<string, string>();
+  const facts: ProfileFact[] = [];
+  for (const fact of verifiedFacts) {
+    const value = textFromValue(fact.value).trim();
+    if (!value) continue;
+    factValues.set(fact.key, value);
+    facts.push({ key: fact.key, value, origin: 'VERIFIED_FACT', sensitivity: fact.sensitivity });
+  }
+
+  // Older onboarding versions stored user-entered goals and notes in generic
+  // ProfileNodes. They are still valid profile context, but they do not map to
+  // a structured form such as Work or Education. Keep them visible instead of
+  // making a successful sign-in appear to have erased a profile.
+  const factKeys = new Set(facts.map((fact) => applyProfileKey(fact.key)));
+  const onboardingSummaryKinds = new Set<string>([
+    ProfileKind.FACT,
+    ProfileKind.PREFERENCE,
+    ProfileKind.CONSTRAINT,
+    ProfileKind.EXPERIENCE,
+  ]);
+  for (const node of nodes) {
+    if (node.source !== 'onboarding' || !onboardingSummaryKinds.has(node.kind)) continue;
+    const key = node.key?.trim() || 'Onboarding';
+    const value = textFromValue(node.value, node.kind).trim();
+    const normalizedKey = applyProfileKey(key);
+    if (!value || factKeys.has(normalizedKey)) continue;
+    facts.push({ key, value, origin: 'ONBOARDING_NOTE', sensitivity: 'NORMAL' });
+    factKeys.add(normalizedKey);
+  }
+
+  const personalFactKeys = Object.keys(personalValueSchema.shape) as Array<keyof ProfilePersonal>;
+  const contactFactKeys = Object.keys(contactValueSchema.shape) as Array<keyof ProfileContact>;
+  const personalFacts = Object.fromEntries(
+    personalFactKeys.flatMap((key) => factValues.has(key) ? [[key, factValues.get(key)!]] : []),
+  ) as Partial<ProfilePersonal>;
+  const contactFacts = Object.fromEntries(
+    contactFactKeys.flatMap((key) => factValues.has(key) ? [[key, factValues.get(key)!]] : []),
+  ) as Partial<ProfileContact>;
 
   const personal = mergePersonal(
     user,
     personalNode ? (personalNode.value as Record<string, unknown>) : undefined,
+    personalFacts,
   );
   const contact = mergeContact(
     user,
     contactNode ? (contactNode.value as Record<string, unknown>) : undefined,
+    contactFacts,
   );
 
   const education = nodesOfKind(nodes, ProfileKind.EDUCATION).map(parseEducationNode).filter(Boolean) as ProfileEducation[];
   const work = nodesOfKind(nodes, [ProfileKind.WORK, ProfileKind.EXPERIENCE]).map(parseWorkNode).filter(Boolean) as ProfileWork[];
   const skills = nodesOfKind(nodes, ProfileKind.SKILL).map(parseSkillNode).filter(Boolean) as ProfileSkill[];
   const languages = nodesOfKind(nodes, ProfileKind.LANGUAGE).map(parseLanguageNode).filter(Boolean) as ProfileLanguage[];
+  if (skills.length === 0 && factValues.get('skills')) {
+    skills.push(...factValues.get('skills')!
+      .split(/[,;\n]+/)
+      .map((name) => name.trim())
+      .filter(Boolean)
+      .map((name) => ({ name, level: '' })));
+  }
+  if (languages.length === 0 && factValues.get('languages')) {
+    languages.push(...factValues.get('languages')!
+      .split(/[,;\n]+/)
+      .map((name) => name.trim())
+      .filter(Boolean)
+      .map((name) => ({ name, level: '' })));
+  }
   const documents = nodesOfKind(nodes, ProfileKind.DOCUMENT)
     .map(parseDocumentNode)
     .filter(Boolean) as ProfileDocument[];
@@ -500,6 +587,7 @@ export async function getProfile(user: User): Promise<Profile> {
     documents,
     coverLetters,
     answers,
+    facts,
   };
 }
 

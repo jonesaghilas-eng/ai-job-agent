@@ -4,12 +4,14 @@ import { runAsOperator } from '@/lib/tenant';
 import {
   BudgetExceededError,
   budgetStatus,
+  markModelCostUnknown,
+  recordModelDispatch,
   reconcileBudgetAmount,
   releaseBudget,
   reserveBudget,
 } from '@/lib/budget';
 import { prisma } from '@/lib/db';
-import { NEXUS_VISION_MODEL } from '@/lib/runtime-config';
+import { NEXUS_NORMAL_MODEL, NEXUS_VISION_MODEL } from '@/lib/runtime-config';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -66,6 +68,7 @@ type BudgetAction =
       model: string;
       maxUsd: number;
       vision?: boolean;
+      idempotencyKey: string;
     }
   | {
       action: 'reconcile';
@@ -80,6 +83,12 @@ type BudgetAction =
       action: 'release';
       reservationId: string;
       userId: string;
+    }
+  | {
+      action: 'unknown';
+      reservationId: string;
+      userId: string;
+      errorCode?: string;
     };
 
 async function ownedRun(runId: string, userId: string): Promise<boolean> {
@@ -102,6 +111,14 @@ export async function POST(req: Request) {
   try {
     return await runAsOperator(async () => {
       if (body.action === 'reserve') {
+        const validVision = body.vision === true
+          && body.node === 'VISION_SKYVERN'
+          && body.model === NEXUS_VISION_MODEL
+          && body.maxUsd <= 0.005;
+        const validStagehand = body.vision !== true
+          && body.node === 'STAGEHAND'
+          && body.model === NEXUS_NORMAL_MODEL
+          && body.maxUsd <= 0.001;
         if (
           !body.runId ||
           !body.userId ||
@@ -109,10 +126,9 @@ export async function POST(req: Request) {
           !body.model ||
           !Number.isFinite(body.maxUsd) ||
           body.maxUsd <= 0 ||
-          body.maxUsd > 0.005 ||
-          body.vision !== true ||
-          body.node !== 'VISION_SKYVERN' ||
-          body.model !== NEXUS_VISION_MODEL
+          !body.idempotencyKey ||
+          body.idempotencyKey.length > 240 ||
+          (!validVision && !validStagehand)
         ) {
           return NextResponse.json({ success: false, error: 'INVALID_VISION_RESERVATION' }, { status: 400 });
         }
@@ -125,8 +141,23 @@ export async function POST(req: Request) {
           node: body.node,
           model: body.model,
           maxUsd: body.maxUsd,
-          vision: true,
+          vision: body.vision === true,
+          idempotencyKey: body.idempotencyKey,
         });
+        try {
+          await recordModelDispatch({
+            userId: body.userId,
+            runId: body.runId,
+            reservationId: reservation.id,
+            node: body.node,
+            model: body.model,
+            reservedUsd: body.maxUsd,
+            callAttemptKey: body.idempotencyKey,
+          });
+        } catch (error) {
+          await markModelCostUnknown(reservation.id, error).catch(() => {});
+          throw error;
+        }
         return NextResponse.json({ success: true, reservationId: reservation.id, expiresAt: reservation.expires_at });
       }
 
@@ -146,15 +177,33 @@ export async function POST(req: Request) {
         return NextResponse.json({ success: true });
       }
 
+      if (body.action === 'unknown') {
+        if (
+          !(
+            (reservation.model === NEXUS_NORMAL_MODEL && reservation.node === 'STAGEHAND')
+            || (reservation.model === NEXUS_VISION_MODEL && reservation.node === 'VISION_SKYVERN')
+          )
+          || !['RESERVED', 'RECONCILED'].includes(reservation.status)
+        ) {
+          return NextResponse.json({ success: false, error: 'INVALID_UNKNOWN_COST_MARKER' }, { status: 400 });
+        }
+        await markModelCostUnknown(
+          reservation.id,
+          new Error((body.errorCode || 'STAGEHAND_PROVIDER_RESULT_UNKNOWN').slice(0, 240)),
+        );
+        return NextResponse.json({ success: true });
+      }
+
       if (
         !body.model ||
         body.model !== reservation.model ||
-        reservation.model !== NEXUS_VISION_MODEL ||
-        reservation.node !== 'VISION_SKYVERN' ||
+        !(
+          (reservation.model === NEXUS_VISION_MODEL && reservation.node === 'VISION_SKYVERN')
+          || (reservation.model === NEXUS_NORMAL_MODEL && reservation.node === 'STAGEHAND')
+        ) ||
         !['RESERVED', 'RECONCILED'].includes(reservation.status) ||
         !Number.isFinite(body.actualUsd) ||
-        body.actualUsd < 0 ||
-        body.actualUsd > reservation.max_usd
+        body.actualUsd < 0
       ) {
         return NextResponse.json({ success: false, error: 'INVALID_BUDGET_RECONCILIATION' }, { status: 400 });
       }
@@ -164,6 +213,9 @@ export async function POST(req: Request) {
         inputTokens: body.inputTokens,
         outputTokens: body.outputTokens,
       });
+      if (cost.usd > reservation.max_usd) {
+        return NextResponse.json({ success: false, error: 'BUDGET_RESERVATION_OVERRUN', cost }, { status: 409 });
+      }
       return NextResponse.json({ success: true, cost });
     });
   } catch (error) {

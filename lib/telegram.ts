@@ -1,25 +1,55 @@
 /**
  * Telegram notifications — the channel that turns Nexus from "watch the dashboard"
- * into "get a ping only when it matters." One bot token, resolved from env
- * (TELEGRAM_BOT_TOKEN) OR the DB (so it can be set without redeploying). Each user
+ * into "get a ping only when it matters." One bot token, resolved from the
+ * trusted desktop environment or macOS Keychain. SQLite contains metadata only. Each user
  * links her own chat by messaging the bot. Best-effort: never throws.
  */
 import { createHash } from 'crypto';
 import { prisma } from './db';
-import { decryptSecret, encryptSecret, maskSecret } from './crypto';
+import { decryptSecret, maskSecret } from './crypto';
 import { logger } from '@/lib/logger';
+import { macKeychainAvailable, readKeychainSecret, writeKeychainSecret } from './keychain';
+import { runAsOperator } from './tenant';
 
 const TELEGRAM_TOKEN_PROVIDER = 'telegram_bot_token';
+export const TELEGRAM_KEYCHAIN_SERVICE = 'com.nexus.desktop.secret';
+export const TELEGRAM_KEYCHAIN_ACCOUNT = 'TELEGRAM_BOT_TOKEN';
+export const TELEGRAM_KEYCHAIN_REF = 'KEYCHAIN_REF:TELEGRAM_BOT_TOKEN';
 
 let cachedToken: { value: string; at: number } | null = null;
 
-/** Resolve the bot token: env first, then a cached DB lookup (60s TTL). */
+/** Resolve the bot token: trusted host env first, then Keychain (60s cache). */
 export async function getBotToken(): Promise<string> {
   if (process.env.TELEGRAM_BOT_TOKEN) return process.env.TELEGRAM_BOT_TOKEN;
   if (cachedToken && Date.now() - cachedToken.at < 60_000) return cachedToken.value;
   try {
-    const row = await prisma.apiKey.findFirst({ where: { provider: TELEGRAM_TOKEN_PROVIDER, is_active: true }, orderBy: { created_at: 'desc' } });
-    const value = row ? decryptSecret(row.ciphertext) : '';
+    if (!macKeychainAvailable()) return '';
+    // The bot belongs to this local Nexus installation, not to whichever
+    // candidate profile happened to be created first. Read the installation
+    // Keychain entry before consulting legacy tenant-owned metadata.
+    let value = await readKeychainSecret(TELEGRAM_KEYCHAIN_SERVICE, TELEGRAM_KEYCHAIN_ACCOUNT) ?? '';
+    if (value) {
+      cachedToken = { value, at: Date.now() };
+      return value;
+    }
+
+    const row = await runAsOperator(() => prisma.apiKey.findFirst({
+      where: { provider: TELEGRAM_TOKEN_PROVIDER, is_active: true },
+      orderBy: { created_at: 'desc' },
+    }));
+    if (!row) return '';
+    // One-way migration for installations that predate Keychain-only storage.
+    if (!value && row.ciphertext && row.ciphertext !== TELEGRAM_KEYCHAIN_REF) {
+      const legacyValue = decryptSecret(row.ciphertext);
+      if (legacyValue) {
+        await writeKeychainSecret(TELEGRAM_KEYCHAIN_SERVICE, TELEGRAM_KEYCHAIN_ACCOUNT, legacyValue);
+        await runAsOperator(() => prisma.apiKey.update({
+          where: { id: row.id },
+          data: { ciphertext: TELEGRAM_KEYCHAIN_REF, masked: maskSecret(legacyValue) },
+        }));
+        value = legacyValue;
+      }
+    }
     cachedToken = { value, at: Date.now() };
     return value;
   } catch {
@@ -27,14 +57,12 @@ export async function getBotToken(): Promise<string> {
   }
 }
 
-/** Store the bot token in the DB (encrypted) — lets us configure it without env access. */
+/** Store the bot token in Keychain; SQLite receives non-secret metadata only. */
 export async function setBotToken(plaintext: string): Promise<void> {
-  const owner = await prisma.user.findFirst({ orderBy: { created_at: 'asc' }, select: { id: true } });
-  if (!owner) throw new Error('no owner user to attach telegram token');
-  await prisma.apiKey.deleteMany({ where: { provider: TELEGRAM_TOKEN_PROVIDER } });
-  await prisma.apiKey.create({
-    data: { user_id: owner.id, provider: TELEGRAM_TOKEN_PROVIDER, label: 'Telegram bot token', ciphertext: encryptSecret(plaintext), masked: maskSecret(plaintext), is_active: true },
-  });
+  await writeKeychainSecret(TELEGRAM_KEYCHAIN_SERVICE, TELEGRAM_KEYCHAIN_ACCOUNT, plaintext);
+  // Remove obsolete per-user token metadata. The Keychain entry is the sole
+  // source of truth and is deliberately shared only at installation level.
+  await runAsOperator(() => prisma.apiKey.deleteMany({ where: { provider: TELEGRAM_TOKEN_PROVIDER } }));
   cachedToken = { value: plaintext, at: Date.now() };
 }
 

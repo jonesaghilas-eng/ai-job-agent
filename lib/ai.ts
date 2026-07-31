@@ -1,21 +1,18 @@
 import { generateText, generateObject, type LanguageModel, type LanguageModelUsage } from 'ai';
-import { createDeepSeek } from '@ai-sdk/deepseek';
 import { createOpenAI } from '@ai-sdk/openai';
-import { createAnthropic } from '@ai-sdk/anthropic';
-import { createXai } from '@ai-sdk/xai';
+import { randomUUID } from 'node:crypto';
 import type { z } from 'zod';
 import { providerFromModel, type ProviderId } from './providers';
 import { isProviderHealthy, markProviderError } from './provider-health';
-import { estimateModelCallUsd, reserveBudget, reconcileBudget, releaseBudget } from './budget';
+import { estimateModelCallUsd, markModelCostUnknown, recordModelDispatch, reserveBudget, reconcileBudget, maxPriceFor } from './budget';
 import { logger } from '@/lib/logger';
+import { NEXUS_NORMAL_MODEL, NEXUS_VISION_MODEL } from './runtime-config';
 
 /**
  * The universal LLM engine.
  *
- * Every model call in the app goes through here. We call each provider's API
- * DIRECTLY with the user's own key: no gateway in between, the
- * BYOK behind paid credits on the Hobby plan, which broke every AI call. Direct
- * calls use the key the user already pays for.
+ * Every model call in the app goes through here. The only production route is
+ * the user's per-profile OpenRouter key plus the two pinned Nexus models.
  *
  * The model id is stored as `"provider/model"` (e.g. "deepseek/deepseek-chat");
  * we strip the provider prefix before handing the bare model id to the SDK.
@@ -74,35 +71,49 @@ function bareModelId(model: string): string {
   return slash === -1 ? model : model.slice(slash + 1);
 }
 
+/**
+ * OpenRouter needs a few top-level body keys that the OpenAI-compatible SDK
+ * does not expose (`provider`, `reasoning`).  We inject them with a tiny fetch
+ * wrapper while preserving the SDK's response handling.
+ */
+function openRouterFetchWrapper(modelId: string, baseFetch: typeof fetch = fetch): typeof fetch {
+  return async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    // Only intercept chat/completions calls to OpenRouter.
+    if (!url.includes('openrouter.ai') || !url.endsWith('/chat/completions') || !init?.body) {
+      return baseFetch(input, init);
+    }
+    try {
+      const bodyText = typeof init.body === 'string' ? init.body : '';
+      if (!bodyText) return baseFetch(input, init);
+      const body = JSON.parse(bodyText);
+      // Provider-routing and privacy policy.
+      body.provider = openRouterProviderOptions(modelId);
+      // Disable hidden reasoning so output tokens are used for the actual
+      // response; OpenRouter accepts `reasoning.effort` and `reasoning.exclude`.
+      if (body.reasoning_effort != null) {
+        delete body.reasoning_effort;
+      }
+      body.reasoning = { effort: 'none', exclude: true };
+      return baseFetch(input, { ...init, body: JSON.stringify(body) });
+    } catch {
+      // If anything goes wrong in the wrapper, fall back to the original body.
+      return baseFetch(input, init);
+    }
+  };
+}
+
 /** Build a LanguageModel that talks directly to the provider with the user's key.
  *  Exported so provider-agnostic callers (e.g. the Telegram agent) can build a
  *  model for whichever provider the user's active key belongs to. */
 export function resolveModel(cfg: LlmConfig): LanguageModel {
   const id = bareModelId(cfg.model);
-  switch (cfg.provider) {
-    case 'deepseek':
-      return createDeepSeek({ apiKey: cfg.apiKey })(id);
-    case 'openai':
-      return createOpenAI({ apiKey: cfg.apiKey })(id);
-    case 'alibaba':
-      // .chat() forces the Chat Completions API — @ai-sdk/openai's default is the
-      // OpenAI Responses API, which DashScope's compatible-mode doesn't implement
-      // (every call 400s). Qwen through compat-mode must be chat completions.
-      return createOpenAI({ apiKey: cfg.apiKey, baseURL: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1' }).chat(id);
-    case 'anthropic':
-      return createAnthropic({ apiKey: cfg.apiKey })(id);
-    case 'xai':
-      return createXai({ apiKey: cfg.apiKey })(id);
-    case 'openrouter':
-      // OpenRouter is an OpenAI-compatible gateway; the model id carries the
-      // upstream provider/model slug (e.g. "qwen/qwen3.7-plus") after we strip
-      // our own "openrouter/" prefix. Force Chat Completions: OpenRouter's
-      // broad model catalogue supports that contract consistently, while the
-      // SDK's default Responses API can hang or reject structured Qwen calls.
-      return createOpenAI({ apiKey: cfg.apiKey, baseURL: 'https://openrouter.ai/api/v1' }).chat(id);
-    default:
-      throw new Error(`Unsupported provider: ${cfg.provider}`);
-  }
+  if (cfg.provider !== 'openrouter') throw new Error('MODEL_ROUTE_NOT_APPROVED');
+  return createOpenAI({
+    apiKey: cfg.apiKey,
+    baseURL: 'https://openrouter.ai/api/v1',
+    fetch: openRouterFetchWrapper(cfg.model),
+  }).chat(id);
 }
 
 function modelConfig(cfg: LlmConfig, modelId: string): LlmConfig {
@@ -128,45 +139,80 @@ function withTimeout<T>(label: string, promise: Promise<T>, ms: number): Promise
   });
 }
 
-function extractJson(text: string): unknown {
-  const trimmed = text.trim();
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    try {
-      return JSON.parse(trimmed);
-    } catch {
-      // fall through to regex extraction
-    }
-  }
-  const match = trimmed.match(/```json\s*([\s\S]*?)```|```([\s\S]*?)```/);
-  const inside = match ? (match[1] ?? match[2] ?? '').trim() : trimmed;
-  const firstBrace = inside.indexOf('{');
-  const firstBracket = inside.indexOf('[');
-  const start = firstBrace === -1 ? firstBracket : firstBracket === -1 ? firstBrace : Math.min(firstBrace, firstBracket);
-  if (start === -1) return undefined;
-  const lastBrace = inside.lastIndexOf('}');
-  const lastBracket = inside.lastIndexOf(']');
-  const end = Math.max(lastBrace, lastBracket);
-  if (end === -1 || end <= start) return undefined;
-  const candidate = inside.slice(start, end + 1);
-  try {
-    return JSON.parse(candidate);
-  } catch {
-    return undefined;
+const APPROVED_MODELS = new Set([
+  `openrouter/${NEXUS_NORMAL_MODEL}`,
+  `openrouter/${NEXUS_VISION_MODEL}`,
+]);
+
+/**
+ * Fixed output-token profiles (fail-closed; caller cannot exceed the cap).
+ * These align with the locked beta task classes.
+ */
+const TASK_OUTPUT_TOKEN_PROFILE: Record<string, number> = {
+  PAID_TEXT_SMOKE: 16,
+  SCORE_JOB: 128,
+  SCORE_BATCH: 128,
+  SEARCH_PLAN: 512,
+  STRATEGY: 512,
+  PROFILE_COMPILE: 512,
+  RESUME_SCAN: 512,
+  COVER_LETTER_DRAFT: 700,
+  GROUNDED_RESUME_BUILD: 700,
+  GROUNDED_COVER_LETTER: 700,
+  CRITIQUE_COVER_LETTER: 700,
+};
+const DEFAULT_OUTPUT_TOKENS = 512;
+
+function outputTokenCap(node: string, requested?: number): number {
+  const profile = TASK_OUTPUT_TOKEN_PROFILE[node] ?? DEFAULT_OUTPUT_TOKENS;
+  if (requested == null) return profile;
+  return Math.min(requested, profile);
+}
+
+function assertApprovedModelConfig(cfg: LlmConfig) {
+  if (cfg.provider !== 'openrouter' || !APPROVED_MODELS.has(cfg.model) || (cfg.fallbackModels?.length ?? 0) > 0) {
+    throw new Error('MODEL_ROUTE_NOT_APPROVED');
   }
 }
 
+function assertBudgetBinding(cfg: LlmConfig, opts: CallOptions): asserts opts is CallOptions & { budget: NonNullable<CallOptions['budget']> } {
+  if (!cfg.userId || !opts.budget?.runId || !opts.budget.node) throw new Error('MODEL_BUDGET_BINDING_REQUIRED');
+}
+
+function openRouterProviderOptions(modelId: string) {
+  return {
+    // OpenRouter provider-routing metadata (sent as `provider` in the request
+    // body when the OpenAI-compatible SDK forwards unknown top-level keys).
+    allow_fallbacks: false,
+    data_collection: 'deny',
+    zdr: true,
+    max_price: maxPriceFor(modelId),
+  };
+}
+
+// OpenRouter exposes reasoning control via `reasoning.effort`; the OpenAI SDK
+// passes the OpenAI-style `reasoning_effort` top-level key.  Keep it minimal
+// for the pinned DeepSeek V4 Flash so output tokens are used for the answer
+// rather than consumed by hidden reasoning.
+const OPENROUTER_REASONING_OPTIONS = {
+  reasoningEffort: 'none' as const,
+};
+
 async function generateTextForConfig(cfg: LlmConfig, opts: CallOptions) {
+  const maxOutputTokens = outputTokenCap(opts.budget!.node, opts.maxTokens);
   const result = await generateText({
     model: resolveModel(cfg),
     system: opts.system,
     prompt: opts.prompt,
-    maxOutputTokens: opts.maxTokens ?? 4096,
+    maxOutputTokens,
+    providerOptions: { openai: { provider: openRouterProviderOptions(bareModelId(cfg.model)), ...OPENROUTER_REASONING_OPTIONS } },
     abortSignal: opts.signal ?? AbortSignal.timeout(llmTimeoutMs()),
   });
   return { text: result.text, usage: result.usage as LanguageModelUsage };
 }
 
 async function generateObjectForConfig<T>(cfg: LlmConfig, opts: CallOptions & { schema: z.ZodType<T> }) {
+  const maxOutputTokens = outputTokenCap(opts.budget!.node, opts.maxTokens);
   const result = await generateObject({
     model: resolveModel(cfg),
     schema: opts.schema,
@@ -176,7 +222,8 @@ async function generateObjectForConfig<T>(cfg: LlmConfig, opts: CallOptions & { 
     // task behaves consistently across providers.
     system: `${opts.system}\n\nReturn only valid JSON matching the requested schema.`,
     prompt: opts.prompt,
-    maxOutputTokens: opts.maxTokens ?? 4096,
+    maxOutputTokens,
+    providerOptions: { openai: { provider: openRouterProviderOptions(bareModelId(cfg.model)), ...OPENROUTER_REASONING_OPTIONS } },
     abortSignal: opts.signal ?? AbortSignal.timeout(llmTimeoutMs()),
   });
   return { object: result.object, usage: result.usage as LanguageModelUsage };
@@ -210,94 +257,92 @@ async function tryObjectModel<T>(
   }
   const modelCfg = modelConfig(cfg, modelId);
   try {
-    const result = await withTimeout('generateObject', generateObjectForConfig(modelCfg, opts), llmTimeoutMs());
-    return result;
+    return await withTimeout('generateObject', generateObjectForConfig(modelCfg, opts), llmTimeoutMs());
   } catch (error) {
-    // Some providers/models don't reliably support structured generation. Try
-    // generating text and parsing the JSON ourselves before giving up.
-    try {
-      const textResult = await withTimeout(
-        'generateTextFallback',
-        generateTextForConfig(modelCfg, {
-          ...opts,
-          system: `${opts.system}\n\nReturn only valid JSON matching the requested schema. Do not include markdown, explanations, or code fences.`,
-        }),
-        llmTimeoutMs(),
-      );
-      const extracted = extractJson(textResult.text);
-      const parsed = opts.schema.safeParse(extracted);
-      if (parsed.success) {
-        return { object: parsed.data, usage: textResult.usage };
-      }
-    } catch {
-      // fall through to mark provider and throw the original error
-    }
     markProviderError(provider, error);
     throw error;
   }
 }
 
 export async function runText(cfg: LlmConfig, opts: CallOptions) {
-  const candidates = [cfg.model, ...(cfg.fallbackModels ?? [])];
-  let lastError: unknown = new Error('No model candidates configured');
-  for (const modelId of candidates) {
-    const reservation = opts.budget && cfg.userId
-      ? await reserveBudget({
-          userId: cfg.userId,
-          runId: opts.budget.runId,
-          node: opts.budget.node,
-          model: modelId,
-          maxUsd: opts.budget.maxUsd ?? estimateModelCallUsd({
-            model: modelId,
-            inputChars: opts.system.length + opts.prompt.length,
-            maxOutputTokens: opts.maxTokens ?? 4096,
-          }),
-          vision: opts.budget.vision,
-        })
-      : null;
-    try {
-      const result = await tryTextModel(cfg, opts, modelId);
-      if (reservation) await reconcileBudget(reservation.id, modelId, result.usage);
-      return { text: result.text, usage: result.usage, model: modelId };
-    } catch (error) {
-      if (reservation) await releaseBudget(reservation.id).catch(() => {});
-      lastError = error;
-      logger.warn(`runText failed for ${modelId}:`, { error: error instanceof Error ? error.message : String(error) });
-    }
+  assertApprovedModelConfig(cfg);
+  assertBudgetBinding(cfg, opts);
+  const userId = cfg.userId!;
+  const modelId = cfg.model;
+  const callAttemptKey = `${opts.budget.runId}:${opts.budget.node}:${randomUUID()}`;
+  const maxOutputTokens = outputTokenCap(opts.budget.node, opts.maxTokens);
+  const reservation = await reserveBudget({
+    userId,
+    runId: opts.budget.runId,
+    node: opts.budget.node,
+    model: modelId,
+    maxUsd: opts.budget.maxUsd ?? estimateModelCallUsd({
+      model: modelId,
+      inputChars: opts.system.length + opts.prompt.length,
+      maxOutputTokens,
+    }),
+    vision: opts.budget.vision,
+    idempotencyKey: callAttemptKey,
+  });
+  try {
+    await recordModelDispatch({
+      userId,
+      runId: opts.budget.runId,
+      reservationId: reservation.id,
+      node: opts.budget.node,
+      model: modelId,
+      reservedUsd: reservation.max_usd,
+      callAttemptKey,
+    });
+    const result = await tryTextModel(cfg, opts, modelId);
+    if (reservation) await reconcileBudget(reservation.id, modelId, result.usage);
+    return { text: result.text, usage: result.usage, model: modelId };
+  } catch (error) {
+    if (reservation) await markModelCostUnknown(reservation.id, error).catch(() => {});
+    logger.warn(`runText failed for ${modelId}:`, { error: error instanceof Error ? error.message : String(error) });
+    throw error;
   }
-  throw lastError;
 }
 
 export async function runObject<T>(
   cfg: LlmConfig,
   opts: CallOptions & { schema: z.ZodType<T> },
 ) {
-  const candidates = [cfg.model, ...(cfg.fallbackModels ?? [])];
-  let lastError: unknown = new Error('No model candidates configured');
-  for (const modelId of candidates) {
-    const reservation = opts.budget && cfg.userId
-      ? await reserveBudget({
-          userId: cfg.userId,
-          runId: opts.budget.runId,
-          node: opts.budget.node,
-          model: modelId,
-          maxUsd: opts.budget.maxUsd ?? estimateModelCallUsd({
-            model: modelId,
-            inputChars: opts.system.length + opts.prompt.length,
-            maxOutputTokens: opts.maxTokens ?? 4096,
-          }),
-          vision: opts.budget.vision,
-        })
-      : null;
-    try {
-      const result = await tryObjectModel(cfg, opts, modelId);
-      if (reservation) await reconcileBudget(reservation.id, modelId, result.usage);
-      return { object: result.object, usage: result.usage, model: modelId };
-    } catch (error) {
-      if (reservation) await releaseBudget(reservation.id).catch(() => {});
-      lastError = error;
-      logger.warn(`runObject failed for ${modelId}:`, { error: error instanceof Error ? error.message : String(error) });
-    }
+  assertApprovedModelConfig(cfg);
+  assertBudgetBinding(cfg, opts);
+  const userId = cfg.userId!;
+  const modelId = cfg.model;
+  const callAttemptKey = `${opts.budget.runId}:${opts.budget.node}:${randomUUID()}`;
+  const maxOutputTokens = outputTokenCap(opts.budget.node, opts.maxTokens);
+  const reservation = await reserveBudget({
+    userId,
+    runId: opts.budget.runId,
+    node: opts.budget.node,
+    model: modelId,
+    maxUsd: opts.budget.maxUsd ?? estimateModelCallUsd({
+      model: modelId,
+      inputChars: opts.system.length + opts.prompt.length,
+      maxOutputTokens,
+    }),
+    vision: opts.budget.vision,
+    idempotencyKey: callAttemptKey,
+  });
+  try {
+    await recordModelDispatch({
+      userId,
+      runId: opts.budget.runId,
+      reservationId: reservation.id,
+      node: opts.budget.node,
+      model: modelId,
+      reservedUsd: reservation.max_usd,
+      callAttemptKey,
+    });
+    const result = await tryObjectModel(cfg, opts, modelId);
+    if (reservation) await reconcileBudget(reservation.id, modelId, result.usage);
+    return { object: result.object, usage: result.usage, model: modelId };
+  } catch (error) {
+    if (reservation) await markModelCostUnknown(reservation.id, error).catch(() => {});
+    logger.warn(`runObject failed for ${modelId}:`, { error: error instanceof Error ? error.message : String(error) });
+    throw error;
   }
-  throw lastError;
 }

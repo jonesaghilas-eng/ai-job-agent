@@ -10,6 +10,7 @@ import {
 } from '@/lib/apply-account';
 import { deleteKeychainSecret, readKeychainSecret, writeKeychainSecret } from '@/lib/keychain';
 import { AUTONOMY_POLICY_VERSION } from '@/lib/autonomy/policy';
+import { runWithTenant } from '@/lib/tenant';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -22,6 +23,7 @@ async function passwordMeta(userId: string, email: string) {
 
 export async function GET() {
   const user = await getCurrentUser();
+  return runWithTenant(user.id, async () => {
   const prefs = parsePreferences(user.preferences_json);
   const email = prefs.apply_account_email || user.gmail_email || user.email || '';
   const password = await passwordMeta(user.id, email);
@@ -37,6 +39,7 @@ export async function GET() {
       termsAccept: prefs.terms_consent_version === AUTONOMY_POLICY_VERSION,
       emailSend: prefs.email_send_consent_version === AUTONOMY_POLICY_VERSION,
     },
+  });
   });
 }
 
@@ -77,6 +80,7 @@ export async function PUT(req: Request) {
     }
     if (!email) return NextResponse.json({ success: false, error: 'E-post krävs innan lösenord kan sparas.' }, { status: 400 });
   }
+  return runWithTenant(user.id, async () => {
 
   const current = parsePreferences(user.preferences_json);
   const preferences = sanitizePreferences({
@@ -118,5 +122,6 @@ export async function PUT(req: Request) {
       termsAccept: preferences.terms_consent_version === AUTONOMY_POLICY_VERSION,
       emailSend: preferences.email_send_consent_version === AUTONOMY_POLICY_VERSION,
     },
+  });
   });
 }

@@ -17,13 +17,48 @@ export NEXUS_DESKTOP_RUNTIME=true
 mkdir -p "$STATE_DIR"
 umask 077
 PAUSE_FILE="$STATE_DIR/paused"
-wait_while_paused() {
-  while [ -f "$PAUSE_FILE" ]; do
-    printf '[%s] Paused by %s. Waiting.\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$PAUSE_FILE" >> "$STATE_DIR/desktop-service.out.log"
-    sleep 5
-  done
+SUPERVISOR_LOCK="$STATE_DIR/desktop-supervisor.lock"
+
+acquire_supervisor_lock() {
+  if mkdir "$SUPERVISOR_LOCK" 2>/dev/null; then
+    printf '%s\n' "$$" > "$SUPERVISOR_LOCK/pid"
+    printf '%s\n' "$REPO/mac-app/nexus-desktop-service.sh" > "$SUPERVISOR_LOCK/executable"
+    return 0
+  fi
+
+  local owner owner_command expected
+  owner="$(sed -n '1p' "$SUPERVISOR_LOCK/pid" 2>/dev/null || true)"
+  expected="$(sed -n '1p' "$SUPERVISOR_LOCK/executable" 2>/dev/null || true)"
+  owner_command=""
+  if [[ "$owner" =~ ^[0-9]+$ ]] && kill -0 "$owner" 2>/dev/null; then
+    owner_command="$(ps -p "$owner" -o command= 2>/dev/null || true)"
+  fi
+  if [ -n "$owner_command" ] && [ "$expected" = "$REPO/mac-app/nexus-desktop-service.sh" ] \
+    && [[ "$owner_command" == *"nexus-desktop-service.sh"* ]]; then
+    printf '[%s] Refusing duplicate desktop supervisor; pid %s owns %s.\n' \
+      "$(date '+%Y-%m-%d %H:%M:%S')" "$owner" "$SUPERVISOR_LOCK" >> "$STATE_DIR/desktop-service.err.log"
+    exit 73
+  fi
+
+  rm -f "$SUPERVISOR_LOCK/pid" "$SUPERVISOR_LOCK/executable"
+  rmdir "$SUPERVISOR_LOCK" 2>/dev/null || {
+    echo "Could not reconcile stale desktop supervisor lock: $SUPERVISOR_LOCK" >&2
+    exit 73
+  }
+  mkdir "$SUPERVISOR_LOCK"
+  printf '%s\n' "$$" > "$SUPERVISOR_LOCK/pid"
+  printf '%s\n' "$REPO/mac-app/nexus-desktop-service.sh" > "$SUPERVISOR_LOCK/executable"
 }
-wait_while_paused
+
+release_supervisor_lock() {
+  local owner
+  owner="$(sed -n '1p' "$SUPERVISOR_LOCK/pid" 2>/dev/null || true)"
+  [ "$owner" = "$$" ] || return 0
+  rm -f "$SUPERVISOR_LOCK/pid" "$SUPERVISOR_LOCK/executable"
+  rmdir "$SUPERVISOR_LOCK" 2>/dev/null || true
+}
+
+acquire_supervisor_lock
 
 # A launchd service must be independently bootable after a fresh install or a
 # partial/legacy upgrade. It cannot assume run-local-stack.sh already created
@@ -89,11 +124,8 @@ export DATABASE_URL APP_URL WORKER_SECRET APP_ENCRYPTION_KEY NEXUS_DESKTOP_BOOTS
 : "${GOOGLE_CLIENT_ID:=}"
 : "${GOOGLE_CLIENT_SECRET:=}"
 : "${AI_GATEWAY_API_KEY:=}"
-: "${OPENROUTER_API_KEY:=}"
-: "${OPENAI_API_KEY:=}"
 : "${PG_POOL_MAX:=5}"
-export GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET AI_GATEWAY_API_KEY OPENROUTER_API_KEY
-export OPENAI_API_KEY
+export GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET AI_GATEWAY_API_KEY
 export PG_POOL_MAX
 export NEXUS_LOCAL_MODE=true
 export NEXUS_STATE_DIR="$STATE_DIR"
@@ -109,10 +141,19 @@ export NEXUS_NORMAL_MODEL="deepseek/deepseek-v4-flash"
 export NEXUS_VISION_MODEL="qwen/qwen3-vl-8b-instruct"
 # shellcheck disable=SC1091
 source "$REPO/mac-app/load-release-identity.sh"
-export AUTO_SOURCE_ENABLED="${AUTO_SOURCE_ENABLED:-true}"
-export AUTO_TRIGGER_EVERY_MS="${AUTO_TRIGGER_EVERY_MS:-3600000}"
+export AUTO_SOURCE_ENABLED="${AUTO_SOURCE_ENABLED:-false}"
+export AUTO_TRIGGER_EVERY_MS="${AUTO_TRIGGER_EVERY_MS:-0}"
 
 cd "$REPO"
+
+# Schema compatibility is a control-plane preflight and must run even while
+# automation is paused. No worker is started until the execution gate opens.
+if ! "$REPO/mac-app/apply-local-migrations.sh" >> "$STATE_DIR/migrations.log" 2>&1; then
+  printf '[%s] Local schema preflight failed; API and workers remain stopped.\n' \
+    "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.err.log"
+  release_supervisor_lock
+  exit 1
+fi
 
 # Prefer standalone output (no npm/node_modules needed at runtime). Fall back to
 # the classic `next start` when standalone hasn't been built yet.
@@ -189,8 +230,13 @@ cleanup_children() {
   clear_app_port
 }
 
-trap 'cleanup_children; exit 0' INT TERM HUP
-trap cleanup_children EXIT
+cleanup_runtime() {
+  cleanup_children
+  release_supervisor_lock
+}
+
+trap 'cleanup_runtime; exit 0' INT TERM HUP
+trap cleanup_runtime EXIT
 
 rotate_log() {
   local file="$1"
@@ -217,6 +263,10 @@ wait_for_api() {
 }
 
 start_poller() {
+  if [ -z "${TELEGRAM_BOT_TOKEN:-}" ]; then
+    poller_pid=""
+    return 0
+  fi
   (
     export APP_URL="$APP_URL"
     export WORKER_SECRET="$WORKER_SECRET"
@@ -242,6 +292,7 @@ start_worker() {
     export NEXUS_REPO="$REPO"
     export NEXUS_STATE_DIR="$STATE_DIR"
     export USER_DATA_DIR="$STATE_DIR/worker-profile"
+    export WORKER_LOG_DIR="$STATE_DIR/logs/worker"
     export SKYVERN_LOCAL_MANAGED=true
     export SKYVERN_LOCAL_IDLE_MS="${SKYVERN_LOCAL_IDLE_MS:-300000}"
     export SKYVERN_HOME="$STATE_DIR/skyvern-home"
@@ -258,6 +309,24 @@ start_worker() {
     exec "$REPO/worker/node_modules/.bin/tsx" src/index.ts
   ) >> "$STATE_DIR/worker.log" 2>&1 &
   worker_pid=$!
+}
+
+stop_execution_plane() {
+  kill_tree "$worker_pid"
+  kill_tree "$poller_pid"
+  worker_pid=""
+  poller_pid=""
+}
+
+start_execution_plane() {
+  [ -f "$PAUSE_FILE" ] && return 0
+  if [ -z "$worker_pid" ] || ! kill -0 "$worker_pid" >/dev/null 2>&1; then
+    start_worker
+  fi
+  if [ -n "${TELEGRAM_BOT_TOKEN:-}" ] \
+    && { [ -z "$poller_pid" ] || ! kill -0 "$poller_pid" >/dev/null 2>&1; }; then
+    start_poller
+  fi
 }
 
 run_pair() {
@@ -317,8 +386,7 @@ run_pair() {
     return 1
   fi
 
-  start_poller
-  start_worker
+  start_execution_plane
 
   # Docker/Homebrew owns database health and restart policy. Probing Postgres
   # through `docker compose exec` here used to fail transiently under load and
@@ -330,18 +398,30 @@ run_pair() {
   local poller_backoff=3
   while kill -0 "$next_pid" >/dev/null 2>&1; do
     if [ -f "$PAUSE_FILE" ]; then
-      printf '[%s] Pause observed during runtime; stopping API, worker and poller.\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.out.log"
-      cleanup_children
-      return 0
+      if [ -n "$worker_pid" ] || [ -n "$poller_pid" ]; then
+        printf '[%s] Execution pause observed; API remains available while worker and poller stop.\n' \
+          "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.out.log"
+        stop_execution_plane
+      fi
+      sleep 2
+      continue
     fi
-    if ! kill -0 "$worker_pid" >/dev/null 2>&1; then
+    if [ -z "$worker_pid" ]; then
+      start_worker
+      worker_backoff=3
+    elif ! kill -0 "$worker_pid" >/dev/null 2>&1; then
       wait "$worker_pid" >/dev/null 2>&1 || true
       printf '[%s] worker exited; restarting independently in %ss\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$worker_backoff" >> "$STATE_DIR/desktop-service.err.log"
       sleep "$worker_backoff"
       start_worker
       worker_backoff=$(( worker_backoff < 30 ? worker_backoff * 2 : 30 ))
     fi
-    if ! kill -0 "$poller_pid" >/dev/null 2>&1; then
+    if [ -z "${TELEGRAM_BOT_TOKEN:-}" ]; then
+      poller_pid=""
+    elif [ -z "$poller_pid" ]; then
+      start_poller
+      poller_backoff=3
+    elif ! kill -0 "$poller_pid" >/dev/null 2>&1; then
       wait "$poller_pid" >/dev/null 2>&1 || true
       printf '[%s] Telegram poller exited; restarting independently in %ss\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$poller_backoff" >> "$STATE_DIR/desktop-service.err.log"
       sleep "$poller_backoff"
@@ -363,7 +443,6 @@ restart_backoff=3
 max_backoff=60
 pair_started_at=0
 while true; do
-  wait_while_paused
   pair_started_at=$(date +%s)
   run_pair
   pair_ended_at=$(date +%s)

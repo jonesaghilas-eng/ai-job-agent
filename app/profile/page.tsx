@@ -431,8 +431,15 @@ function CookieImportCard() {
 
   const [token, setToken] = useState<string | null>(null);
 
-  const refresh = () => fetch('/api/apply/login').then((r) => r.json()).then((d) => setSessions(d.sessions ?? [])).catch(() => {});
-  useEffect(() => { refresh(); }, []);
+  const refresh = useCallback(async () => {
+    const response = await fetch('/api/apply/login');
+    const data = await response.json();
+    setSessions(data.sessions ?? []);
+  }, []);
+  useEffect(() => {
+    const initial = window.setTimeout(() => void refresh().catch(() => undefined), 0);
+    return () => window.clearTimeout(initial);
+  }, [refresh]);
 
   async function showToken() {
     const res = await fetch('/api/apply/connector').then((r) => r.json()).catch(() => null);
@@ -565,106 +572,154 @@ function CookieImportCard() {
   );
 }
 
-/**
- * Link Telegram so the agent pings you on blockers and sends a daily digest —
- * the piece that lets you turn it on and walk away. No hosted webhook: tap the
- * deep link (sends /start <code> to the bot), then Verify reads it back.
- */
+/** Profile-bound Telegram pairing. Chat ids never live in preferences and a
+ * Telegram account can be active for only one Nexus profile at a time. */
 function TelegramCard() {
-  const [state, setState] = useState<{ configured: boolean; connected: boolean } | null>(null);
-  const [link, setLink] = useState<{ deepLink: string | null; code: string } | null>(null);
+  type TelegramState = {
+    configured: boolean;
+    connected: boolean;
+    status: 'NOT_CONNECTED' | 'PENDING' | 'ACTIVE' | 'REVOKED' | 'EXPIRED';
+    pairingCode?: string | null;
+    expiresAt?: string | null;
+    botUsername?: string | null;
+  };
+  const [state, setState] = useState<TelegramState | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
-  const refresh = () => fetch('/api/telegram').then((r) => r.json()).then(setState).catch(() => setState({ configured: false, connected: false }));
-  useEffect(() => { refresh(); }, []);
+  const refresh = useCallback(async () => {
+    const response = await fetch('/api/v1/integrations/telegram', { cache: 'no-store' });
+    if (!response.ok) throw new Error('TELEGRAM_STATUS_FAILED');
+    setState(await response.json() as TelegramState);
+  }, []);
+  useEffect(() => {
+    const initial = window.setTimeout(() => void refresh().catch(() => undefined), 0);
+    return () => window.clearTimeout(initial);
+  }, [refresh]);
 
-  async function call(action: string) {
-    setBusy(action);
+  async function startPairing() {
+    setBusy('start');
     try {
-      const res = await fetch('/api/telegram', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action }) }).then((r) => r.json());
-      if (action === 'start') {
-        if (res.deepLink) {
-          setLink({ deepLink: res.deepLink, code: res.code });
-          window.open(res.deepLink, '_blank', 'noopener,noreferrer');
-          toast.info('Tryck Start i Telegram — kopplas automatiskt.');
-          // Webhook links it when she taps Start; poll status for ~40s.
-          let n = 0;
-          const poll = setInterval(async () => {
-            n++;
-            const s = await fetch('/api/telegram').then((r) => r.json()).catch(() => null);
-            if (s?.connected || n > 20) {
-              clearInterval(poll);
-              if (s?.connected) { toast.success('Telegram kopplat!'); setLink(null); refresh(); }
-            }
-          }, 2000);
-        } else toast.error(res.error || 'Kunde inte starta.');
-      } else if (action === 'verify') {
-        if (res.success) { toast.success('Telegram kopplat! Du får nu notiser och daglig sammanfattning.'); setLink(null); refresh(); }
-        else toast.error(res.error || 'Hittade inte /start-meddelandet än.');
-      } else if (action === 'test') { toast[res.success ? 'success' : 'error'](res.success ? 'Testnotis skickad.' : (res.error || 'Kunde inte skicka.')); }
-      else if (action === 'disconnect') { toast.success('Frånkopplat.'); refresh(); }
+      const response = await fetch('/api/v1/integrations/telegram', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'PAIR', deviceName: 'Nexus Desktop' }),
+      });
+      const data = await response.json() as TelegramState & { error?: string };
+      if (!response.ok) throw new Error(data.error ?? 'PAIRING_FAILED');
+      setState(data);
+      if (data.connected) {
+        toast.success('Telegram är redan kopplat till den här profilen.');
+        return;
+      }
+      if (data.botUsername && data.pairingCode) {
+        window.open(`https://t.me/${data.botUsername}?start=${encodeURIComponent(data.pairingCode)}`, '_blank', 'noopener,noreferrer');
+      }
+      toast.info('Tryck Start i Telegram. Nexus verifierar profilen automatiskt.');
+    } catch (cause) {
+      toast.error(cause instanceof Error && cause.message === 'TELEGRAM_NOT_CONFIGURED'
+        ? 'Telegram-boten är inte konfigurerad på den här installationen.'
+        : 'Telegram-kopplingen kunde inte startas.');
     } finally {
       setBusy(null);
     }
   }
+
+  async function testConnection() {
+    setBusy('test');
+    try {
+      const response = await fetch('/api/v1/integrations/telegram', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'TEST' }),
+      });
+      const data = await response.json() as { success?: boolean; error?: string };
+      if (!response.ok || !data.success) throw new Error(data.error ?? 'TEST_FAILED');
+      toast.success('Testnotisen skickades till rätt profil.');
+    } catch {
+      toast.error('Testnotisen kunde inte skickas.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function disconnect() {
+    setBusy('disconnect');
+    try {
+      const response = await fetch('/api/v1/integrations/telegram', { method: 'DELETE' });
+      if (!response.ok) throw new Error('DISCONNECT_FAILED');
+      toast.success('Telegram kopplades från den här profilen.');
+      await refresh();
+    } catch {
+      toast.error('Telegram kunde inte kopplas från.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  useEffect(() => {
+    if (state?.status !== 'PENDING') return;
+    const poll = window.setInterval(() => {
+      void refresh().catch(() => undefined);
+    }, 2000);
+    return () => window.clearInterval(poll);
+  }, [refresh, state?.status]);
+
+  const deepLink = state?.botUsername && state.pairingCode
+    ? `https://t.me/${state.botUsername}?start=${encodeURIComponent(state.pairingCode)}`
+    : null;
 
   return (
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2"><ShieldCheck className="size-4" /> Telegram-notiser</CardTitle>
         <CardDescription>
-          Koppla Telegram så pingar agenten dig bara när något faktiskt behöver dig (t.ex. BankID eller ett svar den saknar),
-          och skickar en daglig sammanfattning på vad den gjort. Det är det som gör att du kan sätta på den och gå därifrån.
+          Kopplas separat per Nexus-profil. Agenten frågar bara när verifierade fakta, BankID, 2FA eller CAPTCHA kräver en människa.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         {state && !state.configured ? (
           <Alert variant="warning">
             <AlertTitle>Telegram-boten är inte konfigurerad</AlertTitle>
-            <AlertDescription>Operatören måste sätta TELEGRAM_BOT_TOKEN innan notiser kan skickas.</AlertDescription>
+            <AlertDescription>Installationsoperatören behöver konfigurera boten innan en profil kan kopplas.</AlertDescription>
           </Alert>
         ) : state?.connected ? (
           <Alert variant="success">
-            <AlertTitle className="flex items-center gap-2"><Check className="size-4" aria-hidden="true" /> Kopplat</AlertTitle>
+            <AlertTitle className="flex items-center gap-2"><Check className="size-4" aria-hidden="true" /> Kopplad till aktiv profil</AlertTitle>
             <AlertDescription>
-              Agenten skickar ping vid blockeringar och en daglig sammanfattning.
+              Meddelanden och svar binds till den här profilens egna waitpoints och blandas inte med andra profiler.
               <span className="mt-3 flex flex-wrap gap-2">
-                <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void call('test')}>
+                <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void testConnection()}>
                   {busy === 'test' ? <Loader2 className="size-4 animate-spin" /> : <ExternalLink className="size-4" />} Skicka testnotis
                 </Button>
-                <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void call('disconnect')}>
-                  Koppla från
+                <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void disconnect()}>
+                  {busy === 'disconnect' && <Loader2 className="size-4 animate-spin" />} Koppla från
                 </Button>
               </span>
             </AlertDescription>
           </Alert>
+        ) : state?.status === 'PENDING' ? (
+          <Alert variant="info">
+            <AlertTitle>Väntar på Telegram</AlertTitle>
+            <AlertDescription>
+              Tryck Start hos boten. Engångskoden <strong>{state.pairingCode}</strong> går ut {state.expiresAt ? new Date(state.expiresAt).toLocaleTimeString('sv-SE', { hour: '2-digit', minute: '2-digit' }) : 'snart'}.
+              <span className="mt-3 flex flex-wrap gap-2">
+                {deepLink && <Button size="sm" onClick={() => window.open(deepLink, '_blank', 'noopener,noreferrer')}><ExternalLink className="size-4" /> Öppna Telegram</Button>}
+                <Button size="sm" variant="outline" onClick={() => void refresh()}>Kontrollera igen</Button>
+              </span>
+            </AlertDescription>
+          </Alert>
         ) : (
-          <div className="space-y-3">
-            <Alert variant="info">
-              <AlertTitle>1. Öppna boten och tryck Start</AlertTitle>
-              <AlertDescription>
-                Starta kopplingen i Telegram — en kod verifierar anslutningen.
-                <span className="mt-3 block">
-                  <Button size="sm" disabled={busy !== null} onClick={() => void call('start')}>
-                    {busy === 'start' ? <Loader2 className="size-4 animate-spin" /> : <ExternalLink className="size-4" />} Öppna Telegram-bot
-                  </Button>
-                </span>
-              </AlertDescription>
-            </Alert>
-            {link && (
-              <Alert variant="warning">
-                <AlertTitle>2. Verifiera anslutningen</AlertTitle>
-                <AlertDescription>
-                  Tryckte du Start i Telegram? Bekräfta att kopplingen är på plats.
-                  <span className="mt-3 block">
-                    <Button size="sm" disabled={busy !== null} onClick={() => void call('verify')}>
-                      {busy === 'verify' ? <Loader2 className="size-4 animate-spin" /> : <ShieldCheck className="size-4" />} Verifiera
-                    </Button>
-                  </span>
-                </AlertDescription>
-              </Alert>
-            )}
-          </div>
+          <Alert variant="info">
+            <AlertTitle>Koppla den aktiva profilen</AlertTitle>
+            <AlertDescription>
+              En tidsbegränsad engångskod ser till att Telegram-chatten binds till rätt person.
+              <span className="mt-3 block">
+                <Button size="sm" disabled={busy !== null || state?.configured === false} onClick={() => void startPairing()}>
+                  {busy === 'start' ? <Loader2 className="size-4 animate-spin" /> : <ExternalLink className="size-4" />} Koppla Telegram
+                </Button>
+              </span>
+            </AlertDescription>
+          </Alert>
         )}
       </CardContent>
     </Card>

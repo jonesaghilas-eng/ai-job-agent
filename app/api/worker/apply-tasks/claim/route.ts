@@ -11,7 +11,7 @@ import {
 } from '@/lib/profile-memory';
 import { ensureApplyAccountCredentials, ensurePortalAccountCredentials } from '@/lib/apply-account';
 import { ApplyTaskStatus } from '@/lib/apply/run';
-import { getAutonomyPolicy, policyHash as autonomyPolicyHash } from '@/lib/autonomy/policy';
+import { canSubmit, getAutonomyPolicy, policyHash as autonomyPolicyHash } from '@/lib/autonomy/policy';
 import {
   APPLY_PHASE_TIMEOUT_MS,
   APPLY_TOTAL_MAX_ATTEMPTS,
@@ -25,6 +25,10 @@ import {
   bindResolvedSubmitPreauthorization,
   hasExactSubmitAttemptBinding,
 } from '@/lib/apply/submit-waitpoint-binding';
+import { openRouterKeychainRef } from '@/lib/openrouter';
+import { inProfileQuietHours } from '@/lib/profile-schedule';
+import { encryptSecret } from '@/lib/crypto';
+import { groundedJobContentHash } from '@/lib/grounded-documents';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -115,7 +119,9 @@ export async function GET(req: Request) {
       }],
     },
     orderBy: [{ updated_at: 'asc' }],
-    take: 30,
+    // Scan beyond one tenant's queue so a profile in quiet hours cannot starve
+    // another profile. This is an internal fairness window, not a result cap.
+    take: 200,
   });
   const taskJobs = await prisma.job.findMany({
     where: { id: { in: [...new Set(tasks.map((task) => task.job_id))] } },
@@ -136,8 +142,14 @@ export async function GET(req: Request) {
     where: { id: { in: [...new Set(tasks.map((t) => t.user_id).filter((x): x is string => Boolean(x)))] } },
     select: { id: true, preferences_json: true },
   });
+  const preferencesByUser = new Map(
+    taskOwners.map((owner) => [owner.id, parsePreferences(owner.preferences_json)]),
+  );
   const sessionNeededByUser = new Map(
-    taskOwners.map((u) => [u.id, new Set(parsePreferences(u.preferences_json).apply_session_needed.map((c) => c.toLowerCase()))]),
+    taskOwners.map((owner) => [
+      owner.id,
+      new Set((preferencesByUser.get(owner.id)?.apply_session_needed ?? []).map((company) => company.toLowerCase())),
+    ]),
   );
 
   const claimed: typeof tasks = [];
@@ -147,6 +159,11 @@ export async function GET(req: Request) {
   const parkGroups = new Map<string, { ids: string[]; data: Prisma.ApplyTaskUpdateManyMutationInput }>();
   const claimCandidates: typeof tasks = [];
   for (const task of tasks) {
+    const ownerPreferences = task.user_id ? preferencesByUser.get(task.user_id) : null;
+    if (ownerPreferences && inProfileQuietHours(ownerPreferences.quiet_hours, now)) {
+      // Keep it queued. Other profiles are still eligible in the same tick.
+      continue;
+    }
     const taskJob = taskJobById.get(task.job_id);
     // Portal needs a session the user hasn't connected → don't run the browser and
     // hit the same wall; park it (BLOCKED_HUMAN) and move on to applyable jobs.
@@ -450,10 +467,9 @@ export async function GET(req: Request) {
       user_id: { in: owners.map((owner) => owner.id) },
       provider: 'openrouter',
       is_active: true,
-      ciphertext: 'KEYCHAIN_REF:OPENROUTER_API_KEY',
     },
-    select: { user_id: true },
-  })).map((row) => row.user_id));
+    select: { user_id: true, ciphertext: true },
+  })).filter((row) => row.ciphertext === openRouterKeychainRef(row.user_id)).map((row) => row.user_id));
   const applicationDocuments = await prisma.application.findMany({
     where: {
       user_id: { in: owners.map((owner) => owner.id) },
@@ -494,7 +510,9 @@ export async function GET(req: Request) {
         u.id,
         {
           contextId: p.browserbase_context_id || null,
-          autoSubmit: p.auto_submit === true,
+          // `auto_submit` is a derived compatibility field. The capability
+          // decision always comes from the current version-bound policy.
+          autoSubmit: canSubmit(autonomyPolicy, true),
           browserHealth: p.browser_health,
           applyProfile,
           engineStats: p.apply_engine_stats,
@@ -531,6 +549,77 @@ export async function GET(req: Request) {
       job,
       factHash,
     );
+    if (upload) {
+      const task = claimedTaskByJob.get(job.id);
+      let auditContentHash = upload.documentHash;
+      let claimToFact: Prisma.InputJsonValue = [];
+      let model: string | null = null;
+      let promptVersion: string | null = null;
+      if (upload.artifactId) {
+        const artifact = await prisma.profileNode.findFirst({
+          where: { id: upload.artifactId, user_id: owner.id },
+          select: { value: true },
+        });
+        const wrapper = artifact?.value && typeof artifact.value === 'object' && !Array.isArray(artifact.value)
+          ? artifact.value as Record<string, unknown>
+          : null;
+        const provenance = wrapper?.provenance && typeof wrapper.provenance === 'object' && !Array.isArray(wrapper.provenance)
+          ? wrapper.provenance as Record<string, unknown>
+          : null;
+        if (typeof provenance?.documentHash === 'string') auditContentHash = provenance.documentHash;
+        if (Array.isArray(provenance?.claimToFact)) claimToFact = provenance.claimToFact as Prisma.InputJsonValue;
+        if (typeof provenance?.model === 'string') model = provenance.model;
+        if (typeof provenance?.promptVersion === 'string') promptVersion = provenance.promptVersion;
+      }
+      const encryptedArchive = encryptSecret(JSON.stringify({
+        version: 1,
+        encoding: 'base64',
+        bytes: upload.bytes.toString('base64'),
+        filename: upload.filename,
+        mime: upload.mime,
+        documentHash: upload.documentHash,
+        source: upload.source,
+      }));
+      await prisma.applicationArtifactAudit.upsert({
+        where: {
+          user_id_job_id_kind_content_hash: {
+            user_id: owner.id,
+            job_id: job.id,
+            kind: upload.source,
+            content_hash: auditContentHash,
+          },
+        },
+        create: {
+          user_id: owner.id,
+          job_id: job.id,
+          apply_task_id: task?.id ?? null,
+          kind: upload.source,
+          content_hash: auditContentHash,
+          job_content_hash: groundedJobContentHash(job),
+          model,
+          prompt_version: promptVersion,
+          claim_to_fact: claimToFact,
+          encrypted_content: encryptedArchive,
+        },
+        update: {
+          apply_task_id: task?.id ?? null,
+          encrypted_content: encryptedArchive,
+        },
+      });
+      if (task) {
+        const latestCoverAudit = await prisma.applicationArtifactAudit.findFirst({
+          where: { user_id: owner.id, job_id: job.id, kind: 'COVER_LETTER', apply_task_id: null },
+          orderBy: { created_at: 'desc' },
+          select: { id: true },
+        });
+        if (latestCoverAudit) {
+          await prisma.applicationArtifactAudit.update({
+            where: { id: latestCoverAudit.id },
+            data: { apply_task_id: task.id },
+          });
+        }
+      }
+    }
     return [job.id, upload] as const;
   })));
   const portalCredentialsByJob = new Map(await Promise.all(jobs.map(async (job) => {

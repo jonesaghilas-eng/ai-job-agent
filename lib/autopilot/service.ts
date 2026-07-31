@@ -11,6 +11,7 @@ import {
   type IntelligentSearchPlan,
 } from '@/lib/search-strategy';
 import { fetchAllSources } from '@/lib/sources';
+import type { SourceCollectionEntry } from '@/lib/sources';
 import { canonicalJobUrl, contentHash as sourceContentHash } from '@/lib/sources/types';
 import {
   buildAiSearchPlan,
@@ -32,6 +33,7 @@ import {
 import {
   buildGroundedResume,
   generateGroundedCoverLetter,
+  renderGroundedResumeText,
 } from '@/lib/grounded-documents';
 import {
   persistGroundedResumeArtifact,
@@ -40,15 +42,19 @@ import {
 import { hashVerifiedCandidateSnapshot } from '@/lib/apply/snapshot-hashes';
 import {
   getAutonomyPolicy,
+  canSubmit,
   isSourceAllowed,
   policyHash as hashAutonomyPolicy,
 } from '@/lib/autonomy/policy';
 import { stockholmBudgetWindow } from '@/lib/budget';
 import {
   assessmentJobContentHash,
+  canonicalHash,
   ensureActiveCandidateProfileSnapshot,
   jobAssessmentInputHash,
 } from '@/lib/assessment-snapshots';
+import { buildOutcomeSummary } from '@/lib/learning';
+import { isGlobalPauseActive } from '@/lib/runtime-pause';
 
 export const AutopilotRunStatus = {
   PLANNING: 'PLANNING',
@@ -99,6 +105,7 @@ type StrategyState = IntelligentSearchPlan & {
 };
 
 type CreateAutopilotInput = {
+  automationSessionId?: string;
   runType?: Exclude<AutopilotRunType, 'LEGACY'>;
   goal?: string;
   instructions?: string;
@@ -179,10 +186,15 @@ export async function createAutopilotRun(user: User, input: CreateAutopilotInput
   const autonomyPolicy = getAutonomyPolicy(preferences);
   if (!autonomyPolicy.enabled) throw new Error('AUTONOMY_DISABLED');
   if (autonomyPolicy.paused) throw new Error('AUTONOMY_PAUSED');
+  if (isGlobalPauseActive()) throw new Error('GLOBAL_PAUSE_ACTIVE');
   if (autonomyPolicy.budgets.dayUsd <= 0 || autonomyPolicy.budgets.missionUsd <= 0) {
     throw new Error('AUTONOMY_BUDGET_DISABLED');
   }
   const autonomyPolicyHash = hashAutonomyPolicy(autonomyPolicy);
+  // This is derived from the version-bound policy at mission creation, never
+  // from a UI toggle. REVIEW_EACH still runs the complete prepare chain; only
+  // AUTONOMOUS plus an explicit FINAL_SUBMIT consent can cross the final click.
+  const autoSubmit = canSubmit(autonomyPolicy, true);
   const durationMinutes = clamp(Number(input.durationMinutes ?? 60), 1, 8 * 60);
   const deadline = input.deadlineAt ?? new Date(Date.now() + durationMinutes * 60_000);
   const manualJobIds = [...new Set((input.jobIds ?? []).filter(Boolean))];
@@ -210,6 +222,7 @@ export async function createAutopilotRun(user: User, input: CreateAutopilotInput
     const run = await tx.autopilotRun.create({
       data: {
         user_id: user.id,
+        automation_session_id: input.automationSessionId ?? null,
         run_type: runType,
         goal: input.goal?.trim() || (runType === AutopilotRunType.APPLICATION ? 'Förbered valda jobbansökningar' : 'Hitta och rangordna relevanta jobb'),
         instructions: input.instructions?.trim().slice(0, 4_000) || null,
@@ -250,11 +263,11 @@ export async function createAutopilotRun(user: User, input: CreateAutopilotInput
             user_id: user.id,
             autopilot_run_id: run.id,
             status: 'RUNNING',
-            mode: 'REVIEW_FIRST',
+            mode: autoSubmit ? 'FULL_AUTOPILOT' : 'REVIEW_FIRST',
             speed_profile: 'CAUTIOUS',
             settings_json: JSON.stringify({
               source: 'application_run',
-              autoSubmit: false,
+              autoSubmit,
               enginesPrepareOnly: true,
             }),
           },
@@ -683,7 +696,10 @@ async function planRun(runId: string, user: User): Promise<void> {
   const candidateFactRefs = candidateFacts
     .map((fact) => `[FACT ${fact.sourceId}] ${fact.canonicalKey}: ${fact.value}`)
     .join('\n');
-  const searchPreferences = externalPreferenceSummary(prefs);
+  const outcomeSummary = await buildOutcomeSummary(user.id);
+  const searchPreferences = [externalPreferenceSummary(prefs), outcomeSummary]
+    .filter(Boolean)
+    .join('\n\n');
   if (candidateFacts.length > 0) {
     try {
       const aiPlan = await buildAiSearchPlan(llm.search, run.id, {
@@ -862,6 +878,12 @@ async function sourceNextBatch(runId: string, user: User): Promise<number> {
     (source.attempted && source.result.health !== 'UNAVAILABLE')
       || (!source.attempted && source.result.exhausted),
   );
+  // An empty result is not an error. Once every enabled source has durably
+  // reached its own terminal cursor for this query, finish the fetch mission
+  // instead of polling the same exhausted set until the wall-clock deadline.
+  // UNAVAILABLE sources explicitly keep `exhausted: false`, so an outage never
+  // gets mistaken for an empty search.
+  const allSourcesExhausted = isSourceCollectionComplete(sourceBatch.sources);
   if (sourceProgressed) {
     strategy.cursor.queryIndex = (queryIndex + 1) % queries.length;
     strategy.cursor.offsets[query] = Math.min(2_000, offset + FETCH_BATCH);
@@ -869,6 +891,7 @@ async function sourceNextBatch(runId: string, user: User): Promise<number> {
   strategy.cursor.fetched += rawJobs.length;
   strategy.cursor.accepted += acceptedCount;
   strategy.cursor.lastFetchAt = new Date().toISOString();
+  if (allSourcesExhausted) strategy.cursor.sourcingComplete = true;
   await prisma.autopilotRun.update({
     where: { id: run.id },
     data: { strategy_json: strategy as unknown as Prisma.InputJsonValue },
@@ -888,6 +911,7 @@ async function sourceNextBatch(runId: string, user: User): Promise<number> {
       fetched: rawJobs.length,
       accepted: acceptedCount,
       cursorAdvanced: sourceProgressed,
+      sourcingComplete: strategy.cursor.sourcingComplete,
       sources: sourceBatch.sources.map((source) => ({
         source: source.source,
         attempted: source.attempted,
@@ -899,6 +923,14 @@ async function sourceNextBatch(runId: string, user: User): Promise<number> {
     },
   });
   return observed.length;
+}
+
+/** A source outage is not an empty result. This pure boundary keeps a fetch
+ * mission from both spinning on successful terminal cursors and prematurely
+ * completing while a circuit-breaker/source failure still needs recovery. */
+export function isSourceCollectionComplete(sources: readonly SourceCollectionEntry[]): boolean {
+  return sources.length === 0
+    || sources.every((source) => source.result.exhausted && source.result.health !== 'UNAVAILABLE');
 }
 
 async function claimEvaluationTasks(runId: string, kind: string, limit: number, workerId: string) {
@@ -1024,12 +1056,17 @@ async function evaluateScoreBatch(runId: string, user: User, workerId: string): 
     const factPrompt = facts
       .map((fact) => `[FACT ${fact.sourceId}] ${fact.canonicalKey}: ${fact.value}`)
       .join('\n');
+    const outcomeSummary = await buildOutcomeSummary(user.id);
+    const scoringContext = [
+      externalPreferenceSummary(parsePreferences(user.preferences_json)),
+      outcomeSummary,
+    ].filter(Boolean).join('\n\n');
     const assessments = await scoreJobsBatch(
       llm.score,
       jobs,
       factPrompt,
       run.id,
-      externalPreferenceSummary(parsePreferences(user.preferences_json)),
+      scoringContext,
     );
     const jobsById = new Map(jobs.map((job) => [job.id, job]));
     for (const task of tasks) {
@@ -1044,7 +1081,7 @@ async function evaluateScoreBatch(runId: string, user: User, workerId: string): 
       const inputHash = jobAssessmentInputHash({
         jobContentHash,
         profileSnapshotHash: profileSnapshot.snapshot_hash,
-        scorerVersion: PROMPTS.SCORE_V1,
+        scorerVersion: `${PROMPTS.SCORE_V1}:${canonicalHash(outcomeSummary)}`,
       });
       const committed = await prisma.$transaction(async (tx) => {
         const ownsLease = await claimEvaluationResult(tx, task, {
@@ -1290,6 +1327,7 @@ async function evaluateDraft(runId: string, user: User, workerId: string): Promi
       return 0;
     }
     await syncCandidateMemory(user);
+    const candidateSnapshot = await ensureActiveCandidateProfileSnapshot(user);
     const facts = await externalModelCandidateSnapshot(user.id);
     if (facts.length === 0) throw new Error('VERIFIED_CANDIDATE_FACTS_REQUIRED');
     const factPrompt = facts
@@ -1350,7 +1388,53 @@ async function evaluateDraft(runId: string, user: User, workerId: string): Promi
           job,
           tailoredResume,
         );
+        await tx.applicationArtifactAudit.upsert({
+          where: {
+            user_id_job_id_kind_content_hash: {
+              user_id: user.id,
+              job_id: job.id,
+              kind: 'TAILORED_CV',
+              content_hash: tailoredResume.provenance.documentHash,
+            },
+          },
+          create: {
+            user_id: user.id,
+            job_id: job.id,
+            kind: 'TAILORED_CV',
+            content_hash: tailoredResume.provenance.documentHash,
+            job_content_hash: tailoredResume.provenance.jobContentHash,
+            profile_snapshot_id: candidateSnapshot.id,
+            model: tailoredResume.provenance.model,
+            prompt_version: tailoredResume.provenance.promptVersion,
+            claim_to_fact: tailoredResume.provenance.claimToFact as unknown as Prisma.InputJsonValue,
+            content: renderGroundedResumeText(tailoredResume),
+          },
+          update: {},
+        });
       }
+      await tx.applicationArtifactAudit.upsert({
+        where: {
+          user_id_job_id_kind_content_hash: {
+            user_id: user.id,
+            job_id: job.id,
+            kind: 'COVER_LETTER',
+            content_hash: grounded.provenance.documentHash,
+          },
+        },
+        create: {
+          user_id: user.id,
+          job_id: job.id,
+          kind: 'COVER_LETTER',
+          content_hash: grounded.provenance.documentHash,
+          job_content_hash: grounded.provenance.jobContentHash,
+          profile_snapshot_id: candidateSnapshot.id,
+          model: grounded.provenance.model,
+          prompt_version: grounded.provenance.promptVersion,
+          claim_to_fact: grounded.provenance.claimToFact as unknown as Prisma.InputJsonValue,
+          content: coverLetter,
+        },
+        update: {},
+      });
       if (latest) {
         await tx.application.update({ where: { id: latest.id }, data: { cover_letter: coverLetter, critique_json: JSON.stringify(critiqueWithProvenance), status: 'DRAFTED' } });
       } else {
@@ -1371,13 +1455,20 @@ async function evaluateDraft(runId: string, user: User, workerId: string): Promi
         return {};
       }
     })();
-    if (applySettings.autoSubmit !== true) {
+    if (job.apply_method === 'FORM' || job.apply_method === 'EXTERNAL') {
+      // REVIEW_FIRST means the deterministic browser executor fills and
+      // prepares the portal, then parks at the final commit boundary. It must
+      // not leave a drafted application stranded in the durable queue.
+      await queueBrowserApplication(user.id, runId, job);
+      await prisma.evaluationTask.updateMany({
+        where: { id: task.id, status: EvaluationTaskStatus.COMPLETED },
+        data: { phase: applySettings.autoSubmit === true ? 'APPLICATION_QUEUED' : 'APPLICATION_PREPARE_QUEUED' },
+      });
+    } else if (applySettings.autoSubmit !== true) {
       await prisma.evaluationTask.updateMany({
         where: { id: task.id, status: EvaluationTaskStatus.COMPLETED },
         data: { phase: 'APPLICATION_READY_FOR_REVIEW' },
       });
-    } else if (job.apply_method === 'FORM' || job.apply_method === 'EXTERNAL') {
-      await queueBrowserApplication(user.id, runId, job);
     } else {
       const email = await executeAutonomousEmailApplication({
         user,
@@ -1408,8 +1499,10 @@ async function evaluateDraft(runId: string, user: User, workerId: string): Promi
       taskId: task.id,
       type: JobEventType.DRAFTED,
       eventCode: 'APPLICATION_DRAFT_READY',
-      displayText: applySettings.autoSubmit === true
-        ? `Ansökan klar och köad för ${job.title}`
+      displayText: job.apply_method === 'FORM' || job.apply_method === 'EXTERNAL'
+        ? applySettings.autoSubmit === true
+          ? `Ansökan klar och köad för ${job.title}`
+          : `Ansökan klar för säker browserförberedelse: ${job.title}`
         : `Ansökningsdokument klara för granskning: ${job.title}`,
       payload: {
         critiqueScore: critiqueWithProvenance.score,

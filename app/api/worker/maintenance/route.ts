@@ -5,6 +5,7 @@ import { runAsOperator, runWithTenant, setOperator } from '@/lib/tenant';
 import { ApplyTaskStatus, backfillApprovedApplyTasks, refreshApplyRunCounts } from '@/lib/apply/run';
 import { findInboxVerification } from '@/lib/apply/gmail-verification';
 import { GmailSendError } from '@/lib/apply/gmail';
+import { gmailCredentialFor } from '@/lib/gmail-credentials';
 import { resolveWaitpoint, WaitpointNotOpenError } from '@/lib/waitpoint';
 import { recordEvent, JobEventType } from '@/lib/events';
 import {
@@ -61,7 +62,10 @@ export async function POST(req: Request) {
   const staleBefore = new Date(now.getTime() - LEASE_MS);
 
   const result = await runAsOperator(async () => {
-    const durableBackfill = await backfillApprovedApplyTasks({ limit, dryRun });
+    // Legacy APPROVED rows are diagnostic only. Automatically turning them
+    // into executable browser work would bypass the canonical command,
+    // current autonomy policy and explicit queue selection.
+    const durableBackfill = await backfillApprovedApplyTasks({ limit, dryRun: true });
     const staleTasks = await prisma.applyTask.findMany({
       where: {
         status: { in: [ApplyTaskStatus.BROWSER_RUNNING, ApplyTaskStatus.PREPARING] },
@@ -150,7 +154,7 @@ export async function POST(req: Request) {
       const jobsById = new Map(jobs.map((job) => [job.id, job]));
       const users = await prisma.user.findMany({
         where: { id: { in: [...new Set(jobs.map((job) => job.user_id))] } },
-        select: { id: true, email: true, gmail_email: true, gmail_refresh_token: true },
+        select: { id: true, google_sub: true, email: true, gmail_email: true, gmail_refresh_token: true },
       });
       const usersById = new Map(users.map((user) => [user.id, user]));
 
@@ -161,7 +165,7 @@ export async function POST(req: Request) {
           inboxSweep.errors.push({ waitpointId: wp.id, jobKey: wp.job_key, error: job ? 'user_not_found' : 'job_not_found' });
           continue;
         }
-        if (!user.gmail_refresh_token) {
+        if (!(await gmailCredentialFor(user))) {
           inboxSweep.skippedNoGmail += 1;
           continue;
         }

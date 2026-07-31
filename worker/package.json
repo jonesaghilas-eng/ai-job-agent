@@ -12,9 +12,28 @@
     "test:auth": "tsx src/auth-smoke.ts"
   },
   "dependencies": {
+    "@ai-sdk/amazon-bedrock": "^5.0.38",
+    "@ai-sdk/anthropic": "^4.0.25",
+    "@ai-sdk/azure": "^4.0.26",
+    "@ai-sdk/cerebras": "^3.0.18",
     "@ai-sdk/deepseek": "^1.0.45",
-    "@browserbasehq/stagehand": "^3.6.0",
-    "playwright": "^1.49.0",
+    "@ai-sdk/google": "^4.0.29",
+    "@ai-sdk/google-vertex": "^5.0.36",
+    "@ai-sdk/groq": "^4.0.17",
+    "@ai-sdk/mistral": "^4.0.18",
+    "@ai-sdk/openai": "^4.0.25",
+    "@ai-sdk/perplexity": "^4.0.18",
+    "@ai-sdk/togetherai": "^3.0.19",
+    "@ai-sdk/xai": "^4.0.23",
+    "@browserbasehq/stagehand": "3.7.0",
+    "chrome-launcher": "^1.2.1",
+    "ollama-ai-provider-v2": "^4.0.1",
+    "playwright": "1.61.1",
     "tsx": "^4.19.2"
+  },
+  "overrides": {
+    "@hono/node-server": "2.0.11",
+    "fast-uri": "3.1.4",
+    "protobufjs": "7.6.5"
   }
 }

@@ -5,6 +5,10 @@ import { useEffect, useState } from 'react';
 import { CircleCheck, CircleAlert, LoaderCircle } from 'lucide-react';
 
 type SystemStatus = {
+  status?: {
+    controlPlane?: { state?: string; label?: string };
+    executionPlane?: { state?: string; label?: string; paused?: boolean; draining?: boolean };
+  };
   services?: {
     database?: ServiceState;
     worker?: ServiceState;
@@ -55,14 +59,21 @@ export function RuntimeStatus() {
   }
 
   const databaseReady = status.services.database?.status === 'HEALTHY';
+  const controlReady = status.status?.controlPlane?.state === 'READY' && databaseReady;
+  const intentionallyPaused = status.status?.executionPlane?.paused === true;
+  const draining = status.status?.executionPlane?.draining === true;
   const workerReady = status.services.worker?.status === 'HEALTHY' && status.services.worker.fresh === true;
-  const ready = databaseReady && workerReady;
+  const ready = controlReady && (workerReady || intentionallyPaused || draining);
   const gmailReady = status.services.gmail?.connected === true
     && status.services.gmail.status === 'HEALTHY'
     && status.services.gmail.fresh === true;
   const workerError = status.services.worker?.lastError;
-  const statusLabel = ready
-    ? 'System redo'
+  const statusLabel = intentionallyPaused
+    ? 'App redo · automation pausad'
+    : draining
+      ? 'App redo · avslutar arbete'
+      : ready
+        ? 'System redo'
     : !databaseReady
       ? 'Databasen svarar inte'
       : !workerReady
@@ -71,10 +82,10 @@ export function RuntimeStatus() {
   return (
     <div className="hidden min-w-48 items-center justify-end gap-3 lg:flex">
       <span
-        className={ready ? 'inline-flex items-center gap-1.5 text-xs text-emerald-700' : 'inline-flex items-center gap-1.5 text-xs text-amber-700'}
+        className={ready && !intentionallyPaused ? 'inline-flex items-center gap-1.5 text-xs text-emerald-700' : ready ? 'inline-flex items-center gap-1.5 text-xs text-amber-700' : 'inline-flex items-center gap-1.5 text-xs text-destructive'}
         title={workerError || undefined}
       >
-        {ready ? <CircleCheck className="size-3.5" /> : <CircleAlert className="size-3.5" />}
+        {ready && !intentionallyPaused ? <CircleCheck className="size-3.5" /> : <CircleAlert className="size-3.5" />}
         {statusLabel}
       </span>
       {!gmailReady && (

@@ -143,9 +143,8 @@ case "$MODE" in
         && curl --connect-timeout 1 --max-time 2 -fsS \
           -H "Authorization: Bearer $VERIFY_WORKER_SECRET" \
           "http://127.0.0.1:${VERIFY_PORT}/api/readiness" >/dev/null 2>&1 \
-        && grep -Eq 'finished nexus://app/applications .*status 200' "$VERIFY_STATE/scheme-handler.log" 2>/dev/null \
-        && grep -Eq 'finished nexus://app/api/session .*status 200' "$VERIFY_STATE/scheme-handler.log" 2>/dev/null \
-        && grep -Eq 'finished nexus://app/api/local/system .*status 200' "$VERIFY_STATE/scheme-handler.log" 2>/dev/null; then
+        && grep -Eq 'finished nexus://app/signin .*status 200' "$VERIFY_STATE/scheme-handler.log" 2>/dev/null \
+        && grep -Eq 'finished nexus://app/api/v1/auth/profiles .*status 200' "$VERIFY_STATE/scheme-handler.log" 2>/dev/null; then
         VERIFY_SUCCEEDED=true
         echo "Nexus isolated desktop verification passed on port $VERIFY_PORT."
         exit 0

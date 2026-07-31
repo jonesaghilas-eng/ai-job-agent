@@ -1,21 +1,36 @@
 import { spawn, execSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
-import { prisma } from '../lib/db';
-import { createApplyRun } from '../lib/apply/run';
-import { runWithTenant, runAsOperator } from '../lib/tenant';
-import { resolveWaitpoint } from '../lib/waitpoint';
-import { APPLY_ACCOUNT_PASSWORD_PROVIDER } from '../lib/apply-account';
-import { encryptSecret, maskSecret } from '../lib/crypto';
 import { requireLiveDatabaseTestOptIn } from './live-db-test-guard';
 
 const REPO_ROOT = '/Users/zina/ai-job-agent';
 const PORTAL_URL = 'http://localhost:3999';
 const WORKER_DIR = `${REPO_ROOT}/worker`;
-const DB_URL = `file:${os.homedir()}/.nexus-data/nexus-v3.db`;
+const DB_URL = process.env.DATABASE_URL ?? `file:${os.homedir()}/.nexus-data/nexus-v3.db`;
 
 requireLiveDatabaseTestOptIn('test-confirm-submit', DB_URL);
 process.env.DATABASE_URL = DB_URL;
+
+// Static ESM imports execute before this file can enforce its live-DB guard.
+// Keep all database, tenant and secret-bearing modules behind the guard and
+// the explicit Keychain/runtime configuration in main().
+let prisma: typeof import('../lib/db').prisma;
+let createApplyRun: typeof import('../lib/apply/run').createApplyRun;
+let runWithTenant: typeof import('../lib/tenant').runWithTenant;
+let runAsOperator: typeof import('../lib/tenant').runAsOperator;
+let resolveWaitpoint: typeof import('../lib/waitpoint').resolveWaitpoint;
+let APPLY_ACCOUNT_PASSWORD_PROVIDER: typeof import('../lib/apply-account').APPLY_ACCOUNT_PASSWORD_PROVIDER;
+let encryptSecret: typeof import('../lib/crypto').encryptSecret;
+let maskSecret: typeof import('../lib/crypto').maskSecret;
+
+async function loadConfirmSubmitDependencies() {
+  ({ prisma } = await import('../lib/db'));
+  ({ createApplyRun } = await import('../lib/apply/run'));
+  ({ runWithTenant, runAsOperator } = await import('../lib/tenant'));
+  ({ resolveWaitpoint } = await import('../lib/waitpoint'));
+  ({ APPLY_ACCOUNT_PASSWORD_PROVIDER } = await import('../lib/apply-account'));
+  ({ encryptSecret, maskSecret } = await import('../lib/crypto'));
+}
 
 function loadRuntimeEnv() {
   const runtimeEnv = `${REPO_ROOT}/.nexus-data/runtime.env`;
@@ -85,7 +100,8 @@ function startWorker(logPath: string): Promise<number> {
       'bash',
       [
         '-c',
-        `cd ${WORKER_DIR}; set -a; source .env; set +a; POLL_INTERVAL_MS=5000 nohup node node_modules/tsx/dist/cli.mjs src/index.ts > ${logPath} 2>&1 & echo $!`,
+        // This is a submit-state-machine test, not an AI integration test.
+        `cd ${WORKER_DIR}; set -a; source .env; set +a; STAGEHAND_ENABLED=false SKYVERN_ENABLED=false POLL_INTERVAL_MS=5000 nohup node node_modules/tsx/dist/cli.mjs src/index.ts > ${logPath} 2>&1 & echo $!`,
       ],
       { cwd: REPO_ROOT, env: { ...process.env, ...workerEnv } },
     );
@@ -107,9 +123,8 @@ async function stopWorker(pid: number | undefined) {
   } catch { /* ignore */ }
   await new Promise((r) => setTimeout(r, 1000));
   try {
-    execSync('pkill -9 -f "tsx.*src/index.ts" || true');
-  } catch { /* ignore */ }
-  await new Promise((r) => setTimeout(r, 500));
+    process.kill(pid, 'SIGKILL');
+  } catch { /* already stopped */ }
 }
 
 async function waitForTaskStatus(taskId: string, statuses: string[], timeoutMs = 5 * 60 * 1000) {
@@ -125,6 +140,7 @@ async function waitForTaskStatus(taskId: string, statuses: string[], timeoutMs =
 async function main() {
   loadRuntimeEnv();
   loadKeychainSecrets();
+  await loadConfirmSubmitDependencies();
 
   const user = await prisma.user.findUnique({ where: { email: 'test@example.com' } });
   if (!user) throw new Error('Test user not found');

@@ -115,11 +115,11 @@ export async function uploadCv(
     log.info(`[job ${item.jobKey}] CV upload skipped: cv_upload not consented in autonomy policy.`);
     return 0;
   }
+  log.info(`[job ${item.jobKey}] uploadCv entered: fileHandles=${fileHandles.length} page=${Boolean(page)}`);
   if (fileHandles.length === 0 && !page) return 0;
   const cv = await fetchCvFile(item.jobKey, item.userId);
   if (!cv) return 0;
-  const tmp = path.join(os.tmpdir(), `nexus-cv-${Date.now()}-${cv.filename}`);
-  fs.writeFileSync(tmp, cv.buf, { mode: 0o600 });
+  const filePayload = { name: cv.filename, mimeType: cv.mime, buffer: cv.buf };
   let grant: LocalSideEffectGrant | null = null;
   if (page) {
     grant = await acquireHostSideEffectGrant({
@@ -130,14 +130,12 @@ export async function uploadCv(
     });
   }
   if (!grant) {
-    cvTempFiles.add(tmp);
     log.info(`[job ${item.jobKey}] CV upload skipped: a consumed CV_UPLOAD grant was not available.`);
     return 0;
   }
   if (grant.documentHash !== cv.documentHash) {
     await completeHostSideEffectGrant({ item, grant, succeeded: false });
     cvCache.delete(`${item.userId ?? 'unknown'}:${item.jobKey}`);
-    cvTempFiles.add(tmp);
     log.info(`[job ${item.jobKey}] CV upload skipped: cached document no longer matches the grant snapshot.`);
     return 0;
   }
@@ -160,14 +158,15 @@ export async function uploadCv(
       .catch(() => false);
 
   let uploaded = 0;
-  try {
-    // Layer 1: the handles we already detected.
+  // Layer 1: the handles we already detected.
     for (const h of fileHandles) {
       try {
-        await h.setInputFiles(tmp);
+        await h.setInputFiles(filePayload);
         uploaded++;
-      } catch {
-        /* try the fresh sweep below */
+        const proven = page ? (await Promise.all(pageRoots(page).map(verifyAttached))).some(Boolean) : false;
+        log.info(`[job ${item.jobKey}] setInputFiles on detected handle: verified=${proven} filename=${cv.filename}`);
+      } catch (error) {
+        log.info(`[job ${item.jobKey}] setInputFiles on detected file handle failed: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
     // Layer 2: nothing verified yet → fresh sweep, but only explicitly
@@ -186,15 +185,18 @@ export async function uploadCv(
             return [
               element.getAttribute('aria-label'),
               element.id ? text(document.querySelector(`label[for="${CSS.escape(element.id)}"]`)) : '',
+              element.id,
+              element.getAttribute('name'),
               text(element.closest('label, .field, .form-group, .form-field, div')),
             ].filter(Boolean).join(' ').toLowerCase();
           }).catch(() => '');
           if (!isCvUploadLabel(fileLabel)) continue;
+          log.info(`[job ${item.jobKey}] fresh sweep candidate: label="${fileLabel}"`);
           try {
-            await h.setInputFiles(tmp);
+            await h.setInputFiles(filePayload);
             uploaded++;
-          } catch {
-            /* keep trying remaining inputs */
+          } catch (error) {
+            log.info(`[job ${item.jobKey}] setInputFiles on fresh sweep failed: ${error instanceof Error ? error.message : String(error)}`);
           }
         }
       }
@@ -219,7 +221,7 @@ export async function uploadCv(
           await trigger.click({ timeout: 5000 }).catch(() => {});
           const fc = await chooser;
           if (fc) {
-            await fc.setFiles(tmp).catch(() => {});
+            await fc.setFiles([filePayload]).catch(() => {});
             uploaded++;
             await page.waitForTimeout(1500);
           }
@@ -229,15 +231,13 @@ export async function uploadCv(
     // Final truth: only report what the page can prove.
     if (page) {
       const proven = (await Promise.all(pageRoots(page).map(verifyAttached))).some(Boolean);
+      log.info(`[job ${item.jobKey}] final CV verify: proven=${proven} filename=${cv.filename} uploaded=${uploaded}`);
       if (!proven) {
         log.info(`[job ${item.jobKey}] CV attach not verifiable on page — reporting 0 so the required-CV gate holds.`);
         await completeHostSideEffectGrant({ item, grant, succeeded: false });
         return 0;
       }
     }
-  } finally {
-    cvTempFiles.add(tmp);
-  }
   await completeHostSideEffectGrant({ item, grant, succeeded: uploaded > 0 });
   return uploaded;
 }

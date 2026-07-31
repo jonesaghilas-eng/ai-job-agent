@@ -4,6 +4,7 @@ import { checkWorkerAuth } from '@/lib/worker-auth';
 import { withJobOwner } from '@/lib/worker-scope';
 import { parsePreferences, sanitizePreferences } from '@/lib/preferences';
 import { sendTelegram } from '@/lib/telegram';
+import { getActiveTelegramChatId } from '@/lib/telegram-pairing';
 import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
@@ -38,8 +39,9 @@ export async function POST(req: Request) {
         await prisma.user.update({ where: { id: userId }, data: { preferences_json: JSON.stringify(next) } });
         // Ask once per company. Count how many of her jobs are on this portal.
         const siblingCount = await prisma.job.count({ where: { user_id: userId, company, status: { in: ['APPROVED', 'SCORED', 'FAILED', 'SUBMIT_UNVERIFIED'] } } });
-        if (prefs.telegram_chat_id) {
-          await sendTelegram(prefs.telegram_chat_id, [
+        const chatId = await getActiveTelegramChatId(userId);
+        if (chatId) {
+          await sendTelegram(chatId, [
             `🔐 *${company} kräver din inloggning*`,
             `${siblingCount} jobb hos ${company} går via en portal med login/CAPTCHA som jag inte kan passera åt dig.`,
             `Logga in där en gång i din Chrome och koppla sessionen (tillägget) — så skickar jag alla ${siblingCount} automatiskt. Tills dess hoppar jag över dem och fortsätter med andra jobb.`,

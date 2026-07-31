@@ -2,11 +2,6 @@ import { spawn, execSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
-import { prisma } from '../lib/db';
-import { createApplyRun, TERMINAL } from '../lib/apply/run';
-import { runWithTenant, runAsOperator } from '../lib/tenant';
-import { encryptSecret, maskSecret } from '../lib/crypto';
-import { APPLY_ACCOUNT_PASSWORD_PROVIDER } from '../lib/apply-account';
 import { requireLiveDatabaseTestOptIn } from './live-db-test-guard';
 
 const _APP_URL = 'http://127.0.0.1:3210';
@@ -14,10 +9,35 @@ void _APP_URL;
 const PORTAL_URL = 'http://localhost:3999';
 const REPO_ROOT = '/Users/zina/ai-job-agent';
 const WORKER_DIR = `${REPO_ROOT}/worker`;
-const DB_URL = `file:${os.homedir()}/.nexus-data/nexus-v3.db`;
+// A caller may provide a disposable migrated SQLite file for local scenario
+// validation. The production-local default remains guarded below.
+const DB_URL = process.env.DATABASE_URL ?? `file:${os.homedir()}/.nexus-data/nexus-v3.db`;
 
 requireLiveDatabaseTestOptIn('run-scenarios', DB_URL);
 process.env.DATABASE_URL = DB_URL;
+
+// Do not import the Prisma singleton (or code that can use encryption secrets)
+// before the database target has passed the explicit live-DB guard. ES module
+// imports are evaluated before this file's body, so static imports here would
+// otherwise initialize the default real database before the guard runs.
+let prisma: typeof import('../lib/db').prisma;
+let createApplyRun: typeof import('../lib/apply/run').createApplyRun;
+let TERMINAL: typeof import('../lib/apply/run').TERMINAL;
+let runWithTenant: typeof import('../lib/tenant').runWithTenant;
+let runAsOperator: typeof import('../lib/tenant').runAsOperator;
+let setOperator: typeof import('../lib/tenant').setOperator;
+let encryptSecret: typeof import('../lib/crypto').encryptSecret;
+let maskSecret: typeof import('../lib/crypto').maskSecret;
+let APPLY_ACCOUNT_PASSWORD_PROVIDER: typeof import('../lib/apply-account').APPLY_ACCOUNT_PASSWORD_PROVIDER;
+
+async function loadScenarioDependencies() {
+  ({ prisma } = await import('../lib/db'));
+  ({ createApplyRun, TERMINAL } = await import('../lib/apply/run'));
+  ({ runWithTenant, runAsOperator, setOperator } = await import('../lib/tenant'));
+  ({ encryptSecret, maskSecret } = await import('../lib/crypto'));
+  ({ APPLY_ACCOUNT_PASSWORD_PROVIDER } = await import('../lib/apply-account'));
+  setOperator();
+}
 
 function parseEnv(path: string) {
   const out: Record<string, string> = {};
@@ -111,9 +131,9 @@ async function createJobAndRun(userId: string, scenario: string) {
         title: 'Test Portal Engineer',
         company: 'Nexus Test',
         description: 'Test failure scenario flow.',
-        url: `${PORTAL_URL}/apply?scenario=${scenario}&unique=${unique}`,
+        url: `${PORTAL_URL}/apply?scenario=${scenario}&guest=true&unique=${unique}`,
         apply_method: 'FORM',
-        apply_target: `${PORTAL_URL}/apply`,
+        apply_target: `${PORTAL_URL}/apply?guest=true`,
         status: 'NEW',
       },
     });
@@ -146,9 +166,11 @@ function startWorker(scenario: string, logPath: string): Promise<number> {
       'bash',
       [
         '-c',
-        `cd ${WORKER_DIR}; set -a; source .env; set +a; POLL_INTERVAL_MS=5000 nohup node node_modules/tsx/dist/cli.mjs src/index.ts > ${logPath} 2>&1 & echo $!`,
+        // Scenario tests are deterministic browser checks. Never inherit a
+        // developer's enabled model engines or spend credits from worker/.env.
+        `cd ${WORKER_DIR}; NEXUS_LOCAL_MODE=true STAGEHAND_ENABLED=false SKYVERN_ENABLED=false POLL_INTERVAL_MS=5000 nohup node node_modules/tsx/dist/cli.mjs src/index.ts > ${logPath} 2>&1 & echo $!`,
       ],
-      { cwd: REPO_ROOT, env: { ...process.env, ...workerEnv } },
+      { cwd: REPO_ROOT, env: { ...workerEnv, ...process.env } },
     );
     let pid = '';
     shell.stdout.on('data', (data) => { pid += data.toString(); });
@@ -166,10 +188,12 @@ async function stopWorker(pid: number) {
     process.kill(pid, 'SIGTERM');
   } catch { /* ignore */ }
   await new Promise((r) => setTimeout(r, 1000));
+  // This runner may coexist with the desktop worker. Never use a broad process
+  // name/pattern termination here: the child PID returned by startWorker is
+  // the only process this test is authorized to stop.
   try {
-    execSync('pkill -9 -f "tsx.*src/index.ts" || true');
-  } catch { /* ignore */ }
-  await new Promise((r) => setTimeout(r, 500));
+    process.kill(pid, 'SIGKILL');
+  } catch { /* already stopped */ }
 }
 
 async function runScenario(scenario: string, userId: string) {
@@ -201,6 +225,7 @@ async function runScenario(scenario: string, userId: string) {
 
 async function main() {
   loadKeychainSecrets();
+  await loadScenarioDependencies();
 
   const user = await prisma.user.findUnique({ where: { email: 'test@example.com' } });
   if (!user) throw new Error('Test user not found');

@@ -68,7 +68,7 @@ else
   NEXUS_DEPENDENCY_HASH="${NEXUS_DEPENDENCY_HASH:-UNLOCKED}"
 fi
 
-stagehand_enabled="${STAGEHAND_ENABLED:-true}"
+stagehand_enabled="${STAGEHAND_ENABLED:-false}"
 stagehand_owned="${STAGEHAND_LOCAL_OWNED:-true}"
 skyvern_enabled="${SKYVERN_ENABLED:-false}"
 headless="${HEADLESS:-true}"

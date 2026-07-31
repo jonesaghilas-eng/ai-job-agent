@@ -128,7 +128,10 @@ created_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 # A backup is not accepted until a separate temporary copy has been opened and
 # validated by the restore path. This never touches the live database.
-drill_result="$("$REPO/mac-app/restore-local-data.sh" --drill "$target")"
+# The manifest is sealed only after this drill returns. The child receives a
+# narrowly-scoped marker so it can validate the just-created database before
+# the final manifest exists; operator drills and all restores still require it.
+drill_result="$(NEXUS_BACKUP_IN_PROGRESS=1 "$REPO/mac-app/restore-local-data.sh" --drill "$target")"
 drill_rto="$(
   printf '%s' "$drill_result" \
     | /usr/bin/sed -n 's/.*"rtoSeconds":\([0-9][0-9]*\).*/\1/p'
