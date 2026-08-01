@@ -128,7 +128,43 @@ export async function fill(
         if (!selected) throw new Error('select_failed');
       } else {
         const type = await h.evaluate((el) => (el as HTMLInputElement).type);
-        if (type === 'checkbox' || type === 'radio') {
+        if (type === 'radio') {
+          const picked = await h.evaluate((el, answer) => {
+            const radioEl = el as HTMLInputElement;
+            const norm = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim();
+            const wanted = norm(answer);
+            if (!wanted) return false;
+            const getLabel = (radio: HTMLInputElement) => {
+              const id = radio.id;
+              let label = id ? (document.querySelector('label[for="' + CSS.escape(id) + '"]') as HTMLElement)?.textContent?.replace(/\s+/g, ' ').trim() || '' : '';
+              if (!label) label = radio.closest('label')?.textContent?.replace(/\s+/g, ' ').trim() || '';
+              if (!label) label = radio.getAttribute('aria-label') || '';
+              if (!label) label = radio.value || '';
+              return norm(label);
+            };
+            const scope = radioEl.form || document;
+            const radios = Array.from(scope.querySelectorAll('input[type="radio"][name="' + CSS.escape(radioEl.name) + '"]') as NodeListOf<HTMLInputElement>);
+            const positive = /^(ja|yes|true|1)$/i.test(wanted);
+            const negative = /^(nej|no|false|0)$/i.test(wanted);
+            for (const radio of radios) {
+              const label = getLabel(radio);
+              if (label === wanted || label.includes(wanted) || wanted.includes(label)) {
+                if (!radio.checked) radio.click();
+                return true;
+              }
+              if (positive && /^(ja|yes|true)$/i.test(label)) {
+                if (!radio.checked) radio.click();
+                return true;
+              }
+              if (negative && /^(nej|no|false)$/i.test(label)) {
+                if (!radio.checked) radio.click();
+                return true;
+              }
+            }
+            return false;
+          }, a.value).catch(() => false);
+          if (!picked) throw new Error('radio_failed');
+        } else if (type === 'checkbox') {
           if (a.value && a.value.toLowerCase() !== 'false' && a.value !== '0') await h.check({ timeout: 4000 }).catch(() => {});
         } else {
           // fill() clears+types; fall back to human-paced typing for custom inputs.

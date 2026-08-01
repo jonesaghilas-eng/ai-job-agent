@@ -9,6 +9,9 @@ import type { ElementHandle, Frame, Page } from 'playwright';
 import { pageRoots } from './browser-session.js';
 import type { RawField, PageClassification } from './types.js';
 import type { BrowserActionBroker } from './browser-action-broker.js';
+import { logger } from './logger.js';
+
+const log = logger('form-extractor');
 
 // ── Action label constants ─────────────────────────────────────────────────
 
@@ -237,6 +240,80 @@ export async function extractFields(
         fields.push({ name: `field_${kept.length}`, ...meta });
         kept.push(customGroups[i]);
       }
+    }
+
+    // Native HTML radio groups are often wrapped in <label> option nodes (Teamtailor,
+    // Workday, etc.). Treat each name-group as one field so the mapper sees the
+    // question and the filler can select the verified option by label.
+    const fileCount = await root.evaluate(String.raw`(() => document.querySelectorAll('input[type=file]').length)()`).catch(() => 0);
+    log.info({ message: `step file input count: ${fileCount}` });
+    const radioGroups = await root.evaluate(String.raw`(() => {
+      const text = (element) => (element && element.textContent ? element.textContent.replace(/\s+/g, ' ').trim() : '');
+      const visible = (element) => {
+        const rect = element.getBoundingClientRect();
+        const style = window.getComputedStyle(element);
+        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+      };
+      const radioOptionText = (radio) => {
+        return [
+          radio.getAttribute('aria-label') || '',
+          radio.id ? text(document.querySelector('label[for="' + CSS.escape(radio.id) + '"]')) : '',
+          text(radio.closest('label')),
+          radio.value || '',
+        ].filter(Boolean).join(' ').trim();
+      };
+      const radioGroupQuestion = (radios) => {
+        const first = radios[0];
+        const container = first.closest('fieldset')
+          || first.closest('[role="group"], .field, .form-group, .form-field, .form-row')
+          || first.parentElement;
+        const legend = container ? text(container.querySelector('legend, [role="heading"], .question, .label, .M7eMe')) : '';
+        if (legend) return legend;
+        if (!container) return '';
+        let leftover = text(container);
+        for (const radio of radios) {
+          const optionText = radioOptionText(radio);
+          if (optionText) leftover = leftover.split(optionText).join('');
+        }
+        return leftover.replace(/Obligatorisk|Required/gi, '').replace(/\s+/g, ' ').trim();
+      };
+      const elements = Array.from(document.querySelectorAll('input[type="radio"]')).filter(visible);
+      const byName = new Map();
+      for (const el of elements) {
+        if (!el.name) continue;
+        if (!byName.has(el.name)) byName.set(el.name, []);
+        byName.get(el.name).push(el);
+      }
+      const groups = [];
+      for (const [name, radios] of byName.entries()) {
+        if (radios.length < 2) continue;
+        const question = radioGroupQuestion(radios);
+        if (!question) continue;
+        const options = radios.map((radio) => radioOptionText(radio) || radio.value).filter(Boolean);
+        if (!options.length) continue;
+        const container = radios[0].closest('fieldset')
+          || radios[0].closest('[role="group"], .field, .form-group, .form-field, .form-row')
+          || radios[0].parentElement;
+        const required = radios.some((radio) => radio.required || radio.getAttribute('aria-required') === 'true')
+          || /\*|Obligatorisk|Required/i.test(text(container));
+        groups.push({ name, question, options, required });
+      }
+      return groups;
+    })()`).catch(() => []) as { name: string; question: string; options: string[]; required: boolean }[];
+    for (const group of radioGroups ?? []) {
+      // Escape the name for a CSS attribute selector; radio names often contain brackets.
+      const safeName = group.name.replace(/[\"]/g, '\\$&');
+      const firstHandle = await root.$(`input[type="radio"][name="${safeName}"]`);
+      if (!firstHandle) continue;
+      fields.push({
+        name: `field_${kept.length}`,
+        label: group.question,
+        type: 'radio',
+        options: group.options,
+        required: group.required,
+        value: '',
+      });
+      kept.push(firstHandle);
     }
   }
   return { fields, handles: kept, fileHandles };

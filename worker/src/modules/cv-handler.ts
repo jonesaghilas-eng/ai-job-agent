@@ -119,6 +119,40 @@ export async function uploadCv(
   if (fileHandles.length === 0 && !page) return 0;
   const cv = await fetchCvFile(item.jobKey, item.userId);
   if (!cv) return 0;
+  // If the form extractor missed the CV file input, do a quick fresh sweep
+  // before consuming a CV_UPLOAD grant. This avoids dangling consumed grants
+  // on pages that do not actually ask for a CV.
+  let handles = fileHandles;
+  if (handles.length === 0 && page) {
+    log.info(`[job ${item.jobKey}] cv-handler fresh sweep: pageUrl=${page.url()}`);
+    const diag = await page.evaluate(() => JSON.stringify({
+      fileCount: document.querySelectorAll('input[type=file]').length,
+      bodyLen: document.body?.innerHTML?.length,
+      htmlLen: document.documentElement?.innerHTML?.length,
+    })).catch(() => '{}');
+    log.info(`[job ${item.jobKey}] cv-handler page diagnostics: ${diag}`);
+    for (const root of pageRoots(page)) {
+      const fresh = await root.$$('input[type=file]').catch(() => [] as ElementHandle[]);
+      log.info(`[job ${item.jobKey}] cv-handler fresh sweep: found ${fresh.length} file input(s)`);
+      for (const h of fresh) {
+        const fileLabel = await (h as ElementHandle<HTMLInputElement>).evaluate((element) => {
+          const text = (node: Element | null) => node?.textContent?.replace(/\s+/g, ' ').trim() || '';
+          return [
+            element.getAttribute('aria-label'),
+            element.id ? text(document.querySelector(`label[for="${CSS.escape(element.id)}"]`)) : '',
+            element.id,
+            element.getAttribute('name'),
+            text(element.closest('label, .field, .form-group, .form-field, div')),
+          ].filter(Boolean).join(' ').toLowerCase();
+        }).catch(() => '');
+        if (isCvUploadLabel(fileLabel)) handles.push(h);
+      }
+    }
+  }
+  if (handles.length === 0) {
+    log.info(`[job ${item.jobKey}] CV upload skipped: no CV-labelled file input found on the page.`);
+    return 0;
+  }
   const filePayload = { name: cv.filename, mimeType: cv.mime, buffer: cv.buf };
   let grant: LocalSideEffectGrant | null = null;
   if (page) {
