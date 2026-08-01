@@ -234,6 +234,9 @@ export async function GET(req: Request) {
     if (usedProviders.has(provider)) continue;
     if (task.user_id && usedUsers.has(task.user_id)) continue;
     const fresh = await prisma.$transaction(async (tx) => {
+      const resumePhase = task.phase === 'INBOX_VERIFICATION_FOUND' || task.phase === 'MAINTENANCE_INBOX_VERIFICATION_FOUND'
+        ? task.phase
+        : 'CLAIMED';
       const updated = await tx.applyTask.updateMany({
         where: {
           id: task.id,
@@ -246,7 +249,7 @@ export async function GET(req: Request) {
         },
         data: {
           status: ApplyTaskStatus.BROWSER_RUNNING,
-          phase: 'CLAIMED',
+          phase: resumePhase,
           worker_id: workerId,
           lease_until: new Date(Date.now() + LEASE_MS),
           phase_started_at: now,
@@ -346,6 +349,14 @@ export async function GET(req: Request) {
       })
       .catch(() => {});
   }
+  const submissionIntents = await prisma.submissionIntent.findMany({
+    where: { job_key: { in: jobs.map((j) => j.id) } },
+    select: { job_key: true, created_at: true },
+  });
+  const submissionStartedAtByJob = new Map(
+    submissionIntents.map((si) => [si.job_key, si.created_at.toISOString()]),
+  );
+
   const [resolvedAnswers, confirmedSubmit] = await Promise.all([
     prisma.waitpoint.findMany({
       where: {
@@ -512,7 +523,7 @@ export async function GET(req: Request) {
           contextId: p.browserbase_context_id || null,
           // `auto_submit` is a derived compatibility field. The capability
           // decision always comes from the current version-bound policy.
-          autoSubmit: canSubmit(autonomyPolicy, true),
+          autoSubmit: canSubmit(autonomyPolicy, p.auto_submit),
           browserHealth: p.browser_health,
           applyProfile,
           engineStats: p.apply_engine_stats,
@@ -654,9 +665,16 @@ export async function GET(req: Request) {
       );
       const autoSubmit = prefs?.autoSubmit ?? false;
       const readyToSubmit = confirmed.has(job.id) || autoSubmit;
+      // Inbox verification resume takes precedence over submit confirmations.
       // If the user confirmed submit after a pause, keep the resume marker so the
       // worker can skip re-mapping already-filled fields.
-      const phase = readyToSubmit && !autoSubmit ? 'WAITPOINT_CONFIRM_SUBMIT_RESOLVED' : task.phase;
+      const resumePhases = new Set(['INBOX_VERIFICATION_FOUND', 'MAINTENANCE_INBOX_VERIFICATION_FOUND']);
+      const phase =
+        task.phase && resumePhases.has(task.phase)
+          ? task.phase
+          : readyToSubmit && !autoSubmit
+            ? 'WAITPOINT_CONFIRM_SUBMIT_RESOLVED'
+            : task.phase;
       return {
         applyTaskId: task.id,
         workerId: task.worker_id,
@@ -665,7 +683,10 @@ export async function GET(req: Request) {
         autopilotRunId: autopilotRunByApplyRun.get(task.apply_run_id) ?? null,
         attemptCount: task.attempt_count,
         phase,
-        verificationStartedAt: task.updated_at.toISOString(),
+        verificationStartedAt:
+          task.phase && resumePhases.has(task.phase)
+            ? (submissionStartedAtByJob.get(job.id) ?? task.updated_at.toISOString())
+            : task.updated_at.toISOString(),
         userId: job.user_id,
         jobKey: job.id,
         applyUrl: job.apply_target ?? job.url,

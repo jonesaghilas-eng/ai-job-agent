@@ -8,7 +8,7 @@ import type { Page, Response } from 'playwright';
 import { createHash } from 'node:crypto';
 import type { QueueItem } from './types.js';
 import { api } from './api-client.js';
-import { report } from './reporter.js';
+import { report, reportTask } from './reporter.js';
 import { sleep, pageRoots } from './browser-session.js';
 import { bodyText, clickAction, fillVisibleEverywhere } from './form-filler.js';
 import { findAction } from './form-extractor.js';
@@ -30,6 +30,38 @@ export function isHardVerificationBlockerText(value: string | null | undefined):
   // them flagged ordinary logins as a 2FA wall and parked jobs forever ("waiting
   // for verification for no reason"). Only match ACTIVE verification signals.
   return /bankid|two.?factor|\b2fa\b|\bmfa\b|verification code|verifieringskod|email code|sms code|e-?postkod|sms-kod|bekräftelsekod|engångskod|one[-\s]?time code|\botp\b|magic link|skicka kod|send code|enter (the )?code|ange (koden|verifieringskod)/.test(text);
+}
+
+/**
+ * True when the post-submit page is an email-verification gate rather than a
+ * final confirmation. Teamtailor lands on `.../email_verification_needed` and
+ * shows text like "We have sent you an email — click the verification link".
+ */
+export function isEmailVerificationNeededPage(url: string, text: string): boolean {
+  const lowerUrl = url.toLowerCase();
+  const lowerText = text.toLowerCase().replace(/\s+/g, ' ');
+  if (/email.?verification.?needed|email.?verification|verification.?needed|verify.?email|verifiera.?e.?post|e.?post.?verifiering/.test(lowerUrl)) return true;
+  if (
+    /vi har skickat (?:ett )?e-?postmeddelande till dig|vi har skickat ett mejl till dig|vi har skickat en verifieringslänk|klicka på verifieringslänken|klicka på länken i mejlet|slutför ansökan.*e-?post|verifiera din e-?postadress|verifiera din e-?post|bekräfta din e-?postadress|verify your email (address)?|we have sent (you )?an email|we('?ve)? sent (you )?an email|we('?ve)? sent a (verification )?email|please verify your email|email verification needed|email verification required|your email needs to be verified|check your email and click|click the verification link/i.test(
+      lowerText,
+    )
+  ) return true;
+  return false;
+}
+
+/**
+ * True when the magic-link landing page shows a verified/confirmation state.
+ */
+export function isEmailVerifiedPage(url: string, text: string): boolean {
+  const lowerUrl = url.toLowerCase();
+  const lowerText = text.toLowerCase().replace(/\s+/g, ' ');
+  if (/email.?verified|e-?post.?verifierad|verifierad|bekräftad|verif(i|y)ied/.test(lowerUrl) && /tack|thank|success|mottagen|mottagit|registrerad|registrerat|confirmed/.test(lowerText)) return true;
+  if (
+    /tack för din ansökan|tack för att du ansökte|tack.*ansökan.*(mottagen|registrerad|skickad)|vi har (tagit emot|mottagit) din ansökan|din ansökan är (mottagen|registrerad|skickad|behandlad)|ansökan (har )?(mottagits|registrerats|skickats|tagits emot)|din ansökan har (skickats|mottagits|behandlats)|vi har sparat din ansökan|we('?ve)? received your application|we have received your application|your application (has been|is) (received|submitted|complete|sent)|your application was (received|submitted|sent)|application (received|submitted|sent) successfully|thank you for (your )?application|thanks for applying|email.*(verif(i|y)ied|confirmed)|e-?post.*(verifierad|bekräftad)/.test(
+      lowerText,
+    )
+  ) return true;
+  return false;
 }
 
 // ── Types ──────────────────────────────────────────────────────────────────────
@@ -234,11 +266,11 @@ function findProviderReference(value: unknown, depth = 0): string | null {
 
 /** Begin host-side network observation immediately before the single submit click. */
 function submissionSuccessKeywords(): RegExp {
-  return /(tack|tack för|thank|thanks|success|received|mottagits|mottagen|mottagit|skickats|skickad|inskickad|registrerats|registrerad|tagits emot|tagit emot|complete|completed|bekräftelse|confirmation|ansökan skickad|application (received|submitted|sent|complete))/i;
+  return /(tack|tack för|thank|thanks|success|received|mottagits|mottagen|mottagit|skickats|skickad|inskickad|registrerats|registrerad|tagits emot|tagit emot|complete|completed|bekräftelse|confirmation|ansökan skickad|application (received|submitted|sent|complete)|verifiera|e-?post|email|skickat|slutför|bekräfta|verify|verifierad|bekräftad|verif(i|y)ied)/i;
 }
 
 function confirmationUrlKeywords(): RegExp {
-  return /(thank|tack|success|received|confirmation|submitted|complete|bekräftelse|mottagen|skickad|finished)/i;
+  return /(thank|tack|success|received|confirmation|submitted|complete|bekräftelse|mottagen|skickad|finished|email.?verification|verifiera|verify|bekräfta|verifierad|bekräftad|verif(i|y)ied)/i;
 }
 
 export function observeSubmissionNetworkEvidence(page: Page, jobKey: string): { stop: () => Promise<HostSubmissionEvidence[]> } {
@@ -283,6 +315,7 @@ export function observeSubmissionNetworkEvidence(page: Page, jobKey: string): { 
       if (/(text\/html|application\/xhtml|text\/plain)/i.test(contentType) || !contentType) {
         try { body = await response.text(); } catch { /* ignore */ }
       }
+      const compact = body.replace(/\s+/g, ' ').trim().slice(0, 2000);
       const reference = findProviderReference(body) || findProviderReference({ location });
       if (reference) {
         const item = evidence('STRONG', 'HOST_NETWORK', 'SUBMISSION_RECEIPT', `${url}:${reference}`, evidenceHash(jobKey));
@@ -294,8 +327,8 @@ export function observeSubmissionNetworkEvidence(page: Page, jobKey: string): { 
         found.set(`${item.source}:${item.type}:${item.hash}`, item);
         return;
       }
-      const compact = body.replace(/\s+/g, ' ').trim().slice(0, 1000);
-      if (method !== 'GET' && submissionSuccessKeywords().test(compact)) {
+      const isConfirmUrl = method === 'GET' && confirmationUrlKeywords().test(url);
+      if ((method !== 'GET' || isConfirmUrl) && submissionSuccessKeywords().test(compact)) {
         const item = evidence('MEDIUM', 'HOST_NETWORK', 'SUBMISSION_RESPONSE', `${url}:${status}:${compact.slice(0, 200)}`, evidenceHash(jobKey));
         found.set(`${item.source}:${item.type}:${item.hash}`, item);
       }
@@ -331,7 +364,7 @@ function hasSignificantWord(text: string, words: string[]): boolean {
   return words.some((w) => normalized.includes(w));
 }
 
-const DOM_SUCCESS_REGEX = /(tack för din ansökan|tack för att du ansökte|tack.*vi (har )?(tagit emot|mottagit)|tack,.*ansökan|tack.*skicka.*ansökan|tack.*för.*ansökan|ansökan (har )?(skickats|mottagits|registrerats|tagits emot)|din ansökan är (skickad|mottagen|registrerad)|vi har (tagit emot|mottagit) din ansökan|din ansökan har (skickats|mottagits)|vi har sparat din ansökan|vi har mottagit|vi har tagit emot|tack så mycket.*ansökan|thank you for (your )?appl|thanks for applying|application (was )?(received|submitted|sent|complete)|your application has been|we('|’)?ve received your application|we have received your application|your application is (submitted|complete)|we have saved your application|application sent successfully|ansökan skickad|din ansökan har skickats)/i;
+const DOM_SUCCESS_REGEX = /(tack för din ansökan|tack för att du ansökte|tack.*vi (har )?(tagit emot|mottagit)|tack,.*ansökan|tack.*skicka.*ansökan|tack.*för.*ansökan|ansökan (har )?(skickats|mottagits|registrerats|tagits emot)|din ansökan är (skickad|mottagen|registrerad)|vi har (tagit emot|mottagit) din ansökan|din ansökan har (skickats|mottagits)|vi har sparat din ansökan|vi har mottagit|vi har tagit emot|tack så mycket.*ansökan|vi har skickat.*e-?post|verifiera.*e-?post|verifiera din e-?postadress|klicka på verifieringslänken|slutför ansökan|e-?postverifiering|e-?post.*verifierad|email.*verif(i|y)ied|tack.*verifierad|bekräftad|thank you for (your )?appl|thanks for applying|application (was )?(received|submitted|sent|complete)|your application has been|we('|’)?ve received your application|we have received your application|your application is (submitted|complete)|we have saved your application|application sent successfully|ansökan skickad|din ansökan har skickats|verify your email|email verification|check your email)/i;
 
 /**
  * Collect host-observed evidence without trusting model output. Generic success
@@ -349,7 +382,7 @@ export async function collectHostSubmissionEvidence(
   const significantWords = buildSignificantWords([jobTitle, company]);
   while (Date.now() < deadline) {
     const url = page.url();
-    if (url !== beforeUrl && /thank|tack\b|success|received|confirmation|submitted|complete|mottagen|skickad|finished/i.test(url)) {
+    if (url !== beforeUrl && /thank|tack\b|success|received|confirmation|submitted|complete|mottagen|skickad|finished|email.?verification|verifiera|verify|bekräfta/i.test(url)) {
       const item = evidence('WEAK', 'HOST_DOM', 'CONFIRMATION_URL', url, 'navigation');
       found.set(`${item.source}:${item.type}:${item.hash}`, item);
     }
@@ -383,6 +416,177 @@ export async function collectHostSubmissionEvidence(
  */
 export async function verifySubmitted(page: Page, beforeUrl: string, jobTitle = '', company = ''): Promise<boolean> {
   return hasQualifiedSubmissionEvidence(await collectHostSubmissionEvidence(page, beforeUrl, jobTitle, '', company));
+}
+
+/**
+ * Resume a task that was parked for email verification. The magic link may have
+ * been resolved from an ANSWER_QUESTION waitpoint, or we can poll the inbox API.
+ * We open the link, collect host evidence, and then call the host verify-email
+ * endpoint to promote the submission to VERIFIED.
+ */
+export async function resumeEmailVerification(args: {
+  item: QueueItem;
+  page: Page;
+  broker: BrowserActionBroker;
+  provider: string;
+}): Promise<void> {
+  const { item, page, broker, provider } = args;
+  const stageReport: { step: number; url: string; provider: string; pageKind: string; fields: number; uploads: number; missing: number }[] = [];
+
+  await report(item.jobKey, 'Återupptar e-postverifiering', item.phase ?? '');
+
+  let magicLink: string | undefined;
+  for (const [key, value] of Object.entries(item.transientAnswers ?? {})) {
+    if (/^https?:\/\//i.test(value)) {
+      magicLink = value;
+      await report(item.jobKey, 'Magic-link från väntpunkt', key);
+      break;
+    }
+  }
+
+  let messageId: string | undefined;
+  if (!magicLink) {
+    await report(item.jobKey, 'Söker verifieringsmejl i Gmail', 'ingen väntpunkt än');
+
+    const deadline = Date.now() + INBOX_VERIFICATION_TIMEOUT_MS;
+    let lastReason = 'no_inbox_verification';
+    while (Date.now() < deadline) {
+      const remaining = Math.max(0, Math.round((deadline - Date.now()) / 1000));
+      const verification = await fetchInboxVerification(item, provider).catch((error) => ({
+        found: false as const,
+        reason: error instanceof Error ? error.message : String(error),
+      }));
+      if (verification.found && verification.kind === 'magic_link' && verification.magicLink) {
+        magicLink = verification.magicLink;
+        messageId = verification.messageId;
+        await report(item.jobKey, 'Hittade magic-link i Gmail', verification.subject ?? verification.from ?? 'inbox');
+        break;
+      }
+      if (verification.found && verification.kind === 'code' && verification.code) {
+        await report(item.jobKey, 'Inbox verification returned a code, not a magic link; parking', verification.code);
+        await reportTask(item, 'BLOCKED_HUMAN', 'INBOX_VERIFICATION_CODE_NOT_LINK', {
+          provider,
+          stageReport,
+          lastError: 'Portal requires email verification but the inbox contained a code, not a magic link.',
+        });
+        return;
+      }
+      lastReason = !verification.found ? (verification.reason ?? 'no_inbox_verification') : 'no_magic_link_in_verification';
+      await report(item.jobKey, 'Ingen magic-link ännu', `${lastReason} (${remaining}s kvar)`);
+      await sleep(INBOX_VERIFICATION_POLL_MS);
+    }
+
+    if (!magicLink) {
+      await report(item.jobKey, 'Ingen magic-link tillgänglig efter väntetid', lastReason);
+      await reportTask(item, 'RETRY_SCHEDULED', 'INBOX_VERIFICATION_FOUND', {
+        provider,
+        stageReport,
+        lastError: lastReason,
+      });
+      return;
+    }
+  }
+
+  const authorization = await broker.authorizeNavigation(magicLink);
+  if (authorization === 'DENY') {
+    await report(item.jobKey, 'Magic-link nekades av navigeringspolicy', magicLink);
+    await reportTask(item, 'RETRY_SCHEDULED', 'INBOX_VERIFICATION_FOUND', {
+      provider,
+      stageReport,
+      lastError: 'Magic link origin is not on the allowed navigation list.',
+    });
+    return;
+  }
+
+  const beforeUrl = page.url();
+  const network = observeSubmissionNetworkEvidence(page, item.jobKey);
+  await page.goto(magicLink, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch((error) => {
+    void error;
+  });
+  await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => {});
+  await page.waitForTimeout(1200);
+
+  const networkEvidence = await network.stop();
+  const domEvidence = await collectHostSubmissionEvidence(page, beforeUrl, item.title, item.jobKey, item.company);
+  const combined = [...networkEvidence, ...domEvidence];
+  stageReport.push({
+    step: 1,
+    url: page.url(),
+    provider,
+    pageKind: 'email_verification_magic_link',
+    fields: 0,
+    uploads: 0,
+    missing: 0,
+  });
+
+  const body = await bodyText(page);
+  const verified = isEmailVerifiedPage(page.url(), body) || hasQualifiedSubmissionEvidence(combined);
+  if (!verified) {
+    await report(item.jobKey, 'Magic-link landade utan verifierad bekräftelse', page.url());
+    // Fallback: some portals redirect expired/stale magic links to login. If a
+    // receipt like "Vi har mottagit din ansökan" already arrived in Gmail, the
+    // server-side confirmation sweep can close the verification immediately.
+    try {
+      const sweep = await api<{ success: boolean; sweep?: { verified: number } }>('/api/worker/gmail-confirmations', {
+        method: 'POST',
+        body: JSON.stringify({ userId: item.userId, jobKey: item.jobKey, limit: 1 }),
+        timeoutMs: 45_000,
+      });
+      if (sweep.success && (sweep.sweep?.verified ?? 0) > 0) {
+        await report(item.jobKey, 'Ansökan verifierad via Gmail-kvitto', 'gmail-confirmation-fallback');
+        await reportTask(item, 'SUBMITTED_VERIFIED', 'VERIFIED_BY_GMAIL_CONFIRMATION', {
+          provider,
+          stageReport,
+          lastError: 'Magic link was stale, but a Gmail receipt confirmed the submission.',
+        });
+        return;
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await report(item.jobKey, 'Gmail-kvitto-sweep misslyckades som fallback', msg);
+    }
+    await reportTask(item, 'RETRY_SCHEDULED', 'INBOX_VERIFICATION_FOUND', {
+      provider,
+      stageReport,
+      lastError: 'Magic link opened but the page did not show a verified confirmation.',
+    });
+    return;
+  }
+
+  const effectiveMessageId = messageId
+    ?? `magic-link:${createHash('sha256').update(magicLink).digest('hex').slice(0, 24)}`;
+  await report(item.jobKey, 'E-post verifierad — bekräftar via Gmail', effectiveMessageId);
+
+  try {
+    const res = await api<{ success: boolean; ok?: boolean; error?: string }>('/api/worker/verify-email', {
+      method: 'POST',
+      body: JSON.stringify({
+        jobKey: item.jobKey,
+        messageId: effectiveMessageId,
+        magicLink,
+        evidence: combined,
+      }),
+    });
+    if (!res.success) {
+      throw new Error(res.error ?? 'verify-email failed');
+    }
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    await report(item.jobKey, 'Bekräftelse av e-postverifiering misslyckades', msg);
+    await reportTask(item, 'RETRY_SCHEDULED', 'INBOX_VERIFICATION_FOUND', {
+      provider,
+      stageReport,
+      lastError: msg,
+    });
+    return;
+  }
+
+  await report(item.jobKey, 'Ansökan verifierad via e-post', messageId ?? 'unknown');
+  await reportTask(item, 'SUBMITTED_VERIFIED', 'EMAIL_VERIFIED', {
+    provider,
+    stageReport,
+    lastError: 'Submission verified via Gmail magic link.',
+  });
 }
 
 /**

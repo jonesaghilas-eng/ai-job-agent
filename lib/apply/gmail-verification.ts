@@ -1,5 +1,6 @@
 import type { User } from '@prisma/client';
 import { getGmailMessageText, searchGmailMessages } from './gmail';
+import { tokens } from './gmail-confirmations';
 
 export type InboxVerificationResult =
   | { found: false; reason: string }
@@ -37,8 +38,8 @@ type VerificationQuery = {
 };
 
 function createdAfterDate(value: VerificationQuery['createdAfter']): Date {
-  const parsed = value ? new Date(value) : new Date(Date.now() - 30 * 60 * 1000);
-  if (!Number.isFinite(parsed.getTime())) return new Date(Date.now() - 30 * 60 * 1000);
+  const parsed = value ? new Date(value) : new Date(Date.now() - 24 * 60 * 60 * 1000);
+  if (!Number.isFinite(parsed.getTime())) return new Date(Date.now() - 24 * 60 * 60 * 1000);
   return new Date(Math.max(parsed.getTime() - 10 * 60 * 1000, Date.now() - 24 * 60 * 60 * 1000));
 }
 
@@ -96,12 +97,20 @@ function relevant(args: VerificationQuery, text: string): boolean {
   const hay = normalize(text);
   const provider = normalize(args.provider ?? '');
   const host = normalize(hostToken(args.applyUrl) ?? '');
-  const companyTokens = normalize(args.company ?? '').split(' ').filter((t) => t.length >= 4);
-  const titleTokens = normalize(args.jobTitle ?? '').split(' ').filter((t) => t.length >= 5);
-  if (provider && provider !== 'generic' && hay.includes(provider)) return true;
-  if (host && host.split(' ').some((t) => t.length >= 4 && hay.includes(t))) return true;
-  if (companyTokens.some((t) => hay.includes(t))) return true;
-  return titleTokens.some((t) => hay.includes(t));
+  const companyTokens = tokens(args.company ?? '', 4);
+  const titleTokens = tokens(args.jobTitle ?? '', 5);
+  const hasProvider = Boolean(provider && provider !== 'generic' && hay.includes(provider));
+  const hasHost = Boolean(host && host.split(' ').some((t) => t.length >= 4 && hay.includes(t)));
+  const companyMatches = companyTokens.filter((t) => hay.includes(t));
+  const titleMatches = titleTokens.filter((t) => hay.includes(t));
+  // A single generic token (e.g. "work") in an unrelated newsletter is not enough.
+  // Require either a title match plus another identity signal, or at least two
+  // company/provider/host signals, before treating an email as this job's.
+  return (
+    (titleMatches.length > 0 && (companyMatches.length > 0 || hasProvider || hasHost)) ||
+    (titleMatches.length === 0 && companyMatches.length >= 2) ||
+    (hasProvider && companyMatches.length > 0)
+  );
 }
 
 export async function findInboxVerification(
@@ -120,24 +129,26 @@ export async function findInboxVerification(
       if (!messageAt || messageAt < createdAfter) continue;
       const full = `${message.headers.subject ?? ''}\n${message.headers.from ?? ''}\n${message.snippet ?? ''}\n${message.text}`;
       if (!relevant(args, full)) continue;
-      const code = extractCode(full);
-      if (code) {
-        return {
-          found: true,
-          kind: 'code',
-          code,
-          messageId: message.id,
-          subject: message.headers.subject ?? '',
-          from: message.headers.from ?? '',
-          snippet: message.snippet,
-        };
-      }
+      // Magic links (e.g. Teamtailor verify_email) take precedence over extracted
+      // numeric codes, which are often the job id or other non-code numbers.
       const magicLink = extractMagicLink(full, args.applyUrl);
       if (magicLink) {
         return {
           found: true,
           kind: 'magic_link',
           magicLink,
+          messageId: message.id,
+          subject: message.headers.subject ?? '',
+          from: message.headers.from ?? '',
+          snippet: message.snippet,
+        };
+      }
+      const code = extractCode(full);
+      if (code) {
+        return {
+          found: true,
+          kind: 'code',
+          code,
           messageId: message.id,
           subject: message.headers.subject ?? '',
           from: message.headers.from ?? '',

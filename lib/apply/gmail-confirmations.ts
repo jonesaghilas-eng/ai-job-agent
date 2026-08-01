@@ -1,7 +1,8 @@
 import type { User } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { recordEvent, JobEventType } from '@/lib/events';
-import { runAsOperator, runWithTenant } from '@/lib/tenant';
+import { runAsOperator, setTenant } from '@/lib/tenant';
+
 import { GmailSendError, getGmailMessageSummary, getGmailMessageText, searchGmailMessages } from './gmail';
 import { confirmSubmittedFromExternal } from './submission';
 import { ApplyTaskStatus, refreshApplyRunCounts } from './run';
@@ -46,8 +47,9 @@ async function reportSweepHeartbeat(
   error: string | null,
   details: Record<string, unknown>,
 ) {
+  setTenant(userId);
   const config = runtimeConfig();
-  await runWithTenant(userId, () => upsertHeartbeat(userId, {
+  await upsertHeartbeat(userId, {
     service: 'gmail',
     instanceId: `gmail:${userId}`,
     status,
@@ -56,7 +58,7 @@ async function reportSweepHeartbeat(
     buildSha: config.buildSha,
     configHash: config.configHash,
     details,
-  })).catch(() => {});
+  }).catch(() => {});
 }
 
 const CONFIRMATION_RE =
@@ -74,7 +76,7 @@ function normalize(value: string): string {
     .trim();
 }
 
-function tokens(value: string, min = 4): string[] {
+export function tokens(value: string, min = 4): string[] {
   return [...new Set(normalize(value).replace(LEGAL_SUFFIX_RE, ' ').split(' ').filter((t) => t.length >= min))];
 }
 
@@ -100,23 +102,27 @@ function gmailQuote(value: string): string {
   return `"${value.replace(/"/g, ' ').replace(/\s+/g, ' ').trim()}"`;
 }
 
-function queriesFor(job: CandidateJob): string[] {
+export function queriesFor(job: CandidateJob): string[] {
   const company = companyStem(job.company);
   const titleWords = tokens(job.title, 5).slice(0, 4).join(' ');
   const providers = providerTokens(job);
   const baseAge = 'newer_than:45d';
+  // Unquoted multi-token terms: Gmail treats a sequence as an AND query, which
+  // is more forgiving than an exact quoted phrase (e.g. "Athletic Work Nordic AB"
+  // does not appear literally in every confirmation).
   return [
-    `${gmailQuote(company)} ansökan ${baseAge}`,
-    `${gmailQuote(company)} application ${baseAge}`,
-    titleWords ? `${gmailQuote(titleWords)} ansökan ${baseAge}` : '',
-    titleWords ? `${gmailQuote(titleWords)} application ${baseAge}` : '',
-    ...providers.flatMap((p) => [`${p} ${gmailQuote(company)} ${baseAge}`, `${p} application ${baseAge}`]),
-    `${gmailQuote('tack för din ansökan')} ${gmailQuote(company)} ${baseAge}`,
-    `${gmailQuote('thank you for applying')} ${gmailQuote(company)} ${baseAge}`,
+    `${company} ansökan ${baseAge}`,
+    `${company} application ${baseAge}`,
+    titleWords ? `${titleWords} ansökan ${baseAge}` : '',
+    titleWords ? `${titleWords} application ${baseAge}` : '',
+    ...providers.flatMap((p) => [`${p} ${company} ${baseAge}`, `${p} application ${baseAge}`]),
+    `tack för din ansökan ${company} ${baseAge}`,
+    `thank you for applying ${company} ${baseAge}`,
+    `vi har mottagit din ansökan ${company} ${baseAge}`,
   ].filter(Boolean);
 }
 
-function scoreMessage(job: CandidateJob, message: { headers: Record<string, string>; snippet?: string; text?: string }): GmailConfirmationMatch | null {
+export function scoreMessage(job: CandidateJob, message: { headers: Record<string, string>; snippet?: string; text?: string }): GmailConfirmationMatch | null {
   const subject = message.headers.subject ?? '';
   const from = message.headers.from ?? '';
   const snippet = message.snippet ?? '';
@@ -252,7 +258,7 @@ async function findGmailConfirmationsForJobs(
 }
 
 async function markVerifiedFromGmail(job: CandidateJob, match: GmailConfirmationMatch): Promise<void> {
-  await runWithTenant(job.user_id, async () => {
+  setTenant(job.user_id);
     const externalRef = `gmail-confirmation:${match.messageId}`;
     const existingOwner = await prisma.submissionIntent.findFirst({
       where: { external_ref: externalRef, status: 'VERIFIED', job_key: { not: job.id } },
@@ -314,7 +320,6 @@ async function markVerifiedFromGmail(job: CandidateJob, match: GmailConfirmation
       },
       source: 'gmail-confirmation',
     });
-  });
 }
 
 export async function sweepGmailConfirmations(args: {
@@ -343,6 +348,9 @@ export async function sweepGmailConfirmations(args: {
         user_id: args.userId ?? { not: '' },
         OR: [
           { status: 'SUBMIT_UNVERIFIED' },
+          // Jobs stuck in APPROVED are mid-inbox-verification (e.g. Teamtailor
+          // magic-link). A receipt can arrive later, so keep checking recent ones.
+          { status: 'APPROVED', updated_at: { gte: recentWindow } },
           // Email applications are "sent" once Gmail accepts the message, but the
           // employer/portal receipt can arrive later. Keep sweeping recent email
           // applications so the UI can distinguish "sent" from "employer confirmed".
@@ -406,8 +414,9 @@ export async function sweepGmailConfirmations(args: {
   }
 
   for (const [userId, userJobs] of jobsByUser) {
+    setTenant(userId);
     const user = byUser.get(userId);
-    if (!user || !(await runWithTenant(userId, () => gmailCredentialFor(user)))) {
+    if (!user || !(await gmailCredentialFor(user))) {
       result.checked += userJobs.length;
       result.skippedNoGmail += userJobs.length;
       await reportSweepHeartbeat(userId, 'DEGRADED', false, 'GMAIL_NOT_CONNECTED', { checked: userJobs.length, verified: 0 });

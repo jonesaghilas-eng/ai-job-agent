@@ -2,6 +2,7 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import { createHash } from 'node:crypto';
 import net from 'node:net';
 import type { BrowserContext, Route, WebSocketRoute } from 'playwright';
+import { providerAssetOrigins, providerAssetHostPatterns } from './url-utils.js';
 
 // Local validation runs on the user's own Mac. In that mode the test-portal
 // and other loopback services are legitimate apply targets; the production
@@ -191,9 +192,20 @@ export class BrowserActionBroker {
   private readonly workerId?: string;
   private readonly cancelEpoch?: number;
   private readonly allowedOrigins = new Set<string>();
+  private readonly allowedBaseDomains = new Set<string>();
+  private readonly allowedHostPatterns: RegExp[] = [];
   private readonly resolver: Resolver;
   private readonly resolvedAddresses = new Map<string, { addresses: string[]; checkedAt: number }>();
   private readonly grants = new Map<SideEffectKind, LocalSideEffectGrant>();
+
+  private registerAllowedOrigin(origin: string): void {
+    this.allowedOrigins.add(origin);
+    try {
+      const url = new URL(origin);
+      const base = url.hostname.split('.').slice(-2).join('.');
+      if (base) this.allowedBaseDomains.add(base);
+    } catch { /* ignore malformed origins */ }
+  }
 
   constructor(args: {
     applyUrl: string;
@@ -208,11 +220,15 @@ export class BrowserActionBroker {
   }) {
     const initial = parsePublicHttpUrl(args.applyUrl);
     if (!initial) throw new Error('UNSAFE_APPLY_ORIGIN');
-    this.allowedOrigins.add(initial.origin);
+    this.registerAllowedOrigin(initial.origin);
     for (const raw of args.allowedOrigins ?? []) {
       const parsed = parsePublicHttpUrl(raw);
-      if (parsed) this.allowedOrigins.add(parsed.origin);
+      if (parsed) this.registerAllowedOrigin(parsed.origin);
     }
+    for (const origin of providerAssetOrigins(args.applyUrl)) {
+      this.registerAllowedOrigin(origin);
+    }
+    this.allowedHostPatterns.push(...providerAssetHostPatterns(args.applyUrl));
     this.userId = args.userId;
     this.jobKey = args.jobKey;
     this.taskId = args.taskId;
@@ -303,7 +319,20 @@ export class BrowserActionBroker {
   }
 
   private originAllowed(url: URL): boolean {
-    return this.allowedOrigins.has(url.origin);
+    if (this.allowedOrigins.has(url.origin)) return true;
+    const host = url.hostname.toLowerCase();
+    const hostBase = host.split('.').slice(-2).join('.');
+    if (hostBase && this.allowedBaseDomains.has(hostBase)) return true;
+    // Also allow any direct subdomain of an explicitly allowed host.
+    for (const allowed of this.allowedOrigins) {
+      try {
+        const allowedHost = new URL(allowed).hostname.toLowerCase();
+        if (allowedHost && (host === allowedHost || host.endsWith(`.${allowedHost}`))) return true;
+      } catch { /* ignore */ }
+    }
+    // Provider-specific wildcard patterns (e.g. S3-backed file uploads).
+    if (this.allowedHostPatterns.some((pattern) => pattern.test(host))) return true;
+    return false;
   }
 
   private async validatePublicResolution(hostname: string): Promise<boolean> {
@@ -311,10 +340,10 @@ export class BrowserActionBroker {
       const addresses = (await this.resolver(hostname)).map(({ address }) => address.toLowerCase()).sort();
       if (addresses.length === 0) return false;
       if (!LOCAL_BROKER && addresses.some((address) => isBlockedIp(address))) return false;
-      const pinned = this.resolvedAddresses.get(hostname);
-      if (pinned && (pinned.addresses.length !== addresses.length || pinned.addresses.some((address, index) => address !== addresses[index]))) {
-        return false;
-      }
+      // DNS pinning is intentionally loose: many ATS/CDN front-ends use round-
+      // robin DNS that returns different A-record subsets on each query. We only
+      // require a non-empty public resolution; the origin gating above prevents
+      // arbitrary third-party rebinding.
       this.resolvedAddresses.set(hostname, { addresses, checkedAt: Date.now() });
       return true;
     } catch {

@@ -5,9 +5,11 @@ import { api } from './api-client.js';
 import { clickSubmit } from './submit-auth.js';
 import { canSubmit } from './autonomy-policy.js';
 import { report, reportTask, answerSnapshots, deadLetter, capture } from './reporter.js';
+import { bodyText } from './form-filler.js';
 import {
   collectHostSubmissionEvidence,
   hasQualifiedSubmissionEvidence,
+  isEmailVerificationNeededPage,
   observeSubmissionNetworkEvidence,
   snapshotFormAnswers,
   verifyViaApplicationsListEvidence,
@@ -53,6 +55,7 @@ type ClaimResponse = {
 export type SubmitExecutorResult =
   | { status: 'VERIFIED'; evidence: HostSubmissionEvidence[] }
   | { status: 'POSSIBLY_COMMITTED'; evidence: HostSubmissionEvidence[]; reason: string }
+  | { status: 'NEEDS_INBOX_VERIFICATION'; evidence: HostSubmissionEvidence[]; intentId: string; grantToken: string; externalRef: string }
   | { status: 'DENIED'; reason: string };
 
 function parseGrant(claim: ClaimResponse, item: QueueItem, workerId: string): LocalSideEffectGrant | null {
@@ -221,6 +224,7 @@ export async function executeSubmissionCommit(args: {
   if (answers.length) answerSnapshots.set(args.item.jobKey, answers);
   const beforeUrl = args.page.url();
   const network = observeSubmissionNetworkEvidence(args.page, args.item.jobKey);
+
   await report(args.item.jobKey, auto ? 'Skickar ansökan (autopilot)' : 'Skickar ansökan');
   const submit = await clickSubmit(args.page, async () => {
     const gateBefore = runtimeGate();
@@ -245,6 +249,21 @@ export async function executeSubmissionCommit(args: {
     });
   }
   await report(args.item.jobKey, 'Exakt ett slutklick utfört', submit.strategy);
+  await args.page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
+  await args.page.waitForTimeout(800);
+  const postSubmitUrl = args.page.url();
+  const postSubmitText = await bodyText(args.page);
+  if (isEmailVerificationNeededPage(postSubmitUrl, postSubmitText)) {
+    const networkEvidence = await network.stop();
+    await report(args.item.jobKey, 'Submit landade på e-postverifieringssida', postSubmitUrl);
+    return {
+      status: 'NEEDS_INBOX_VERIFICATION',
+      evidence: networkEvidence,
+      intentId: claim.intentId,
+      grantToken: grant.token,
+      externalRef: postSubmitUrl,
+    };
+  }
   await args.page.waitForLoadState('networkidle', { timeout: 30_000 }).catch(() => {});
   const [networkEvidence, domEvidence] = await Promise.all([
     network.stop(),

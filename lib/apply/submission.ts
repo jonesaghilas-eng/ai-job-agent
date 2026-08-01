@@ -509,7 +509,11 @@ async function insertStrongExternalEvidence(
   `);
 }
 
-async function finalizeVerified(intent: SubmissionIntent, externalRef?: string): Promise<SubmissionIntent> {
+async function finalizeVerified(
+  intent: SubmissionIntent,
+  externalRef?: string,
+  evidence?: SubmissionEvidenceInput[],
+): Promise<SubmissionIntent> {
   if (!isStableExternalReference(externalRef)) {
     throw new Error('A stable non-URL external receipt is required before VERIFIED');
   }
@@ -526,6 +530,9 @@ async function finalizeVerified(intent: SubmissionIntent, externalRef?: string):
     `);
     const grant = grants[0];
     await insertStrongExternalEvidence(tx, intent, externalRef, grant?.id);
+    if (evidence && evidence.length > 0 && grant) {
+      await storeGrantEvidence(tx, intent.user_id, intent.id, grant.id, intent.job_key, evidence);
+    }
     const claimed = await tx.submissionIntent.updateMany({
       where: { id: intent.id, status: { not: 'VERIFIED' } },
       data: {
@@ -1426,6 +1433,7 @@ export async function confirmSubmitted(jobKey: string, externalRef?: string): Pr
 export async function confirmSubmittedFromExternal(
   jobKey: string,
   externalRef?: string,
+  evidence?: SubmissionEvidenceInput[],
   _mode: SubmissionMode = 'BROWSER_ASSISTED',
 ): Promise<SubmissionIntent> {
   void _mode; // retained for source compatibility; external evidence never changes the stored mode
@@ -1435,5 +1443,175 @@ export async function confirmSubmittedFromExternal(
   if (!intent) throw new Error('No pre-existing submission intent to verify');
   if (intent.status === 'VERIFIED') return intent;
   if (!externalRef) throw new Error('Qualifying external evidence is required before VERIFIED');
-  return finalizeVerified(intent, externalRef);
+  return finalizeVerified(intent, externalRef, evidence);
+}
+
+/**
+ * The browser dispatched a final submit and the portal responded with an
+ * email-verification gate (e.g. Teamtailor `.../email_verification_needed`).
+ * The consumed FINAL_SUBMIT grant is kept, but the worker must not wait inside
+ * the 45-second grant window. Park the task as a BLOCKED_HUMAN inbox
+ * verification waitpoint and transition the intent to SUBMIT_UNVERIFIED so the
+ * only possible continuation is a later Gmail-verified `confirmSubmittedFromExternal`.
+ */
+export async function markSubmissionNeedsInboxVerification(args: {
+  jobKey: string;
+  grantToken?: string;
+  intentId?: string;
+  taskId?: string;
+  reason?: string;
+  externalRef?: string;
+}): Promise<{ ok: true; waitpointId: string; applyRunIds: string[] } | { ok: false; reason: string }> {
+  try {
+    return await prisma.$transaction(async (tx) => {
+      const intent = await tx.submissionIntent.findUnique({
+        where: { idempotency_key: submissionKey(args.jobKey) },
+      });
+      if (!intent) return { ok: false, reason: 'no_intent' };
+      if (args.intentId && args.intentId !== intent.id) {
+        return { ok: false, reason: 'intent_mismatch' };
+      }
+
+      const tokenHash = args.grantToken ? sha256(args.grantToken) : '';
+      const grants = tokenHash
+        ? await tx.$queryRaw<GrantRow[]>(Prisma.sql`
+            SELECT * FROM "SideEffectGrant"
+            WHERE "user_id" = ${intent.user_id}
+              AND "intent_id" = ${intent.id}
+              AND "job_key" = ${args.jobKey}
+              AND "token_hash" = ${tokenHash}
+              AND "kind" = 'FINAL_SUBMIT'
+            LIMIT 1
+          `)
+        : [];
+      const grant = grants[0];
+      if (!grant) return { ok: false, reason: 'grant_missing' };
+      if (!['CONSUMED', 'POSSIBLY_COMMITTED', 'VERIFIED'].includes(grant.status)) {
+        return { ok: false, reason: 'grant_not_consumed' };
+      }
+
+      const now = new Date();
+      await tx.submissionIntent.updateMany({
+        where: { id: intent.id, status: { not: 'VERIFIED' } },
+        data: { status: 'SUBMIT_UNVERIFIED', last_error: args.reason ?? 'email_verification_needed' },
+      });
+      await tx.$executeRaw(Prisma.sql`
+        UPDATE "SideEffectGrant"
+        SET "status" = 'POSSIBLY_COMMITTED', "completed_at" = ${now}
+        WHERE "id" = ${grant.id} AND "status" <> 'VERIFIED'
+      `);
+      await tx.$executeRaw(Prisma.sql`
+        UPDATE "SubmitQuotaReservation"
+        SET "status" = 'POSSIBLY_COMMITTED', "committed_at" = ${now}
+        WHERE "id" = ${grant.quota_reservation_id} AND "status" <> 'COMMITTED'
+      `);
+
+      await tx.job.updateMany({
+        where: { id: args.jobKey, user_id: intent.user_id, status: { notIn: ['APPLIED', 'REJECTED', 'DISCARDED'] } },
+        data: { status: 'APPROVED', last_error: args.reason ?? 'email_verification_needed' },
+      });
+      const application = await tx.application.findFirst({
+        where: { user_id: intent.user_id, job_id: args.jobKey },
+        orderBy: { timestamp: 'desc' },
+        select: { id: true },
+      });
+      if (application) {
+        await tx.application.updateMany({
+          where: { id: application.id, status: { not: 'SUBMITTED' } },
+          data: { status: 'SUBMIT_UNVERIFIED' },
+        });
+      }
+
+      const taskWhere = args.taskId
+        ? { id: args.taskId, job_id: args.jobKey, user_id: intent.user_id }
+        : { job_id: args.jobKey, user_id: intent.user_id, status: { notIn: ['SUBMITTED_VERIFIED', 'SKIPPED'] } };
+      const resumeAt = new Date(Date.now() + 10_000);
+      await tx.applyTask.updateMany({
+        where: taskWhere,
+        data: {
+          status: 'QUEUED',
+          phase: 'INBOX_VERIFICATION_FOUND',
+          lease_until: null,
+          worker_id: null,
+          next_attempt_at: resumeAt,
+          last_error: args.reason ?? 'email_verification_needed',
+        },
+      });
+
+      const applyRunIds = await taskRunIds(tx, args.jobKey);
+
+      const verificationLabel = 'Verifieringskod eller magic link från e-post/SMS';
+      const resumeAttemptCount = args.taskId ? 1 : null;
+      const prompt = {
+        summary: 'Ansökan skickades, men portalen kräver e-postverifiering. Workern försöker automatiskt hitta verifieringslänken i Gmail och slutföra ansökan. Om den misslyckas kan du klistra in länken här.',
+        taskId: args.taskId ?? null,
+        attemptCount: resumeAttemptCount,
+        attemptKey: args.taskId ? `${args.taskId}:1` : null,
+        cancelEpoch: null,
+        resumeAttemptCount,
+        resumeAttemptKey: args.taskId ? `${args.taskId}:1` : null,
+        applyUrl: null,
+        filled: [],
+        missing: [{ label: verificationLabel, reason: 'email_verification_needed_after_submit', required: true }],
+      };
+
+      const existing = await tx.waitpoint.findFirst({
+        where: {
+          job_key: args.jobKey,
+          user_id: intent.user_id,
+          kind: WaitpointKind.ANSWER_QUESTION,
+          status: 'OPEN',
+          reason_code: 'EMAIL_VERIFICATION_NEEDED',
+        },
+      });
+
+      let waitpointId: string;
+      if (existing) {
+        waitpointId = existing.id;
+        await tx.waitpoint.update({
+          where: { id: existing.id },
+          data: {
+            prompt: prompt as Prisma.InputJsonValue,
+            expires_at: new Date(Date.now() + 10 * 60 * 1000),
+          },
+        });
+      } else {
+        const wp = await tx.waitpoint.create({
+          data: {
+            job_key: args.jobKey,
+            user_id: intent.user_id,
+            kind: WaitpointKind.ANSWER_QUESTION,
+            prompt: prompt as Prisma.InputJsonValue,
+            status: 'OPEN',
+            expires_at: new Date(Date.now() + 10 * 60 * 1000),
+            reason_code: 'EMAIL_VERIFICATION_NEEDED',
+            scope_type: 'JOB',
+            scope_key: args.jobKey,
+            resource_hash: '',
+          },
+        });
+        waitpointId = wp.id;
+      }
+
+      await tx.jobEvent.create({
+        data: {
+          job_key: args.jobKey,
+          type: JobEventType.WORKER_STEP,
+          payload: {
+            step: 'Pausad för e-postverifiering',
+            reason: args.reason ?? 'email_verification_needed',
+            externalRef: args.externalRef ?? null,
+            waitpointId,
+          },
+          source: 'worker',
+        },
+      });
+
+      return { ok: true, waitpointId, applyRunIds };
+    }, { timeout: 20_000, maxWait: 10_000 });
+  } catch (error) {
+    if (error instanceof Error && error.message === 'no_intent') return { ok: false, reason: 'no_intent' };
+    if (error instanceof Error) return { ok: false, reason: error.message };
+    return { ok: false, reason: 'email_verification_mark_failed' };
+  }
 }

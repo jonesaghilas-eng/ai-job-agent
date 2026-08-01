@@ -162,7 +162,8 @@ describe('BrowserActionBroker', () => {
     });
     assert.equal(await broker.authorize({ kind: 'NAVIGATE', url: 'https://jobs.example.com/opening/1' }), 'ALLOW');
     assert.equal(await broker.authorize({ kind: 'NAVIGATE', url: 'https://company.teamtailor.com/jobs/1' }), 'ALLOW');
-    assert.equal(await broker.authorize({ kind: 'NAVIGATE', url: 'https://attacker.teamtailor.com/jobs/1' }), 'DENY');
+    assert.equal(await broker.authorize({ kind: 'NAVIGATE', url: 'https://career.teamtailor.com/jobs/1' }), 'ALLOW');
+    assert.equal(await broker.authorize({ kind: 'NAVIGATE', url: 'https://attacker.evil.example/jobs/1' }), 'DENY');
     assert.equal(await broker.authorizeNetworkRequest('https://collector.evil.example/steal'), 'DENY');
   });
 

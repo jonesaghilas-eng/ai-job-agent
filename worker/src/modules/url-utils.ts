@@ -25,6 +25,47 @@ export function providerForUrl(url: string): string {
   return 'Generic';
 }
 
+// Known public asset/CDN origins for major ATS providers. These are added to
+// the network allow-list so the provider's scripts, styles, and images can load.
+const PROVIDER_CDN_ORIGINS: Record<string, string[]> = {
+  teamtailor: [
+    'https://assets-aws.teamtailor-cdn.com',
+    'https://images.teamtailor-cdn.com',
+    'https://use.typekit.net',
+    'https://p.typekit.net',
+  ],
+  workday: [
+    'https://cdn.cookielaw.org',
+    'https://www.googletagmanager.com',
+    'https://www.google-analytics.com',
+  ],
+  greenhouse: [
+    'https://cdn.greenhouse.io',
+    'https://assets.greenhouse.io',
+    'https://fonts.googleapis.com',
+    'https://fonts.gstatic.com',
+    'https://www.googletagmanager.com',
+  ],
+};
+
+// Provider-specific host patterns that are not covered by an exact-origin
+// allow-list (e.g. S3-backed file uploads with bucket/region wildcards).
+const PROVIDER_HOST_PATTERNS: Record<string, RegExp[]> = {
+  teamtailor: [/^[^.]+\.s3\.[^.]+\.amazonaws\.com$/i],
+};
+
+/** Return a list of known public CDN origins for the provider of the given URL. */
+export function providerAssetOrigins(applyUrl: string): string[] {
+  const provider = providerForUrl(applyUrl);
+  return PROVIDER_CDN_ORIGINS[provider.toLowerCase()] ?? [];
+}
+
+/** Return a list of known host regex patterns for the provider of the given URL. */
+export function providerAssetHostPatterns(applyUrl: string): RegExp[] {
+  const provider = providerForUrl(applyUrl);
+  return PROVIDER_HOST_PATTERNS[provider.toLowerCase()] ?? [];
+}
+
 // ── URL normalisation ──────────────────────────────────────────────────────
 
 /** Fix known broken locale paths on specific providers. */

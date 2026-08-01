@@ -71,15 +71,6 @@ export async function POST(req: Request) {
   if (body.jobKey && body.jobKey !== task.job_id) {
     return NextResponse.json({ success: false, error: 'TASK_JOB_MISMATCH' }, { status: 409 });
   }
-  if (
-    task.worker_id !== body.workerId
-    || task.attempt_count !== body.attempt
-    || task.cancel_epoch !== body.cancelEpoch
-    || !task.lease_until
-    || task.lease_until.getTime() <= Date.now()
-  ) {
-    return NextResponse.json({ success: false, error: 'STALE_TASK_FENCE' }, { status: 409 });
-  }
 
   const requested = body.status && Object.values(ApplyTaskStatus).includes(body.status as ApplyTaskStatus)
     ? body.status
@@ -96,6 +87,16 @@ export async function POST(req: Request) {
   if (immutable.has(task.status as ApplyTaskStatus)) {
     if (requested === task.status) return NextResponse.json({ success: true, ignored: true });
     return NextResponse.json({ success: false, error: 'TERMINAL_TASK_IMMUTABLE' }, { status: 409 });
+  }
+
+  if (
+    task.worker_id !== body.workerId
+    || task.attempt_count !== body.attempt
+    || task.cancel_epoch !== body.cancelEpoch
+    || !task.lease_until
+    || task.lease_until.getTime() <= Date.now()
+  ) {
+    return NextResponse.json({ success: false, error: 'STALE_TASK_FENCE' }, { status: 409 });
   }
   if (
     task.status === ApplyTaskStatus.SUBMIT_UNVERIFIED

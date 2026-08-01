@@ -96,6 +96,7 @@ import {
 import { acquireBrowserLease, type BrowserLeaseHandle } from './modules/browser-lease.js';
 import { BrowserActionBroker, installNavigationGuard } from './modules/browser-action-broker.js';
 import { executeSubmissionCommit } from './modules/submit-executor.js';
+import { resumeEmailVerification } from './modules/verification.js';
 import { canSubmit } from './modules/autonomy-policy.js';
 import { runtimeGate } from './modules/runtime-gate.js';
 
@@ -504,6 +505,11 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
   const escalate = (args: Omit<Parameters<typeof softEscalate>[0], 'session' | 'runSkyvern'>) =>
     softEscalate({ ...args, session: perJob, runSkyvern: runSkyvernExclusive });
   try {
+    if (item.phase === 'INBOX_VERIFICATION_FOUND' || item.phase === 'MAINTENANCE_INBOX_VERIFICATION_FOUND') {
+      await report(item.jobKey, 'Återupptar e-postverifiering', `fas: ${item.phase}`);
+      await resumeEmailVerification({ item, page, broker: actionBroker, provider: providerForUrl(item.applyUrl) });
+      return;
+    }
     stagehand = await createStagehandClient(perJob, item);
     await reportTask(item, 'BROWSER_RUNNING', 'CHECKING_BROWSER_HEALTH', {
       provider: providerForUrl(item.applyUrl),
@@ -530,6 +536,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
     const targetApplyUrl = normalizeApplyUrl(item.applyUrl);
     const sessionProvider = providerForUrl(item.applyUrl);
     const cookies = await getApplySessionCookies(item.jobKey, item.userId);
+    log.info({ message: `apply session cookies: count=${cookies.length} names=${cookies.map((c) => c.name).join(',')}`, jobKey: item.jobKey });
     if (cookies.length > 0) {
       try {
         await page.context().addCookies(cookies as Parameters<BrowserContext['addCookies']>[0]);
@@ -546,6 +553,13 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
     for (let attempt = 0; attempt <= MAX_RETRIES && !loaded; attempt++) {
       try {
         const response = await page.goto(targetApplyUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+        const status = response?.status() ?? 'none';
+        const finalUrl = page.url();
+        const { bodyLen, cookies } = await page.evaluate(() => ({
+          bodyLen: document.body?.innerHTML?.length ?? 0,
+          cookies: document.cookie,
+        })).catch(() => ({ bodyLen: 0, cookies: '' }));
+        log.info({ message: `page load: status=${status} url=${finalUrl} bodyLen=${bodyLen} cookies=${cookies.slice(0, 200)}`, jobKey: item.jobKey });
         if (response && response.status() >= 500) {
           throw new Error(`server returned ${response.status()}`);
         }
@@ -824,6 +838,43 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
               browserLease.assertActive();
             },
           });
+          if (commit.status === 'NEEDS_INBOX_VERIFICATION') {
+            try {
+              const res = await api<{ success: boolean; waitpointId?: string; error?: string }>('/api/worker/submit-needs-inbox-verification', {
+                method: 'POST',
+                body: JSON.stringify({
+                  jobKey: item.jobKey,
+                  intentId: commit.intentId,
+                  grantToken: commit.grantToken,
+                  taskId: item.applyTaskId,
+                  reason: 'email_verification_needed',
+                  externalRef: commit.externalRef,
+                }),
+              });
+              if (!res.success) throw new Error(res.error ?? 'submit-needs-inbox-verification failed');
+              await report(item.jobKey, 'Pausad för e-postverifiering', res.waitpointId ?? '');
+            } catch (error) {
+              const msg = error instanceof Error ? error.message : String(error);
+              await report(item.jobKey, 'E-postverifieringsövergång misslyckades', msg);
+              await api('/api/worker/unverified-submission', {
+                method: 'POST',
+                body: JSON.stringify({
+                  jobKey: item.jobKey,
+                  intentId: commit.intentId,
+                  grantToken: commit.grantToken,
+                  externalRef: commit.externalRef,
+                  reason: 'email_verification_transition_failed',
+                  evidence: commit.evidence,
+                }),
+              }).catch(() => {});
+              await reportTask(item, 'SUBMIT_UNVERIFIED', 'EMAIL_VERIFICATION_TRANSITION_FAILED', {
+                provider,
+                stageReport,
+                lastError: msg,
+              });
+            }
+            return;
+          }
           if (commit.status === 'DENIED') {
             const needsConsent = /no_commit|consent|auto_disabled|policy/i.test(commit.reason);
             await reportTask(item, needsConsent ? 'BLOCKED_HUMAN' : 'RETRY_SCHEDULED', 'SUBMIT_AUTHORIZATION_DENIED', {
@@ -1129,12 +1180,12 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
       }
 
       let cvUploaded = 0;
-      if (fileHandles.length > 0) {
+      if (fileHandles.length > 0 || (fields.length > 0 && page)) {
         if (await stopIfRuntimePaused('CV_UPLOAD')) return;
         cvUploaded = await uploadCv(item, fileHandles, page, actionBroker).catch(() => 0);
         if (cvUploaded) {
           allFilled.push({ label: `Steg ${step}: CV`, value: 'uppladdat' });
-          await report(item.jobKey, 'Laddade upp CV', `${cvUploaded}/${fileHandles.length} fält`);
+          await report(item.jobKey, 'Laddade upp CV', `${cvUploaded} fil(er)`);
           const cvReady = await stabilizeAfterCvUpload(page, actionBroker);
           await report(
             item.jobKey,
@@ -1344,6 +1395,43 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
             browserLease.assertActive();
           },
         });
+        if (commit.status === 'NEEDS_INBOX_VERIFICATION') {
+          try {
+            const res = await api<{ success: boolean; waitpointId?: string; error?: string }>('/api/worker/submit-needs-inbox-verification', {
+              method: 'POST',
+              body: JSON.stringify({
+                jobKey: item.jobKey,
+                intentId: commit.intentId,
+                grantToken: commit.grantToken,
+                taskId: item.applyTaskId,
+                reason: 'email_verification_needed',
+                externalRef: commit.externalRef,
+              }),
+            });
+            if (!res.success) throw new Error(res.error ?? 'submit-needs-inbox-verification failed');
+            await report(item.jobKey, 'Pausad för e-postverifiering', res.waitpointId ?? '');
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            await report(item.jobKey, 'E-postverifieringsövergång misslyckades', msg);
+            await api('/api/worker/unverified-submission', {
+              method: 'POST',
+              body: JSON.stringify({
+                jobKey: item.jobKey,
+                intentId: commit.intentId,
+                grantToken: commit.grantToken,
+                externalRef: commit.externalRef,
+                reason: 'email_verification_transition_failed',
+                evidence: commit.evidence,
+              }),
+            }).catch(() => {});
+            await reportTask(item, 'SUBMIT_UNVERIFIED', 'EMAIL_VERIFICATION_TRANSITION_FAILED', {
+              provider,
+              stageReport,
+              lastError: msg,
+            });
+          }
+          return;
+        }
         if (commit.status === 'DENIED') {
           const needsConsent = /no_commit|consent|auto_disabled|policy/i.test(commit.reason);
           await reportTask(item, needsConsent ? 'BLOCKED_HUMAN' : 'RETRY_SCHEDULED', 'SUBMIT_AUTHORIZATION_DENIED', {
@@ -1359,6 +1447,14 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
 
       if (hasSubmit) {
         if (formComplete && !mayAutoSubmit) {
+          // DEBUG: capture the filled page so we can inspect why submit is not
+          // dispatching before the user has to click it manually.
+          const html = await page.content().catch(() => '');
+          const text = await page.locator('body').innerText({ timeout: 3000 }).catch(() => '');
+          const fs = await import('node:fs');
+          fs.writeFileSync('/tmp/g8-parked.html', html);
+          fs.writeFileSync('/tmp/g8-parked.txt', text);
+          log.info({ message: `parked for confirm submit — captured to /tmp/g8-parked.html (${html.length} chars) and .txt (${text.length} chars)`, jobKey: item.jobKey });
           // The form is fully filled but the user has not (yet) confirmed submit.
           // Park as BLOCKED_HUMAN so the waitpoint resolution re-queues the task
           // and the next run can resume from the already-completed fill.
