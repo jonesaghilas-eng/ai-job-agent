@@ -46,10 +46,11 @@ describe('css-escape', () => {
       assert.equal(cssEscapeAttributeValue('a\\"b'), 'a\\\\\\"b');
     });
 
-    it('escapes line breaks', () => {
-      assert.equal(cssEscapeAttributeValue('a\nb'), 'a\\\nb');
-      assert.equal(cssEscapeAttributeValue('a\rb'), 'a\\\rb');
-      assert.equal(cssEscapeAttributeValue('a\n\rb'), 'a\\\n\\\rb');
+    it('escapes line breaks as CSS hex escapes with a trailing space', () => {
+      assert.equal(cssEscapeAttributeValue('a\nb'), 'a\\a b');
+      assert.equal(cssEscapeAttributeValue('a\rb'), 'a\\d b');
+      assert.equal(cssEscapeAttributeValue('a\n\rb'), 'a\\a \\d b');
+      assert.equal(cssEscapeAttributeValue('a\fb'), 'a\\c b');
     });
 
     it('leaves ordinary values unchanged', () => {

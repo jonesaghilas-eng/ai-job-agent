@@ -71,7 +71,7 @@ export function cssEscapeAttributeValue(value: string): string {
   return value
     .replace(/\\/g, '\\\\')
     .replace(/"/g, '\\"')
-    .replace(/\n/g, '\\\n')
-    .replace(/\r/g, '\\\r')
-    .replace(/\f/g, '\\\f');
+    .replace(/\n/g, '\\a ')
+    .replace(/\r/g, '\\d ')
+    .replace(/\f/g, '\\c ');
 }
