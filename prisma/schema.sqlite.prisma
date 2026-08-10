@@ -413,6 +413,7 @@ model ApplyTask {
   worker_id           String?
   live_view_url       String?
   browser_session_id  String?
+  prepare_only        Boolean   @default(false)
   stage_report        Json?
   last_error          String?
   created_at          DateTime  @default(now())

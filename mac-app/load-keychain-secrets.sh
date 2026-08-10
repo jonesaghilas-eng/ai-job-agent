@@ -36,7 +36,11 @@ for secret_name in "${NEXUS_SECRET_NAMES[@]}"; do
   if [ "${NEXUS_DESKTOP_RUNTIME:-false}" != "true" ] && [ -n "${!secret_name:-}" ]; then
     continue
   fi
-  secret_value="$(/usr/bin/security find-generic-password -s "$NEXUS_KEYCHAIN_SERVICE" -a "$secret_name" -w "${KEYCHAIN_ARGS[@]}" 2>/dev/null || true)"
+  if [ -n "${NEXUS_KEYCHAIN_PATH:-}" ]; then
+    secret_value="$(/usr/bin/security find-generic-password -s "$NEXUS_KEYCHAIN_SERVICE" -a "$secret_name" -w "$NEXUS_KEYCHAIN_PATH" 2>/dev/null || true)"
+  else
+    secret_value="$(/usr/bin/security find-generic-password -s "$NEXUS_KEYCHAIN_SERVICE" -a "$secret_name" -w 2>/dev/null || true)"
+  fi
   if [ -n "$secret_value" ]; then
     # Capability keys are stored in Keychain as base64 to avoid multi-line
     # values that `security` would otherwise return as a hex dump. Decode them

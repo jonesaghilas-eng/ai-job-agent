@@ -77,6 +77,7 @@ export interface QueueItem {
   title: string;
   company: string;
   contextId?: string | null;
+  prepareOnly?: boolean;
   autoSubmit?: boolean;
   readyToSubmit?: boolean;
   browserHealth?: BrowserHealth[];

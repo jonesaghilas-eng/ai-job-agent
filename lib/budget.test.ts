@@ -315,9 +315,10 @@ describe('model-call dispatch lifecycle', () => {
 
     await recordModelDispatch({ reservationId: 'res-1' });
 
-    const updateCalls = (mock._calls['modelCallAttempt.update'] ?? []) as { where: { id: string }; data: Record<string, unknown> }[];
+    const updateCalls = (mock._calls['modelCallAttempt.updateMany'] ?? []) as { where: { id: string; status: { in: string[] } }; data: Record<string, unknown> }[];
     assert.equal(updateCalls.length, 1);
     assert.equal(updateCalls[0].where.id, 'att-1');
+    assert.ok(updateCalls[0].where.status.in.includes('NOT_DISPATCHED'), 'dispatch update must CAS on non-terminal status');
     assert.equal(updateCalls[0].data.status, 'DISPATCHED');
     assert.ok(updateCalls[0].data.dispatched_at instanceof Date);
   });
@@ -347,8 +348,10 @@ describe('model-call dispatch lifecycle', () => {
     assert.equal(runCostCalls.length, 1);
     assert.equal(runCostCalls[0].data.usd, 0.0001);
 
-    const attemptUpdates = (mock._calls['modelCallAttempt.updateMany'] ?? []) as { data: Record<string, unknown> }[];
+    const attemptUpdates = (mock._calls['modelCallAttempt.updateMany'] ?? []) as { where: { id: string; status: { in: string[] } }; data: Record<string, unknown> }[];
     assert.equal(attemptUpdates.length, 1);
+    assert.equal(attemptUpdates[0].where.id, 'att-1');
+    assert.ok(attemptUpdates[0].where.status.in.includes('DISPATCHED'), 'reconcile must CAS on the exact attempt id and non-terminal status');
     assert.equal(attemptUpdates[0].data.status, 'SETTLED');
     assert.equal(attemptUpdates[0].data.actual_usd, 0.0001);
   });
@@ -365,9 +368,10 @@ describe('model-call dispatch lifecycle', () => {
     assert.equal(result.status, 'RELEASED');
     assert.equal(result.hold, false);
 
-    const attemptUpdates = (mock._calls['modelCallAttempt.updateMany'] ?? []) as { data: Record<string, unknown> }[];
+    const attemptUpdates = (mock._calls['modelCallAttempt.updateMany'] ?? []) as { where: { id: string; status: { in: string[] } | string }; data: Record<string, unknown> }[];
     assert.equal(attemptUpdates.length, 2); // markModelOutcomeUnknown + releaseBudget
     const firstAttemptUpdate = attemptUpdates.find((u) => u.data.error_code === 'MODEL_REQUEST_POLICY_DENIED') ?? attemptUpdates[0];
+    assert.equal(firstAttemptUpdate.where.id, 'att-1');
     assert.equal(firstAttemptUpdate.data.actual_usd, 0);
 
     const reservationUpdates = (mock._calls['budgetReservation.updateMany'] ?? []) as { data: Record<string, unknown> }[];
@@ -395,9 +399,11 @@ describe('model-call dispatch lifecycle', () => {
     assert.ok(expiresAt.getTime() < oneYear, 'OUTCOME_UNKNOWN hold must not be 365 days');
     assert.ok(expiresAt.getTime() > oneHour, 'OUTCOME_UNKNOWN hold should be at least a few hours');
 
-    const attemptUpdates = (mock._calls['modelCallAttempt.updateMany'] ?? []) as { data: Record<string, unknown> }[];
+    const attemptUpdates = (mock._calls['modelCallAttempt.updateMany'] ?? []) as { where: { id: string; status: { in: string[] } }; data: Record<string, unknown> }[];
     const outcomeUpdate = attemptUpdates.find((u) => u.data.status === 'OUTCOME_UNKNOWN');
     assert.ok(outcomeUpdate);
+    assert.equal(outcomeUpdate!.where.id, 'att-1');
+    assert.ok(outcomeUpdate!.where.status.in.includes('DISPATCHED'), 'OUTCOME_UNKNOWN update must CAS on the exact dispatched attempt');
     assert.equal(outcomeUpdate!.data.error_code, 'MODEL_PROVIDER_RESULT_UNKNOWN');
   });
 

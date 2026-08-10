@@ -216,7 +216,8 @@ export async function createApplyRun(args: {
   const skipped = jobs.filter((job) => !browserJobs.some((b) => b.id === job.id) && !emailJobs.some((e) => e.id === job.id));
 
   const prefs = parsePreferences(args.user.preferences_json);
-  const autoSubmit = prefs.auto_submit === true;
+  const prepareOnly = args.mode === 'PREPARE_ONLY';
+  const autoSubmit = !prepareOnly && prefs.auto_submit === true;
 
   const transactionResult = await prisma.$transaction(async (tx) => {
     const created = await tx.applyRun.create({
@@ -232,6 +233,7 @@ export async function createApplyRun(args: {
           emailJobs: emailJobs.length,
           skipped: skipped.length,
           autoSubmit,
+          prepareOnly,
         }),
       },
     });
@@ -255,6 +257,7 @@ export async function createApplyRun(args: {
           status: ApplyTaskStatus.QUEUED,
           phase: 'QUEUED',
           provider: providerForApplyUrl(applyUrl),
+          prepare_only: prepareOnly,
           next_attempt_at: new Date(),
           stage_report: {
             jobTitle: job.title,

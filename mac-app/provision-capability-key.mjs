@@ -19,6 +19,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { generateKeyPairSync, createPublicKey } from 'node:crypto';
 import { promisify } from 'node:util';
+import { pathToFileURL } from 'node:url';
 
 const execFileAsync = promisify(execFile);
 
@@ -27,7 +28,7 @@ const PRIVATE_ACCOUNT = 'NEXUS_CAPABILITY_PRIVATE_KEY';
 const PUBLIC_ACCOUNT = 'NEXUS_CAPABILITY_PUBLIC_KEY';
 const KEYCHAIN = process.env.NEXUS_KEYCHAIN_PATH || undefined;
 
-function keychainArgs(base) {
+export function keychainArgs(base) {
   const args = [...base];
   if (KEYCHAIN) args.push(KEYCHAIN);
   return args;
@@ -45,20 +46,39 @@ async function readKeychain(account) {
   }
 }
 
-async function writeKeychain(account, value) {
-  const args = keychainArgs([
-    'add-generic-password', '-U', '-s', SERVICE, '-a', account, '-w', value,
-  ]);
-  const child = spawn('/usr/bin/security', args, { stdio: 'pipe' });
+function shellQuote(value) {
+  if (/^[A-Za-z0-9_.\-:/=+]+$/.test(value)) return value;
+  return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+export async function writeKeychain(account, value, options = {}) {
+  // Never pass the secret on the security(1) command line. Run security in
+  // interactive mode (-i) and send the full command, including the password,
+  // over stdin. The password is not visible in the security process argv.
+  const command = [
+    'add-generic-password',
+    '-U',
+    '-s',
+    shellQuote(SERVICE),
+    '-a',
+    shellQuote(account),
+    '-w',
+    shellQuote(value),
+    ...(KEYCHAIN ? [shellQuote(KEYCHAIN)] : []),
+  ].join(' ');
+  const spawnFn = options.spawn ?? spawn;
+  const child = spawnFn('/usr/bin/security', ['-i'], { stdio: 'pipe' });
   return new Promise((resolve, reject) => {
+    let stdout = '';
     let stderr = '';
+    child.stdout?.on('data', (chunk) => { stdout += chunk; });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     child.on('error', (err) => reject(err));
     child.on('close', (code) => {
-      if (code === 0) resolve();
+      if (code === 0) resolve(stdout);
       else reject(new Error(`security add-generic-password failed for ${account}: ${stderr.trim()}`));
     });
-    child.stdin.write(value);
+    child.stdin.write(`${command}\n`);
     child.stdin.end();
   });
 }
@@ -97,7 +117,7 @@ function generateKeyPair() {
   };
 }
 
-async function main() {
+export async function main() {
   if (process.platform !== 'darwin') {
     // Non-macOS environments cannot use the real Keychain. The caller must
     // inject NEXUS_CAPABILITY_PRIVATE_KEY/PUBLIC_KEY from the environment.
@@ -133,7 +153,9 @@ async function main() {
   process.stdout.write('capability keys provisioned\n');
 }
 
-main().catch((err) => {
-  process.stderr.write(`provision-capability-key failed: ${err instanceof Error ? err.message : String(err)}\n`);
-  process.exit(1);
-});
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  main().catch((err) => {
+    process.stderr.write(`provision-capability-key failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    process.exit(1);
+  });
+}

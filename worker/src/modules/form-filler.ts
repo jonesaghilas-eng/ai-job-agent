@@ -12,6 +12,7 @@ import { findAction } from './form-extractor.js';
 import type { QueueItem, RawField, FieldAnswer, FilledField, MissingField } from './types.js';
 import type { BrowserActionBroker, ProposedBrowserAction } from './browser-action-broker.js';
 import { logger } from './logger.js';
+import { cssEscapeIdentifier } from './css-escape.js';
 const log = logger('form-filler');
 
 type RadioPickResult = {
@@ -412,7 +413,7 @@ export async function reconcileRadiosAndConsent(page: Page, entries: FilledField
   // Verify the final DOM state for the reconciled controls.
   for (const { domName, domId, value, name } of payload) {
     const selector = domId
-      ? ('#' + CSS.escape(domId))
+      ? ('#' + cssEscapeIdentifier(domId))
       : domName
         ? ('input[name="' + domName.replace(/"/g, '\\"') + '"]')
         : '';

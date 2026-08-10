@@ -1,4 +1,5 @@
 import { prisma } from './db';
+import { Prisma } from '@prisma/client';
 import { logger } from './logger';
 import { randomUUID } from 'node:crypto';
 import { getAutonomyPolicy } from './autonomy/policy';
@@ -453,16 +454,22 @@ export async function reconcileBudgetAmount(
         reconciled_at: new Date(),
       },
     });
-    await tx.modelCallAttempt.updateMany({
-      where: { reservation_id: reservation.id, status: { in: ['NOT_DISPATCHED', 'DISPATCHED', 'OUTCOME_UNKNOWN', 'RESERVED', 'UNKNOWN_COST'] } },
-      data: {
-        status: 'SETTLED',
-        actual_usd: cost.usd,
-        input_tokens: cost.input,
-        output_tokens: cost.output,
-        reconciled_at: new Date(),
-      },
+    const attempt = await tx.modelCallAttempt.findFirst({
+      where: { reservation_id: reservation.id, status: { in: MUTABLE_MODEL_CALL_STATUSES } },
+      orderBy: { created_at: 'desc' },
     });
+    if (attempt) {
+      await tx.modelCallAttempt.updateMany({
+        where: { id: attempt.id, status: { in: MUTABLE_MODEL_CALL_STATUSES } },
+        data: {
+          status: 'SETTLED',
+          actual_usd: cost.usd,
+          input_tokens: cost.input,
+          output_tokens: cost.output,
+          reconciled_at: new Date(),
+        },
+      });
+    }
     return cost;
   }, { timeout: 10_000, maxWait: 5_000 });
 }
@@ -479,8 +486,8 @@ export async function recordModelDispatch(args: { reservationId: string }) {
       orderBy: { created_at: 'desc' },
     });
     if (existing) {
-      await tx.modelCallAttempt.update({
-        where: { id: existing.id },
+      await tx.modelCallAttempt.updateMany({
+        where: { id: existing.id, status: { in: MUTABLE_MODEL_CALL_STATUSES } },
         data: { status: 'DISPATCHED', dispatched_at: new Date() },
       });
     } else {
@@ -506,6 +513,10 @@ export const DISPATCH_STATUSES = ['NOT_DISPATCHED', 'DISPATCHED', 'SETTLED', 'OU
 export type DispatchStatus = (typeof DISPATCH_STATUSES)[number];
 export const PRE_DISPATCH_STATUSES = new Set<string>(['NOT_DISPATCHED']);
 export const DISPATCHED_OR_UNKNOWN_STATUSES = new Set<string>(['DISPATCHED', 'OUTCOME_UNKNOWN', 'UNKNOWN_COST']);
+
+// ModelCallAttempt statuses that are safe to mutate. Never overwrite terminal
+// (SETTLED, BLOCKED, RELEASED, RECONCILED) or legacy RESERVED attempts.
+const MUTABLE_MODEL_CALL_STATUSES: string[] = ['NOT_DISPATCHED', 'DISPATCHED', 'OUTCOME_UNKNOWN', 'UNKNOWN_COST'];
 
 // How long an OUTCOME_UNKNOWN reservation is held before it can be released
 // without operator reconciliation. Old local-denial reservations that were
@@ -538,7 +549,7 @@ export async function markModelOutcomeUnknown(reservationId: string, error: unkn
     // zero actual cost. Never create an UNKNOWN_COST or RunCost row.
     await prisma.$transaction([
       prisma.modelCallAttempt.updateMany({
-        where: { reservation_id: reservationId },
+        where: { id: attempt.id, status: 'NOT_DISPATCHED' },
         data: { actual_usd: 0, error_code: errorCode },
       }),
       prisma.budgetReservation.updateMany({
@@ -558,7 +569,7 @@ export async function markModelOutcomeUnknown(reservationId: string, error: unkn
         data: { expires_at: holdUntil },
       }),
       prisma.modelCallAttempt.updateMany({
-        where: { reservation_id: reservationId },
+        where: { id: attempt.id, status: { in: Array.from(DISPATCHED_OR_UNKNOWN_STATUSES) } },
         data: { status: 'OUTCOME_UNKNOWN', error_code: errorCode },
       }),
     ]);
@@ -598,16 +609,21 @@ export async function releaseBudget(reservationId: string) {
     return false;
   }
 
-  await prisma.$transaction([
+  const updates: Prisma.PrismaPromise<Prisma.BatchPayload>[] = [
     prisma.budgetReservation.updateMany({
       where: { id: reservationId, status: 'RESERVED' },
       data: { status: 'RELEASED' },
     }),
-    prisma.modelCallAttempt.updateMany({
-      where: { reservation_id: reservationId, status: 'NOT_DISPATCHED' },
-      data: { actual_usd: 0 },
-    }),
-  ]);
+  ];
+  if (attempt?.status === 'NOT_DISPATCHED') {
+    updates.push(
+      prisma.modelCallAttempt.updateMany({
+        where: { id: attempt.id, status: 'NOT_DISPATCHED' },
+        data: { actual_usd: 0 },
+      }),
+    );
+  }
+  await prisma.$transaction(updates);
   return true;
 }
 

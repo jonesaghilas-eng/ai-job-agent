@@ -1,11 +1,11 @@
 /**
  * G6 — Real ATS portal prepare-only validation.
  *
- * Creates a single ApplyRun pointing at a real job application URL, spawns a
- * local worker with model engines disabled, and waits for the worker to park at
- * a waitpoint (CONFIRM_SUBMIT, CAPTCHA_HANDOFF, MISSING_VERIFIED_FACT, etc.).
- * Because the test user's `auto_submit` preference is false, the worker does
- * NOT click the final submit button.
+ * Creates a single PREPARE_ONLY ApplyRun pointing at a real job application
+ * URL, spawns a local worker with model engines disabled, and waits for the
+ * worker to park at a waitpoint (CONFIRM_SUBMIT, CAPTCHA_HANDOFF,
+ * MISSING_VERIFIED_FACT, etc.). The run is marked prepare-only, so the worker
+ * MUST NOT click the final submit button regardless of environment variables.
  *
  * Run with an explicit URL:
  *   REAL_JOB_URL=https://job-boards.greenhouse.io/... NEXUS_ALLOW_REAL_PORTAL_PREP=true npx tsx scripts/run-real-portal-prep.ts
@@ -143,7 +143,7 @@ async function main() {
         status: 'NEW',
       },
     });
-    const result = await createApplyRun({ user, jobIds: [job.id], mode: 'FULL_AUTOPILOT' });
+    const result = await createApplyRun({ user, jobIds: [job.id], mode: 'PREPARE_ONLY' });
     const task = result.run.tasks[0];
     if (!task) throw new Error('No apply task created');
     return { jobId: job.id, runId: result.run.id, taskId: task.id };

@@ -2,8 +2,9 @@ process.env.STAGEHAND_ENABLED = 'true';
 process.env.STAGEHAND_PILOT = 'true';
 process.env.STAGEHAND_PILOT_VERSION = '2025-1';
 
-import { describe, it, beforeEach } from 'node:test';
+import { describe, it, beforeEach, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 import type { Page, Locator, ElementHandle } from 'playwright';
 import { executeStagehandFallback } from './stagehand.js';
 import { BrowserActionBroker, type ProposedBrowserAction } from './browser-action-broker.js';
@@ -157,6 +158,23 @@ function makeStagehand(actions: StagehandObserveResult[]): StagehandClient {
 
 describe('executeStagehandFallback', () => {
   let broker: RecordingBroker;
+  let savedPrivate: string | undefined;
+  let savedPublic: string | undefined;
+
+  before(() => {
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    savedPrivate = process.env.NEXUS_CAPABILITY_PRIVATE_KEY;
+    savedPublic = process.env.NEXUS_CAPABILITY_PUBLIC_KEY;
+    process.env.NEXUS_CAPABILITY_PRIVATE_KEY = privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
+    process.env.NEXUS_CAPABILITY_PUBLIC_KEY = publicKey.export({ type: 'spki', format: 'pem' }) as string;
+  });
+
+  after(() => {
+    if (savedPrivate === undefined) delete process.env.NEXUS_CAPABILITY_PRIVATE_KEY;
+    else process.env.NEXUS_CAPABILITY_PRIVATE_KEY = savedPrivate;
+    if (savedPublic === undefined) delete process.env.NEXUS_CAPABILITY_PUBLIC_KEY;
+    else process.env.NEXUS_CAPABILITY_PUBLIC_KEY = savedPublic;
+  });
 
   beforeEach(() => {
     broker = new RecordingBroker({
@@ -316,7 +334,7 @@ describe('executeStagehandFallback', () => {
     assert.equal(auth?.url, 'https://example.com/next');
   });
 
-  it('redacts credential values in the filled audit trail', async () => {
+  it('rejects HOST_HANDLED fills and leaves them for the host executors', async () => {
     const page = new MockPage();
     const actions: StagehandObserveResult[] = [
       { selector: '#password', method: 'fill', description: 'Password', arguments: ['%portalCredential%'] },
@@ -336,9 +354,12 @@ describe('executeStagehandFallback', () => {
       purpose: 'fill_missing',
     });
 
-    assert.equal(result.filled.length, 1);
-    assert.equal(result.filled[0]?.value, '[REDACTED]');
-    const fillCall = loc.calls.find((c) => c.method === 'fill');
-    assert.equal(fillCall?.args[0], 'secret123');
+    // Stagehand is prepare-only; HOST_HANDLED is reserved for the dedicated host
+    // executors, so the fill must not be executed here.
+    assert.equal(result.filled.length, 0);
+    assert.equal(loc.calls.some((c) => c.method === 'fill'), false);
+    const auth = broker.calls.find((c) => c.kind === 'FILL');
+    assert.ok(auth);
+    assert.equal(auth?.valueRef, 'CredentialRef(portal.account.password)');
   });
 });

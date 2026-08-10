@@ -21,14 +21,13 @@ export function openRouterKeychainRef(userId: string): string {
 }
 
 export async function getTenantOpenRouterKeyRef(userId: string): Promise<string | null> {
-  // Tests and isolated runs can bypass the Keychain with a single-tenant key.
-  if (process.env.NEXUS_TEST_OPENROUTER_API_KEY) {
+  // The single-tenant test fallback is allowed only in explicitly isolated
+  // runtime mode. It must never be active in production or regular dev.
+  if (process.env.NEXUS_ISOLATED_RUNTIME === 'true' && process.env.NEXUS_TEST_OPENROUTER_API_KEY) {
     return process.env.NEXUS_TEST_OPENROUTER_API_KEY;
   }
   const ref = await readKeychainSecret(OPENROUTER_KEYCHAIN_SERVICE, openRouterKeychainAccount(userId));
   if (ref) return ref;
-  // Local/dev mode may use the legacy non-tenant env key.
-  if (process.env.OPENROUTER_API_KEY) return process.env.OPENROUTER_API_KEY;
   return null;
 }
 

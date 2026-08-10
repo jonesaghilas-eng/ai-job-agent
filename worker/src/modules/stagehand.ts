@@ -26,6 +26,7 @@ import { BrowserActionBroker, type ProposedBrowserAction } from './browser-actio
 import { uploadCv } from './cv-handler.js';
 import { splitName } from './form-filler.js';
 import { stagehandEngineEnabled } from './pilot-gate.js';
+import { cssEscapeAttributeValue } from './css-escape.js';
 
 const log = logger('stagehand');
 
@@ -51,9 +52,10 @@ const STAGEHAND_OWNED_DEADLINE_MS = Number(process.env.STAGEHAND_OWNED_DEADLINE_
 const STAGEHAND_PREPARE_DEADLINE_MS = Number(process.env.STAGEHAND_PREPARE_DEADLINE_MS ?? '60000');
 const STAGEHAND_ABORT_GRACE_MS = Number(process.env.STAGEHAND_ABORT_GRACE_MS ?? '5000');
 // Executing Stagehand proposals is a Tier 3, host-gated operation. Only these
-// purposes may apply host-side mutations; find_form/submit/repair remain
-// read-only even when Stagehand is enabled.
-const STAGEHAND_EXECUTE_FALLBACK = process.env.STAGEHAND_EXECUTE_FALLBACK !== 'false';
+// Stagehand is prepare-only by default. The execute fallback is opt-in via an
+// explicit env flag and is never enabled in production; the Nexus host broker
+// and dedicated executors perform all allowed browser mutations.
+const STAGEHAND_EXECUTE_FALLBACK = process.env.STAGEHAND_EXECUTE_FALLBACK === 'true';
 const STAGEHAND_EXECUTABLE_PURPOSES = new Set<StagehandPurpose>(['fill_missing', 'advance', 'prepare_form']);
 const STAGEHAND_MAX_HOST_ACTIONS = Math.min(12, Math.max(1, Number(process.env.STAGEHAND_MAX_HOST_ACTIONS ?? '8')));
 
@@ -981,9 +983,9 @@ export async function executeStagehandFallback(args: {
         valueRef,
       });
 
-      const hostMayResolveSensitive = authorization === 'HOST_HANDLED'
-        && (sourceKind === 'HOST_CREDENTIAL' || sourceKind === 'TASK_TRANSIENT' || sourceKind === 'VERIFIED_FACT');
-      if (authorization !== 'ALLOW' && !hostMayResolveSensitive) {
+      // Stagehand is prepare-only. Only an explicit ALLOW from the host broker
+      // may execute a fill; HOST_HANDLED is reserved for the host executors.
+      if (authorization !== 'ALLOW') {
         log.warn({ message: 'Stagehand fill proposal denied by broker', jobKey: item.jobKey, metadata: { description: safeStagehandActionDescription(description) } });
         continue;
       }
@@ -1012,8 +1014,8 @@ export async function executeStagehandFallback(args: {
         // Best-effort: locate the option inside the same group with the matching value/label.
         const groupName = await loc.evaluate((el) => (el as HTMLInputElement).name).catch(() => '');
         const optionSelector = groupName
-          ? `input[type="radio"][name="${CSS.escape(groupName)}"][value="${CSS.escape(value)}"]`
-          : `${selector}[value="${CSS.escape(value)}"]`;
+          ? `input[type="radio"][name="${cssEscapeAttributeValue(groupName)}"][value="${cssEscapeAttributeValue(value)}"]`
+          : `${selector}[value="${cssEscapeAttributeValue(value)}"]`;
         const option = page.locator(optionSelector).first();
         if ((await option.count().catch(() => 0)) > 0) {
           await option.click({ timeout: 5000 });

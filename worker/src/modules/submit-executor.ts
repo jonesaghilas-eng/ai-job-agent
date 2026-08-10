@@ -162,6 +162,10 @@ export async function executeSubmissionCommit(args: {
   workerId: string;
   assertAuthority?: () => void | Promise<void>;
 }): Promise<SubmitExecutorResult> {
+  if (args.item.prepareOnly) {
+    await report(args.item.jobKey, 'Submit stoppades: prepare-only', 'prepare_only');
+    return { status: 'DENIED', reason: 'prepare_only' };
+  }
   const leaseExpiresAt = Date.parse(String(args.item.browserLeaseUntil ?? ''));
   if (
     !args.item.browserLeaseId

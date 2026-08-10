@@ -419,9 +419,10 @@ export async function GET(req: Request) {
   ]);
   const applyRuns = await prisma.applyRun.findMany({
     where: { id: { in: [...new Set(claimed.map((task) => task.apply_run_id))] } },
-    select: { id: true, autopilot_run_id: true },
+    select: { id: true, autopilot_run_id: true, mode: true },
   });
   const autopilotRunByApplyRun = new Map(applyRuns.map((run) => [run.id, run.autopilot_run_id]));
+  const prepareOnlyByApplyRun = new Map(applyRuns.map((run) => [run.id, run.mode === 'PREPARE_ONLY']));
   const claimedTaskByJob = new Map(claimed.map((task) => [task.job_id, task]));
   const confirmed = new Set(
     confirmedSubmit
@@ -726,8 +727,9 @@ export async function GET(req: Request) {
         prefs?.applyAccount.email &&
         portalCredentials.email.toLowerCase() === prefs.applyAccount.email.toLowerCase(),
       );
-      const autoSubmit = prefs?.autoSubmit ?? false;
-      const readyToSubmit = confirmed.has(job.id) || autoSubmit;
+      const prepareOnly = Boolean(prepareOnlyByApplyRun.get(task.apply_run_id)) || Boolean(task.prepare_only);
+      const autoSubmit = !prepareOnly && (prefs?.autoSubmit ?? false);
+      const readyToSubmit = !prepareOnly && (confirmed.has(job.id) || autoSubmit);
       // Inbox verification resume takes precedence over submit confirmations.
       // If the user confirmed submit after a pause, keep the resume marker so the
       // worker can skip re-mapping already-filled fields.
@@ -765,6 +767,7 @@ export async function GET(req: Request) {
         title: job.title,
         company: job.company,
         contextId: prefs?.contextId ?? null,
+        prepareOnly,
         autoSubmit,
         readyToSubmit,
         browserHealth: prefs?.browserHealth ?? [],

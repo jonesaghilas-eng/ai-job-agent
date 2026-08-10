@@ -45,6 +45,22 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
+describe('FINAL_SUBMIT prepare-only gate', () => {
+  it('denies the final submit before any network call when prepareOnly is set', async () => {
+    const result = await executeSubmissionCommit({
+      broker,
+      item: queueItem({ prepareOnly: true }),
+      page,
+      provider: 'Generic',
+      stageReport: [],
+      workerId: 'worker-1',
+    });
+
+    assert.deepEqual(result, { status: 'DENIED', reason: 'prepare_only' });
+    assert.equal(requestBodies.length, 0);
+  });
+});
+
 describe('FINAL_SUBMIT browser fence binding', () => {
   it('sends the live lease identity, rotating token and generation to claim-submit', async () => {
     const result = await executeSubmissionCommit({
