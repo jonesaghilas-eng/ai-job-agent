@@ -67,7 +67,7 @@ describe('Skyvern model gateway', () => {
         headers: { Authorization: `Bearer ${gateway.authToken}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ messages: [{ role: 'user', content: 'A third call must never reach OpenRouter.' }] }),
       });
-      assert.equal(third.status, 502);
+      assert.equal(third.status, 402);
       assert.equal(upstreamCalls.length, 2);
 
       const unauthorized = await originalFetch(`${gateway.url}/chat/completions`, {

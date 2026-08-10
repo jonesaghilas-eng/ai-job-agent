@@ -103,6 +103,15 @@ export interface QueueItem {
   factHash?: string;
   policyHash?: string;
   documentHash?: string | null;
+  /** Capability identity supplied by the trusted control plane. */
+  releaseId?: string;
+  consentVersion?: string;
+  /** Signed initial engine capabilities from the task claim (task-scoped, no lease). */
+  stagehandCapability?: string;
+  skyvernCapability?: string;
+  /** Motor handoff capabilities bound to the current browser lease (short-lived). */
+  stagehandMotorCapability?: string;
+  skyvernMotorCapability?: string;
 }
 
 // ── Form fields ────────────────────────────────────────────────────────────
@@ -139,6 +148,10 @@ export interface FilledField {
   sourceKind?: FieldAnswer['sourceKind'];
   sourceId?: string;
   canonicalKey?: string;
+  /** Original DOM name (e.g. radio group name or hidden input name) captured at fill time. */
+  domName?: string;
+  /** Original DOM id, when available, for reconciliation after page re-renders. */
+  domId?: string;
 }
 
 export interface MissingField {
@@ -218,11 +231,21 @@ export type StagehandObserveResult = {
   arguments?: string[];
 };
 
+export type StagehandAction = StagehandObserveResult;
+
 export type StagehandClient = {
   init: () => Promise<void>;
   close: (opts?: { force?: boolean }) => Promise<void>;
   connectURL?: () => string;
   nexusRuntime?: 'local';
+  observe: (
+    instruction?: string,
+    options?: { page?: unknown; variables?: Record<string, { value?: string; description?: string }>; timeout?: number },
+  ) => Promise<StagehandObserveResult[]>;
+  act: (
+    instructionOrAction: string | StagehandAction,
+    options?: { page?: unknown; variables?: Record<string, { value?: string; description?: string }>; timeout?: number },
+  ) => Promise<{ success: boolean; message: string; actionDescription: string; actions: StagehandAction[] }>;
   agent: (opts?: Record<string, unknown>) => {
     execute: (opts: Record<string, unknown>) => Promise<{
       success?: boolean;

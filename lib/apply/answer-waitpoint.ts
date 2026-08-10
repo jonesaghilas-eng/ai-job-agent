@@ -4,6 +4,7 @@ import { ApplyTaskStatus, REQUEUE_AFTER_INPUT_STATUSES, refreshApplyRunCounts, r
 import { recordEvent, JobEventType } from '../events';
 import { sealTransientAnswer } from './transient-answer';
 import { upsertCandidateAnswer } from '../profile-memory';
+import { DATA_LIMITS } from '../data-limits';
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9åäö]+/g, '_').replace(/^_|_$/g, '').slice(0, 40);
 const TRANSIENT_ANSWER = /verifieringskod|bekräftelsekod|engångskod|e-?postkod|sms[-\s]?kod|2fa|mfa|magic link|\bkod\b|\bcode\b|bankid/i;
@@ -24,10 +25,17 @@ class StaleWaitpointBindingError extends Error {
  * Reusable answers persist to the profile; verification codes stay transient.
  */
 export async function answerWaitpoint(userId: string, waitpointId: string, rawAnswers: WaitpointAnswer[]): Promise<{ ok: boolean; saved: number; requeued: number; jobKey?: string; error?: string }> {
+  if (rawAnswers.length > DATA_LIMITS.waitpointAnswers) {
+    return { ok: false, saved: 0, requeued: 0, error: 'too many answers' };
+  }
   const answers = rawAnswers
-    .map((a) => ({ label: (a.label ?? '').trim(), value: (a.value ?? '').trim(), transient: a.transient === true || TRANSIENT_ANSWER.test(a.label ?? '') }))
+    .map((a) => ({
+      label: (a.label ?? '').trim().slice(0, DATA_LIMITS.waitpointLabelChars),
+      value: (a.value ?? '').trim().slice(0, DATA_LIMITS.waitpointAnswerChars),
+      transient: a.transient === true || TRANSIENT_ANSWER.test(a.label ?? ''),
+    }))
     .filter((a) => a.label && a.value)
-    .slice(0, 30);
+    .slice(0, DATA_LIMITS.waitpointAnswers);
   if (answers.length === 0) return { ok: false, saved: 0, requeued: 0, error: 'no answers' };
 
   const wp = await prisma.waitpoint.findFirst({

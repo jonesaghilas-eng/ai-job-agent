@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { resolveStagehandModel } from '../stagehand-model.js';
-import type { QueueItem, Session, StageReport, StagehandClient } from './types.js';
+import type { QueueItem, Session, StageReport, StagehandClient, FilledField, MissingField, FieldAnswer } from './types.js';
 import { report } from './reporter.js';
 import { sleep, safeProfileKey } from './browser-session.js';
 import { isLlmCapacityError, llmCapacityCooldownMs } from './skyvern.js';
@@ -22,18 +22,20 @@ import {
 } from './external-agent-run.js';
 import { runtimeGate } from './runtime-gate.js';
 import { startStagehandModelGateway, type StagehandModelGateway } from './stagehand-model-gateway.js';
+import { BrowserActionBroker, type ProposedBrowserAction } from './browser-action-broker.js';
+import { uploadCv } from './cv-handler.js';
+import { splitName } from './form-filler.js';
+import { stagehandEngineEnabled } from './pilot-gate.js';
 
 const log = logger('stagehand');
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 const USER_DATA_DIR = process.env.USER_DATA_DIR ?? './nexus-profile';
-// Stagehand is intentionally opt-in even though it is prepare-only.  The
-// desktop pause protects the current beta, but a resume must not silently
-// enable a model-backed browser engine before its portal gate is approved.
-const STAGEHAND_ENABLED = process.env.STAGEHAND_ENABLED === 'true';
-// The reliable path is Stagehand owning Chromium and Playwright attaching to it.
-const STAGEHAND_LOCAL = process.env.STAGEHAND_LOCAL !== 'false';
-const STAGEHAND_LOCAL_OWNED = process.env.STAGEHAND_LOCAL_OWNED !== 'false';
+// Stagehand is intentionally opt-in even though it is prepare-only.  It is off
+// unless the control plane has issued a valid, signed engine capability for this
+// specific task/attempt/lease/fence.  No env var, pilot flag or version string is
+// accepted as authority.
+function stagehandEnabled(item: QueueItem): boolean { return stagehandEngineEnabled(item); }
 // OpenRouter is the only external model gateway in v1. Stagehand uses the
 // locked normal model and never performs an automatic model fallback.
 const STAGEHAND_OPENROUTER_MODEL = 'deepseek/deepseek-v4-flash';
@@ -48,6 +50,12 @@ const STAGEHAND_OWNED_TOOL_TIMEOUT_MS = Number(process.env.STAGEHAND_OWNED_TOOL_
 const STAGEHAND_OWNED_DEADLINE_MS = Number(process.env.STAGEHAND_OWNED_DEADLINE_MS ?? String(6 * 60 * 1000));
 const STAGEHAND_PREPARE_DEADLINE_MS = Number(process.env.STAGEHAND_PREPARE_DEADLINE_MS ?? '60000');
 const STAGEHAND_ABORT_GRACE_MS = Number(process.env.STAGEHAND_ABORT_GRACE_MS ?? '5000');
+// Executing Stagehand proposals is a Tier 3, host-gated operation. Only these
+// purposes may apply host-side mutations; find_form/submit/repair remain
+// read-only even when Stagehand is enabled.
+const STAGEHAND_EXECUTE_FALLBACK = process.env.STAGEHAND_EXECUTE_FALLBACK !== 'false';
+const STAGEHAND_EXECUTABLE_PURPOSES = new Set<StagehandPurpose>(['fill_missing', 'advance', 'prepare_form']);
+const STAGEHAND_MAX_HOST_ACTIONS = Math.min(12, Math.max(1, Number(process.env.STAGEHAND_MAX_HOST_ACTIONS ?? '8')));
 
 const STAGEHAND_MODEL_BLOCKED_TOOLS = [
   'act',
@@ -533,7 +541,7 @@ export async function stagehandDomAssist(args: {
 
 export async function createStagehandClient(session: Session | null, item: QueueItem): Promise<StagehandClient | null> {
   if (session?.stagehand) return session.stagehand;
-  if (STAGEHAND_ENABLED) {
+  if (stagehandEnabled(item)) {
     await report(item.jobKey, 'Stagehand-session saknas', 'Workern använder den lokala Playwright-fallbacken för detta försök.');
   }
   return null;
@@ -598,6 +606,641 @@ export function stagehandFactsBlock(item: QueueItem): string {
   return `\nAvailable opaque facts (propose mappings only; the host resolves values locally):\n${lines.join('\n')}`;
 }
 
+// ── Host-side Stagehand fallback executor ──────────────────────────────────────
+
+type ResolvedStagehandVariable = {
+  value: string;
+  valueRef: string;
+  sourceKind?: FieldAnswer['sourceKind'];
+  sourceId?: string;
+  canonicalKey?: string;
+};
+
+function stagehandVariableValue(item: QueueItem, answers: FieldAnswer[], key: string): ResolvedStagehandVariable | null {
+  const variables = stagehandVariables(item);
+  const variableRef = variables[key]?.value;
+  if (!variableRef) return null;
+
+  const transientValues = Object.values(item.transientAnswers ?? {})
+    .map((v) => String(v || '').trim())
+    .filter(Boolean);
+
+  switch (key) {
+    case 'email': {
+      const v = item.applyAccount?.email?.trim();
+      return v ? { value: v, valueRef: variableRef, sourceKind: 'VERIFIED_FACT', sourceId: 'candidate.email', canonicalKey: 'candidate.email' } : null;
+    }
+    case 'phone': {
+      const v = item.applyAccount?.phone?.trim() || item.applyProfile?.phone?.trim();
+      return v ? { value: v, valueRef: variableRef, sourceKind: 'VERIFIED_FACT', sourceId: 'candidate.phone', canonicalKey: 'candidate.phone' } : null;
+    }
+    case 'fullName': {
+      const v = splitName(item.applyAccount?.name).fullName;
+      return v ? { value: v, valueRef: variableRef, sourceKind: 'VERIFIED_FACT', sourceId: 'candidate.fullName', canonicalKey: 'candidate.fullName' } : null;
+    }
+    case 'firstName': {
+      const v = splitName(item.applyAccount?.name).firstName;
+      return v ? { value: v, valueRef: variableRef, sourceKind: 'VERIFIED_FACT', sourceId: 'candidate.firstName', canonicalKey: 'candidate.firstName' } : null;
+    }
+    case 'lastName': {
+      const v = splitName(item.applyAccount?.name).lastName;
+      return v ? { value: v, valueRef: variableRef, sourceKind: 'VERIFIED_FACT', sourceId: 'candidate.lastName', canonicalKey: 'candidate.lastName' } : null;
+    }
+    case 'portalCredential': {
+      const v = item.applyAccount?.password?.trim();
+      return v ? { value: v, valueRef: variableRef, sourceKind: 'HOST_CREDENTIAL', sourceId: 'portal.account.password', canonicalKey: 'portal.account.password' } : null;
+    }
+    case 'jobTitle':
+      return item.title ? { value: item.title, valueRef: variableRef, sourceKind: 'HOST_POLICY', sourceId: 'job.title', canonicalKey: 'job.title' } : null;
+    case 'company':
+      return item.company ? { value: item.company, valueRef: variableRef, sourceKind: 'HOST_POLICY', sourceId: 'job.company', canonicalKey: 'job.company' } : null;
+    default: {
+      const taskMatch = /^taskBoundAnswer(\d+)$/.exec(key);
+      if (taskMatch) {
+        const idx = Number(taskMatch[1]) - 1;
+        const v = transientValues[idx];
+        return v ? { value: v, valueRef: variableRef, sourceKind: 'TASK_TRANSIENT', sourceId: `task.transient.${idx + 1}`, canonicalKey: `task.transient.${idx + 1}` } : null;
+      }
+      // applyProfile keys are stored under their sanitized host key.
+      for (const [rawKey, rawValue] of Object.entries(item.applyProfile ?? {})) {
+        const safeKey = rawKey.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 48);
+        if (safeKey === key) {
+          const v = String(rawValue || '').trim();
+          if (v) return { value: v, valueRef: variableRef, sourceKind: 'VERIFIED_FACT', sourceId: `candidate.profile.${safeKey}`, canonicalKey: `candidate.profile.${safeKey}` };
+        }
+      }
+      // Fallback: an answer may expose a value for this variable name.
+      const answer = answers.find(
+        (a) =>
+          a.value &&
+          (a.canonicalKey === key || a.sourceId === key || a.reason === key || a.name === key),
+      );
+      if (answer) {
+        return {
+          value: answer.value,
+          valueRef: variableRef,
+          sourceKind: answer.sourceKind,
+          sourceId: answer.sourceId,
+          canonicalKey: answer.canonicalKey,
+        };
+      }
+      return null;
+    }
+  }
+}
+
+function extractPlaceholderVariableNames(raw: string): string[] {
+  const found = new Set<string>();
+  const regex = /%([A-Za-z0-9_]+)%/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(raw)) !== null) found.add(match[1]);
+  return [...found];
+}
+
+function safeStagehandActionDescription(description: string): string {
+  return description
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[EMAIL]')
+    .replace(/\+?\d[\d\s().-]{6,}\d/g, '[NUMBER]')
+    .replace(/\b(?:19|20)?\d{6}[-+]?\d{4}\b/g, '[PERSONNUMMER]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200);
+}
+
+function buildStagehandFallbackInstruction(item: QueueItem, purpose: StagehandPurpose, missing: MissingField[]): string {
+  const missingList = missing.map((m) => `- ${m.label || m.name || 'field'}`).join('\n');
+  const safeList = `Available opaque facts (use %variableName% in arguments; the host resolves values).\n${stagehandFactsBlock(item).trim() || '(none)'}`;
+
+  if (purpose === 'advance') {
+    return [
+      'Identify the single safest next/continue control that advances the application flow.',
+      'Return a single CLICK action with a clear selector.',
+      'Do not click any final submit, send, create account, accept terms, consent, or CAPTCHA control.',
+      'Do not navigate to a different origin.',
+    ].join(' ');
+  }
+
+  return [
+    'The page is a job application form. For each required field below, return one FILL or SELECT action using only the available opaque variable references (%variableName%).',
+    'Empty required fields:',
+    missingList || '(none listed)',
+    safeList,
+    'Do not navigate, upload files, click final submit, create accounts, accept terms, consent to marketing, or solve CAPTCHA. If a field has no matching variable, do not invent a value.',
+  ].join('\n');
+}
+
+type StagehandControlMetadata = {
+  tag?: string;
+  inputType?: string;
+  name?: string;
+  id?: string;
+  text?: string;
+  count: number;
+  insideForm?: boolean;
+  isFormSubmit?: boolean;
+  hasPassword?: boolean;
+  hasEmail?: boolean;
+  hasApplicationControl?: boolean;
+  hasVerificationControl?: boolean;
+  hasStepIndicator?: boolean;
+};
+
+async function getStagehandControlMetadata(
+  page: Page,
+  selector: string,
+): Promise<StagehandControlMetadata> {
+  try {
+    const loc = page.locator(selector).first();
+    const metadata = await loc.evaluate((el) => {
+      const html = el as HTMLElement;
+      const input = el as HTMLInputElement;
+      const form = input.form ?? html.closest('form');
+      const scope = form ?? document.body;
+      const text = (html.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+      const tag = html.tagName.toLowerCase();
+      const type = input.type?.toLowerCase() || '';
+      return {
+        tag,
+        inputType: type,
+        name: html.getAttribute('name') || '',
+        id: html.id || '',
+        text,
+        insideForm: Boolean(form),
+        isFormSubmit: Boolean(form && (
+          (tag === 'button' && (!type || type === 'submit'))
+          || (tag === 'input' && (type === 'submit' || type === 'image'))
+        )),
+        hasPassword: Boolean(scope?.querySelector('input[type="password"]')),
+        hasEmail: Boolean(scope?.querySelector('input[type="email"], input[name*="mail" i]')),
+        hasApplicationControl: Boolean(scope?.querySelector(
+          'input[type="file"], textarea, [name*="cover" i], [id*="cover" i], [name*="resume" i], [name*="cv" i]',
+        )),
+        hasVerificationControl: Boolean(scope?.querySelector(
+          'input[autocomplete="one-time-code"], input[name*="otp" i], input[id*="otp" i], input[name*="code" i], input[id*="code" i], input[name*="verif" i], input[id*="verif" i]',
+        )),
+        hasStepIndicator: Boolean(
+          scope?.closest?.('[role="progressbar"], [aria-current="step"], [data-step], [data-testid*="step" i], ol[class*="step" i], ul[class*="step" i]'),
+        ),
+      };
+    }).catch(() => null);
+    const count = await page.locator(selector).count().catch(() => 0);
+    return { ...metadata, count } as StagehandControlMetadata;
+  } catch {
+    return { count: 0 };
+  }
+}
+
+export async function executeStagehandFallback(args: {
+  stagehand: StagehandClient;
+  page: Page;
+  item: QueueItem;
+  broker: BrowserActionBroker;
+  missing: MissingField[];
+  answers: FieldAnswer[];
+  provider: string;
+  purpose: StagehandPurpose;
+}): Promise<{ filled: FilledField[]; progressed: boolean; message?: string }> {
+  const { stagehand, page, item, broker, missing, answers, purpose } = args;
+  const filled: FilledField[] = [];
+  let progressed = false;
+
+  if (!stagehandEnabled(item)) return { filled, progressed, message: 'stagehand_execution_disabled' };
+  if (!item.userId) return { filled, progressed, message: 'stagehand_user_id_required' };
+  if (item.modelGatewayAuthorized !== true) return { filled, progressed, message: 'model_gateway_not_authorized' };
+  if (runtimeGate().blocked) return { filled, progressed, message: 'runtime_gate_blocked' };
+
+  const instruction = buildStagehandFallbackInstruction(item, purpose, missing);
+  const variables = stagehandVariables(item);
+
+  let proposals: import('./types.js').StagehandObserveResult[] = [];
+  try {
+    proposals = await stagehand.observe(instruction, {
+      page,
+      variables,
+      timeout: STAGEHAND_TOOL_TIMEOUT_MS,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    log.warn({ message: 'Stagehand observe failed', jobKey: item.jobKey, error: message });
+    return { filled, progressed, message: 'stagehand_observe_failed' };
+  }
+
+  if (!Array.isArray(proposals) || proposals.length === 0) {
+    return { filled, progressed, message: 'stagehand_no_proposals' };
+  }
+
+  for (const proposal of proposals.slice(0, STAGEHAND_MAX_HOST_ACTIONS)) {
+    if (runtimeGate().blocked) return { filled, progressed, message: 'runtime_gate_blocked_during_execution' };
+    const leaseExpiry = Date.parse(item.browserLeaseUntil ?? '');
+    if (Number.isFinite(leaseExpiry) && leaseExpiry <= Date.now()) {
+      return { filled, progressed, message: 'browser_lease_expired_during_execution' };
+    }
+    const currentUrl = page.url();
+    const selector = proposal.selector;
+    const description = safeStagehandActionDescription(proposal.description || '');
+    const rawMethod = (proposal.method || '').toLowerCase();
+    const argsArray = Array.isArray(proposal.arguments) ? proposal.arguments : [];
+
+    if (!selector || !description) {
+      log.info({ message: 'Stagehand proposal missing selector/description', jobKey: item.jobKey });
+      continue;
+    }
+
+    try {
+      const metadata = await getStagehandControlMetadata(page, selector);
+      if (metadata.count === 0) {
+        log.info({ message: 'Stagehand proposal selector did not resolve', jobKey: item.jobKey, metadata: { selector: selector.slice(0, 120) } });
+        continue;
+      }
+
+      const tag = metadata.tag || '';
+      const inputType = metadata.inputType || '';
+      const actionArgs = argsArray.join(' ');
+      const variableNames = actionArgs ? extractPlaceholderVariableNames(actionArgs) : [];
+      if (variableNames.length === 0 && rawMethod !== 'click' && rawMethod !== 'goto' && rawMethod !== 'scroll') {
+        log.info({ message: 'Stagehand fill proposal has no resolvable variable reference', jobKey: item.jobKey, metadata: { description: safeStagehandActionDescription(description) } });
+        continue;
+      }
+
+      const resolved = variableNames
+        .map((name) => ({ name, variable: stagehandVariableValue(item, answers, name) }))
+        .filter((entry): entry is { name: string; variable: ResolvedStagehandVariable } => Boolean(entry.variable));
+
+      if (rawMethod !== 'click' && rawMethod !== 'goto' && rawMethod !== 'scroll' && resolved.length === 0) {
+        log.info({ message: 'Stagehand proposal references unknown variables', jobKey: item.jobKey, metadata: { description: safeStagehandActionDescription(description) } });
+        continue;
+      }
+
+      const value = resolved[0]?.variable.value ?? '';
+      const valueRef = resolved[0]?.variable.valueRef ?? '';
+      const sourceKind = resolved[0]?.variable.sourceKind;
+      const sourceId = resolved[0]?.variable.sourceId;
+      const canonicalKey = resolved[0]?.variable.canonicalKey;
+
+      if (rawMethod === 'goto' || rawMethod === 'navigate') {
+        if (purpose !== 'advance') continue;
+        const url = value || argsArray[0] || '';
+        const decision = await broker.authorize({ kind: 'NAVIGATE', url });
+        if (decision === 'ALLOW') {
+          await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 25000 });
+          progressed = true;
+        }
+        continue;
+      }
+
+      if (rawMethod === 'scroll') {
+        const decision = await broker.authorize({ kind: 'SCROLL', currentUrl });
+        if (decision === 'ALLOW') {
+          await page.locator(selector).first().scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
+        }
+        continue;
+      }
+
+      if (rawMethod === 'click' || tag === 'button' || tag === 'a' || inputType === 'submit' || inputType === 'button' || inputType === 'image') {
+        const isFinalSubmit = /submit|send application|skicka (in )?ansökan|slutför ansökan|complete application|final|confirm application/i.test(description);
+        if (isFinalSubmit) {
+          log.warn({ message: 'Stagehand final submit proposal skipped; use executeSubmissionCommit', jobKey: item.jobKey, metadata: { description: safeStagehandActionDescription(description) } });
+          continue;
+        }
+        if (purpose !== 'advance') continue;
+
+        let purposeForClick: ProposedBrowserAction['purpose'] = 'OPEN_APPLICATION';
+        if (/next|continue|fortsätt|nästa|proceed|save and continue|spara och fortsätt|vidare/i.test(description)) {
+          purposeForClick = 'NEXT_STEP';
+        } else if (/create account|sign up|register|registrera|skapa konto|skapa profil|new account|nytt konto/i.test(description)) {
+          purposeForClick = 'OPEN_PORTAL_ACCOUNT';
+        }
+
+        const decision = await broker.authorize({
+          kind: 'CLICK',
+          currentUrl,
+          description,
+          purpose: purposeForClick,
+          insideForm: metadata.insideForm,
+          isFormSubmit: metadata.isFormSubmit,
+          hasPassword: metadata.hasPassword,
+          hasEmail: metadata.hasEmail,
+          hasApplicationControl: metadata.hasApplicationControl,
+          hasVerificationControl: metadata.hasVerificationControl,
+          hasStepIndicator: metadata.hasStepIndicator,
+        });
+
+        // HOST_HANDLED clicks (login, terms, verification and account creation)
+        // belong to their dedicated host executors and grants. This generic
+        // Stagehand path executes only an ordinary broker-approved click.
+        if (decision !== 'ALLOW') {
+          log.warn({ message: 'Stagehand click proposal denied by broker', jobKey: item.jobKey, metadata: { description: safeStagehandActionDescription(description) } });
+          continue;
+        }
+
+        const loc = page.locator(selector).first();
+        await loc.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
+        await loc.click({ timeout: 10000 });
+        progressed = true;
+        continue;
+      }
+
+      // Fill/select/upload path
+      const fieldType = `${inputType || tag} ${description}`.toLowerCase();
+
+      if (inputType === 'file' || rawMethod === 'setinputfiles' || rawMethod === 'upload') {
+        const handle = await page.locator(selector).first().elementHandle().catch(() => null);
+        if (handle) {
+          const uploaded = await uploadCv(item, [handle], page, broker);
+          if (uploaded > 0) {
+            filled.push({
+              label: description || 'CV upload',
+              value: 'uppladdat',
+              sourceKind: 'VERIFIED_FACT',
+              sourceId: 'candidate.cv',
+              domName: metadata.name,
+              domId: metadata.id,
+            });
+            progressed = true;
+          }
+        }
+        continue;
+      }
+
+      if (!value) {
+        log.info({ message: 'Stagehand fill proposal resolved to empty value', jobKey: item.jobKey, metadata: { description: safeStagehandActionDescription(description) } });
+        continue;
+      }
+
+      // Legal consent and marketing controls are never generic FactRef fills.
+      // Terms have their own version-bound grant and marketing is never opted in.
+      if (/(terms|privacy|gdpr|consent|villkor|integritet|samtycke|newsletter|marketing|nyhetsbrev|erbjudanden|kampanj)/i.test(`${fieldType} ${description}`)) {
+        log.warn({ message: 'Stagehand legal/marketing fill proposal deferred to dedicated host policy', jobKey: item.jobKey });
+        continue;
+      }
+
+      const authorization = await broker.authorize({
+        kind: 'FILL',
+        currentUrl,
+        fieldType,
+        valueRef,
+      });
+
+      const hostMayResolveSensitive = authorization === 'HOST_HANDLED'
+        && (sourceKind === 'HOST_CREDENTIAL' || sourceKind === 'TASK_TRANSIENT' || sourceKind === 'VERIFIED_FACT');
+      if (authorization !== 'ALLOW' && !hostMayResolveSensitive) {
+        log.warn({ message: 'Stagehand fill proposal denied by broker', jobKey: item.jobKey, metadata: { description: safeStagehandActionDescription(description) } });
+        continue;
+      }
+
+      const loc = page.locator(selector).first();
+      await loc.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
+
+      let filledCount = 0;
+      if (tag === 'select' || rawMethod === 'selectoption') {
+        const options = value.split(/[,;|]/).map((v) => v.trim()).filter(Boolean);
+        try {
+          await loc.selectOption(options, { timeout: 10000 });
+          filledCount = 1;
+        } catch {
+          for (const option of options) {
+            try {
+              await loc.selectOption({ label: option }, { timeout: 5000 });
+              filledCount = 1;
+              break;
+            } catch {
+              /* try next */
+            }
+          }
+        }
+      } else if (inputType === 'radio') {
+        // Best-effort: locate the option inside the same group with the matching value/label.
+        const groupName = await loc.evaluate((el) => (el as HTMLInputElement).name).catch(() => '');
+        const optionSelector = groupName
+          ? `input[type="radio"][name="${CSS.escape(groupName)}"][value="${CSS.escape(value)}"]`
+          : `${selector}[value="${CSS.escape(value)}"]`;
+        const option = page.locator(optionSelector).first();
+        if ((await option.count().catch(() => 0)) > 0) {
+          await option.click({ timeout: 5000 });
+          filledCount = await option.isChecked().catch(() => false) ? 1 : 0;
+        }
+      } else if (inputType === 'checkbox') {
+        if (/^(true|yes|ja|1)$/i.test(value)) {
+          if (!(await loc.isChecked().catch(() => false))) await loc.check({ timeout: 5000 });
+          filledCount = await loc.isChecked().catch(() => false) ? 1 : 0;
+        } else if (/^(false|no|nej|0)$/i.test(value)) {
+          if (await loc.isChecked().catch(() => false)) await loc.uncheck({ timeout: 5000 });
+          filledCount = await loc.isChecked().catch(() => true) ? 0 : 1;
+        }
+      } else {
+        await loc.fill(value, { timeout: 10000 });
+        const observed = typeof loc.inputValue === 'function'
+          ? await loc.inputValue({ timeout: 3000 }).catch(() => '')
+          : value;
+        filledCount = observed === value ? 1 : 0;
+      }
+
+      if (filledCount > 0) {
+        filled.push({
+          label: description,
+          value: sourceKind === 'HOST_CREDENTIAL'
+            || sourceKind === 'TASK_TRANSIENT'
+            || /personnummer|national.?id|social.?security|passport|födelsedatum|date of birth/i.test(fieldType)
+            ? '[REDACTED]'
+            : value,
+          sourceKind,
+          sourceId,
+          canonicalKey,
+          domName: metadata.name,
+          domId: metadata.id,
+        });
+        progressed = true;
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log.warn({ message: 'Stagehand proposal execution failed', jobKey: item.jobKey, error: message });
+      // Continue to the next proposal; never leak the raw value.
+    }
+  }
+
+  return {
+    filled,
+    progressed,
+    message: progressed ? `stagehand_executed_${filled.length}_fill(s)` : 'stagehand_no_executable_proposals',
+  };
+}
+
+async function executeDurableStagehandFallback(args: Parameters<typeof executeStagehandFallback>[0]): Promise<{
+  filled: FilledField[];
+  progressed: boolean;
+  message?: string;
+  unknownExternalState?: boolean;
+}> {
+  const attemptKey = externalAgentAttemptKey(args.item, 'stagehand');
+  const binding = attemptKey ? externalAgentRunBinding(args.item, 'stagehand', attemptKey, null) : null;
+  if (!attemptKey || !binding) {
+    return { filled: [], progressed: false, message: 'external_agent_run_binding_missing' };
+  }
+
+  let runId: string | undefined;
+  let authorityTimer: ReturnType<typeof setInterval> | undefined;
+  let stopRequested: string | null = null;
+  let stopPromise: Promise<boolean> | null = null;
+  let terminalWritten = false;
+  const requestConfirmedStop = (reason: string) => {
+    if (stopRequested) return;
+    stopRequested = reason;
+    stopPromise = args.stagehand.close({ force: true }).then(() => true, () => false);
+  };
+  const waitForConfirmedStop = async (): Promise<boolean> => {
+    if (!stopPromise) return true;
+    return Promise.race([
+      stopPromise,
+      boundedDelay(STAGEHAND_ABORT_GRACE_MS).then(() => false),
+    ]);
+  };
+
+  try {
+    const created = await externalAgentRunLifecycle.create({
+      jobKey: args.item.jobKey,
+      engine: 'stagehand',
+      ...binding,
+      budgetUsd: 0,
+      deadlineMs: STAGEHAND_PREPARE_DEADLINE_MS,
+    });
+    runId = created.id;
+    const started = await externalAgentRunLifecycle.start({
+      jobKey: args.item.jobKey,
+      runId,
+      budgetUsd: 0,
+      deadlineMs: STAGEHAND_PREPARE_DEADLINE_MS,
+    });
+    if (started.status !== 'RUNNING') {
+      return { filled: [], progressed: false, message: `external_agent_run_${started.status.toLowerCase()}` };
+    }
+
+    let authorityCheckInFlight = false;
+    authorityTimer = setInterval(() => {
+      if (authorityCheckInFlight || stopRequested || !runId) return;
+      authorityCheckInFlight = true;
+      void (async () => {
+        try {
+          const gate = runtimeGate();
+          if (gate.blocked || await externalAgentRunLifecycle.shouldCancel({ jobKey: args.item.jobKey, runId: runId! })) {
+            requestConfirmedStop(gate.blocked ? `runtime_${gate.mode.toLowerCase()}` : 'durable_cancel_requested');
+          }
+        } catch {
+          requestConfirmedStop('durable_authority_check_unavailable');
+        } finally {
+          authorityCheckInFlight = false;
+        }
+      })();
+    }, 1_000);
+    authorityTimer.unref();
+
+    const execution = executeStagehandFallback(args).then(
+      (result) => ({ kind: 'result' as const, result }),
+      (error: unknown) => ({ kind: 'error' as const, error }),
+    );
+    let outcome = await Promise.race([
+      execution,
+      boundedDelay(STAGEHAND_PREPARE_DEADLINE_MS).then(() => ({ kind: 'deadline' as const })),
+    ]);
+
+    if (outcome.kind === 'deadline') {
+      requestConfirmedStop('stagehand_observe_deadline_exceeded');
+      outcome = await Promise.race([
+        execution,
+        boundedDelay(STAGEHAND_ABORT_GRACE_MS).then(() => ({ kind: 'deadline' as const })),
+      ]);
+      if (outcome.kind === 'deadline') {
+        await quarantineStagehandRuntime(args.item, args.stagehand);
+        await externalAgentRunLifecycle.markUncertain({
+          jobKey: args.item.jobKey,
+          runId,
+          status: 'UNKNOWN_EXTERNAL_STATE',
+          error: 'Stagehand observe did not stop after forced close',
+        }).catch(() => {});
+        terminalWritten = true;
+        return {
+          filled: [],
+          progressed: false,
+          message: 'UNKNOWN_EXTERNAL_STATE',
+          unknownExternalState: true,
+        };
+      }
+    }
+
+    if (outcome.kind === 'error') {
+      if (stopRequested) {
+        if (!(await waitForConfirmedStop())) {
+          await quarantineStagehandRuntime(args.item, args.stagehand);
+          await externalAgentRunLifecycle.markUncertain({
+            jobKey: args.item.jobKey,
+            runId,
+            status: 'UNKNOWN_EXTERNAL_STATE',
+            error: 'Stagehand close was not acknowledged before engine handoff',
+          }).catch(() => {});
+          terminalWritten = true;
+          return { filled: [], progressed: false, message: 'UNKNOWN_EXTERNAL_STATE', unknownExternalState: true };
+        }
+        await externalAgentRunLifecycle.complete({
+          jobKey: args.item.jobKey,
+          runId,
+          status: 'CANCELLED',
+          error: stopRequested,
+        });
+        terminalWritten = true;
+        return { filled: [], progressed: false, message: `stagehand_cancelled:${stopRequested}` };
+      }
+      throw outcome.error;
+    }
+
+    if (stopRequested) {
+      if (!(await waitForConfirmedStop())) {
+        await quarantineStagehandRuntime(args.item, args.stagehand);
+        await externalAgentRunLifecycle.markUncertain({
+          jobKey: args.item.jobKey,
+          runId,
+          status: 'UNKNOWN_EXTERNAL_STATE',
+          error: 'Stagehand close was not acknowledged before engine handoff',
+        }).catch(() => {});
+        terminalWritten = true;
+        return { filled: [], progressed: false, message: 'UNKNOWN_EXTERNAL_STATE', unknownExternalState: true };
+      }
+      await externalAgentRunLifecycle.complete({
+        jobKey: args.item.jobKey,
+        runId,
+        status: 'CANCELLED',
+        error: stopRequested,
+      });
+      terminalWritten = true;
+      return { filled: [], progressed: false, message: `stagehand_cancelled:${stopRequested}` };
+    }
+
+    await externalAgentRunLifecycle.complete({
+      jobKey: args.item.jobKey,
+      runId,
+      status: 'COMPLETED',
+      result: {
+        purpose: args.purpose,
+        progressed: outcome.result.progressed,
+        filled: outcome.result.filled.length,
+      },
+    });
+    terminalWritten = true;
+    return outcome.result;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (runId && !terminalWritten) {
+      await externalAgentRunLifecycle.complete({
+        jobKey: args.item.jobKey,
+        runId,
+        status: stopRequested ? 'CANCELLED' : 'FAILED',
+        error: stopRequested ?? message,
+      }).catch(() => {});
+    }
+    return { filled: [], progressed: false, message: stopRequested ? `stagehand_cancelled:${stopRequested}` : `stagehand_execution_failed:${message}` };
+  } finally {
+    if (authorityTimer) clearInterval(authorityTimer);
+  }
+}
+
 // ── Stagehand assist (orchestrator) ────────────────────────────────────────────
 
 export async function stagehandAssist(args: {
@@ -607,11 +1250,65 @@ export async function stagehandAssist(args: {
   purpose: StagehandPurpose;
   provider: string;
   detail?: string;
-}): Promise<{ attempted: boolean; progressed: boolean; message?: string; actions?: number }> {
+  broker?: BrowserActionBroker;
+  missing?: MissingField[];
+  answers?: FieldAnswer[];
+}): Promise<{ attempted: boolean; progressed: boolean; message?: string; actions?: number; filled?: FilledField[] }> {
   if (!args.stagehand) return { attempted: false, progressed: false };
   if (!args.item.userId) return { attempted: false, progressed: false, message: 'stagehand_user_id_required' };
+
+  const mayExecute =
+    stagehandEnabled(args.item)
+    && STAGEHAND_EXECUTE_FALLBACK
+    && STAGEHAND_EXECUTABLE_PURPOSES.has(args.purpose)
+    && args.broker
+    && args.missing
+    && args.answers
+    && !runtimeGate().blocked;
+
   try {
     await args.page.bringToFront().catch(() => {});
+
+    if (mayExecute) {
+      await report(args.item.jobKey, 'Stagehand host-guarded fallback', `${args.provider} · ${args.purpose}`);
+      const fallback = await executeDurableStagehandFallback({
+        stagehand: args.stagehand,
+        page: args.page,
+        item: args.item,
+        broker: args.broker!,
+        missing: args.missing!,
+        answers: args.answers!,
+        provider: args.provider,
+        purpose: args.purpose,
+      });
+      if (fallback.progressed || fallback.filled.length > 0) {
+        await report(
+          args.item.jobKey,
+          fallback.filled.length > 0 ? 'Stagehand fyllde fält' : 'Stagehand klickade vidare',
+          `${fallback.filled.length} fält via host-broker`,
+        );
+        return {
+          attempted: true,
+          progressed: true,
+          message: fallback.message,
+          actions: fallback.filled.length,
+          filled: fallback.filled,
+        };
+      }
+      if (fallback.unknownExternalState) {
+        await report(args.item.jobKey, 'Stagehand karantänsatt', 'UNKNOWN_EXTERNAL_STATE');
+      }
+      // One durable Stagehand invocation is allowed per task attempt. Never
+      // spend again or reuse its attemptKey for a second diagnostic call.
+      return {
+        attempted: true,
+        progressed: false,
+        message: fallback.message ?? 'stagehand_no_executable_proposals',
+        actions: 0,
+        filled: [],
+      };
+    }
+
     await report(args.item.jobKey, 'Stagehand prepare-only', `${args.provider} · ${args.purpose}`);
     const prepared = await executeReadOnlyPreparation({
       stagehand: args.stagehand,
@@ -755,7 +1452,7 @@ export function stagehandDeepseekModel(item: QueueItem, gateway: Pick<StagehandM
  * cookies, tabs and form state.
  */
 export async function acquireStagehandOwnedSession(item: QueueItem, headless: boolean): Promise<Session | null> {
-  if (!STAGEHAND_ENABLED || !STAGEHAND_LOCAL || !STAGEHAND_LOCAL_OWNED) return null;
+  if (!stagehandEnabled(item)) return null;
   if (!item.userId) {
     await report(item.jobKey, 'Stagehand saknar tenant', 'user_id_required');
     return null;
@@ -785,6 +1482,7 @@ export async function acquireStagehandOwnedSession(item: QueueItem, headless: bo
         userDataDir: profileDir,
         preserveUserDataDir: true,
         headless,
+        chromiumSandbox: true,
         executablePath: process.env.CHROME_PATH,
         viewport: { width: 1280, height: 900 },
         locale: 'sv-SE',
@@ -983,9 +1681,9 @@ export async function runLocalStagehandOwnedPreparation(args: {
   reason: string;
   session?: Session | null;
 }): Promise<StagehandOwnedResult> {
-  if (!STAGEHAND_ENABLED || !STAGEHAND_LOCAL || !STAGEHAND_LOCAL_OWNED) {
-    await report(args.item.jobKey, 'Lokal Stagehand ej aktiv', 'STAGEHAND_ENABLED/STAGEHAND_LOCAL/STAGEHAND_LOCAL_OWNED är avstängt.');
-    return { attempted: false, submitted: false, reason: 'stagehand_local_owned_disabled' };
+  if (!stagehandEnabled(args.item)) {
+    await report(args.item.jobKey, 'Lokal Stagehand ej aktiv', 'STAGEHAND_ENABLED/PILOT är avstängt.');
+    return { attempted: false, submitted: false, reason: 'stagehand_pilot_disabled' };
   }
   if (!args.item.userId) {
     return { attempted: false, submitted: false, reason: 'stagehand_user_id_required' };

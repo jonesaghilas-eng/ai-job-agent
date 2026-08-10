@@ -1,15 +1,19 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { createUserSession, hasDesktopBootstrapRequest, setSessionCookie } from '@/lib/auth';
-// hasDesktopBootstrapRequest is used only for POST (profile selection)
 import { prisma } from '@/lib/db';
+import { hasValidDesktopBootstrap } from '@/lib/request-security';
 import { runAsOperator } from '@/lib/tenant';
 
 const selectSchema = z.object({ userId: z.string().uuid() });
 
-export async function GET() {
-  // Sign-in page lists available profiles — no bootstrap required.
-  // Only non-quarantined profiles are shown; selecting one requires bootstrap.
+export async function GET(request: Request) {
+  // Profile names, e-mail addresses and pictures are tenant metadata. The
+  // native shell may show them before a user session exists, but an arbitrary
+  // localhost web page must not be able to enumerate them.
+  if (!hasValidDesktopBootstrap(request.headers)) {
+    return NextResponse.json({ error: 'NATIVE_BOOTSTRAP_REQUIRED' }, { status: 401 });
+  }
   const profiles = await runAsOperator(() => prisma.user.findMany({
     orderBy: [{ updated_at: 'desc' }, { created_at: 'asc' }],
     select: {

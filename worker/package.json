@@ -8,7 +8,8 @@
     "start": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
     "lint": "cd .. && eslint worker/src",
-    "test": "APP_URL=http://localhost:3210 WORKER_SECRET=secret node --import tsx --test 'src/**/*.test.ts'",
+    "setup:browser": "cd .. && npm run setup:browser",
+    "test": "APP_URL=http://localhost:3210 WORKER_SECRET=secret node --import tsx --import ../lib/playwright-test-bootstrap.ts --test 'src/**/*.test.ts'",
     "test:auth": "tsx src/auth-smoke.ts"
   },
   "dependencies": {
@@ -26,7 +27,9 @@
     "@ai-sdk/togetherai": "^3.0.19",
     "@ai-sdk/xai": "^4.0.23",
     "@browserbasehq/stagehand": "3.7.0",
+    "@esbuild/darwin-arm64": "^0.28.1",
     "chrome-launcher": "^1.2.1",
+    "tldts": "7.2.1",
     "ollama-ai-provider-v2": "^4.0.1",
     "playwright": "1.61.1",
     "tsx": "^4.19.2"

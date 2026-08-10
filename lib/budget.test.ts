@@ -6,7 +6,11 @@ import {
   PRODUCT_MISSION_BUDGET_USD,
   PRODUCT_VISION_BUDGET_USD,
   estimateModelCallUsd,
+  getDispatchStatus,
+  markModelOutcomeUnknown,
   recordCost,
+  recordModelDispatch,
+  reconcileBudgetAmount,
   releaseBudget,
   stockholmBudgetWindow,
 } from './budget';
@@ -194,6 +198,7 @@ describe('uncertain external-run budget holds', () => {
   it('refuses to release a reservation linked to an unknown external outcome', async () => {
     let releases = 0;
     (globalThis as { prisma?: unknown }).prisma = {
+      $transaction: async (ops: unknown[]) => Promise.all(ops),
       externalAgentRun: {
         findFirst: async () => ({ id: 'external-1' }),
       },
@@ -203,14 +208,19 @@ describe('uncertain external-run budget holds', () => {
           return { count: 1 };
         },
       },
+      modelCallAttempt: {
+        findFirst: async () => null,
+        updateMany: async () => ({ count: 0 }),
+      },
     };
     assert.equal(await releaseBudget('reservation-1'), false);
     assert.equal(releases, 0);
   });
 
-  it('releases only after no active or uncertain external run remains', async () => {
+  it('refuses to release a reservation whose model call was already dispatched', async () => {
     let releases = 0;
     (globalThis as { prisma?: unknown }).prisma = {
+      $transaction: async (ops: unknown[]) => Promise.all(ops),
       externalAgentRun: {
         findFirst: async () => null,
       },
@@ -220,8 +230,204 @@ describe('uncertain external-run budget holds', () => {
           return { count: 1 };
         },
       },
+      modelCallAttempt: {
+        findFirst: async () => ({ status: 'DISPATCHED' }),
+        updateMany: async () => ({ count: 0 }),
+      },
+    };
+    assert.equal(await releaseBudget('reservation-dispatched'), false);
+    assert.equal(releases, 0);
+  });
+
+  it('releases only after no active or uncertain external run remains', async () => {
+    let releases = 0;
+    (globalThis as { prisma?: unknown }).prisma = {
+      $transaction: async (ops: unknown[]) => Promise.all(ops),
+      externalAgentRun: {
+        findFirst: async () => null,
+      },
+      budgetReservation: {
+        updateMany: async () => {
+          releases += 1;
+          return { count: 1 };
+        },
+      },
+      modelCallAttempt: {
+        findFirst: async () => null,
+        updateMany: async () => ({ count: 0 }),
+      },
     };
     assert.equal(await releaseBudget('reservation-2'), true);
     assert.equal(releases, 1);
+  });
+});
+
+type MockPrisma = {
+  _calls: Record<string, unknown[]>;
+  [key: string]: unknown;
+};
+
+function makeMockPrisma(overrides: Record<string, unknown> = {}): MockPrisma {
+  const calls: Record<string, unknown[]> = {};
+  const record = (model: string, op: string, args: unknown) => {
+    calls[`${model}.${op}`] = calls[`${model}.${op}`] ?? [];
+    calls[`${model}.${op}`]!.push(args);
+  };
+  const self: MockPrisma = {
+    $transaction: async (arg: unknown) => {
+      if (typeof arg === 'function') return arg(self);
+      if (Array.isArray(arg)) return Promise.all(arg);
+      return arg;
+    },
+    budgetReservation: {
+      findUnique: async (args: unknown) => { record('budgetReservation', 'findUnique', args); return overrides.reservation ?? { id: 'res-1', user_id: 'u-1', run_id: 'r-1', node: 'STAGEHAND', model: 'deepseek/deepseek-v4-flash', max_usd: 0.001, status: 'RESERVED' }; },
+      update: async (args: unknown) => { record('budgetReservation', 'update', args); return { id: 'res-1' }; },
+      updateMany: async (args: unknown) => { record('budgetReservation', 'updateMany', args); return { count: 1 }; },
+    },
+    modelCallAttempt: {
+      findFirst: async (args: unknown) => { record('modelCallAttempt', 'findFirst', args); return overrides.attempt ?? null; },
+      findUnique: async (args: unknown) => { record('modelCallAttempt', 'findUnique', args); return overrides.attempt ?? null; },
+      create: async (args: unknown) => { record('modelCallAttempt', 'create', args); return { id: 'att-1' }; },
+      update: async (args: unknown) => { record('modelCallAttempt', 'update', args); return { id: 'att-1' }; },
+      updateMany: async (args: unknown) => { record('modelCallAttempt', 'updateMany', args); return { count: 1 }; },
+    },
+    runCost: {
+      create: async (args: unknown) => { record('runCost', 'create', args); return { id: 'rc-1' }; },
+    },
+    externalAgentRun: {
+      findFirst: async (args: unknown) => { record('externalAgentRun', 'findFirst', args); return overrides.activeExternalRun ?? null; },
+    },
+    _calls: calls,
+  };
+  return self;
+}
+
+describe('model-call dispatch lifecycle', () => {
+  after(() => {
+    (globalThis as { prisma?: unknown }).prisma = originalPrisma;
+  });
+
+  it('records DISPATCHED immediately before the provider fetch', async () => {
+    const mock = makeMockPrisma({
+      attempt: { id: 'att-1', reservation_id: 'res-1', status: 'NOT_DISPATCHED', reserved_usd: 0.001 },
+    });
+    (globalThis as { prisma?: unknown }).prisma = mock;
+
+    await recordModelDispatch({ reservationId: 'res-1' });
+
+    const updateCalls = (mock._calls['modelCallAttempt.update'] ?? []) as { where: { id: string }; data: Record<string, unknown> }[];
+    assert.equal(updateCalls.length, 1);
+    assert.equal(updateCalls[0].where.id, 'att-1');
+    assert.equal(updateCalls[0].data.status, 'DISPATCHED');
+    assert.ok(updateCalls[0].data.dispatched_at instanceof Date);
+  });
+
+  it('creates a DISPATCHED attempt as a fallback if the attempt was lost', async () => {
+    const mock = makeMockPrisma({ attempt: null });
+    (globalThis as { prisma?: unknown }).prisma = mock;
+
+    await recordModelDispatch({ reservationId: 'res-1' });
+
+    const createCalls = (mock._calls['modelCallAttempt.create'] ?? []) as { data: Record<string, unknown> }[];
+    assert.equal(createCalls.length, 1);
+    assert.equal(createCalls[0].data.status, 'DISPATCHED');
+    assert.equal(createCalls[0].data.reservation_id, 'res-1');
+  });
+
+  it('reconciles a dispatch to SETTLED and records a RunCost', async () => {
+    const mock = makeMockPrisma({
+      reservation: { id: 'res-1', user_id: 'u-1', run_id: 'r-1', node: 'SCORE_JOB', model: 'deepseek/deepseek-v4-flash', status: 'RESERVED', max_usd: 0.001 },
+      attempt: { id: 'att-1', reservation_id: 'res-1', status: 'DISPATCHED', reserved_usd: 0.001 },
+    });
+    (globalThis as { prisma?: unknown }).prisma = mock;
+
+    await reconcileBudgetAmount('res-1', { model: 'deepseek/deepseek-v4-flash', actualUsd: 0.0001, inputTokens: 100, outputTokens: 10 });
+
+    const runCostCalls = (mock._calls['runCost.create'] ?? []) as { data: Record<string, unknown> }[];
+    assert.equal(runCostCalls.length, 1);
+    assert.equal(runCostCalls[0].data.usd, 0.0001);
+
+    const attemptUpdates = (mock._calls['modelCallAttempt.updateMany'] ?? []) as { data: Record<string, unknown> }[];
+    assert.equal(attemptUpdates.length, 1);
+    assert.equal(attemptUpdates[0].data.status, 'SETTLED');
+    assert.equal(attemptUpdates[0].data.actual_usd, 0.0001);
+  });
+
+  it('pre-dispatch local failure releases the reservation and records zero cost', async () => {
+    const mock = makeMockPrisma({
+      reservation: { id: 'res-1', user_id: 'u-1', run_id: 'r-1', node: 'STAGEHAND', model: 'deepseek/deepseek-v4-flash', status: 'RESERVED', max_usd: 0.001 },
+      attempt: { id: 'att-1', reservation_id: 'res-1', status: 'NOT_DISPATCHED', reserved_usd: 0.001 },
+    });
+    (globalThis as { prisma?: unknown }).prisma = mock;
+
+    const result = await markModelOutcomeUnknown('res-1', new Error('MODEL_REQUEST_POLICY_DENIED'));
+
+    assert.equal(result.status, 'RELEASED');
+    assert.equal(result.hold, false);
+
+    const attemptUpdates = (mock._calls['modelCallAttempt.updateMany'] ?? []) as { data: Record<string, unknown> }[];
+    assert.equal(attemptUpdates.length, 2); // markModelOutcomeUnknown + releaseBudget
+    const firstAttemptUpdate = attemptUpdates.find((u) => u.data.error_code === 'MODEL_REQUEST_POLICY_DENIED') ?? attemptUpdates[0];
+    assert.equal(firstAttemptUpdate.data.actual_usd, 0);
+
+    const reservationUpdates = (mock._calls['budgetReservation.updateMany'] ?? []) as { data: Record<string, unknown> }[];
+    assert.ok(reservationUpdates.some((u) => u.data.status === 'RELEASED'));
+  });
+
+  it('post-dispatch failure marks OUTCOME_UNKNOWN with a bounded hold', async () => {
+    const mock = makeMockPrisma({
+      reservation: { id: 'res-1', user_id: 'u-1', run_id: 'r-1', node: 'STAGEHAND', model: 'deepseek/deepseek-v4-flash', status: 'RESERVED', max_usd: 0.001 },
+      attempt: { id: 'att-1', reservation_id: 'res-1', status: 'DISPATCHED', reserved_usd: 0.001 },
+    });
+    (globalThis as { prisma?: unknown }).prisma = mock;
+
+    const result = await markModelOutcomeUnknown('res-1', new Error('MODEL_PROVIDER_RESULT_UNKNOWN'));
+
+    assert.equal(result.status, 'OUTCOME_UNKNOWN');
+    assert.equal(result.hold, true);
+
+    const reservationUpdates = (mock._calls['budgetReservation.updateMany'] ?? []) as { data: Record<string, unknown> }[];
+    const holdUpdate = reservationUpdates.find((u) => u.data.expires_at);
+    assert.ok(holdUpdate);
+    const expiresAt = holdUpdate!.data.expires_at as Date;
+    const oneYear = Date.now() + 365 * 24 * 60 * 60 * 1000;
+    const oneHour = Date.now() + 60 * 60 * 1000;
+    assert.ok(expiresAt.getTime() < oneYear, 'OUTCOME_UNKNOWN hold must not be 365 days');
+    assert.ok(expiresAt.getTime() > oneHour, 'OUTCOME_UNKNOWN hold should be at least a few hours');
+
+    const attemptUpdates = (mock._calls['modelCallAttempt.updateMany'] ?? []) as { data: Record<string, unknown> }[];
+    const outcomeUpdate = attemptUpdates.find((u) => u.data.status === 'OUTCOME_UNKNOWN');
+    assert.ok(outcomeUpdate);
+    assert.equal(outcomeUpdate!.data.error_code, 'MODEL_PROVIDER_RESULT_UNKNOWN');
+  });
+
+  it('looks up the persistent dispatch status for a reservation', async () => {
+    const mock = makeMockPrisma({
+      reservation: { id: 'res-1', status: 'RESERVED', max_usd: 0.001 },
+      attempt: { id: 'att-1', reservation_id: 'res-1', status: 'DISPATCHED', reserved_usd: 0.001, actual_usd: null, error_code: null, dispatched_at: new Date() },
+    });
+    (globalThis as { prisma?: unknown }).prisma = mock;
+
+    const status = await getDispatchStatus('res-1');
+
+    assert.equal(status.dispatchStatus, 'DISPATCHED');
+    assert.equal(status.reservationStatus, 'RESERVED');
+    assert.equal(status.reservedUsd, 0.001);
+    assert.equal(status.actualUsd, 0);
+  });
+
+  it('provider error on a DISPATCHED attempt becomes OUTCOME_UNKNOWN, not released', async () => {
+    const mock = makeMockPrisma({
+      reservation: { id: 'res-1', user_id: 'u-1', run_id: 'r-1', node: 'STAGEHAND', model: 'deepseek/deepseek-v4-flash', status: 'RESERVED', max_usd: 0.001 },
+      attempt: { id: 'att-1', reservation_id: 'res-1', status: 'DISPATCHED', reserved_usd: 0.001 },
+    });
+    (globalThis as { prisma?: unknown }).prisma = mock;
+
+    const result = await markModelOutcomeUnknown('res-1', new Error('STAGEHAND_PROVIDER_HTTP_429'));
+
+    assert.equal(result.status, 'OUTCOME_UNKNOWN');
+
+    const reservationUpdates = (mock._calls['budgetReservation.updateMany'] ?? []) as { data: Record<string, unknown> }[];
+    assert.ok(!reservationUpdates.some((u) => u.data.status === 'RELEASED'), 'provider error must not release the reservation');
   });
 });

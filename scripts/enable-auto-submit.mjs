@@ -1,6 +1,13 @@
-import { prisma } from '../lib/db';
-import { runAsOperator } from '../lib/tenant';
+import { assertDisposableTestDatabase, assertExampleUser } from '../lib/scenario-runner-safety';
+
 const email = process.argv[2] || 'test@example.com';
+
+assertDisposableTestDatabase('enable-auto-submit');
+assertExampleUser(email, 'enable-auto-submit');
+
+const { prisma } = await import('../lib/db');
+const { runAsOperator } = await import('../lib/tenant');
+
 const user = await runAsOperator(() => prisma.user.findUnique({ where: { email } }));
 if (!user) throw new Error('User not found');
 const prefs = JSON.parse(user.preferences_json || '{}');

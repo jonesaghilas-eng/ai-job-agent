@@ -4,8 +4,8 @@ import { runAsOperator } from '@/lib/tenant';
 import {
   BudgetExceededError,
   budgetStatus,
-  markModelCostUnknown,
-  recordModelDispatch,
+  getDispatchStatus,
+  markModelOutcomeUnknown,
   reconcileBudgetAmount,
   releaseBudget,
   reserveBudget,
@@ -28,8 +28,24 @@ export async function GET(req: Request) {
   const unauthorized = checkWorkerAuth(req);
   if (unauthorized) return unauthorized;
 
-  const runId = new URL(req.url).searchParams.get('runId') ?? 'worker';
-  const requestedUserId = new URL(req.url).searchParams.get('userId');
+  const url = new URL(req.url);
+  const reservationId = url.searchParams.get('reservationId');
+  const dispatchUserId = url.searchParams.get('userId');
+  if (reservationId) {
+    const status = await runAsOperator(() => getDispatchStatus(reservationId));
+    if (dispatchUserId && status.reservationId && status.reservationStatus !== null) {
+      const owned = await runAsOperator(() => prisma.budgetReservation.count({
+        where: { id: reservationId, user_id: dispatchUserId },
+      }));
+      if (owned === 0) {
+        return NextResponse.json({ success: false, error: 'BUDGET_RESERVATION_NOT_OWNED' }, { status: 403 });
+      }
+    }
+    return NextResponse.json({ success: true, ...status });
+  }
+
+  const runId = url.searchParams.get('runId') ?? 'worker';
+  const requestedUserId = url.searchParams.get('userId');
   const userId = await runAsOperator(async () => {
     if (requestedUserId) {
       const exists = await prisma.user.count({ where: { id: requestedUserId } });
@@ -144,20 +160,6 @@ export async function POST(req: Request) {
           vision: body.vision === true,
           idempotencyKey: body.idempotencyKey,
         });
-        try {
-          await recordModelDispatch({
-            userId: body.userId,
-            runId: body.runId,
-            reservationId: reservation.id,
-            node: body.node,
-            model: body.model,
-            reservedUsd: body.maxUsd,
-            callAttemptKey: body.idempotencyKey,
-          });
-        } catch (error) {
-          await markModelCostUnknown(reservation.id, error).catch(() => {});
-          throw error;
-        }
         return NextResponse.json({ success: true, reservationId: reservation.id, expiresAt: reservation.expires_at });
       }
 
@@ -178,20 +180,11 @@ export async function POST(req: Request) {
       }
 
       if (body.action === 'unknown') {
-        if (
-          !(
-            (reservation.model === NEXUS_NORMAL_MODEL && reservation.node === 'STAGEHAND')
-            || (reservation.model === NEXUS_VISION_MODEL && reservation.node === 'VISION_SKYVERN')
-          )
-          || !['RESERVED', 'RECONCILED'].includes(reservation.status)
-        ) {
-          return NextResponse.json({ success: false, error: 'INVALID_UNKNOWN_COST_MARKER' }, { status: 400 });
-        }
-        await markModelCostUnknown(
-          reservation.id,
+        const result = await markModelOutcomeUnknown(
+          body.reservationId,
           new Error((body.errorCode || 'STAGEHAND_PROVIDER_RESULT_UNKNOWN').slice(0, 240)),
         );
-        return NextResponse.json({ success: true });
+        return NextResponse.json({ success: true, result });
       }
 
       if (
@@ -201,7 +194,7 @@ export async function POST(req: Request) {
           (reservation.model === NEXUS_VISION_MODEL && reservation.node === 'VISION_SKYVERN')
           || (reservation.model === NEXUS_NORMAL_MODEL && reservation.node === 'STAGEHAND')
         ) ||
-        !['RESERVED', 'RECONCILED'].includes(reservation.status) ||
+        !['RESERVED', 'OUTCOME_UNKNOWN', 'RECONCILED'].includes(reservation.status) ||
         !Number.isFinite(body.actualUsd) ||
         body.actualUsd < 0
       ) {

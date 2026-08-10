@@ -161,7 +161,7 @@ if (
 ) {
   fail('release id is not bound to commit and schema');
 }
-if (releaseManifest.configHashMode !== 'installation-runtime-bound') fail('config hash binding mode is missing');
+if (releaseManifest.configHashMode !== 'immutable-release-defaults-v1') fail('config hash binding mode is missing');
 
 const binaries = [
   ['node', runtimeManifest.node, 'bin/node'],
@@ -200,7 +200,10 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM HUP
 
-find "$APP" -type f \( -perm -111 -o -name '*.node' -o -name '*.dylib' -o -name '*.so' \) \
+find "$APP" -type f \
+  -not -path '*/playwright-browsers/*' \
+  -not -path '*/chromium-*/chrome-*/*' \
+  \( -perm -111 -o -name '*.node' -o -name '*.dylib' -o -name '*.so' \) \
   -print \
   | while IFS= read -r candidate; do
       # A non-Mach-O executable (for example a JavaScript CLI) is expected in

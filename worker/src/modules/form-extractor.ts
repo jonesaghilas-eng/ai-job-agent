@@ -99,6 +99,30 @@ export async function extractFieldCandidates(
       const style = window.getComputedStyle(e);
       const rect = e.getBoundingClientRect();
       const visible = rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none' && parseFloat(style.opacity) > 0 && style.pointerEvents !== 'none' && e.getAttribute('aria-hidden') !== 'true';
+      const parent = e.closest('label') || e.closest('[data-testid], .field, .form-group, .form-field, .form-row, .row, p, div, form');
+      let parentText = parent ? text(parent) : '';
+      const ownText = text(e);
+      if (ownText && parentText.includes(ownText)) {
+        parentText = parentText.split(ownText).join('').replace(/\s+/g, ' ').trim();
+      }
+      // Some portals (Teamtailor) keep the legal consent in a hidden input such as
+      // candidate[consent_given] while showing the terms sentence in the visible parent.
+      // Detect this and present it as a checkbox so the mapper can answer it from the
+      // user's stored terms consent, and fill() can write the hidden value.
+      const consentName = (e.getAttribute('name') || '') + ' ' + (e.id || '');
+      const isConsentHidden = type === 'hidden'
+        && /consent|samtycke|villkor|integritet|privacy|gdpr/i.test(consentName)
+        && /villkor|integritet|personuppgift|samtycke|privacy|gdpr|consent|policy|godkänner/i.test(parentText);
+      if (isConsentHidden) {
+        return {
+          type: 'checkbox',
+          label: parentText.slice(0, 240),
+          required: true,
+          value: e.value || '',
+          id: e.id,
+          name: e.getAttribute('name') || '',
+        };
+      }
       // File upload widgets are often hidden behind custom dropzones (Recman,
       // Workday, Teamtailor). Keep hidden file inputs so uploadCv() can attach
       // the CV directly; hide/visibility only disqualifies ordinary fields.
@@ -110,12 +134,6 @@ export async function extractFieldCandidates(
         .filter(Boolean)
         .join(' ');
       const idLabel = e.id ? text(document.querySelector('label[for="' + CSS.escape(e.id) + '"]')) : '';
-      const parent = e.closest('label') || e.closest('[data-testid], .field, .form-group, .form-field, .form-row, .row, p, div');
-      let parentText = parent ? text(parent) : '';
-      const ownText = text(e);
-      if (ownText && parentText.includes(ownText)) {
-        parentText = parentText.split(ownText).join('').replace(/\s+/g, ' ').trim();
-      }
       const placeholder = e.getAttribute('placeholder') || '';
       const placeholderLooksLikeExample = /(@|https?:\/\/|\b\d{2,}[-\s]?\d{2,}|\bxxx+\b|example|exempel)/i.test(placeholder);
       const label =
@@ -212,7 +230,7 @@ export async function extractFields(
           if (!controls.length) return null;
           const roles = new Set(controls.map((control) => control.getAttribute('role')));
           if (roles.size !== 1) return null;
-          const container = node.closest('[role="listitem"], fieldset, .field, .form-group, .form-field, .form-row') || node.parentElement;
+          const container = node.closest('[role="listitem"], fieldset, .field, .form-group, .form-field, .form-row, .row, p, div, form') || node.parentElement;
           const labelledBy = (node.getAttribute('aria-labelledby') || '')
             .split(/\s+/).map((id) => text(document.getElementById(id))).filter(Boolean).join(' ');
           const question = labelledBy

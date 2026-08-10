@@ -28,7 +28,7 @@ function hostToken(url: string | null | undefined): string | null {
   }
 }
 
-type VerificationQuery = {
+export type VerificationQuery = {
   provider?: string | null;
   company?: string | null;
   jobTitle?: string | null;
@@ -93,7 +93,7 @@ function extractMagicLink(text: string, applyUrl?: string | null): string | null
   return scored.find((x) => x.score > 0)?.url ?? null;
 }
 
-function relevant(args: VerificationQuery, text: string): boolean {
+export function relevant(args: VerificationQuery, text: string): boolean {
   const hay = normalize(text);
   const provider = normalize(args.provider ?? '');
   const host = normalize(hostToken(args.applyUrl) ?? '');

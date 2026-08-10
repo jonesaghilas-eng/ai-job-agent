@@ -60,6 +60,24 @@ test('grounded claims reject invented numeric assertions', () => {
   assert.deepEqual(mapping.factIds, [fact.sourceId]);
 });
 
+test('grounded claims reject added unsupported details even when some words match', () => {
+  const facts = new Map([['fact-cs', {
+    ...fact,
+    sourceId: 'fact-cs',
+    canonicalKey: 'experience_customer_service',
+    value: 'Worked in customer service at Power',
+  }]]);
+  assert.throws(
+    () => validateGroundedClaim(
+      { text: 'Worked in customer service and designed national logistics systems', fact_ids: ['fact-cs'] },
+      'paragraphs.0',
+      facts,
+      '',
+    ),
+    /no lexical support/,
+  );
+});
+
 test('a fact id cannot be attached to an unrelated claim', () => {
   const facts = new Map([[fact.sourceId, fact]]);
   assert.throws(

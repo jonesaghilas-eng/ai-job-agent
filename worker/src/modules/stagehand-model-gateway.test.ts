@@ -9,6 +9,57 @@ afterEach(() => {
 });
 
 describe('Stagehand model gateway', () => {
+  it('looks up dispatch status and releases on a pre-dispatch local denial', async () => {
+    const apiBodies: Array<Record<string, unknown>> = [];
+    const upstreamBodies: Array<Record<string, unknown>> = [];
+    let gatewayPort = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      if (url.hostname === '127.0.0.1' && Number(url.port) === gatewayPort) {
+        return originalFetch(input, init);
+      }
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      if (url.hostname === 'localhost' && url.pathname === '/api/worker/budget') {
+        apiBodies.push(body);
+        if (url.searchParams.has('reservationId')) {
+          return Response.json({ success: true, dispatchStatus: 'NOT_DISPATCHED' });
+        }
+        if (body.action === 'reserve') return Response.json({ success: true, reservationId: 'stagehand-reservation-2' });
+        return Response.json({ success: true });
+      }
+      if (url.hostname === 'localhost' && url.pathname === '/api/worker/model-gateway') {
+        const gatewayBody = body as { request: Record<string, unknown> };
+        upstreamBodies.push(gatewayBody.request);
+        return new Response(JSON.stringify({ success: false, error: 'MODEL_GATEWAY_CONSENT_REQUIRED' }), { status: 409 });
+      }
+      throw new Error(`Unexpected fetch ${url.href}`);
+    }) as typeof fetch;
+
+    const gateway = await startStagehandModelGateway({
+      jobKey: 'job-1',
+      applyUrl: 'https://ats.example/jobs/1',
+      title: 'Engineer',
+      company: 'Example',
+      userId: 'user-1',
+      autopilotRunId: 'run-1',
+      applyAccount: { email: 'candidate@example.com', password: 'password' },
+    });
+    gatewayPort = Number(new URL(gateway.url).port);
+    try {
+      const response = await fetch(`${gateway.url}/chat/completions`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${gateway.authToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages: [{ role: 'user', content: 'Describe the public form fields.' }] }),
+      });
+      assert.equal(response.status, 402);
+      const release = apiBodies.find((b) => b.action === 'release');
+      assert.ok(release, 'pre-dispatch denial must release the reservation');
+    } finally {
+      await gateway.stop();
+    }
+  });
+
   it('blocks candidate secrets and pins the only approved text model behind a reservation', async () => {
     const apiBodies: Array<Record<string, unknown>> = [];
     const upstreamBodies: Array<Record<string, unknown>> = [];

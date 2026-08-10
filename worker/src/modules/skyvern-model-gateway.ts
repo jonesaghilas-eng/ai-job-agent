@@ -2,7 +2,14 @@ import http from 'node:http';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { api } from './api-client.js';
-import { markVisionBudgetUnknown, reconcileVisionBudget, reserveVisionBudget, VISION_MAX_USD } from './budget.js';
+import {
+  getDispatchStatus,
+  markVisionBudgetUnknown,
+  reconcileVisionBudget,
+  releaseVisionBudget,
+  reserveVisionBudget,
+  VISION_MAX_USD,
+} from './budget.js';
 
 const VISION_MODEL = 'qwen/qwen3-vl-8b-instruct';
 // Every byte is conservatively treated as prompt content when reserving. This
@@ -31,6 +38,27 @@ function containsDeniedValue(serialized: string, deniedValues: string[]): boolea
     const needle = value.trim().toLocaleLowerCase('sv-SE');
     return needle.length >= 4 && haystack.includes(needle);
   });
+}
+
+const PRE_DISPATCH_STATUSES = new Set(['NOT_DISPATCHED', 'RESERVED', 'BLOCKED']);
+const DISPATCHED_OR_UNKNOWN_STATUSES = new Set(['DISPATCHED', 'OUTCOME_UNKNOWN', 'UNKNOWN_COST']);
+
+async function resolveUncertainVisionOutcome(
+  reservationId: string,
+  userId: string,
+  error: unknown,
+): Promise<'RELEASED' | 'OUTCOME_UNKNOWN' | 'SETTLED'> {
+  const errorCode = error instanceof Error ? error.message : 'SKYVERN_PROVIDER_RESULT_UNKNOWN';
+  const status = await getDispatchStatus(reservationId, userId);
+  if (PRE_DISPATCH_STATUSES.has(status.dispatchStatus)) {
+    await releaseVisionBudget(reservationId, userId).catch(() => {});
+    return 'RELEASED';
+  }
+  if (DISPATCHED_OR_UNKNOWN_STATUSES.has(status.dispatchStatus)) {
+    await markVisionBudgetUnknown(reservationId, userId, errorCode).catch(() => {});
+    return 'OUTCOME_UNKNOWN';
+  }
+  return status.dispatchStatus as 'SETTLED' | 'OUTCOME_UNKNOWN';
 }
 
 /**
@@ -114,14 +142,20 @@ export async function startSkyvernModelGateway(args: {
           const responseBody = Buffer.from(JSON.stringify(upstream.body));
           if (responseBody.length > MAX_RESPONSE_BYTES) throw new Error('MODEL_RESPONSE_TOO_LARGE');
           if (upstream.upstreamStatus < 200 || upstream.upstreamStatus >= 300) {
-            await markVisionBudgetUnknown(reserved.reservationId, args.userId, `SKYVERN_PROVIDER_HTTP_${upstream.upstreamStatus}`);
+            // Provider returned a non-2xx response. Check the persistent dispatch
+            // status instead of guessing from the HTTP text.
+            await resolveUncertainVisionOutcome(
+              reserved.reservationId,
+              args.userId,
+              new Error(`SKYVERN_PROVIDER_HTTP_${upstream.upstreamStatus}`),
+            );
             throw new Error(`SKYVERN_PROVIDER_HTTP_${upstream.upstreamStatus}`);
           }
           const usage = upstream.body.usage as { prompt_tokens?: unknown; completion_tokens?: unknown } | undefined;
           const inputTokens = Number(usage?.prompt_tokens ?? 0);
           const outputTokens = Number(usage?.completion_tokens ?? 0);
           if (!Number.isFinite(inputTokens) || !Number.isFinite(outputTokens) || inputTokens < 0 || outputTokens < 0) {
-            await markVisionBudgetUnknown(reserved.reservationId, args.userId, 'SKYVERN_PROVIDER_USAGE_MISSING');
+            await resolveUncertainVisionOutcome(reserved.reservationId, args.userId, new Error('SKYVERN_PROVIDER_USAGE_MISSING'));
             throw new Error('SKYVERN_PROVIDER_USAGE_MISSING');
           }
           await reconcileVisionBudget({
@@ -136,10 +170,16 @@ export async function startSkyvernModelGateway(args: {
             'Cache-Control': 'no-store',
           });
           res.end(responseBody);
-        } catch {
-          if (reservationId) await markVisionBudgetUnknown(reservationId, args.userId, 'SKYVERN_PROVIDER_RESULT_UNKNOWN').catch(() => {});
-          if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-          if (!res.writableEnded) res.end(JSON.stringify({ error: { message: 'NEXUS_MODEL_GATEWAY_FAILED' } }));
+        } catch (error) {
+          // Local gateway errors or a lost response are resolved by looking up
+          // the persistent dispatch status, never by parsing the error text.
+          let outcome: 'RELEASED' | 'OUTCOME_UNKNOWN' | 'SETTLED' | null = null;
+          if (reservationId) {
+            outcome = await resolveUncertainVisionOutcome(reservationId, args.userId, error).catch(() => null);
+          }
+          const isPreDispatch = !reservationId || outcome === 'RELEASED';
+          if (!res.headersSent) res.writeHead(isPreDispatch ? 402 : 502, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          if (!res.writableEnded) res.end(JSON.stringify({ error: { message: isPreDispatch ? 'NEXUS_MODEL_BUDGET_BLOCKED' : 'NEXUS_MODEL_GATEWAY_FAILED' } }));
         }
       })();
     });

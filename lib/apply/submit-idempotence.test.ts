@@ -247,8 +247,8 @@ describe('Concurrent submit prevention', () => {
 
     assert.equal(canRequeueAfterInput('SUBMIT_UNVERIFIED'), false);
     assert.equal(canRequeueAfterInput('BLOCKED_HUMAN'), true);
-    assert.equal(canRequeueAfterInput('FAILED'), true);
-    assert.equal(canRequeueAfterInput('RETRY_SCHEDULED'), true);
+    assert.equal(canRequeueAfterInput('FAILED'), false);
+    assert.equal(canRequeueAfterInput('RETRY_SCHEDULED'), false);
     assert.deepEqual(forbiddenFromUnverified, ['QUEUED', 'BROWSER_RUNNING', 'RETRY_SCHEDULED', 'PREPARING']);
     assert.deepEqual(allowedFromUnverified, ['SUBMITTED_VERIFIED', 'BLOCKED_HUMAN', 'FAILED']);
   });

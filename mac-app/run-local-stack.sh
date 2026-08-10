@@ -19,6 +19,7 @@ if [ "$LAUNCH_LABEL" != "com.nexus.desktop.local" ]; then
   ISOLATED_RUNTIME=true
 fi
 export NEXUS_DESKTOP_RUNTIME=true
+export NEXUS_REPO="$REPO"
 
 # Load .env.local only for local development; desktop launchd sets these explicitly.
 if [ "$PACKAGED_RUNTIME" != "true" ] && [ -f "$REPO/.env.local" ]; then
@@ -42,6 +43,45 @@ if [ -f "$PAUSE_FILE" ]; then
   echo "Nexus execution is paused by $PAUSE_FILE; control-plane build, migration and startup will continue." >&2
   echo "The startup path will not clear the kill-switch or start automation." >&2
 fi
+
+# --- Disk margin preflight -------------------------------------------------
+
+free_mb() {
+  local raw val unit
+  raw="$(df -H / | awk 'NR==2 {print $4}')"
+  val="$(printf '%s' "$raw" | sed 's/[^0-9.]//g')"
+  unit="$(printf '%s' "$raw" | sed 's/[0-9.]//g')"
+  case "$unit" in
+    T) val="$(awk -v v="$val" 'BEGIN {print v * 1000 * 1000}')" ;;
+    G) val="$(awk -v v="$val" 'BEGIN {print v * 1000}')" ;;
+    K) val="$(awk -v v="$val" 'BEGIN {print v / 1000}')" ;;
+    *) ;;
+  esac
+  printf '%.0f' "$val"
+}
+
+check_disk_margin() {
+  local free_mb_val warn_mb fail_mb
+  free_mb_val="$(free_mb)"
+  warn_mb=5000
+  fail_mb=3000
+
+  if ! [[ "$free_mb_val" =~ ^[0-9]+$ ]]; then
+    echo "Could not determine disk free space." >&2
+    free_mb_val=0
+  fi
+
+  if [ "$free_mb_val" -lt "$fail_mb" ]; then
+    printf '[%s] Disk free space %.2f GB is below the %.2f GB hard limit. Refusing to start.\n' \
+      "$(date '+%Y-%m-%d %H:%M:%S')" "$(awk -v m="$free_mb_val" 'BEGIN {print m/1000}')" "3" >&2
+    exit 1
+  elif [ "$free_mb_val" -lt "$warn_mb" ]; then
+    printf '[%s] WARNING: Disk free space %.2f GB is below the %.2f GB recommended margin.\n' \
+      "$(date '+%Y-%m-%d %H:%M:%S')" "$(awk -v m="$free_mb_val" 'BEGIN {print m/1000}')" "5" >&2
+  fi
+}
+
+check_disk_margin
 
 BUILD_LOCK="$STATE_DIR/build.lock"
 BUILD_LOCK_TIMEOUT=900
@@ -168,36 +208,115 @@ export NEXUS_VISION_MODEL="qwen/qwen3-vl-8b-instruct"
 # shellcheck disable=SC1091
 source "$REPO/mac-app/load-release-identity.sh"
 
-cd "$REPO"
+SUPERVISOR_LOCK="$STATE_DIR/desktop-supervisor.lock"
 
-# Stop any previously running stack before rebuilding, so that `next build` does
-# not detect a concurrent `next-server` or `next build` process and fail.
-if [ "$IN_SERVICE_BOOTSTRAP" != "true" ]; then
-  if [ "$ISOLATED_RUNTIME" != "true" ]; then
-    launchctl bootout "gui/$(id -u)" "$LEGACY_HUB" >/dev/null 2>&1 || true
-  fi
-  launchctl bootout "gui/$(id -u)" "$LAUNCH_AGENT" >/dev/null 2>&1 || true
-  launchctl bootout "gui/$(id -u)" "$AGENT_CRON_PLIST" >/dev/null 2>&1 || true
-  if [ "$ISOLATED_RUNTIME" != "true" ]; then
-    pkill -f "next build" >/dev/null 2>&1 || true
-    pkill -f "next-server" >/dev/null 2>&1 || true
-    pkill -f "$REPO/mac-app/nexus-desktop-service.sh" >/dev/null 2>&1 || true
-    for _ in $(seq 1 20); do
-      if ! pgrep -f "next build" >/dev/null 2>&1 && \
-         ! pgrep -f "next-server" >/dev/null 2>&1 && \
-         ! pgrep -f "$REPO/mac-app/nexus-desktop-service.sh" >/dev/null 2>&1; then
-        break
-      fi
-      sleep 0.25
-    done
-    pkill -9 -f "next build" >/dev/null 2>&1 || true
-    pkill -9 -f "next-server" >/dev/null 2>&1 || true
-    pkill -9 -f "$REPO/mac-app/nexus-desktop-service.sh" >/dev/null 2>&1 || true
-  fi
-  for pid in $(lsof -nP -tiTCP:"$APP_PORT" -sTCP:LISTEN 2>/dev/null || true); do
-    kill -9 "$pid" >/dev/null 2>&1 || true
+# --- Helper functions for safe process shutdown ----------------------------
+
+child_pids() {
+  local parent="${1:-}"
+  [ -n "$parent" ] || return 0
+  ps -ax -o pid,ppid | awk -v p="$parent" '$2 == p {print $1}'
+}
+
+kill_tree() {
+  local pid="${1:-}"
+  [ -n "$pid" ] || return 0
+  local child
+  for child in $(child_pids "$pid"); do
+    kill_tree "$child"
   done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" >/dev/null 2>&1 || true
+  fi
+}
+
+kill_tree_force() {
+  local pid="${1:-}"
+  [ -n "$pid" ] || return 0
+  local child
+  for child in $(child_pids "$pid"); do
+    kill_tree_force "$child"
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -9 "$pid" >/dev/null 2>&1 || true
+  fi
+}
+
+stop_lock_owner() {
+  [ -d "$SUPERVISOR_LOCK" ] || return 0
+  local owner owner_command
+  owner="$(cat "$SUPERVISOR_LOCK/pid" 2>/dev/null || true)"
+  if [ -n "$owner" ] && [ "$owner" != "$$" ] && kill -0 "$owner" 2>/dev/null; then
+    owner_command="$(ps -p "$owner" -o command= 2>/dev/null || true)"
+    if [ -n "$owner_command" ] && [[ "$owner_command" == *"nexus-desktop-service.sh"* ]]; then
+      kill_tree "$owner"
+      for _ in $(seq 1 40); do
+        kill -0 "$owner" 2>/dev/null || break
+        sleep 0.25
+      done
+      kill_tree_force "$owner"
+    fi
+  fi
+  # Also kill the tracked children listed in the lock, if the supervisor is
+  # alive or has left orphaned children behind.
+  if [ -f "$SUPERVISOR_LOCK/children" ]; then
+    while IFS=':' read -r _name _pid; do
+      [ -n "$_pid" ] || continue
+      kill_tree_force "$_pid"
+    done < "$SUPERVISOR_LOCK/children"
+  fi
+  rm -f "$SUPERVISOR_LOCK"/*
+  rmdir "$SUPERVISOR_LOCK" 2>/dev/null || true
+}
+
+bootout_nexus_launchd() {
+  local plist
+  if [ -d "${HOME:?}/Library/LaunchAgents" ]; then
+    for plist in "${HOME:?}/Library/LaunchAgents"/com.nexus.*.plist; do
+      [ -e "$plist" ] || continue
+      launchctl bootout "gui/$(id -u)" "$plist" >/dev/null 2>&1 || true
+    done
+  fi
+}
+
+# --- Stop any previously running stack --------------------------------------
+
+if [ "$IN_SERVICE_BOOTSTRAP" != "true" ]; then
+  bootout_nexus_launchd
+  stop_lock_owner
+
+  # Give launchd a moment to deliver the stop, then clean up any remaining
+  # Nexus desktop service or worker processes identified by ps. We never use
+  # pkill, pgrep patterns, or port scanning: we read PIDs and kill by PID.
+  sleep 0.5
+  stop_nexus_processes_by_ps() {
+    # Identify remaining Nexus processes by ps/awk, never by pkill or pgrep
+    # patterns. Exclude the current shell and helper tools from the match.
+    local candidate_pids
+    # shellcheck disable=SC2009
+    set +o pipefail
+    candidate_pids="$(ps -ax -o pid,command \
+      | grep -E 'nexus-desktop-service\.sh|NexusDesktop|next-server|next start|next build|tsx.*src/index\.ts|telegram-poller' \
+      | grep -vE 'grep|awk|run-local-stack|stop-local-stack|build\.log' \
+      | awk -v me="$$" '$1 != me {print $1}' \
+      | sort -u)" || true
+    set -o pipefail
+    local pid
+    for pid in $candidate_pids; do
+      [ -n "$pid" ] || continue
+      [ "$pid" = "$$" ] && continue
+      kill_tree "$pid"
+      for _ in $(seq 1 20); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.25
+      done
+      kill_tree_force "$pid"
+    done
+  }
+  stop_nexus_processes_by_ps
 fi
+
+cd "$REPO"
 
 if [ ! -f "$STATE_DIR/nexus-v3.db" ]; then
   # Fresh database: create an empty SQLite file and apply the deterministic

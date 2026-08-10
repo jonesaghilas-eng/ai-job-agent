@@ -19,6 +19,11 @@ export async function POST(req: Request) {
     jobKey?: string;
     applyTaskId?: string;
     attemptCount?: number;
+    workerId?: string;
+    cancelEpoch?: number;
+    browserLeaseId?: string;
+    browserFenceToken?: string;
+    browserLeaseGeneration?: number;
     fields?: FormField[];
     page?: { provider?: string; url?: string; step?: number };
   };
@@ -32,11 +37,19 @@ export async function POST(req: Request) {
     !body.applyTaskId ||
     !Number.isInteger(body.attemptCount) ||
     (body.attemptCount ?? 0) < 1 ||
+    !body.workerId ||
+    req.headers.get('x-worker-id') !== body.workerId ||
+    !Number.isInteger(body.cancelEpoch) ||
+    (body.cancelEpoch ?? -1) < 0 ||
+    !body.browserLeaseId ||
+    !body.browserFenceToken ||
+    !Number.isInteger(body.browserLeaseGeneration) ||
+    (body.browserLeaseGeneration ?? 0) < 1 ||
     !Array.isArray(body.fields)
   ) {
     return NextResponse.json({
       success: false,
-      error: 'Require jobKey, applyTaskId, positive attemptCount and fields[]',
+      error: 'Require exact task, worker, cancellation and browser-fence binding plus fields[]',
     }, { status: 400 });
   }
 
@@ -48,24 +61,39 @@ export async function POST(req: Request) {
   if (!user) return NextResponse.json({ success: false, error: 'Job owner not found' }, { status: 404 });
 
   try {
-    const boundTask = await runAsOperator(async () =>
-      await prisma.applyTask.findFirst({
+    const [boundTask, browserLease] = await runAsOperator(async () =>
+      await Promise.all([
+        prisma.applyTask.findFirst({
         where: {
           id: body.applyTaskId!,
           job_id: job.id,
           user_id: job.user_id,
           attempt_count: body.attemptCount!,
+          cancel_epoch: body.cancelEpoch!,
           status: 'BROWSER_RUNNING',
           lease_until: { gt: new Date() },
-          worker_id: { not: null },
+          worker_id: body.workerId!,
         },
         select: { apply_run_id: true },
-      }),
+        }),
+        prisma.browserLease.findFirst({
+          where: {
+            id: body.browserLeaseId!,
+            user_id: job.user_id,
+            owner_task_id: body.applyTaskId!,
+            fence_token: body.browserFenceToken!,
+            generation: body.browserLeaseGeneration!,
+            status: 'ACTIVE',
+            lease_until: { gt: new Date() },
+          },
+          select: { id: true },
+        }),
+      ]),
     );
-    if (!boundTask) {
+    if (!boundTask || !browserLease) {
       return NextResponse.json({
         success: false,
-        error: 'Task/attempt binding is stale or not actively leased',
+        error: 'Task/attempt/browser fence is stale or not actively leased',
       }, { status: 409 });
     }
     const result = await runWithTenant(job.user_id, async () => {

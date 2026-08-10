@@ -122,15 +122,11 @@ export async function uploadCv(
   // If the form extractor missed the CV file input, do a quick fresh sweep
   // before consuming a CV_UPLOAD grant. This avoids dangling consumed grants
   // on pages that do not actually ask for a CV.
-  let handles = fileHandles;
+  const handles = fileHandles;
   if (handles.length === 0 && page) {
     log.info(`[job ${item.jobKey}] cv-handler fresh sweep: pageUrl=${page.url()}`);
-    const diag = await page.evaluate(() => JSON.stringify({
-      fileCount: document.querySelectorAll('input[type=file]').length,
-      bodyLen: document.body?.innerHTML?.length,
-      htmlLen: document.documentElement?.innerHTML?.length,
-    })).catch(() => '{}');
-    log.info(`[job ${item.jobKey}] cv-handler page diagnostics: ${diag}`);
+    const fileCount = await page.evaluate(() => document.querySelectorAll('input[type=file]').length).catch(() => 0);
+    log.info(`[job ${item.jobKey}] cv-handler file input count: ${fileCount}`);
     for (const root of pageRoots(page)) {
       const fresh = await root.$$('input[type=file]').catch(() => [] as ElementHandle[]);
       log.info(`[job ${item.jobKey}] cv-handler fresh sweep: found ${fresh.length} file input(s)`);

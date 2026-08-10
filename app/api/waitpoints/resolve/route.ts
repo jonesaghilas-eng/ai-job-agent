@@ -1,8 +1,14 @@
 import { NextResponse } from 'next/server';
-import { resolveWaitpoint, WaitpointNotOpenError } from '@/lib/waitpoint';
+import {
+  parseWaitpointTaskBinding,
+  resolveWaitpoint,
+  resolveWaitpointBoundToTask,
+  StaleWaitpointTaskBindingError,
+  WaitpointNotOpenError,
+} from '@/lib/waitpoint';
 import { withUser } from '@/lib/with-tenant';
 import { prisma } from '@/lib/db';
-import { ApplyTaskStatus, REQUEUE_AFTER_INPUT_STATUSES, refreshApplyRunCounts, resumeParentAutopilotRuns } from '@/lib/apply/run';
+import { refreshApplyRunCounts, resumeParentAutopilotRuns } from '@/lib/apply/run';
 import { logger } from '@/lib/logger';
 
 export const runtime = 'nodejs';
@@ -32,42 +38,39 @@ export async function POST(req: Request) {
   }
 
   try {
-    return await withUser(async () => {
-      const waitpoint = await resolveWaitpoint({
-        id: body.id!,
-        resolution: (body.resolution ?? { confirmed: true }) as object,
+    return await withUser(async (user) => {
+      const current = await prisma.waitpoint.findFirst({
+        where: { id: body.id!, user_id: user.id },
       });
-      const blockedTasks = await prisma.applyTask.findMany({
-        where: {
-          job_id: waitpoint.job_key,
-          status: { in: REQUEUE_AFTER_INPUT_STATUSES },
-        },
-        select: { id: true, apply_run_id: true },
-      });
-      if (blockedTasks.length > 0) {
-        await prisma.applyTask.updateMany({
-          where: { id: { in: blockedTasks.map((task) => task.id) } },
-          data: {
-            status: ApplyTaskStatus.QUEUED,
-            phase: `WAITPOINT_${waitpoint.kind}_RESOLVED`,
-            next_attempt_at: new Date(),
-            lease_until: null,
-            worker_id: null,
-            last_error: null,
-            // A resolved blocker supplies new state (answer, login or code), so
-            // this is a fresh execution budget rather than attempt six of the
-            // same failed browser state.
-            attempt_count: 0,
-            attempt_phase: null,
-            phase_attempt_count: 0,
-            phase_started_at: null,
-            phase_deadline_at: null,
-          },
-        });
-        const applyRunIds = [...new Set(blockedTasks.map((task) => task.apply_run_id))];
-        await resumeParentAutopilotRuns(applyRunIds);
-        await Promise.all(applyRunIds.map((runId) => refreshApplyRunCounts(runId)));
+      if (!current) throw new WaitpointNotOpenError(body.id!, null);
+      if (current.kind === 'ANSWER_QUESTION') {
+        return NextResponse.json({
+          success: false,
+          error: 'ANSWER_QUESTION_REQUIRES_TASK_BOUND_ANSWER_ROUTE',
+        }, { status: 409 });
       }
+
+      const resolution = (body.resolution ?? { confirmed: true }) as object;
+      const binding = parseWaitpointTaskBinding(current.prompt);
+      if (current.kind === 'SOLVE_CAPTCHA' && !binding) {
+        return NextResponse.json({ success: false, error: 'WAITPOINT_TASK_BINDING_REQUIRED' }, { status: 409 });
+      }
+
+      if (binding && (current.kind === 'SOLVE_CAPTCHA' || current.kind === 'CONFIRM_SUBMIT')) {
+        const resolved = await resolveWaitpointBoundToTask({
+          id: current.id,
+          userId: user.id,
+          resolution,
+          binding,
+        });
+        await resumeParentAutopilotRuns([resolved.applyRunId]);
+        await refreshApplyRunCounts(resolved.applyRunId);
+        return NextResponse.json({ success: true, waitpoint: resolved.waitpoint });
+      }
+
+      // A pre-authorized CONFIRM_SUBMIT or an APPROVE_DRAFT has no parked
+      // browser task. Resolving it must not requeue any task by job id.
+      const waitpoint = await resolveWaitpoint({ id: current.id, resolution });
       return NextResponse.json({ success: true, waitpoint });
     });
   } catch (error) {
@@ -79,6 +82,9 @@ export async function POST(req: Request) {
         { success: false, error: error.message, status: error.currentStatus },
         { status: 409 },
       );
+    }
+    if (error instanceof StaleWaitpointTaskBindingError) {
+      return NextResponse.json({ success: false, error: error.message }, { status: 409 });
     }
     logger.error('Resolve waitpoint failed:', { error: error instanceof Error ? error.message : String(error) });
     return NextResponse.json({ success: false, error: 'Failed to resolve waitpoint' }, { status: 500 });

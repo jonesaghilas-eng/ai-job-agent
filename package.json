@@ -9,7 +9,8 @@
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
     "typecheck:worker": "cd worker && tsc --noEmit",
-    "test": "node --import tsx --test 'lib/**/*.test.ts' 'app/api/**/*.test.ts' 'test-portal/**/*.test.mjs'",
+    "setup:browser": "tsx scripts/setup-playwright-browser.ts",
+    "test": "node --import tsx --import ./lib/playwright-test-bootstrap.ts --test 'lib/**/*.test.ts' 'app/api/**/*.test.ts' 'test-portal/**/*.test.mjs'",
     "test:worker": "cd worker && npm test",
     "verify": "npm run typecheck && npm run typecheck:worker && npm run lint && npm run build",
     "postinstall": "prisma generate"

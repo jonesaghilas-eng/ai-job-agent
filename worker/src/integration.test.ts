@@ -17,6 +17,8 @@ process.env.STAGEHAND_LOCAL_CDP = 'false';
 process.env.STAGEHAND_LLM_API_KEY = 'fake-stagehand-key';
 process.env.SKYVERN_ENABLED = 'true';
 process.env.SKYVERN_API_KEY = 'fake-skyvern-key';
+process.env.SKYVERN_PILOT = 'true';
+process.env.SKYVERN_PILOT_VERSION = '2025-1';
 process.env.SKYVERN_BASE_URL = MOCK_APP_URL;
 process.env.SKYVERN_MIN_RERUN_MS = '1000';
 process.env.SKYVERN_LOCAL_MANAGED = 'false';
@@ -334,7 +336,7 @@ describe('integration', () => {
 
     const stagehand = await runLocalStagehandOwnedPreparation({ item, provider: 'Generic', stageReport: [], reason: 'test' });
     assert.strictEqual(stagehand.attempted, false);
-    assert.strictEqual(stagehand.reason, 'stagehand_local_owned_disabled');
+    assert.strictEqual(stagehand.reason, 'stagehand_pilot_disabled');
 
     assert.strictEqual(chooseBrowserRuntime(item), 'local');
   });

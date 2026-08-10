@@ -32,8 +32,6 @@ export type ApplyTaskStatus = (typeof ApplyTaskStatus)[keyof typeof ApplyTaskSta
 /** States that are safe to put back in the browser queue after new input. */
 export const REQUEUE_AFTER_INPUT_STATUSES: ApplyTaskStatus[] = [
   ApplyTaskStatus.BLOCKED_HUMAN,
-  ApplyTaskStatus.FAILED,
-  ApplyTaskStatus.RETRY_SCHEDULED,
 ];
 
 export function canRequeueAfterInput(status: string): boolean {

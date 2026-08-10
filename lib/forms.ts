@@ -12,7 +12,7 @@ import {
   assertCurrentGroundedDocument,
   type DocumentProvenance,
 } from './grounded-documents';
-import { getAutonomyPolicy, canAcceptTerms } from './autonomy/policy';
+
 
 /**
  * Host-side form mapping.
@@ -125,7 +125,6 @@ export async function mapVerifiedFormAnswers(args: {
   fields: FormField[];
   applyAccountPassword?: string | null;
   groundedCoverLetter?: { id: string; text: string } | null;
-  termsConsented?: boolean;
 }): Promise<FormAnswers> {
   const snapshot = await verifiedCandidateSnapshot(args.userId);
   const name = exactFact(snapshot, 'name');
@@ -154,22 +153,10 @@ export async function mapVerifiedFormAnswers(args: {
       };
     }
 
-    // Terms/legal acceptance requires a separate versions-bound grant and is
-    // therefore never inferred by the truth mapper, unless the user has already
-    // consented to the current autonomy policy and the field is a plain consent
-    // checkbox (not a free-text legal attestation).
+    // Terms/legal acceptance and hidden consent require a separate
+    // document-hash- and URL-bound TERMS_ACCEPT grant. They are never inferred
+    // by the truth mapper, regardless of any broad autonomy-policy setting.
     if (includesAny(lower, [/terms|privacy|gdpr|consent|villkor|integritet|personuppgift|samtycke|policy/])) {
-      if (args.termsConsented && (type === 'checkbox' || type === 'custom_checkbox' || type === 'radio' || type === 'custom_radio')) {
-        return {
-          name: field.name,
-          value: 'true',
-          confident: true,
-          reason: 'terms_consent_verified',
-          sourceKind: 'HOST_POLICY',
-          sourceId: args.userId,
-          canonicalKey: 'terms_accept',
-        };
-      }
       return empty('terms_accept_grant_required');
     }
 
@@ -285,12 +272,10 @@ export async function mapFormFields(
   }
   void pageContext;
   void runId;
-  const policy = getAutonomyPolicy(JSON.parse(user.preferences_json || '{}'));
   return mapVerifiedFormAnswers({
     userId: user.id,
     fields,
     applyAccountPassword: secrets?.applyAccountPassword,
     groundedCoverLetter,
-    termsConsented: canAcceptTerms(policy),
   });
 }

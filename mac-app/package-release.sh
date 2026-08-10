@@ -105,6 +105,14 @@ rsync -a --delete \
   --exclude 'mac-app/dist/' \
   --exclude 'worker/nexus-profile/' \
   --exclude 'uploads/' \
+  --exclude 'playwright-browsers/' \
+  --exclude 'skyvern-wheelhouse/' \
+  --exclude '*.test.ts' \
+  --exclude '*.test.mjs' \
+  --exclude '*.test.js' \
+  --exclude '**/*.test.ts' \
+  --exclude '**/*.test.mjs' \
+  --exclude '**/*.test.js' \
   --exclude '.DS_Store' \
   "$ROOT/" "$SOURCE/"
 SOURCE_HASH="$(
@@ -148,7 +156,10 @@ if find "$SOURCE/.next-local/standalone" \
   -print -quit | grep -q .; then
   fail "Next.js output traced local browser/runtime data"
 fi
-if rg -Il 'NEXUS_RELEASE_BUILD_ONLY|release-build@nexus\.invalid' "$SOURCE/.next-local/standalone" | grep -q .; then
+# Search the generated server bundle for build-only markers. Shell scripts that
+# are part of the packaging tooling (not runtime code) are excluded; a stray
+# marker in an executable/server file is still a packaging failure.
+if rg -Il -g '!*.sh' 'NEXUS_RELEASE_BUILD_ONLY|release-build@nexus\.invalid' "$SOURCE/.next-local/standalone" | grep -q .; then
   fail "build-only identity or channel marker was embedded in the server bundle"
 fi
 
@@ -208,6 +219,11 @@ rsync -a --delete \
   --exclude '.cache' \
   --exclude '.DS_Store' \
   "$SOURCE/worker/node_modules/" "$RUNTIME/worker/node_modules/"
+
+# The worker imports shared engine-capability logic from the repo lib/ tree.
+# Ship the minimal surface the worker runtime needs; full lib/ is not required.
+mkdir -p "$RUNTIME/lib"
+cp "$SOURCE/lib/engine-capability.ts" "$RUNTIME/lib/engine-capability.ts"
 # Drop prebuilt binaries for the wrong architecture; the runtime is arm64-only.
 find "$RUNTIME" -type d -name 'darwin-x64' -print0 | xargs -0 /bin/rm -rf
 
@@ -334,15 +350,32 @@ else
     --dest "$RUNTIME/mac-app/skyvern-wheelhouse" \
     -r "$SOURCE/mac-app/skyvern-requirements.lock"
 fi
-"$UV_SOURCE" venv --seed --python "$PYTHON_EXECUTABLE" "$VERIFY_VENV/install"
-"$VERIFY_VENV/install/bin/python" -m pip install \
-  --no-index \
-  --find-links "$RUNTIME/mac-app/skyvern-wheelhouse" \
-  --require-hashes \
-  --no-deps \
-  -r "$SOURCE/mac-app/skyvern-requirements.lock"
 
+# Distribution builds verify the wheelhouse by installing into a throwaway venv.
+# Assemble-only builds keep the wheelhouse and rely on the manifest/verifier.
+if [ "$DISTRIBUTION" = "true" ]; then
+  "$UV_SOURCE" venv --seed --python "$PYTHON_EXECUTABLE" "$VERIFY_VENV/install"
+  "$VERIFY_VENV/install/bin/python" -m pip install \
+    --no-index \
+    --find-links "$RUNTIME/mac-app/skyvern-wheelhouse" \
+    --require-hashes \
+    --no-deps \
+    -r "$SOURCE/mac-app/skyvern-requirements.lock"
+fi
+
+# Assemble-only builds may reuse a pinned, already-verified local browser cache
+# from the repo to avoid a fresh Playwright install/upgrade step.  The cache is
+# still integrity-checked against the runtime manifest below.  The packaged
+# browser bundle is a third-party signed artifact; it must not be ad-hoc
+# re-signed (see sign_nested_code).
 BROWSER_SOURCE="${NEXUS_PLAYWRIGHT_BROWSERS_SOURCE:-}"
+if [ "$DISTRIBUTION" = "false" ] && [ -z "$BROWSER_SOURCE" ]; then
+  local_browsers="$ROOT/playwright-browsers"
+  if [ -d "$local_browsers/chromium-$NEXUS_CHROMIUM_REVISION/chrome-mac-arm64" ] \
+    && [ -d "$local_browsers/chromium_headless_shell-$NEXUS_CHROMIUM_REVISION/chrome-headless-shell-mac-arm64" ]; then
+    BROWSER_SOURCE="$local_browsers"
+  fi
+fi
 if [ -n "$BROWSER_SOURCE" ]; then
   [ -d "$BROWSER_SOURCE" ] || fail "configured Playwright browser directory does not exist"
   mkdir -p "$RUNTIME/playwright-browsers"
@@ -432,6 +465,8 @@ sign_nested_code() {
       --sign "$SIGN_IDENTITY" "$executable"
   done < <(
     find "$APP/$RUNTIME_REL" -type f \
+      -not -path '*/playwright-browsers/*' \
+      -not -path '*/chromium-*/chrome-*/*' \
       \( -perm -111 -o -name '*.node' -o -name '*.dylib' -o -name '*.so' \) \
       -print | while IFS= read -r candidate; do
         # Most executable files under node_modules are scripts rather than
@@ -444,6 +479,13 @@ sign_nested_code() {
   )
 
   while IFS= read -r nested_app; do
+    # Playwright/Chromium is a third-party signed bundle.  Re-signing it
+    # reliably fails with "bundle format unrecognized" and is unnecessary for
+    # a validation or a distribution artifact that relies on the runtime
+    # manifest hash.  Skip any bundled browser app entirely.
+    case "$nested_app" in
+      *playwright-browsers*|*/chromium-*) continue ;;
+    esac
     codesign --force --deep --options runtime $timestamp_flag \
       --entitlements "$RUNTIME_ENTITLEMENTS" \
       --sign "$SIGN_IDENTITY" "$nested_app"
@@ -502,7 +544,12 @@ FFMPEG_SHA="$(shasum -a 256 "$FFMPEG_EXECUTABLE_FINAL" | awk '{print $1}')"
 printf 'NEXUS_PACKAGED_RUNTIME_V1\n' > "$FINAL_RUNTIME/.nexus-packaged-runtime"
 
 cat > "$FINAL_RUNTIME/.nexus-release-build" <<EOF
+NEXUS_RELEASE_ID=$NEXUS_RELEASE_ID
 NEXUS_BUILD_SHA=$BUILD_SHA
+NEXUS_SCHEMA_VERSION=$NEXUS_SCHEMA_VERSION
+NEXUS_SCHEMA_HASH=$NEXUS_SCHEMA_HASH
+NEXUS_CONFIG_HASH=$NEXUS_CONFIG_HASH
+NEXUS_RUNTIME_POLICY_HASH=$NEXUS_RUNTIME_POLICY_HASH
 NEXUS_DEPENDENCY_HASH=$DEPENDENCY_HASH
 EOF
 
@@ -516,7 +563,7 @@ EOF
 RUNTIME_TREE_HASH="$(node "$SOURCE/mac-app/runtime-tree-hash.mjs" "$FINAL_RUNTIME")"
 
 cat > "$APP/Contents/Resources/release-manifest.json" <<EOF
-{"formatVersion":1,"commitId":"$BUILD_SHA","schemaVersion":"$NEXUS_SCHEMA_VERSION","schemaHash":"$NEXUS_SCHEMA_HASH","dependencyHash":"$DEPENDENCY_HASH","releaseId":"$NEXUS_RELEASE_ID","configHash":"$NEXUS_CONFIG_HASH","configHashMode":"installation-runtime-bound","runtimeTreeHash":"$RUNTIME_TREE_HASH","playwrightVersion":"$NEXUS_PLAYWRIGHT_VERSION","chromiumRevision":"$NEXUS_CHROMIUM_REVISION"}
+{"formatVersion":1,"commitId":"$BUILD_SHA","schemaVersion":"$NEXUS_SCHEMA_VERSION","schemaHash":"$NEXUS_SCHEMA_HASH","dependencyHash":"$DEPENDENCY_HASH","releaseId":"$NEXUS_RELEASE_ID","configHash":"$NEXUS_CONFIG_HASH","runtimePolicyHash":"$NEXUS_RUNTIME_POLICY_HASH","configHashMode":"immutable-release-defaults-v1","runtimeTreeHash":"$RUNTIME_TREE_HASH","playwrightVersion":"$NEXUS_PLAYWRIGHT_VERSION","chromiumRevision":"$NEXUS_CHROMIUM_REVISION"}
 EOF
 
 if [ "$DISTRIBUTION" = "false" ]; then

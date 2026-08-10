@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Page } from 'playwright';
+import { issueTestStagehandCapability } from '../../../lib/engine-capability-test-helpers.js';
 import type { QueueItem, Session, StagehandClient, StagehandOwnedPage } from './types.js';
 
 process.env.APP_URL = 'http://127.0.0.1:9999';
@@ -11,6 +12,8 @@ process.env.WORKER_SECRET = 'stagehand-security-test';
 process.env.STAGEHAND_ENABLED = 'true';
 process.env.STAGEHAND_LOCAL = 'true';
 process.env.STAGEHAND_LOCAL_OWNED = 'true';
+process.env.STAGEHAND_PILOT = 'true';
+process.env.STAGEHAND_PILOT_VERSION = '2025-1';
 process.env.STAGEHAND_PREPARE_DEADLINE_MS = '25';
 process.env.STAGEHAND_ABORT_GRACE_MS = '25';
 process.env.OPENROUTER_API_KEY = 'openrouter-host-test-key';
@@ -55,6 +58,8 @@ after(async () => {
   fs.rmSync(TEST_PROFILE_DIR, { recursive: true, force: true });
 });
 
+const STAGEHAND_SECURITY_LEASE_SNAPSHOT = 'lease-stagehand-security:fence-stagehand-security:1';
+
 function item(): QueueItem {
   return {
     applyTaskId: 'task-stagehand-security',
@@ -89,6 +94,15 @@ function item(): QueueItem {
     policyHash: 'a'.repeat(64),
     factHash: 'b'.repeat(64),
     documentHash: null,
+    stagehandMotorCapability: issueTestStagehandCapability({
+      userId: 'user-stagehand-security',
+      taskId: 'task-stagehand-security',
+      attempt: 1,
+      cancelEpoch: 0,
+      workerId: 'worker-stagehand-security',
+      leaseSnapshot: STAGEHAND_SECURITY_LEASE_SNAPSHOT,
+      fenceSnapshot: STAGEHAND_SECURITY_LEASE_SNAPSHOT,
+    }),
   };
 }
 
@@ -340,6 +354,7 @@ describe('Stagehand prepare-only security boundary', () => {
     const source = fs.readFileSync(new URL('./stagehand.ts', import.meta.url), 'utf8');
     assert.equal(source.includes('ignoreHTTPSErrors: true'), false);
     assert.equal(source.includes("'--no-sandbox'"), false);
+    assert.equal(source.includes('chromiumSandbox: true'), true);
     assert.equal(source.includes('.act('), false);
     assert.equal(source.includes('.click();'), false);
     assert.equal(source.includes('process.env.STAGEHAND_LLM_API_KEY'), false);

@@ -47,7 +47,16 @@ describe('Skyvern action interception', () => {
         currentUrl: 'https://jobs.example.com/apply',
         fieldType: 'password',
         description: 'hunter2-sentinel',
+        selector: '#password',
+        valueRef: 'CredentialRef(portal.account.password)',
       })).body.decision, 'HOST_HANDLED');
+      assert.equal((await authorize({
+        actionType: 'INPUT_TEXT',
+        currentUrl: 'https://jobs.example.com/apply',
+        fieldType: 'text',
+        selector: '#name',
+        valueRef: 'invented candidate value',
+      })).body.decision, 'DENY');
       assert.equal((await authorize({
         actionType: 'UPLOAD_FILE',
         currentUrl: 'https://jobs.example.com/apply',
@@ -59,6 +68,7 @@ describe('Skyvern action interception', () => {
 
       assert.equal(adapter.proposals.some((proposal) => proposal.description === 'hunter2-sentinel'), false);
       assert.equal(adapter.proposals.some((proposal) => proposal.description === '[REDACTED]'), true);
+      assert.equal(adapter.proposals.some((proposal) => proposal.selector === '#password'), true);
     } finally {
       await adapter.stop();
     }

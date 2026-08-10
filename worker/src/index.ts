@@ -72,12 +72,14 @@ import {
   INITIAL_APPLY_ACTIONS,
   countFillableFields,
   waitForAnyFormField,
+  SUBMIT_ACTIONS,
 } from './modules/form-extractor.js';
 
 // ── Form filling ───────────────────────────────────────────────────────────
 import {
   fill,
   clickAction,
+  reconcileRadiosAndConsent,
   autonomousDomSweep,
   localBestEffortAnswers,
   mergeGroundedAnswers,
@@ -104,8 +106,8 @@ import { runtimeGate } from './modules/runtime-gate.js';
 import {
   reconcileLocalSkyvernOrphans,
   runSkyvernFallback,
-  SKYVERN_ENABLED,
 } from './modules/skyvern.js';
+import { requestEngineCapability, stagehandRuntimeEnabled, skyvernRuntimeEnabled } from './modules/pilot-gate.js';
 
 // ── CV handler ─────────────────────────────────────────────────────────────
 import { uploadCv, stabilizeAfterCvUpload, cleanupCvTempFiles } from './modules/cv-handler.js';
@@ -175,7 +177,7 @@ function idleLog(msg: string): void {
 // ── Login mode constants ───────────────────────────────────────────────────
 const LOGIN_MODE = process.argv.includes('--login') || process.env.LOGIN_MODE === 'true';
 const IS_MAIN = Boolean(process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href);
-const LOGIN_URLS = (process.env.LOGIN_URLS ?? 'https://www.linkedin.com/login')
+const LOGIN_URLS = (process.env.LOGIN_URLS ?? '')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
@@ -362,7 +364,6 @@ export function hasDurableQueueBinding(item: QueueItem): boolean {
 }
 
 async function processJobImpl(shared: BrowserContext | null, item: QueueItem, browserLease: BrowserLeaseHandle): Promise<void> {
-  item.workerId = WORKER_ID;
   cleanupCvTempFiles();
   browserLease.assertActive();
   const wallLeft = hardWallRemainingMs(item.jobKey);
@@ -441,15 +442,6 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
       return { attempted: false, submitted: false, reason: 'runtime_paused' };
     }
     const browserAddress = perJob?.connectUrl ?? null;
-    if (!SKYVERN_ENABLED) {
-      return runSkyvernFallback({
-        item,
-        ...args,
-        browserAddress,
-        broker: actionBroker,
-        authoritySignal: browserLease.signal,
-      });
-    }
     if (!browserAddress) {
       return { attempted: false, submitted: false, reason: 'skyvern_same_session_cdp_missing' };
     }
@@ -471,7 +463,22 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
       return /\b(?:19|20)?\d{6}[-+]?\d{4}\b/.test(visibleText);
     }).catch(() => true);
     await report(item.jobKey, 'Byter browsermotor', 'Skyvern får exklusiv kontroll över samma pausade browser-session.');
-    await browserLease.setEngine('SKYVERN', browserAddress);
+    try {
+      // Revalidate the lease/fence/task/cancel epoch before requesting the
+      // Skyvern motor capability. The SET_ENGINE call is the confirmation that
+      // the previous engine has stopped controlling the browser.
+      await browserLease.setEngine('SKYVERN', browserAddress);
+    } catch {
+      return { attempted: false, submitted: false, reason: 'skyvern_handoff_engine_revalidation_failed' };
+    }
+
+    const skyvernCap = await requestEngineCapability(item, 'skyvern');
+    if (!skyvernCap) {
+      await browserLease.setEngine(perJob?.engine === 'stagehand' ? 'STAGEHAND' : 'PLAYWRIGHT', browserAddress);
+      return { attempted: false, submitted: false, reason: 'skyvern_capability_denied' };
+    }
+    item.skyvernMotorCapability = skyvernCap;
+
     let result: Awaited<ReturnType<typeof runSkyvernFallback>> | null = null;
     try {
       result = await runSkyvernFallback({
@@ -481,6 +488,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
         broker: actionBroker,
         sensitiveStatePresent,
         authoritySignal: browserLease.signal,
+        page,
       });
       if (result.externalStateUnknown) {
         await reportTask(item, 'UNKNOWN_EXTERNAL_STATE', 'UNKNOWN_EXTERNAL_STATE', {
@@ -555,11 +563,8 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
         const response = await page.goto(targetApplyUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
         const status = response?.status() ?? 'none';
         const finalUrl = page.url();
-        const { bodyLen, cookies } = await page.evaluate(() => ({
-          bodyLen: document.body?.innerHTML?.length ?? 0,
-          cookies: document.cookie,
-        })).catch(() => ({ bodyLen: 0, cookies: '' }));
-        log.info({ message: `page load: status=${status} url=${finalUrl} bodyLen=${bodyLen} cookies=${cookies.slice(0, 200)}`, jobKey: item.jobKey });
+        const bodyLen = await page.evaluate(() => document.body?.innerHTML?.length ?? 0).catch(() => 0);
+        log.info({ message: `page load: status=${status} url=${finalUrl} bodyLen=${bodyLen}`, jobKey: item.jobKey });
         if (response && response.status() >= 500) {
           throw new Error(`server returned ${response.status()}`);
         }
@@ -1002,9 +1007,15 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
               jobKey: item.jobKey,
               applyTaskId: item.applyTaskId,
               attemptCount: item.attemptCount,
+              workerId: item.workerId,
+              cancelEpoch: item.cancelEpoch,
+              browserLeaseId: item.browserLeaseId,
+              browserFenceToken: item.browserFenceToken,
+              browserLeaseGeneration: item.browserLeaseGeneration,
               fields,
               page: { url: page.url(), provider, step },
             }),
+            headers: { 'x-worker-id': WORKER_ID },
           },
         );
         answers = mapped.answers;
@@ -1100,7 +1111,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
         }
       }
 
-      let fillResult = await fill(handles, fields, answers, actionBroker, page.url());
+      const fillResult = await fill(page, handles, fields, answers, actionBroker);
       await recordFilledFieldAudits(item, fillResult.filled);
       let sweepCount = await autonomousDomSweep(page, item);
       if (sweepCount) await report(item.jobKey, 'Autonom efterfyllning', `${sweepCount} standardfält/samtycken/dropdowns`);
@@ -1119,7 +1130,7 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
 
       if (fields.length > 0 && fillResult.filled.length === 0) {
         const localAnswers = localBestEffortAnswers(item, fields);
-        const localFill = await fill(handles, fields, localAnswers, actionBroker, page.url());
+        const localFill = await fill(page, handles, fields, localAnswers, actionBroker);
         if (localFill.filled.length) {
           await recordFilledFieldAudits(item, localFill.filled);
           fillResult.filled.push(...localFill.filled);
@@ -1144,8 +1155,24 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
           detail: fillResult.filled.length === 0
             ? 'deterministic fill produced 0 filled fields'
             : `${domMissing.length} required field(s) still empty after deterministic fill`,
+          broker: actionBroker,
+          missing: domMissing,
+          answers,
         });
         if (assisted.attempted) {
+          if (assisted.progressed) {
+            if (assisted.filled?.length) {
+              fillResult.filled.push(...assisted.filled);
+              allFilled.push(...assisted.filled.map((f) => ({ ...f, label: `Steg ${step} Stagehand: ${f.label}` })));
+              await recordFilledFieldAudits(item, assisted.filled);
+              await report(item.jobKey, 'Stagehand fyllde fält via host-broker', `${assisted.filled.length} fält`);
+            }
+            const afterAssistSweep = await autonomousDomSweep(page, item);
+            if (afterAssistSweep) await report(item.jobKey, 'Autonom efterfyllning efter Stagehand', `${afterAssistSweep} standardfält/samtycken/dropdowns`);
+            domMissing = await requiredStillMissing(page);
+            if (domMissing.length === 0) continue;
+          }
+
           await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
           await page.waitForTimeout(1500);
           const refreshed = await extractFields(page);
@@ -1160,17 +1187,24 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
                 jobKey: item.jobKey,
                 applyTaskId: item.applyTaskId,
                 attemptCount: item.attemptCount,
+                workerId: item.workerId,
+                cancelEpoch: item.cancelEpoch,
+                browserLeaseId: item.browserLeaseId,
+                browserFenceToken: item.browserFenceToken,
+                browserLeaseGeneration: item.browserLeaseGeneration,
                 fields,
                 page: { url: page.url(), provider, step, retry: true },
               }),
+              headers: { 'x-worker-id': WORKER_ID },
             },
           ).catch(() => null);
           if (retryMapped?.answers?.length) {
-            fillResult = await fill(handles, fields, retryMapped.answers, actionBroker, page.url());
-            if (fillResult.filled.length) {
-              await recordFilledFieldAudits(item, fillResult.filled);
-              allFilled.push(...fillResult.filled.map((f) => ({ ...f, label: `Steg ${step} retry: ${f.label}` })));
-              await report(item.jobKey, 'Fyllde efter agentåterhämtning', `${fillResult.filled.length} av ${fields.length} fält`);
+            const retryFill = await fill(page, handles, fields, retryMapped.answers, actionBroker);
+            if (retryFill.filled.length) {
+              await recordFilledFieldAudits(item, retryFill.filled);
+              fillResult.filled.push(...retryFill.filled);
+              allFilled.push(...retryFill.filled.map((f) => ({ ...f, label: `Steg ${step} retry: ${f.label}` })));
+              await report(item.jobKey, 'Fyllde efter agentåterhämtning', `${retryFill.filled.length} av ${fields.length} fält`);
             }
           }
           sweepCount = await autonomousDomSweep(page, item);
@@ -1187,13 +1221,16 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
           allFilled.push({ label: `Steg ${step}: CV`, value: 'uppladdat' });
           await report(item.jobKey, 'Laddade upp CV', `${cvUploaded} fil(er)`);
           const cvReady = await stabilizeAfterCvUpload(page, actionBroker);
+          // CV parsing can re-render the form and wipe programmatic radio/consent state.
+          await reconcileRadiosAndConsent(page, fillResult.filled);
+          cvReady.nextReady = Boolean(await findAction(page, [...NEXT_ACTIONS, ...SUBMIT_ACTIONS]));
           await report(
             item.jobKey,
             cvReady.nextReady ? 'CV-steg klart — nästa är aktiv' : 'CV uppladdat men nästa blev inte aktiv',
             `${cvReady.radioChecked} radio/samtycke valt`,
           );
         }
-        if (cvUploaded === 0) {
+        if (fileHandles.length > 0 && cvUploaded === 0) {
           allMissing.push({ label: 'CV', reason: 'cv_upload_failed_or_missing', required: true });
         }
       }
@@ -1206,8 +1243,17 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
           purpose: 'prepare_form',
           provider,
           detail: `${fields.length} fields before submit/next`,
+          broker: actionBroker,
+          missing: domMissing,
+          answers,
         });
         if (assisted.attempted) {
+          if (assisted.progressed && assisted.filled?.length) {
+            fillResult.filled.push(...assisted.filled);
+            allFilled.push(...assisted.filled.map((f) => ({ ...f, label: `Steg ${step} Stagehand: ${f.label}` })));
+            await recordFilledFieldAudits(item, assisted.filled);
+            await report(item.jobKey, 'Stagehand fyllde fält före submit', `${assisted.filled.length} fält`);
+          }
           const afterAssistSweep = await autonomousDomSweep(page, item);
           if (afterAssistSweep) await report(item.jobKey, 'Autonom efterfyllning efter Playground', `${afterAssistSweep} standardfält/samtycken/dropdowns`);
           domMissing = await requiredStillMissing(page);
@@ -1280,8 +1326,17 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
             purpose: 'fill_missing',
             provider,
             detail: reason,
+            broker: actionBroker,
+            missing: domMissing,
+            answers,
           });
           if (assisted.progressed) {
+            if (assisted.filled?.length) {
+              fillResult.filled.push(...assisted.filled);
+              allFilled.push(...assisted.filled.map((f) => ({ ...f, label: `Steg ${step} Stagehand: ${f.label}` })));
+              await recordFilledFieldAudits(item, assisted.filled);
+              await report(item.jobKey, 'Stagehand fyllde saknade fält', `${assisted.filled.length} fält`);
+            }
             const stillMissing = await requiredStillMissing(page);
             if (stillMissing.length === 0) {
               await report(item.jobKey, 'Playground-assist fyllde saknade fält', 'Fortsätter ansökningsflödet.');
@@ -1447,14 +1502,6 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
 
       if (hasSubmit) {
         if (formComplete && !mayAutoSubmit) {
-          // DEBUG: capture the filled page so we can inspect why submit is not
-          // dispatching before the user has to click it manually.
-          const html = await page.content().catch(() => '');
-          const text = await page.locator('body').innerText({ timeout: 3000 }).catch(() => '');
-          const fs = await import('node:fs');
-          fs.writeFileSync('/tmp/g8-parked.html', html);
-          fs.writeFileSync('/tmp/g8-parked.txt', text);
-          log.info({ message: `parked for confirm submit — captured to /tmp/g8-parked.html (${html.length} chars) and .txt (${text.length} chars)`, jobKey: item.jobKey });
           // The form is fully filled but the user has not (yet) confirmed submit.
           // Park as BLOCKED_HUMAN so the waitpoint resolution re-queues the task
           // and the next run can resume from the already-completed fill.
@@ -1487,8 +1534,19 @@ async function processJobImpl(shared: BrowserContext | null, item: QueueItem, br
         purpose: 'advance',
         provider,
         detail: reason,
+        broker: actionBroker,
+        missing: domMissing,
+        answers,
       });
-      if (assistedAdvance.progressed) continue;
+      if (assistedAdvance.progressed) {
+        if (assistedAdvance.filled?.length) {
+          fillResult.filled.push(...assistedAdvance.filled);
+          allFilled.push(...assistedAdvance.filled.map((f) => ({ ...f, label: `Steg ${step} Stagehand: ${f.label}` })));
+          await recordFilledFieldAudits(item, assistedAdvance.filled);
+          await report(item.jobKey, 'Stagehand avancerade', `${assistedAdvance.filled.length} fält`);
+        }
+        continue;
+      }
       await escalate({
         item,
         phase: 'NAVIGATION_STUCK',
@@ -1548,6 +1606,7 @@ export async function processJob(shared: BrowserContext | null, item: QueueItem)
   inFlight++;
   let browserLease: BrowserLeaseHandle | null = null;
   try {
+    item.workerId = WORKER_ID;
     if (!hasDurableQueueBinding(item)) {
       log.error({
         message: 'refusing browser work without a durable task/attempt/fence snapshot',
@@ -1562,6 +1621,11 @@ export async function processJob(shared: BrowserContext | null, item: QueueItem)
       return;
     }
     browserLease = await acquireBrowserLease(item);
+    // Motor handoff: Stagehand is the primary engine. Request its capability
+    // exactly before the browser session is created. Skyvern is requested later,
+    // only after Playwright/Stagehand has stopped and the lease engine has been
+    // revalidated to SKYVERN.
+    item.stagehandMotorCapability = await requestEngineCapability(item, 'stagehand');
     return await processJobImpl(shared, item, browserLease);
   } catch (error) {
     if (/BROWSER_PROFILE_BUSY/i.test(error instanceof Error ? error.message : String(error))) {
@@ -1602,9 +1666,9 @@ export async function tick(shared: Session | null): Promise<Session | null> {
         inFlight,
         runtimeGate: gate.mode,
         browserExecutableReady: browserExecutableReady(),
-        stagehandEnabled: process.env.STAGEHAND_ENABLED === 'true',
-        stagehandOwned: process.env.STAGEHAND_LOCAL_OWNED !== 'false',
-        skyvernEnabled: SKYVERN_ENABLED,
+        stagehandEnabled: stagehandRuntimeEnabled(),
+        stagehandOwned: false,
+        skyvernEnabled: skyvernRuntimeEnabled(),
       },
     }).catch(() => {});
     await reportMetricsIfDue();
@@ -1724,10 +1788,10 @@ export async function tick(shared: Session | null): Promise<Session | null> {
       details: {
         inFlight,
         concurrency: WORKER_CONCURRENCY,
-        stagehandEnabled: process.env.STAGEHAND_ENABLED === 'true',
-        stagehandOwned: process.env.STAGEHAND_LOCAL_OWNED !== 'false',
+        stagehandEnabled: stagehandRuntimeEnabled(),
+        stagehandOwned: false,
         stagehandOwnedFirst: false,
-        skyvernEnabled: SKYVERN_ENABLED,
+        skyvernEnabled: skyvernRuntimeEnabled(),
         browserExecutableReady: browserExecutableReady(),
       },
     }).catch(() => {});

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { Prisma, type User } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { parsePreferences } from '@/lib/preferences';
+import { DATA_LIMITS, DataLimitError, assertJsonLimit, boundedAliases } from '@/lib/data-limits';
 
 const ALIASES: Record<string, string[]> = {
   name: ['namn', 'fullstandigt namn', 'full name', 'candidate name'],
@@ -133,7 +134,12 @@ async function upsertCandidateFactWithRevision(args: {
   sensitivity?: string;
 }, db: CandidateMemoryDb) {
   const key = canonicalFactKey(args.key);
+  if (!key) throw new DataLimitError('candidate fact key is empty');
   const value = typeof args.value === 'string' ? { text: args.value.trim() } : args.value;
+  assertJsonLimit(value, DATA_LIMITS.memoryJsonBytes, 'candidate fact value');
+  const aliases = boundedAliases([...(ALIASES[key] ?? []), ...(args.aliases ?? [])]);
+  const source = args.source.trim().slice(0, DATA_LIMITS.sourceChars);
+  if (!source) throw new DataLimitError('candidate fact source is empty');
   const verified = effectiveVerified(args.source, args.verified);
   const protectedSensitivity = sensitivityFor(key);
   const sensitivity = protectedSensitivity === 'NORMAL'
@@ -144,13 +150,19 @@ async function upsertCandidateFactWithRevision(args: {
     where: { user_id_key: { user_id: args.userId, key } },
   });
   if (existing?.verified && !verified) return existing;
+  if (!existing) {
+    const count = await db.candidateFact.count({ where: { user_id: args.userId } });
+    if (count >= DATA_LIMITS.candidateFactsPerUser) {
+      throw new DataLimitError('candidate fact limit reached');
+    }
+  }
 
   const fact = await db.candidateFact.upsert({
     where: { user_id_key: { user_id: args.userId, key } },
     update: {
       value: value as Prisma.InputJsonValue,
-      aliases: [...new Set([...(ALIASES[key] ?? []), ...(args.aliases ?? [])])] as Prisma.InputJsonValue,
-      source: args.source,
+      aliases: aliases as Prisma.InputJsonValue,
+      source,
       verified,
       confidence,
       sensitivity,
@@ -159,8 +171,8 @@ async function upsertCandidateFactWithRevision(args: {
       user_id: args.userId,
       key,
       value: value as Prisma.InputJsonValue,
-      aliases: [...new Set([...(ALIASES[key] ?? []), ...(args.aliases ?? [])])] as Prisma.InputJsonValue,
-      source: args.source,
+      aliases: aliases as Prisma.InputJsonValue,
+      source,
       verified,
       confidence,
       sensitivity,
@@ -172,7 +184,7 @@ async function upsertCandidateFactWithRevision(args: {
     orderBy: { revision: 'desc' },
   });
   const status = verified ? 'VERIFIED' : 'PROPOSED';
-  const comparable = { key, value, status, source: args.source, confidence, sensitivity };
+  const comparable = { key, value, status, source, confidence, sensitivity };
   const latestComparable = latest && {
     key: latest.key,
     value: latest.value,
@@ -182,6 +194,9 @@ async function upsertCandidateFactWithRevision(args: {
     sensitivity: latest.sensitivity,
   };
   if (latestComparable && revisionJson(latestComparable) === revisionJson(comparable)) return fact;
+  if ((latest?.revision ?? 0) >= DATA_LIMITS.revisionsPerMemoryItem) {
+    throw new DataLimitError('candidate fact revision limit reached');
+  }
 
   const now = new Date();
   if (latest && ['VERIFIED', 'PROPOSED'].includes(latest.status)) {
@@ -199,7 +214,7 @@ async function upsertCandidateFactWithRevision(args: {
       key,
       value: value as Prisma.InputJsonValue,
       status,
-      source: args.source,
+      source,
       confidence,
       sensitivity,
       signature: revisionSignature('fact', fact.id, revision, comparable),
@@ -233,8 +248,15 @@ async function upsertCandidateAnswerWithRevision(args: {
   confidence?: number;
   sensitivity?: string;
 }, db: CandidateMemoryDb) {
-  const key = canonicalAnswerKey(args.question);
+  const question = args.question.trim();
+  if (!question) throw new DataLimitError('candidate answer question is empty');
+  if (question.length > DATA_LIMITS.questionChars) throw new DataLimitError('candidate answer question is too long');
+  const key = canonicalAnswerKey(question);
   const answer = typeof args.answer === 'string' ? { text: args.answer.trim() } : args.answer;
+  assertJsonLimit(answer, DATA_LIMITS.memoryJsonBytes, 'candidate answer value');
+  const aliases = boundedAliases(args.aliases ?? []);
+  const source = args.source.trim().slice(0, DATA_LIMITS.sourceChars);
+  if (!source) throw new DataLimitError('candidate answer source is empty');
   const verified = effectiveVerified(args.source, args.verified);
   const protectedSensitivity = sensitivityFor(canonicalFactKey(args.question));
   const sensitivity = protectedSensitivity === 'NORMAL'
@@ -245,14 +267,20 @@ async function upsertCandidateAnswerWithRevision(args: {
     where: { user_id_key: { user_id: args.userId, key } },
   });
   if (existing?.verified && !verified) return existing;
+  if (!existing) {
+    const count = await db.candidateAnswer.count({ where: { user_id: args.userId } });
+    if (count >= DATA_LIMITS.candidateAnswersPerUser) {
+      throw new DataLimitError('candidate answer limit reached');
+    }
+  }
 
   const candidateAnswer = await db.candidateAnswer.upsert({
     where: { user_id_key: { user_id: args.userId, key } },
     update: {
-      canonical_question: args.question.trim(),
+      canonical_question: question,
       answer: answer as Prisma.InputJsonValue,
-      aliases: (args.aliases ?? []) as Prisma.InputJsonValue,
-      source: args.source,
+      aliases: aliases as Prisma.InputJsonValue,
+      source,
       verified,
       confidence,
       sensitivity,
@@ -260,10 +288,10 @@ async function upsertCandidateAnswerWithRevision(args: {
     create: {
       user_id: args.userId,
       key,
-      canonical_question: args.question.trim(),
+      canonical_question: question,
       answer: answer as Prisma.InputJsonValue,
-      aliases: (args.aliases ?? []) as Prisma.InputJsonValue,
-      source: args.source,
+      aliases: aliases as Prisma.InputJsonValue,
+      source,
       verified,
       confidence,
       sensitivity,
@@ -276,10 +304,10 @@ async function upsertCandidateAnswerWithRevision(args: {
   const status = verified ? 'VERIFIED' : 'PROPOSED';
   const comparable = {
     key,
-    canonicalQuestion: args.question.trim(),
+    canonicalQuestion: question,
     answer,
     status,
-    source: args.source,
+    source,
     confidence,
     sensitivity,
   };
@@ -293,6 +321,9 @@ async function upsertCandidateAnswerWithRevision(args: {
     sensitivity: latest.sensitivity,
   };
   if (latestComparable && revisionJson(latestComparable) === revisionJson(comparable)) return candidateAnswer;
+  if ((latest?.revision ?? 0) >= DATA_LIMITS.revisionsPerMemoryItem) {
+    throw new DataLimitError('candidate answer revision limit reached');
+  }
 
   const now = new Date();
   if (latest && ['VERIFIED', 'PROPOSED'].includes(latest.status)) {
@@ -308,10 +339,10 @@ async function upsertCandidateAnswerWithRevision(args: {
       answer_id: candidateAnswer.id,
       revision,
       key,
-      canonical_question: args.question.trim(),
+      canonical_question: question,
       answer: answer as Prisma.InputJsonValue,
       status,
-      source: args.source,
+      source,
       confidence,
       sensitivity,
       signature: revisionSignature('answer', candidateAnswer.id, revision, comparable),

@@ -10,6 +10,7 @@ import importlib.metadata
 import inspect
 import json
 import os
+import re
 import signal
 import threading
 import time
@@ -27,6 +28,21 @@ def _safe_url(value: str | None) -> str:
     if not value:
         return ""
     return value.split("?", 1)[0].split("#", 1)[0][:2048]
+
+
+_OPAQUE_VALUE_REF = re.compile(r"^(?:FactRef|CredentialRef)(?:\([A-Za-z0-9_.:-]{1,240}\)|:[A-Za-z0-9_.:-]{1,240})$")
+
+
+def _opaque_value_ref(action: Any) -> str:
+    candidates: list[Any] = [getattr(action, "text", None)]
+    option = getattr(action, "option", None)
+    if option is not None:
+        candidates.extend([getattr(option, "value", None), getattr(option, "label", None)])
+    for candidate in candidates:
+        value = str(candidate or "").strip()
+        if _OPAQUE_VALUE_REF.fullmatch(value):
+            return value
+    return ""
 
 
 def _post_proposal(payload: dict[str, Any]) -> str:
@@ -60,6 +76,7 @@ async def _element_metadata(page: Any, scraped_page: Any, action: Any) -> dict[s
               const label = [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'), text]
                 .filter(Boolean).join(' ').slice(0, 500);
               return {
+                selector: %s,
                 description: label,
                 fieldType: [el.tagName, el.getAttribute('type'), el.getAttribute('autocomplete'), el.getAttribute('name')]
                   .filter(Boolean).join(' ').slice(0, 80),
@@ -68,7 +85,7 @@ async def _element_metadata(page: Any, scraped_page: Any, action: Any) -> dict[s
                   (el.tagName === 'INPUT' && ['submit', 'image'].includes((el.getAttribute('type') || '').toLowerCase()))
                 )),
               };
-            }"""
+            }""" % json.dumps(str(selector)[:500])
         )
     except Exception:
         return {}
@@ -95,6 +112,8 @@ def _install_action_interceptor(nonce: str) -> None:
             "description": metadata.get("description", ""),
             "fieldType": metadata.get("fieldType", ""),
             "isFormSubmit": bool(metadata.get("isFormSubmit", False)),
+            "selector": str(metadata.get("selector", ""))[:500],
+            "valueRef": _opaque_value_ref(action),
         }
         try:
             decision = await asyncio.to_thread(_post_proposal, proposal)

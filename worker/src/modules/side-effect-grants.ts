@@ -10,6 +10,8 @@ import {
 
 type GenericKind = Exclude<SideEffectKind, 'FINAL_SUBMIT'>;
 
+const grantLabel = (kind: GenericKind) => kind.toLowerCase();
+
 type Target =
   | { kind: 'CV_UPLOAD' }
   | { kind: 'PORTAL_ACCOUNT_CREATE' }
@@ -77,6 +79,7 @@ export async function acquireHostSideEffectGrant(args: {
   currentUrl: string;
   target: Target;
 }): Promise<LocalSideEffectGrant | null> {
+  const label = grantLabel(args.target.kind);
   const base = requestBody(args.item, args.target, args.currentUrl);
   if (!base || !args.item.workerId) return null;
 
@@ -85,11 +88,11 @@ export async function acquireHostSideEffectGrant(args: {
     body: JSON.stringify({ ...base, action: 'issue' }),
     timeoutMs: 15_000,
   }).catch((error) => {
-    log.info(`[job ${args.item.jobKey}] CV grant issue failed: ${error instanceof Error ? error.message : String(error)}`);
+    log.info(`[job ${args.item.jobKey}] ${label} grant issue failed: ${error instanceof Error ? error.message : String(error)}`);
     return null;
   });
   if (!issued?.ok || !issued.grant) {
-    log.info(`[job ${args.item.jobKey}] CV grant issue not ok: ok=${issued?.ok} grant=${Boolean(issued?.grant)} reason=${issued?.reason ?? 'none'}`);
+    log.info(`[job ${args.item.jobKey}] ${label} grant issue not ok: ok=${issued?.ok} grant=${Boolean(issued?.grant)} reason=${issued?.reason ?? 'none'}`);
     return null;
   }
 
@@ -103,24 +106,24 @@ export async function acquireHostSideEffectGrant(args: {
     }),
     timeoutMs: 15_000,
   }).catch((error) => {
-    log.info(`[job ${args.item.jobKey}] CV grant consume failed: ${error instanceof Error ? error.message : String(error)}`);
+    log.info(`[job ${args.item.jobKey}] ${label} grant consume failed: ${error instanceof Error ? error.message : String(error)}`);
     return null;
   });
   if (!consumed?.ok || !consumed.grant) {
-    log.info(`[job ${args.item.jobKey}] CV grant consume not ok: ok=${consumed?.ok} grant=${Boolean(consumed?.grant)} reason=${consumed?.reason ?? 'none'}`);
+    log.info(`[job ${args.item.jobKey}] ${label} grant consume not ok: ok=${consumed?.ok} grant=${Boolean(consumed?.grant)} reason=${consumed?.reason ?? 'none'}`);
     return null;
   }
   const grant = parseGrant(consumed);
   if (!grant) {
-    log.info(`[job ${args.item.jobKey}] CV grant parse failed`);
+    log.info(`[job ${args.item.jobKey}] ${label} grant parse failed`);
     return null;
   }
 
   try {
     args.broker.registerGrant(grant);
-    log.info(`[job ${args.item.jobKey}] CV grant registered: kind=${grant.kind} origin=${grant.origin}`);
+    log.info(`[job ${args.item.jobKey}] ${label} grant registered: kind=${grant.kind} origin=${grant.origin}`);
   } catch (error) {
-    log.info(`[job ${args.item.jobKey}] CV grant register failed: ${error instanceof Error ? error.message : String(error)}`);
+    log.info(`[job ${args.item.jobKey}] ${label} grant register failed: ${error instanceof Error ? error.message : String(error)}`);
     await completeHostSideEffectGrant({ item: args.item, grant, succeeded: false });
     return null;
   }
@@ -130,11 +133,11 @@ export async function acquireHostSideEffectGrant(args: {
     grantToken: grant.token,
   });
   if (decision !== 'HOST_HANDLED') {
-    log.info(`[job ${args.item.jobKey}] CV grant authorize denied: decision=${decision} currentUrl=${args.currentUrl}`);
+    log.info(`[job ${args.item.jobKey}] ${label} grant authorize denied: decision=${decision} currentUrl=${args.currentUrl}`);
     await completeHostSideEffectGrant({ item: args.item, grant, succeeded: false });
     return null;
   }
-  log.info(`[job ${args.item.jobKey}] CV grant acquired`);
+  log.info(`[job ${args.item.jobKey}] ${label} grant acquired`);
   return grant;
 }
 

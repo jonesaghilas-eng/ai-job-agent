@@ -34,6 +34,7 @@ export type Report = {
   questionsAndAnswers: Array<{ question: string; answer: string; source?: string; grounded?: boolean; sensitivity?: string; occurredAt?: string }>;
   files: Array<{ name: string; mime: string | null; kind: string; source: string; contentHash?: string; claimToFact?: unknown }>;
   portalAccount: { account_email: string; status: string; last_verified_at: string | null } | null;
+  consents: Array<{ kind: string; version: string; target: string | null; status: string; origin: string; at: string; consumedAt: string | null; completedAt: string | null }>;
   accountEvents: Array<{ at: string; code: string | null; step: string; detail: string | null; engine: string | null; source: string | null }>;
   engineSteps: Array<{ at: string; code: string | null; step: string; detail: string | null; engine: string | null; source: string | null }>;
   submissionEvidence: Array<{ type: string; reference: string | null; confidence: number; collectedAt: string }>;

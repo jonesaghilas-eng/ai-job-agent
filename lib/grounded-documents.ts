@@ -153,19 +153,21 @@ export function validateGroundedClaim(
   void publicJobText;
   const evidenceTokens = groundingTokens(evidence);
   const claimTokens = groundingTokens(claim.text);
-  if (
-    claimTokens.size > 0 &&
-    ![...claimTokens].some((token) => tokenSupported(token, evidenceTokens))
-  ) {
+  const unsupported = [...claimTokens].filter((token) => !tokenSupported(token, evidenceTokens));
+  // If nothing in the claim is supported, it is entirely ungrounded.
+  if (unsupported.length > 0 && unsupported.length === claimTokens.size) {
     throw new UngroundedDocumentError(`Claim ${path} has no lexical support in its cited facts`);
   }
-  const unsupportedHighRisk = [...claimTokens].find((token) =>
-    HIGH_RISK_ASSERTION_TOKENS.has(token) && !tokenSupported(token, evidenceTokens),
-  );
+  // A supported claim still may not introduce unsupported high-risk assertions.
+  const unsupportedHighRisk = unsupported.find((token) => HIGH_RISK_ASSERTION_TOKENS.has(token));
   if (unsupportedHighRisk) {
     throw new UngroundedDocumentError(
       `Claim ${path} contains an unsupported qualification or achievement`,
     );
+  }
+  // Any remaining unsupported token means the claim adds unverified content.
+  if (unsupported.length > 0) {
+    throw new UngroundedDocumentError(`Claim ${path} has no lexical support in its cited facts`);
   }
   const inventedNumber = numericTokens(claim.text).find((token) => !evidence.includes(token));
   if (inventedNumber) {

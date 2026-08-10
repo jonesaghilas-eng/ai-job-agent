@@ -1,15 +1,18 @@
-import { execSync } from 'node:child_process';
-import os from 'node:os';
 import type { FormField } from '../lib/forms';
-import { requireLiveDatabaseTestOptIn } from './live-db-test-guard';
+import { assertDisposableTestDatabase, assertExampleUser } from '../lib/scenario-runner-safety';
 
-const _REPO_ROOT = '/Users/zina/ai-job-agent';
-void _REPO_ROOT;
-const DB_URL = process.env.DATABASE_URL ?? `file:${os.homedir()}/.nexus-data/nexus-v3.db`;
+const DB_URL = process.env.DATABASE_URL;
+if (!DB_URL) {
+  throw new Error('test-budget-killswitch requires an explicit DATABASE_URL; it must never default to ~/.nexus-data');
+}
 
-requireLiveDatabaseTestOptIn('test-budget-killswitch', DB_URL);
+assertDisposableTestDatabase('test-budget-killswitch', DB_URL);
+assertExampleUser(process.env.NEXUS_LOCAL_USER_EMAIL ?? 'test@example.com', 'test-budget-killswitch');
 if (process.env.NEXUS_ALLOW_PAID_MODEL_TESTS !== 'true') {
   throw new Error('test-budget-killswitch requires NEXUS_ALLOW_PAID_MODEL_TESTS=true');
+}
+if (!process.env.OPENROUTER_API_KEY) {
+  throw new Error('test-budget-killswitch requires an explicit OPENROUTER_API_KEY environment variable; it does not read the Keychain');
 }
 process.env.DATABASE_URL = DB_URL;
 process.env.NEXUS_RUN_USD_CAP = '0.00005';
@@ -32,18 +35,6 @@ async function loadBudgetProbeDependencies() {
   ({ budgetStatus } = await import('../lib/budget'));
   ({ encryptSecret, maskSecret } = await import('../lib/crypto'));
   ({ runWithTenant } = await import('../lib/tenant'));
-}
-
-function loadKeychainSecrets() {
-  const service = 'com.nexus.desktop.secret';
-  const names = ['APP_ENCRYPTION_KEY', 'OPENROUTER_API_KEY'];
-  for (const name of names) {
-    if (process.env[name]) continue;
-    try {
-      const value = execSync(`security find-generic-password -s ${service} -a ${name} -w 2>/dev/null`, { encoding: 'utf-8' }).trim();
-      if (value) process.env[name] = value;
-    } catch { /* not in keychain */ }
-  }
 }
 
 async function ensureOpenRouterKey(userId: string): Promise<string | null> {
@@ -85,7 +76,6 @@ async function cleanup(keyId: string | null, runId: string, jobId: string, userI
 }
 
 async function main() {
-  loadKeychainSecrets();
   await loadBudgetProbeDependencies();
 
   const user = await prisma.user.findUnique({ where: { email: 'test@example.com' } });
@@ -93,7 +83,7 @@ async function main() {
 
   const openRouterKeyId = await ensureOpenRouterKey(user.id);
   if (!openRouterKeyId) {
-    throw new Error('OPENROUTER_API_KEY not found in keychain or env');
+    throw new Error('OPENROUTER_API_KEY not set in environment');
   }
 
   let killSwitchTripped = false;

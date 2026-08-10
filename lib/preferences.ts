@@ -11,6 +11,8 @@
  * Backward compatible with the old `{ query, min_score, locations }` shape.
  */
 
+import { DATA_LIMITS, boundedStringMap } from '@/lib/data-limits';
+
 export type RemoteMode = 'any' | 'remote' | 'hybrid' | 'onsite';
 export type AutonomyMode = 'OFF' | 'REVIEW_EACH' | 'AUTONOMOUS';
 export type BrowserProviderStatus = 'unknown' | 'logged_in' | 'logged_out' | 'blocked';
@@ -185,17 +187,14 @@ const engineStats = (v: unknown): Preferences['apply_engine_stats'] => {
 };
 
 /** Parse a stored string→string map (e.g. raw intake answers), ignoring junk. */
-const strMap = (v: unknown): Record<string, string> => {
-  if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
-  const out: Record<string, string> = {};
-  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
-    if (typeof val === 'string') out[k] = val;
-  }
-  return out;
-};
+const strMap = boundedStringMap;
 
 const strArray = (v: unknown): string[] =>
-  Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((s) => s.trim()) : [];
+  Array.isArray(v)
+    ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '')
+        .map((s) => s.trim().slice(0, DATA_LIMITS.stringArrayItemChars))
+        .slice(0, DATA_LIMITS.stringArrayItems)
+    : [];
 
 const VALID_ENGINES = new Set(['playwright', 'stagehand', 'skyvern']);
 const engineOrder = (v: unknown): ('playwright' | 'stagehand' | 'skyvern')[] => {

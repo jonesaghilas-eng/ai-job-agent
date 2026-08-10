@@ -4,8 +4,13 @@ import { withJobOwner } from '@/lib/worker-scope';
 import { confirmSubmittedFromExternal, type SubmissionEvidenceInput } from '@/lib/apply/submission';
 import { ApplyTaskStatus, refreshApplyRunCounts } from '@/lib/apply/run';
 import { prisma } from '@/lib/db';
+import { getGmailMessageText } from '@/lib/apply/gmail';
+import { findInboxVerification, relevant, type VerificationQuery } from '@/lib/apply/gmail-verification';
 import { JobEventType } from '@/lib/events';
 import { logger } from '@/lib/logger';
+
+const GMAIL_MESSAGE_MAX_AGE_MS = 48 * 60 * 60 * 1000;
+const SYNTHETIC_MESSAGE_ID_PREFIX = 'magic-link:';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -55,10 +60,83 @@ export async function POST(req: Request) {
     return NextResponse.json({ success: false, error: 'Invalid evidence entries' }, { status: 400 });
   }
 
-  const externalRef = `gmail-verification:${body.messageId}`;
+  const out = await withJobOwner(body.jobKey!, async (userId) => {
+    const [user, job] = await Promise.all([
+      prisma.user.findUnique({
+        where: { id: userId },
+        select: { id: true, email: true, google_sub: true, gmail_refresh_token: true },
+      }),
+      prisma.job.findUnique({
+        where: { id: body.jobKey },
+        select: { id: true, user_id: true, title: true, company: true, source: true, url: true },
+      }),
+    ]);
+    if (!user?.gmail_refresh_token) {
+      throw new Error('Gmail not connected for this user');
+    }
+    if (!job) {
+      throw new Error('Job not found');
+    }
 
-  const out = await withJobOwner(body.jobKey, async () => {
-    const intent = await confirmSubmittedFromExternal(body.jobKey!, externalRef, body.evidence);
+    // Verify the claimed Gmail message ourselves; never promote a submission
+    // solely on a worker-reported messageId or a magic-link hash.
+    let verifiedMessageId = body.messageId!;
+    if (!body.messageId!.startsWith(SYNTHETIC_MESSAGE_ID_PREFIX)) {
+      const message = await getGmailMessageText(user, body.messageId!);
+      if (!message?.text) {
+        throw new Error('Gmail message not found or unreadable');
+      }
+      const messageAt = Number(message.internalDate ?? 0);
+      if (!messageAt || Date.now() - messageAt > GMAIL_MESSAGE_MAX_AGE_MS) {
+        throw new Error('Gmail message is too old to be this application');
+      }
+      const fullText = `${message.headers.subject ?? ''}\n${message.headers.from ?? ''}\n${message.snippet ?? ''}\n${message.text}`;
+      const query: VerificationQuery = {
+        provider: job.source,
+        company: job.company,
+        jobTitle: job.title,
+        applyUrl: body.magicLink ?? job.url,
+        expectedEmail: user.email,
+        createdAfter: new Date(messageAt - 60_000),
+      };
+      if (!relevant(query, fullText)) {
+        throw new Error('Gmail message does not correlate with this job');
+      }
+      if (body.magicLink && !fullText.toLowerCase().includes(body.magicLink.toLowerCase())) {
+        throw new Error('Magic link not found in the fetched Gmail message');
+      }
+    } else {
+      // Synthetic "magic-link:" id means the link came from a waitpoint, not a
+      // confirmed inbox search. Fall back to a host-side inbox search for the
+      // exact link so we still correlate with a real message.
+      if (!body.magicLink) {
+        throw new Error('Synthetic messageId requires a magicLink to correlate');
+      }
+      const found = await findInboxVerification(user, {
+        provider: job.source,
+        company: job.company,
+        jobTitle: job.title,
+        applyUrl: body.magicLink,
+        expectedEmail: user.email,
+      });
+      if (!found.found || found.kind !== 'magic_link' || !found.magicLink) {
+        throw new Error('Could not correlate magic link with a current Gmail message');
+      }
+      if (found.magicLink.toLowerCase() !== body.magicLink.toLowerCase()) {
+        throw new Error('Fetched message does not contain the claimed magic link');
+      }
+      verifiedMessageId = found.messageId;
+    }
+
+    const externalRef = `gmail-verification:${verifiedMessageId}`;
+    const existingOwner = await prisma.submissionIntent.findFirst({
+      where: { external_ref: externalRef, status: 'VERIFIED', job_key: { not: job.id } },
+    });
+    if (existingOwner) {
+      throw new Error('Gmail message already used to verify another job');
+    }
+
+    const intent = await confirmSubmittedFromExternal(job.id, externalRef, body.evidence);
 
     const tasks = await prisma.applyTask.findMany({
       where: {

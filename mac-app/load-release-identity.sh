@@ -68,27 +68,57 @@ else
   NEXUS_DEPENDENCY_HASH="${NEXUS_DEPENDENCY_HASH:-UNLOCKED}"
 fi
 
-stagehand_enabled="${STAGEHAND_ENABLED:-false}"
-stagehand_owned="${STAGEHAND_LOCAL_OWNED:-true}"
-skyvern_enabled="${SKYVERN_ENABLED:-false}"
-headless="${HEADLESS:-true}"
+# The config hash is a canonical, immutable release identity value.  It must
+# not depend on mutable runtime env such as STAGEHAND_ENABLED, SKYVERN_ENABLED,
+# HEADLESS, NEXUS_LOCAL_USER_EMAIL, or budget/model overrides.  A pre-computed
+# NEXUS_CONFIG_HASH from a packaged build takes precedence; otherwise the shell
+# mirrors lib/release-identity.ts::deriveConfigHash() exactly.
 config_material="$(
   printf '%s\n' \
     "mode=desktop" \
-    "user=${NEXUS_LOCAL_USER_EMAIL:-}" \
+    "user=" \
     "browser.concurrency=1" \
-    "browser.stagehandEnabled=$stagehand_enabled" \
-    "browser.stagehandOwned=$stagehand_owned" \
-    "browser.skyvernEnabled=$skyvern_enabled" \
-    "browser.headless=$headless" \
+    "browser.stagehandEnabled=false" \
+    "browser.stagehandOwned=false" \
+    "browser.skyvernEnabled=false" \
+    "browser.headless=true" \
+    "model.normal=deepseek/deepseek-v4-flash" \
+    "model.vision=qwen/qwen3-vl-8b-instruct" \
+    "budget.daily=0.03" \
+    "budget.mission=0.01" \
+    "budget.vision=0.005"
+)"
+NEXUS_CONFIG_HASH="${NEXUS_CONFIG_HASH:-$(
+  printf '%s' "$config_material" | shasum -a 256 | awk '{print $1}'
+)}"
+
+# The runtime policy hash is the mutable counter-part: it intentionally includes
+# the runtime settings that affect readiness/audit (user email, engine/headless
+# switches, model names and budgets).  A packaged build can embed it; in dev it
+# is derived from the current environment.  It must mirror lib/release-identity.ts.
+mode="server"
+if [ "${NEXUS_DESKTOP_RUNTIME:-false}" = "true" ]; then
+  mode="desktop"
+elif [ "${NODE_ENV:-}" = "development" ]; then
+  mode="development"
+fi
+
+runtime_policy_material="$(
+  printf '%s\n' \
+    "mode=${mode}" \
+    "user=${NEXUS_LOCAL_USER_EMAIL:-}" \
+    "browser.stagehandEnabled=${STAGEHAND_ENABLED:-false}" \
+    "browser.stagehandOwned=${STAGEHAND_OWNED:-false}" \
+    "browser.skyvernEnabled=${SKYVERN_ENABLED:-false}" \
+    "browser.headless=${HEADLESS:-true}" \
     "model.normal=${NEXUS_NORMAL_MODEL:-deepseek/deepseek-v4-flash}" \
     "model.vision=${NEXUS_VISION_MODEL:-qwen/qwen3-vl-8b-instruct}" \
     "budget.daily=${NEXUS_DAILY_BUDGET_USD:-0.03}" \
     "budget.mission=${NEXUS_RUN_BUDGET_USD:-0.01}" \
     "budget.vision=${NEXUS_VISION_BUDGET_USD:-0.005}"
 )"
-NEXUS_CONFIG_HASH="${NEXUS_CONFIG_HASH:-$(
-  printf '%s' "$config_material" | shasum -a 256 | awk '{print $1}'
+NEXUS_RUNTIME_POLICY_HASH="${NEXUS_RUNTIME_POLICY_HASH:-$(
+  printf '%s' "$runtime_policy_material" | shasum -a 256 | awk '{print $1}'
 )}"
 
 package_version="$(
@@ -98,4 +128,4 @@ package_version="$(
 NEXUS_RELEASE_ID="${NEXUS_RELEASE_ID:-nexus-${package_version:-0}-${NEXUS_BUILD_SHA}-${NEXUS_SCHEMA_VERSION}}"
 
 export NEXUS_RELEASE_ID NEXUS_BUILD_SHA NEXUS_SCHEMA_VERSION
-export NEXUS_SCHEMA_HASH NEXUS_CONFIG_HASH NEXUS_DEPENDENCY_HASH
+export NEXUS_SCHEMA_HASH NEXUS_CONFIG_HASH NEXUS_RUNTIME_POLICY_HASH NEXUS_DEPENDENCY_HASH

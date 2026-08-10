@@ -5,6 +5,8 @@
  * constants, and the Next.js route file never needs to export values that
  * would leak into its public type signature.
  */
+import { readKeychainSecret } from './keychain';
+
 export const OPENROUTER_KEYCHAIN_SERVICE = 'com.nexus.desktop.secret';
 export const LEGACY_OPENROUTER_KEYCHAIN_ACCOUNT = 'OPENROUTER_API_KEY';
 export const LEGACY_OPENROUTER_KEYCHAIN_REF = 'KEYCHAIN_REF:OPENROUTER_API_KEY';
@@ -16,6 +18,18 @@ export function openRouterKeychainAccount(userId: string): string {
 
 export function openRouterKeychainRef(userId: string): string {
   return `KEYCHAIN_REF:OPENROUTER_API_KEY:${userId}`;
+}
+
+export async function getTenantOpenRouterKeyRef(userId: string): Promise<string | null> {
+  // Tests and isolated runs can bypass the Keychain with a single-tenant key.
+  if (process.env.NEXUS_TEST_OPENROUTER_API_KEY) {
+    return process.env.NEXUS_TEST_OPENROUTER_API_KEY;
+  }
+  const ref = await readKeychainSecret(OPENROUTER_KEYCHAIN_SERVICE, openRouterKeychainAccount(userId));
+  if (ref) return ref;
+  // Local/dev mode may use the legacy non-tenant env key.
+  if (process.env.OPENROUTER_API_KEY) return process.env.OPENROUTER_API_KEY;
+  return null;
 }
 
 export interface OpenRouterKeyStatus {

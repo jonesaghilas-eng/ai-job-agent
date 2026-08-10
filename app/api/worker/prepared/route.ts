@@ -4,6 +4,7 @@ import { withJobOwner } from '@/lib/worker-scope';
 import { openWaitpoint, WaitpointKind, type WaitpointKind as WaitpointKindValue } from '@/lib/waitpoint';
 import { recordEvent, JobEventType } from '@/lib/events';
 import { prisma } from '@/lib/db';
+import { DATA_LIMITS } from '@/lib/data-limits';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -34,6 +35,11 @@ export async function POST(req: Request) {
   const unauthorized = checkWorkerAuth(req);
   if (unauthorized) return unauthorized;
 
+  const contentLength = Number(req.headers.get('content-length') ?? 0);
+  if (Number.isFinite(contentLength) && contentLength > DATA_LIMITS.waitpointPromptBytes * 2) {
+    return NextResponse.json({ success: false, error: 'Waitpoint payload is too large' }, { status: 413 });
+  }
+
   let body: {
     jobKey?: string;
     applyTaskId?: string | null;
@@ -63,6 +69,11 @@ export async function POST(req: Request) {
   }
   if (!body.jobKey) {
     return NextResponse.json({ success: false, error: 'Missing jobKey' }, { status: 400 });
+  }
+  if ((body.filled?.length ?? 0) > DATA_LIMITS.waitpointFilledItems
+    || (body.missing?.length ?? 0) > DATA_LIMITS.waitpointMissingItems
+    || (body.stageReport?.length ?? 0) > DATA_LIMITS.waitpointStageItems) {
+    return NextResponse.json({ success: false, error: 'Waitpoint item limit exceeded' }, { status: 413 });
   }
   const kind = body.kind && Object.values(WaitpointKind).includes(body.kind) ? body.kind : WaitpointKind.CONFIRM_SUBMIT;
   if (
@@ -128,7 +139,7 @@ export async function POST(req: Request) {
       jobKey: body.jobKey!,
       kind,
       prompt: {
-        summary: body.summary ?? 'An application is filled and ready to submit. Review and confirm.',
+        summary: (body.summary ?? 'An application is filled and ready to submit. Review and confirm.').slice(0, 4_000),
         taskId: body.applyTaskId ?? null,
         attemptCount: body.attemptCount ?? null,
         attemptKey: body.applyTaskId && body.attemptCount && activeTask
@@ -139,13 +150,29 @@ export async function POST(req: Request) {
         // input; the resumed lease is therefore logical attempt 1.
         resumeAttemptCount: body.applyTaskId ? 1 : null,
         resumeAttemptKey: body.applyTaskId ? `${body.applyTaskId}:1` : null,
-        applyUrl: body.applyUrl ?? null,
-        filled: body.filled ?? [],
-        missing: body.missing ?? [],
-        provider: body.provider ?? null,
-        liveViewUrl: body.liveViewUrl ?? null,
-        browserSessionId: body.browserSessionId ?? null,
-        stageReport: body.stageReport ?? [],
+        applyUrl: body.applyUrl?.slice(0, 2_048) ?? null,
+        filled: (body.filled ?? []).map((field) => ({
+          label: String(field.label ?? '').slice(0, 500),
+          value: String(field.value ?? '').slice(0, DATA_LIMITS.waitpointAnswerChars),
+        })),
+        missing: (body.missing ?? []).map((field) => ({
+          label: String(field.label ?? '').slice(0, 500),
+          name: field.name?.slice(0, 500),
+          reason: String(field.reason ?? '').slice(0, 1_000),
+          required: field.required === true,
+        })),
+        provider: body.provider?.slice(0, 200) ?? null,
+        liveViewUrl: body.liveViewUrl?.slice(0, 2_048) ?? null,
+        browserSessionId: body.browserSessionId?.slice(0, 500) ?? null,
+        stageReport: (body.stageReport ?? []).map((stage) => ({
+          step: Number.isFinite(stage.step) ? stage.step : 0,
+          url: String(stage.url ?? '').slice(0, 2_048),
+          provider: String(stage.provider ?? '').slice(0, 200),
+          pageKind: String(stage.pageKind ?? '').slice(0, 200),
+          fields: Number.isFinite(stage.fields) ? stage.fields : 0,
+          uploads: Number.isFinite(stage.uploads) ? stage.uploads : 0,
+          missing: Number.isFinite(stage.missing) ? stage.missing : 0,
+        })),
       },
       expiresInMs:
         kind === WaitpointKind.ANSWER_QUESTION &&

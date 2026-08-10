@@ -3,7 +3,7 @@ set -euo pipefail
 
 REPO="/Users/zina/ai-job-agent"
 GATE="G4"
-export SCENARIO="dom-changes"
+export SCENARIO="${SCENARIO:-dom-changes}"
 PORTAL_URL="http://localhost:3999"
 
 # Find a free loopback port.
@@ -46,12 +46,12 @@ export NEXUS_DAILY_BUDGET_USD="0.005"
 export NEXUS_VISION_BUDGET_USD="0.0015"
 
 # Engine config: Stagehand local owned + Skyvern local fallback.
-export STAGEHAND_ENABLED="true"
-export STAGEHAND_LOCAL="true"
-export STAGEHAND_LOCAL_OWNED="true"
-export STAGEHAND_LOCAL_CDP="false"
-export SKYVERN_ENABLED="true"
-export SKYVERN_LOCAL_MANAGED="true"
+export STAGEHAND_ENABLED="${STAGEHAND_ENABLED:-true}"
+export STAGEHAND_LOCAL="${STAGEHAND_LOCAL:-true}"
+export STAGEHAND_LOCAL_OWNED="${STAGEHAND_LOCAL_OWNED:-true}"
+export STAGEHAND_LOCAL_CDP="${STAGEHAND_LOCAL_CDP:-false}"
+export SKYVERN_ENABLED="${SKYVERN_ENABLED:-true}"
+export SKYVERN_LOCAL_MANAGED="${SKYVERN_LOCAL_MANAGED:-true}"
 
 # Point the worker at the real venv python; the service overrides
 # SKYVERN_HOME/SKYVERN_ENV_FILE/SKYVERN_BIN but not SKYVERN_PYTHON.

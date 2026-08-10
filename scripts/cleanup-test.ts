@@ -1,21 +1,18 @@
-import { requireLiveDatabaseTestOptIn } from './live-db-test-guard';
-import os from 'node:os';
+import { assertDisposableTestDatabase, assertExampleUser } from '../lib/scenario-runner-safety';
 
-const DB_URL = process.env.DATABASE_URL ?? `file:${os.homedir()}/.nexus-data/nexus-v3.db`;
-requireLiveDatabaseTestOptIn('cleanup-test', DB_URL);
+const DB_URL = process.env.DATABASE_URL;
+if (!DB_URL) {
+  throw new Error('cleanup-test requires an explicit DATABASE_URL; it must never default to ~/.nexus-data');
+}
+assertDisposableTestDatabase('cleanup-test', DB_URL);
+assertExampleUser(process.env.NEXUS_LOCAL_USER_EMAIL ?? 'test@example.com', 'cleanup-test');
 process.env.DATABASE_URL = DB_URL;
 
-let prisma: typeof import('../lib/db').prisma;
-let runWithTenant: typeof import('../lib/tenant').runWithTenant;
-
-async function loadCleanupDependencies() {
-  ({ prisma } = await import('../lib/db'));
-  ({ runWithTenant } = await import('../lib/tenant'));
-}
-
 async function main() {
-  await loadCleanupDependencies();
-  const user = await prisma.user.findUnique({ where: { email: 'test@example.com' } });
+  const { prisma } = await import('../lib/db');
+  const { runWithTenant } = await import('../lib/tenant');
+  const email = process.env.NEXUS_LOCAL_USER_EMAIL ?? 'test@example.com';
+  const user = await prisma.user.findUnique({ where: { email } });
   if (!user) { console.log('no user'); return; }
   await runWithTenant(user.id, async () => {
     const jobs = await prisma.job.findMany({ where: { url: { contains: 'localhost:3999' } } });

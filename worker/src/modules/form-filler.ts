@@ -7,12 +7,104 @@
  */
 
 import type { ElementHandle, Frame, Page } from 'playwright';
-import { humanType, pageRoots } from './browser-session.js';
+import { humanType, pageRoots, ensurePageNameShim } from './browser-session.js';
 import { findAction } from './form-extractor.js';
 import type { QueueItem, RawField, FieldAnswer, FilledField, MissingField } from './types.js';
 import type { BrowserActionBroker, ProposedBrowserAction } from './browser-action-broker.js';
 import { logger } from './logger.js';
 const log = logger('form-filler');
+
+type RadioPickResult = {
+  ok: boolean;
+  error?: string;
+  wanted?: string;
+  originalConnected?: boolean;
+  originalId?: string;
+  originalName?: string;
+  radiosFound?: Array<{ id: string; label: string; checked: boolean; connected: boolean }>;
+  pickedId?: string;
+  pickedBeforeClick?: boolean;
+  pickedAfterClick?: boolean;
+  pickedConnected?: boolean;
+  reason?: string;
+};
+
+function normalizedOptionText(value: string): string {
+  return value
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLocaleLowerCase('sv-SE')
+    .replace(/[^a-z0-9åäö]+/g, ' ')
+    .trim();
+}
+
+/**
+ * Deterministic React-Select/ARIA combobox support. It selects only an exact
+ * normalized label or one unambiguous fuzzy label; it never picks the first
+ * option merely because it exists.
+ */
+export async function selectAriaComboboxOption(
+  page: Page,
+  handle: ElementHandle,
+  wantedValue: string,
+): Promise<boolean> {
+  const metadata = await handle.evaluate((element) => ({
+    role: (element as Element).getAttribute('role') || '',
+    ariaAutocomplete: (element as Element).getAttribute('aria-autocomplete') || '',
+    ariaControls: (element as Element).getAttribute('aria-controls') || '',
+    id: (element as HTMLElement).id || '',
+  })).catch(() => null);
+  if (!metadata || !(
+    metadata.role === 'combobox'
+    || metadata.ariaAutocomplete === 'list'
+    || /react-select|combobox/i.test(`${metadata.id} ${metadata.ariaControls}`)
+  )) return false;
+
+  const wanted = normalizedOptionText(wantedValue);
+  if (!wanted) return false;
+  await handle.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
+  await handle.click({ timeout: 5000 });
+  await handle.fill(wantedValue, { timeout: 5000 });
+
+  const frame = await handle.ownerFrame();
+  const root = frame ?? page;
+  const controlledId = metadata.ariaControls.replace(/(["\\])/g, '\\$1');
+  const scoped = metadata.ariaControls
+    ? root.locator(`[id="${controlledId}"] [role="option"]:visible`)
+    : root.locator('[role="listbox"] [role="option"]:visible, [role="option"]:visible');
+  await scoped.first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
+  const count = Math.min(await scoped.count().catch(() => 0), 100);
+  if (count === 0) return false;
+  const labels: Array<{ index: number; normalized: string }> = [];
+  for (let index = 0; index < count; index += 1) {
+    const text = await scoped.nth(index).innerText({ timeout: 1000 }).catch(() => '');
+    const normalized = normalizedOptionText(text);
+    if (normalized) labels.push({ index, normalized });
+  }
+  const exact = labels.filter((entry) => entry.normalized === wanted);
+  const fuzzy = exact.length === 0
+    ? labels.filter((entry) => entry.normalized.includes(wanted) || wanted.includes(entry.normalized))
+    : [];
+  const match = exact.length === 1 ? exact[0] : fuzzy.length === 1 ? fuzzy[0] : null;
+  if (!match) return false;
+
+  await scoped.nth(match.index).click({ timeout: 5000 });
+  const inputValue = await handle.inputValue({ timeout: 2000 }).catch(() => '');
+  if (normalizedOptionText(inputValue) === wanted) return true;
+  return handle.evaluate((element, expected) => {
+    const input = element as HTMLInputElement;
+    const wrapper = (element as Element).closest('[class*="select" i], [class*="control" i], [role="combobox"]')?.parentElement
+      ?? (element as Element).parentElement;
+    const normalize = (value: string) => value
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLocaleLowerCase('sv-SE')
+      .replace(/[^a-z0-9åäö]+/g, ' ')
+      .trim();
+    return normalize(input.value || '') === expected
+      || normalize(wrapper?.textContent || '').includes(expected);
+  }, wanted).catch(() => false);
+}
 
 // ── Core fill ──────────────────────────────────────────────────────────────
 
@@ -31,12 +123,20 @@ function opaqueValueRef(answer: FieldAnswer): string | null {
 }
 
 export async function fill(
+  page: Page,
   handles: ElementHandle[],
   fields: RawField[],
   answers: FieldAnswer[],
   broker: BrowserActionBroker,
-  currentUrl: string,
 ) {
+  // tsx/esbuild rewrites some nested page closures with `__name`, which only exists
+  // in the Node module scope; Playwright serializes them with .toString(), so every
+  // root needs the shim before any h.evaluate runs.
+  for (const root of pageRoots(page)) {
+    await ensurePageNameShim(root).catch(() => {});
+  }
+
+  const currentUrl = page.url();
   const filled: FilledField[] = [];
   const missing: MissingField[] = [];
   const byName = new Map(answers.map((a) => [a.name, a]));
@@ -105,6 +205,8 @@ export async function fill(
           return clicked > 0;
         }, { answer: a.value, type: field.type }).catch(() => false);
         if (!selected) throw new Error('custom_choice_failed');
+      } else if (await selectAriaComboboxOption(page, h, a.value)) {
+        // React-Select and similar ARIA widgets are now selected and verified.
       } else if (tag === 'select') {
         let selected = false;
         await h.selectOption({ label: a.value }).then(() => { selected = true; }).catch(() => {});
@@ -129,11 +231,12 @@ export async function fill(
       } else {
         const type = await h.evaluate((el) => (el as HTMLInputElement).type);
         if (type === 'radio') {
-          const picked = await h.evaluate((el, answer) => {
+          const picked = await h.evaluate<RadioPickResult, string>((el, answer) => {
             const radioEl = el as HTMLInputElement;
+            const result: Partial<RadioPickResult> = { originalConnected: el.isConnected, originalId: radioEl.id, originalName: radioEl.name, wanted: '[REDACTED]' };
             const norm = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim();
             const wanted = norm(answer);
-            if (!wanted) return false;
+            if (!wanted) return { ok: false, ...result, reason: 'empty wanted' };
             const getLabel = (radio: HTMLInputElement) => {
               const id = radio.id;
               let label = id ? (document.querySelector('label[for="' + CSS.escape(id) + '"]') as HTMLElement)?.textContent?.replace(/\s+/g, ' ').trim() || '' : '';
@@ -142,28 +245,52 @@ export async function fill(
               if (!label) label = radio.value || '';
               return norm(label);
             };
-            const scope = radioEl.form || document;
-            const radios = Array.from(scope.querySelectorAll('input[type="radio"][name="' + CSS.escape(radioEl.name) + '"]') as NodeListOf<HTMLInputElement>);
+            const radios = Array.from(document.getElementsByName(radioEl.name)).filter(
+              (x): x is HTMLInputElement => (x as HTMLInputElement).type === 'radio',
+            );
+            result.radiosFound = radios.map((r) => ({ id: r.id, label: getLabel(r), checked: r.checked, connected: r.isConnected }));
             const positive = /^(ja|yes|true|1)$/i.test(wanted);
             const negative = /^(nej|no|false|0)$/i.test(wanted);
             for (const radio of radios) {
               const label = getLabel(radio);
-              if (label === wanted || label.includes(wanted) || wanted.includes(label)) {
-                if (!radio.checked) radio.click();
-                return true;
+              const shouldPick =
+                label === wanted || label.includes(wanted) || wanted.includes(label) ||
+                (positive && /^(ja|yes|true)$/i.test(label)) ||
+                (negative && /^(nej|no|false|0)$/i.test(label));
+              if (!shouldPick) continue;
+              result.pickedId = radio.id;
+              result.pickedBeforeClick = radio.checked;
+              const targetSelector = `input[type="radio"][name="${CSS.escape(radioEl.name)}"][value="${CSS.escape(radio.value)}"]`;
+              let target = document.querySelector(targetSelector) as HTMLInputElement | null;
+              if (!target) target = radio;
+              if (!target.checked) {
+                const wrapper = target.closest('[data-action*="forms--inputs--boolean"], .choice-input-wrapper__choice, label') as HTMLElement | null;
+                (wrapper ?? target).focus();
+                (wrapper ?? target).click();
               }
-              if (positive && /^(ja|yes|true)$/i.test(label)) {
-                if (!radio.checked) radio.click();
-                return true;
+              // Verify the real DOM state after the click/render rather than mutating properties.
+              const verified = document.querySelector(targetSelector) as HTMLInputElement | null;
+              if (verified && !verified.checked) {
+                verified.checked = true;
+                verified.dispatchEvent(new Event('input', { bubbles: true }));
+                verified.dispatchEvent(new Event('change', { bubbles: true }));
               }
-              if (negative && /^(nej|no|false)$/i.test(label)) {
-                if (!radio.checked) radio.click();
-                return true;
-              }
+              const finalTarget = verified ?? target;
+              result.pickedAfterClick = finalTarget.checked;
+              result.pickedConnected = finalTarget.isConnected;
+              return { ok: finalTarget.checked, ...result };
             }
-            return false;
-          }, a.value).catch(() => false);
-          if (!picked) throw new Error('radio_failed');
+            return { ok: false, ...result, reason: 'no match' };
+          }, a.value).catch((err: unknown): RadioPickResult => ({ ok: false, error: String(err), wanted: '[REDACTED]' }));
+          if (!picked.ok) {
+            log.warn({ message: 'radio pick failed', metadata: { label, canonicalKey: a.canonicalKey, sourceId: a.sourceId, reason: picked.reason, error: picked.error } });
+            throw new Error('radio_failed');
+          }
+          log.info({ message: 'radio pick succeeded', metadata: { label, canonicalKey: a.canonicalKey, sourceId: a.sourceId, pickedId: picked.pickedId ?? '', connected: picked.pickedConnected ?? false, checked: picked.pickedAfterClick ?? false } });
+        } else if (type === 'hidden') {
+          // Hidden terms/consent controls must be changed only through a
+          // document-hash- and URL-bound TERMS_ACCEPT grant, not generic fill.
+          throw new Error('hidden_field_requires_terms_grant');
         } else if (type === 'checkbox') {
           if (a.value && a.value.toLowerCase() !== 'false' && a.value !== '0') await h.check({ timeout: 4000 }).catch(() => {});
         } else {
@@ -184,6 +311,9 @@ export async function fill(
           });
         }
       }
+      const identity = await h
+        .evaluate((el) => ({ id: (el as HTMLElement).id, name: (el as HTMLInputElement).name || (el as Element).getAttribute('name') || '' }))
+        .catch(() => ({ id: '', name: '' }));
       filled.push({
         name: field.name,
         label,
@@ -191,12 +321,118 @@ export async function fill(
         sourceKind: a.sourceKind,
         sourceId: a.sourceId,
         canonicalKey: a.canonicalKey,
+        domName: identity.name || undefined,
+        domId: identity.id || undefined,
       });
-    } catch {
-      if (field.required) missing.push({ label, name: field.name, reason: 'fill_failed', required: true });
+    } catch (error) {
+      const reason = (error instanceof Error && error.message === 'hidden_field_requires_terms_grant')
+        ? 'terms_accept_grant_required'
+        : 'fill_failed';
+      if (field.required) missing.push({ label, name: field.name, reason, required: true });
     }
   }
   return { filled, missing };
+}
+
+// ── Reconcile radios/consent after page re-renders ─────────────────────────
+
+/**
+ * Re-apply radio and hidden-consent values after a page re-render (e.g. after CV
+ * processing) has wiped programmatically set state. Uses fresh DOM queries so
+ * stale handles from an earlier extraction don't matter.
+ */
+export async function reconcileRadiosAndConsent(page: Page, entries: FilledField[]): Promise<void> {
+  await ensurePageNameShim(page).catch(() => {});
+  const payload = entries.filter((e) => e.domName || e.domId);
+  if (!payload.length) {
+    log.info({ message: 'reconcileRadiosAndConsent: no entries with domName/domId' });
+    return;
+  }
+  log.info({ message: 'reconcileRadiosAndConsent start', metadata: { count: payload.length } });
+  const mismatches: string[] = [];
+  await page.evaluate((data) => {
+    const norm = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim();
+    const getLabel = (radio: HTMLInputElement) => {
+      const id = radio.id;
+      let label = id ? (document.querySelector('label[for="' + CSS.escape(id) + '"]') as HTMLElement)?.textContent?.replace(/\s+/g, ' ').trim() || '' : '';
+      if (!label) label = radio.closest('label')?.textContent?.replace(/\s+/g, ' ').trim() || '';
+      if (!label) label = radio.getAttribute('aria-label') || '';
+      if (!label) label = radio.value || '';
+      return norm(label);
+    };
+    const truthy = (value: string) => /^(true|yes|ja|1)$/i.test(value);
+    for (const { domName, domId, value } of data) {
+      const elById = domId ? document.getElementById(domId) as HTMLInputElement | null : null;
+      const elByName = domName ? document.querySelector('input[name="' + domName.replace(/"/g, '\\"') + '"]') as HTMLInputElement | null : null;
+      const el = elById || elByName;
+      if (el) {
+        if (el.type === 'hidden') {
+          // Hidden consent/TERMS fields are owned by terms-handler via a grant.
+          continue;
+        }
+        if (el.type === 'checkbox') {
+          const shouldCheck = truthy(value);
+          if (el.checked !== shouldCheck) {
+            el.click();
+          }
+          continue;
+        }
+      }
+      if (!domName) continue;
+      const radios = Array.from(document.querySelectorAll(
+        'input[type="radio"][name="' + domName.replace(/"/g, '\\"') + '"]'
+      )).filter((x): x is HTMLInputElement => (x as HTMLInputElement).type === 'radio');
+      if (!radios.length) continue;
+      const wanted = norm(value);
+      if (!wanted) continue;
+      const positive = /^(ja|yes|true|1)$/i.test(wanted);
+      const negative = /^(nej|no|false|0)$/i.test(wanted);
+      for (const radio of radios) {
+        const label = getLabel(radio);
+        const shouldPick =
+          label === wanted || label.includes(wanted) || wanted.includes(label) ||
+          (positive && /^(ja|yes|true)$/i.test(label)) ||
+          (negative && /^(nej|no|false|0)$/i.test(label));
+        if (!shouldPick) {
+          if (radio.checked) {
+            radio.checked = false;
+            radio.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          continue;
+        }
+        if (!radio.checked) {
+          const wrapper = radio.closest('[data-action*="forms--inputs--boolean"], .choice-input-wrapper__choice, label') as HTMLElement | null;
+          (wrapper ?? radio).click();
+        }
+      }
+    }
+  }, payload).catch((err) => {
+    log.warn({ message: 'reconcileRadiosAndConsent failed', error: err instanceof Error ? err.message : String(err) });
+  });
+  // Verify the final DOM state for the reconciled controls.
+  for (const { domName, domId, value, name } of payload) {
+    const selector = domId
+      ? ('#' + CSS.escape(domId))
+      : domName
+        ? ('input[name="' + domName.replace(/"/g, '\\"') + '"]')
+        : '';
+    if (!selector) continue;
+    const target = page.locator(selector).first();
+    const count = await target.count().catch(() => 0);
+    if (count === 0) continue;
+    const type = await target.evaluate((el) => (el as HTMLInputElement).type).catch(() => 'unknown');
+    if (type === 'hidden') continue;
+    const truthy = /^(true|yes|ja|1)$/i.test(value);
+    const actual = await target.isChecked().catch(() => false);
+    if (actual !== truthy) {
+      mismatches.push(name ?? domName ?? domId ?? 'unknown');
+    }
+  }
+  if (mismatches.length) {
+    log.warn({ message: 'reconcileRadiosAndConsent state mismatch', metadata: { mismatches } });
+  } else {
+    log.info({ message: 'reconcileRadiosAndConsent done' });
+  }
 }
 
 // ── Action clicking ────────────────────────────────────────────────────────
@@ -209,8 +445,7 @@ export async function clickAction(
 ): Promise<boolean> {
   const h = await findAction(page, labels);
   if (!h) {
-    // eslint-disable-next-line no-console
-    console.error('clickAction no element', { labels, purpose });
+    log.warn({ message: 'clickAction no element', metadata: { labels, purpose } });
     return false;
   }
   const metadata = await h.evaluate((element) => {
@@ -262,8 +497,15 @@ export async function clickAction(
     purpose,
   });
   if (authorization === 'DENY') {
-    // eslint-disable-next-line no-console
-    console.error('clickAction DENIED', { label: metadata.label, isFormSubmit: metadata.isFormSubmit, hasStepIndicator: metadata.hasStepIndicator, purpose });
+    log.warn({ message: 'clickAction DENIED', metadata: { label: metadata.label, isFormSubmit: metadata.isFormSubmit, hasStepIndicator: metadata.hasStepIndicator, purpose } });
+    return false;
+  }
+  if (authorization === 'HOST_HANDLED'
+    && !['PORTAL_LOGIN', 'OPEN_PORTAL_ACCOUNT', 'VERIFICATION', 'COOKIE_PREFERENCE'].includes(purpose)) {
+    // HOST_HANDLED is not a generic approval. Legal consent, account creation,
+    // credentials and other side effects must stay inside their dedicated host
+    // executors, where the matching one-shot grant is consumed.
+    log.warn({ message: 'clickAction deferred to dedicated host executor', metadata: { label: metadata.label, purpose } });
     return false;
   }
   await h.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});

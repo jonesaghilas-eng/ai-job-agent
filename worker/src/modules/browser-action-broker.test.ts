@@ -167,6 +167,25 @@ describe('BrowserActionBroker', () => {
     assert.equal(await broker.authorizeNetworkRequest('https://collector.evil.example/steal'), 'DENY');
   });
 
+  it('uses effective-TLD+1 base domains and rejects public-suffix pivoting', async () => {
+    const broker = new BrowserActionBroker({
+      applyUrl: 'https://jobs.company.co.uk/opening/1',
+      jobKey: 'job-1',
+      resolver: publicResolver,
+    });
+    assert.equal(await broker.authorize({ kind: 'NAVIGATE', url: 'https://apply.company.co.uk/jobs/1' }), 'ALLOW');
+    assert.equal(await broker.authorize({ kind: 'NAVIGATE', url: 'https://company.co.uk/careers/1' }), 'ALLOW');
+    assert.equal(await broker.authorize({ kind: 'NAVIGATE', url: 'https://evil.co.uk/apply' }), 'DENY');
+    assert.equal(await broker.authorize({ kind: 'NAVIGATE', url: 'https://attacker.company.co.uk/apply' }), 'ALLOW');
+  });
+
+  it('rejects non-test-portal http loopback origins', () => {
+    assert.equal(browserActionPolicyInternals.parsePublicHttpUrl('http://127.0.0.1:4567/job'), null);
+    assert.equal(browserActionPolicyInternals.parsePublicHttpUrl('http://localhost:3210/api'), null);
+    // https loopback is always denied outside local mode.
+    assert.equal(browserActionPolicyInternals.parsePublicHttpUrl('https://127.0.0.1:4567/job'), null);
+  });
+
   it('host-handles secret fields and denies raw values without a FactRef', async () => {
     const broker = new BrowserActionBroker({ applyUrl: 'https://jobs.example.com', jobKey: 'job-1', resolver: publicResolver });
     const currentUrl = 'https://jobs.example.com/form';
@@ -305,6 +324,11 @@ describe('BrowserActionBroker', () => {
     assert.equal(browserActionPolicyInternals.isBlockedIp('203.0.113.3'), true);
     assert.equal(browserActionPolicyInternals.isBlockedIp('2001:db8::1'), true);
     assert.equal(browserActionPolicyInternals.isBlockedIp('2606:4700:4700::1111'), false);
+    // Well-known IPv4/IPv6 translation prefix 64:ff9b::/96 must be allowed when
+    // the embedded IPv4 is public, and blocked when it maps a private address.
+    assert.equal(browserActionPolicyInternals.isBlockedIp('64:ff9b::4109:2e58'), false);
+    assert.equal(browserActionPolicyInternals.isBlockedIp('64:ff9b::c0a8:0101'), true);
+    assert.equal(browserActionPolicyInternals.isBlockedIp('64:ff9b:1::1'), true);
     assert.throws(
       () => new BrowserActionBroker({ applyUrl: 'https://[::1]/', jobKey: 'job-ipv6' }),
       /UNSAFE_APPLY_ORIGIN/,

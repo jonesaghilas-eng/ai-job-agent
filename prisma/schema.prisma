@@ -730,7 +730,7 @@ model ModelCallAttempt {
   task_kind             String
   model                 String
   provider              String    @default("openrouter")
-  status                String    @default("RESERVED") // RESERVED | DISPATCHED | RECONCILED | UNKNOWN_COST | BLOCKED
+  status                String    @default("NOT_DISPATCHED") // NOT_DISPATCHED | DISPATCHED | SETTLED | OUTCOME_UNKNOWN | BLOCKED (legacy: RESERVED | RECONCILED | UNKNOWN_COST)
   reservation_id        String?
   reserved_usd          Float
   actual_usd            Float?
@@ -1086,7 +1086,7 @@ model BudgetReservation {
   model           String
   max_usd         Float
   actual_usd      Float?
-  status          String    @default("RESERVED")
+  status          String    @default("RESERVED") // RESERVED | RELEASED | RECONCILED
   input_tokens    Int       @default(0)
   output_tokens   Int       @default(0)
   expires_at      DateTime

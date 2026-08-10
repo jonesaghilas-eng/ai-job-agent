@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { answerWaitpoint } from '@/lib/apply/answer-waitpoint';
 import { withUser } from '@/lib/with-tenant';
+import { DATA_LIMITS } from '@/lib/data-limits';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -15,6 +16,10 @@ export const dynamic = 'force-dynamic';
  * drifting into different authorization or persistence rules.
  */
 export async function POST(req: Request) {
+  const contentLength = Number(req.headers.get('content-length') ?? 0);
+  if (Number.isFinite(contentLength) && contentLength > DATA_LIMITS.waitpointPromptBytes * 2) {
+    return NextResponse.json({ success: false, error: 'Answer payload is too large' }, { status: 413 });
+  }
   let body: {
     id?: string;
     answers?: Array<{ label?: string; value?: string; transient?: boolean }>;
@@ -45,7 +50,7 @@ export async function POST(req: Request) {
       if (!result.ok) {
         const status =
           result.error === 'waitpoint not found' ? 404 :
-          result.error === 'no answers' ? 400 :
+          ['no answers', 'too many answers'].includes(result.error ?? '') ? 400 :
           409;
         return NextResponse.json(
           { success: false, error: result.error },

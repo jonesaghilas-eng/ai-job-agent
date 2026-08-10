@@ -18,6 +18,7 @@ import {
   computeFinalScore,
   classifyQuarantine,
   computeJobContentHash,
+  checkEligibility,
 } from './job-quality';
 import {
   generatePairingCode,
@@ -337,5 +338,50 @@ describe('Quarantine Classification', () => {
       score,
     );
     assert.strictEqual(cat, 'LOW_QUALITY');
+  });
+});
+
+describe('Eligibility and hard constraints', () => {
+  it('fails when the job requires a driving license the candidate lacks', async () => {
+    const user = {
+      preferences_json: JSON.stringify({ locations: ['Stockholm'] }),
+      profile_facts_json: JSON.stringify({}),
+    } as import('@prisma/client').User;
+    const result = await checkEligibility({
+      title: 'Chaufför',
+      company: 'Åkeri AB',
+      description: 'Vi söker en chaufför med B-körkort för körning i Stockholm.',
+      location: 'Stockholm',
+    }, user);
+    assert.strictEqual(result.status, 'FAIL');
+    assert.ok(result.missingFacts.includes('driving_license'));
+  });
+
+  it('fails when the job location is outside the candidate\s preferred locations', async () => {
+    const user = {
+      preferences_json: JSON.stringify({ locations: ['Stockholm'] }),
+      profile_facts_json: JSON.stringify({}),
+    } as import('@prisma/client').User;
+    const result = await checkEligibility({
+      title: 'Utvecklare',
+      company: 'Acme',
+      description: 'Vi söker en utvecklare till vårt kontor i Göteborg.',
+      location: 'Göteborg',
+    }, user);
+    assert.strictEqual(result.status, 'FAIL');
+    assert.ok(result.conflicts.some((c) => c.includes('Location mismatch')));
+  });
+});
+
+describe('Job content hash detects materially changed ads', () => {
+  it('produces the same hash for identical ads', () => {
+    const job = { title: 'Utvecklare', company: 'Acme', description: 'Fullstackutvecklare med fokus på TypeScript.' };
+    assert.strictEqual(computeJobContentHash(job), computeJobContentHash({ ...job }));
+  });
+
+  it('produces a different hash when the description changes materially', () => {
+    const base = { title: 'Utvecklare', company: 'Acme', description: 'Fullstackutvecklare med fokus på TypeScript.' };
+    const changed = { ...base, description: 'Vi söker nu en säljare med egen bil, endast provision.' };
+    assert.notStrictEqual(computeJobContentHash(base), computeJobContentHash(changed));
   });
 });

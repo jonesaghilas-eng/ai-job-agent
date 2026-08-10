@@ -1,6 +1,7 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { createHash } from 'node:crypto';
 import net from 'node:net';
+import { getDomain } from 'tldts';
 import type { BrowserContext, Route, WebSocketRoute } from 'playwright';
 import { providerAssetOrigins, providerAssetHostPatterns } from './url-utils.js';
 
@@ -88,7 +89,30 @@ export interface LocalSideEffectGrant {
 
 type Resolver = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
 
-const BLOCKED_PORTS = new Set(['3210', '3000', '8000', '9222', '9223', '9515']);
+const BLOCKED_PORTS = new Set(['3210', '3000', '5000', '8000', '8080', '8443', '9000', '9222', '9223', '9515']);
+const DNS_PIN_TTL_MS = 5 * 60 * 1000;
+
+// Local test HTTP is only allowed on the known test-portal port. A port
+// override lets isolated runs (e.g. test-portal e2e on a random port) work
+// without weakening the loopback gate for arbitrary local services.
+function allowedLocalHttpPort(port: string): boolean {
+  const envPort = process.env.NEXUS_TEST_PORTAL_PORT;
+  if (port === '') return false; // default http port 80 is not a test portal
+  if (port === '3999') return true;
+  if (envPort) {
+    for (const p of envPort.split(',')) {
+      if (p.trim() === port) return true;
+    }
+  }
+  return false;
+}
+
+function isAllowedLocalHttpOrigin(url: URL): boolean {
+  const host = normalizedHostname(url.hostname);
+  if (host !== 'localhost' && host !== '127.0.0.1') return false;
+  return allowedLocalHttpPort(url.port);
+}
+
 function normalizedHostname(value: string): string {
   return value.toLowerCase().replace(/\.$/, '');
 }
@@ -139,6 +163,13 @@ function isBlockedIpv4(address: string): boolean {
     || a >= 224;
 }
 
+function hextetPairToIpv4(a: string, b: string): string {
+  const x = parseInt(a, 16);
+  const y = parseInt(b, 16);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return '';
+  return `${(x >> 8) & 0xff}.${x & 0xff}.${(y >> 8) & 0xff}.${y & 0xff}`;
+}
+
 function isBlockedIp(address: string): boolean {
   const family = net.isIP(address);
   if (family === 4) return isBlockedIpv4(address);
@@ -148,7 +179,19 @@ function isBlockedIp(address: string): boolean {
   if (lower.startsWith('fe8') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb')) return true;
   if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
   if (lower.startsWith('ff')) return true;
-  if (lower.startsWith('64:ff9b:') || lower.startsWith('100:')) return true;
+  // Well-known IPv4/IPv6 translation prefix 64:ff9b::/96 (RFC 6052).
+  // The lower 32 bits are an IPv4 address; allow it only if that IPv4 is public.
+  // Network-Specific Prefix 64:ff9b:1::/48 (RFC 8215) may map private networks.
+  if (lower.startsWith('64:ff9b:')) {
+    if (lower.startsWith('64:ff9b:1:')) return true;
+    const parts = lower.split(':').filter(Boolean);
+    const last = parts[parts.length - 1] ?? '';
+    if (last.includes('.')) return isBlockedIpv4(last);
+    const secondLast = parts[parts.length - 2] ?? '';
+    if (last && secondLast) return isBlockedIpv4(hextetPairToIpv4(secondLast, last));
+    return true;
+  }
+  if (lower.startsWith('100:')) return true;
   if (lower.startsWith('2001:0000:') || lower.startsWith('2001:0:')) return true;
   if (lower.startsWith('2001:db8:') || lower.startsWith('2002:')) return true;
   if (lower.startsWith('::ffff:')) return isBlockedIpv4(lower.slice('::ffff:'.length));
@@ -159,8 +202,9 @@ function parsePublicHttpUrl(raw: string): URL | null {
   try {
     const url = new URL(raw);
     // Production application traffic is HTTPS-only. In local validation mode
-    // the test-portal and other loopback services are legitimate apply targets.
+    // only the test-portal (or an explicit port override) may be an http target.
     if (!LOCAL_BROKER && url.protocol !== 'https:') return null;
+    if (LOCAL_BROKER && url.protocol === 'http:' && !isAllowedLocalHttpOrigin(url)) return null;
     if (url.username || url.password) return null;
     if (BLOCKED_PORTS.has(url.port)) return null;
     const hostname = normalizedHostname(url.hostname);
@@ -168,8 +212,18 @@ function parsePublicHttpUrl(raw: string): URL | null {
       ? hostname.slice(1, -1)
       : hostname;
     if (!hostname) return null;
-    if (!LOCAL_BROKER && (hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local'))) return null;
-    if (net.isIP(ipHostname) && (LOCAL_BROKER ? ipHostname === '0.0.0.0' : isBlockedIp(ipHostname))) return null;
+    if (hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local')) {
+      // In local test mode only the bare `localhost` name is acceptable; all
+      // other `.local`/`.localhost` labels are treated as private scope.
+      if (!LOCAL_BROKER || hostname !== 'localhost') return null;
+    }
+    if (net.isIP(ipHostname)) {
+      if (ipHostname === '0.0.0.0') return null;
+      // Local validation may use 127.0.0.1 as the loopback apply target, but
+      // no other private/link-local/multicast address is acceptable.
+      const isLocalLoopback = LOCAL_BROKER && ipHostname === '127.0.0.1';
+      if (!isLocalLoopback && isBlockedIp(ipHostname)) return null;
+    }
     return url;
   } catch {
     return null;
@@ -202,7 +256,11 @@ export class BrowserActionBroker {
     this.allowedOrigins.add(origin);
     try {
       const url = new URL(origin);
-      const base = url.hostname.split('.').slice(-2).join('.');
+      const host = url.hostname.toLowerCase();
+      // Loopback, bare hostnames and IP literals are not suitable base domains;
+      // origin gating for them is exact-origin only to prevent port-hopping.
+      if (net.isIP(host) || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return;
+      const base = getDomain(host);
       if (base) this.allowedBaseDomains.add(base);
     } catch { /* ignore malformed origins */ }
   }
@@ -321,12 +379,26 @@ export class BrowserActionBroker {
   private originAllowed(url: URL): boolean {
     if (this.allowedOrigins.has(url.origin)) return true;
     const host = url.hostname.toLowerCase();
-    const hostBase = host.split('.').slice(-2).join('.');
-    if (hostBase && this.allowedBaseDomains.has(hostBase)) return true;
-    // Also allow any direct subdomain of an explicitly allowed host.
+    // Use an effective-TLD+1 aware base domain. This prevents public-suffix
+    // pivoting, e.g. an allowed job on jobs.company.co.uk from also granting
+    // every other .co.uk domain.
+    const hostBase = net.isIP(host) || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')
+      ? ''
+      : (getDomain(host) ?? '');
+    if (hostBase && url.protocol === 'https:' && this.allowedBaseDomains.has(hostBase)) return true;
+    // Also allow any direct subdomain of an explicitly allowed host, but only
+    // when the scheme and port match to prevent origin pivoting.
     for (const allowed of this.allowedOrigins) {
       try {
-        const allowedHost = new URL(allowed).hostname.toLowerCase();
+        const allowedUrl = new URL(allowed);
+        const allowedHost = allowedUrl.hostname.toLowerCase();
+        if (allowedUrl.protocol !== url.protocol || allowedUrl.port !== url.port) continue;
+        // Loopback and IP literals must be exact-origin only (no port/protocol
+        // pivoting via subdomain match).
+        if (net.isIP(allowedHost) || allowedHost === 'localhost' || allowedHost.endsWith('.localhost') || allowedHost.endsWith('.local')) {
+          if (host === allowedHost) return true;
+          continue;
+        }
         if (allowedHost && (host === allowedHost || host.endsWith(`.${allowedHost}`))) return true;
       } catch { /* ignore */ }
     }
@@ -336,15 +408,22 @@ export class BrowserActionBroker {
   }
 
   private async validatePublicResolution(hostname: string): Promise<boolean> {
+    if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1') return true;
+    if (hostname.endsWith('.localhost') || hostname.endsWith('.local')) return false;
     try {
       const addresses = (await this.resolver(hostname)).map(({ address }) => address.toLowerCase()).sort();
       if (addresses.length === 0) return false;
-      if (!LOCAL_BROKER && addresses.some((address) => isBlockedIp(address))) return false;
-      // DNS pinning is intentionally loose: many ATS/CDN front-ends use round-
-      // robin DNS that returns different A-record subsets on each query. We only
-      // require a non-empty public resolution; the origin gating above prevents
-      // arbitrary third-party rebinding.
-      this.resolvedAddresses.set(hostname, { addresses, checkedAt: Date.now() });
+      if (addresses.some((address) => isBlockedIp(address))) return false;
+      // DNS pinning / rebinding guard: public hostnames must have at least one
+      // address in common with a recent resolution. CDN round-robins usually
+      // overlap across the pin window; a complete swap is treated as rebinding.
+      const now = Date.now();
+      const prior = this.resolvedAddresses.get(hostname);
+      if (prior && now - prior.checkedAt < DNS_PIN_TTL_MS) {
+        const overlap = addresses.some((address) => prior.addresses.includes(address));
+        if (!overlap) return false;
+      }
+      this.resolvedAddresses.set(hostname, { addresses, checkedAt: now });
       return true;
     } catch {
       return false;

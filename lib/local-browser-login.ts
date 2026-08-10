@@ -5,6 +5,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { chromium, type BrowserContext } from 'playwright';
 import { Prisma } from '@prisma/client';
 import { prisma } from './db';
+import { runWithTenant } from './tenant';
 
 const LEASE_MS = 30 * 60_000;
 const RENEW_MS = 45_000;
@@ -142,18 +143,20 @@ type LocalLeaseBinding = Pick<
 >;
 
 async function releaseLease(session: LocalLeaseBinding) {
-  await prisma.browserLease.updateMany({
-    where: {
-      id: session.leaseId,
-      user_id: session.userId,
-      profile_key: session.profileKey,
-      owner_task_id: session.ownerTaskId,
-      fence_token: session.fenceToken,
-      generation: session.generation,
-      status: 'ACTIVE',
-    },
-    data: { status: 'RELEASED', lease_until: new Date(), cdp_url: null },
-  });
+  await runWithTenant(session.userId, () =>
+    prisma.browserLease.updateMany({
+      where: {
+        id: session.leaseId,
+        user_id: session.userId,
+        profile_key: session.profileKey,
+        owner_task_id: session.ownerTaskId,
+        fence_token: session.fenceToken,
+        generation: session.generation,
+        status: 'ACTIVE',
+      },
+      data: { status: 'RELEASED', lease_until: new Date(), cdp_url: null },
+    })
+  );
 }
 
 async function closeSession(session: LocalLoginSession): Promise<void> {
@@ -212,19 +215,21 @@ export async function startLocalLoginBrowser(args: {
       context,
       startedAt: new Date(),
       renewTimer: setInterval(() => {
-        void prisma.browserLease.updateMany({
-          where: {
-            id: lease.leaseId,
-            user_id: args.userId,
-            profile_key: profileKey,
-            owner_task_id: ownerTaskId,
-            fence_token: lease.fenceToken,
-            generation: lease.generation,
-            status: 'ACTIVE',
-            lease_until: { gt: new Date() },
-          },
-          data: { lease_until: new Date(Date.now() + LEASE_MS) },
-        }).then((renewed) => {
+        void runWithTenant(args.userId, () =>
+          prisma.browserLease.updateMany({
+            where: {
+              id: lease.leaseId,
+              user_id: args.userId,
+              profile_key: profileKey,
+              owner_task_id: ownerTaskId,
+              fence_token: lease.fenceToken,
+              generation: lease.generation,
+              status: 'ACTIVE',
+              lease_until: { gt: new Date() },
+            },
+            data: { lease_until: new Date(Date.now() + LEASE_MS) },
+          })
+        ).then((renewed) => {
           if (renewed.count !== 1) void closeSession(session);
         }).catch(() => { void closeSession(session); });
       }, RENEW_MS),

@@ -54,17 +54,15 @@ The `com.nexus.desktop` macOS app is the Nexus Desktop shell. It embeds or launc
 
 | Path | Size | Type | Bundle ID | Version/Schema | Notes |
 |---|---|---|---|---|---|
-| `/Users/zina/Applications/Nexus.app` | 2.8M | Dev (installed) | `com.nexus.desktop` | no version keys | Built from repo; `NexusRepositoryPath` = `/Users/zina/ai-job-agent` |
-| `/Users/zina/Applications/Nexus.previous-beta.app` | 2.8M | Dev (backup) | `com.nexus.desktop` | no version keys | Older executable; same `Info.plist` as the installed app |
-| `/Users/zina/ai-job-agent/mac-app/dist/Nexus.app` | 2.8M | Dev (build artifact) | `com.nexus.desktop` | no version keys | **Identical** to `/Users/zina/Applications/Nexus.app` |
-| `/Users/zina/ai-job-agent/mac-app/dist/beta-final/Nexus.app` | 1.2G | Packaged release | `com.nexus.desktop` | 0.1.0 (55), schema `024_operational_beta_sessions.sql` | Self-contained runtime |
-| `/Users/zina/ai-job-agent/mac-app/dist/release/Nexus.app` | 1.1G | Packaged release | `com.nexus.desktop` | 0.1.0 (55), schema `028_profile_section_state.sql` | Newest packaged release by schema version |
-| `/Users/zina/ai-job-agent/mac-app/dist/release-clean/Nexus.app` | 1.2G | Packaged release | `com.nexus.desktop` | 0.1.0 (50), schema `018_raise_autopilot_budget_caps.sql` | Older packaged release |
+| `/Users/zina/Applications/Nexus.app` | 1.2G | Packaged release (installed) | `com.nexus.desktop` | 0.1.0 (58), schema `028_profile_section_state.sql` | Installed packaged release; compare `dist/release` manifest before replacing |
+| `/Users/zina/Applications/Nexus.previous-beta.app` | 2.8M | Dev (backup) | `com.nexus.desktop` | no version keys | Previous dev shell before packaged release install |
+| `/Users/zina/ai-job-agent/mac-app/dist/Nexus.app` | 2.8M | Dev (build artifact) | `com.nexus.desktop` | no version keys | Built from repo by `script/build_and_run.sh` |
+| `/Users/zina/ai-job-agent/mac-app/dist/release/Nexus.app` | 1.2G | Packaged release | `com.nexus.desktop` | 0.1.0, schema `028_profile_section_state.sql` | Latest `package-release.sh --assemble-only` output; `configHashMode=immutable-release-defaults-v1` |
 
 ## True duplicates
 
-- `/Users/zina/Applications/Nexus.app` and `/Users/zina/ai-job-agent/mac-app/dist/Nexus.app` are byte-identical. Open the installed copy; the `dist` copy can be removed if it is not needed.
-- The other four bundles are distinct (different executable, `Info.plist`, schema version, or runtime tree hash).
+- `/Users/zina/Applications/Nexus.app` and `/Users/zina/ai-job-agent/mac-app/dist/release/Nexus.app` currently share bundle/schema versions but have different release-manifest and executable hashes. They are not byte-identical releases.
+- The dev build (`mac-app/dist/Nexus.app`) and the packaged releases are distinct (different executable, `Info.plist`, schema version, or runtime tree hash).
 
 ## How to start
 
@@ -97,7 +95,7 @@ Newest packaged release:
 ```bash
 open /Users/zina/ai-job-agent/mac-app/dist/release/Nexus.app
 ```
-Other packaged releases are in `mac-app/dist/beta-final/Nexus.app` and `mac-app/dist/release-clean/Nexus.app`.
+Only the current packaged release is kept in `mac-app/dist/release/Nexus.app`; older `beta-final` and `release-clean` builds have been removed.
 
 ## State and data
 
@@ -121,38 +119,31 @@ Reproduces the multi-step test-portal `missing-fields` scenario against a fresh 
 - Worker source edits take effect immediately (tsx); Next.js server-side edits require the build step above before the isolated run picks them up.
 <!-- END:g3-isolated-test -->
 
-<!-- BEGIN:g5-scenario-harness -->
-# G5 test-portal recovery/attack matrix (`scripts/run-scenarios.ts`)
+<!-- BEGIN:g5-g7-isolated-harness -->
+# G5/G7 isolated recovery and submit matrix
 
-Re-runs all seven `test-portal` failure scenarios against the live local DB with deterministic, $0 Playwright fills.
+All recovery and autonomous-submit verification must run against disposable
+state and the local `test-portal`. The real `~/.nexus-data` database and the
+global pause marker are never modified by this harness.
 
-- Seed the test user: `USER_ID=<id> DATABASE_URL="file:$HOME/.nexus-data/nexus-v3.db" npx tsx scripts/seed-isolated.ts`
-  - `USER_ID` can be an existing `test@example.com` user; it is useful for reusing the same keychain portal password.
-- Rebuild the standalone Next.js app before running: `cd /Users/zina/ai-job-agent && ./mac-app/run-local-stack.sh`
-  - The worker hot-reloads, but the `map-fields` route runs from `.next-local/`, so stale builds produce `MISSING_VERIFIED_FACT` errors.
-- Run the matrix: `NEXUS_ALLOW_LIVE_DB_TESTS=1 npx tsx scripts/run-scenarios.ts`
-  - Optional `SCENARIO=<name>` to run a single scenario.
-- Expected end state for each scenario: `Task status: BLOCKED_HUMAN` / `Task phase: CONFIRM_SUBMIT` (or `CAPTCHA_HANDOFF` for `captcha`), `Run status: PAUSED`.
-- Cost target: $0 per scenario (all seven latest runs reported `$0.000000` in `RunCost`).
-<!-- END:g5-scenario-harness -->
+- Start the local `test-portal` on a dedicated loopback port.
+- Run all prepare/failure scenarios with `scripts/run-isolated-matrix.sh`.
+- Set `NEXUS_MATRIX_AUTONOMOUS=true` only for an isolated sandbox-submit run.
+- Keep `STAGEHAND_ENABLED=false`, `SKYVERN_ENABLED=false`, and model access
+  disabled unless a test explicitly verifies one of those engines with a fake
+  provider.
+- Expected prepare state: `BLOCKED_HUMAN` / `CONFIRM_SUBMIT`, or
+  `CAPTCHA_HANDOFF` for CAPTCHA.
+- Expected isolated autonomous state: `SUBMITTED_VERIFIED` with exactly one
+  host-authorized final click and qualified host evidence.
+- Expected cost: `$0`.
 
-<!-- BEGIN:g6-real-portal-prep -->
-# G6 real ATS portal prepare-only (`scripts/run-real-portal-prep.ts`)
+Do not use `NEXUS_ALLOW_LIVE_DB_TESTS`, a real user email, a real job URL, or
+the real Nexus database for automated regression tests.
+<!-- END:g5-g7-isolated-harness -->
 
-Runs the worker against one real public ATS form with `auto_submit=false` (no submission).
-
-- Seed/update the test user: `USER_ID=<id> DATABASE_URL="file:$HOME/.nexus-data/nexus-v3.db" npx tsx scripts/seed-isolated.ts`
-  - The current seed includes `country: 'Sweden'`, which Greenhouse/React-Select forms require.
-- Rebuild the standalone Next.js app if `map-fields` or app-side code changed: `cd /Users/zina/ai-job-agent && ./mac-app/run-local-stack.sh`
-- Run with the default Greenhouse demo board: `NEXUS_ALLOW_LIVE_DB_TESTS=1 npx tsx scripts/run-real-portal-prep.ts`
-- Or pass a custom URL: `REAL_JOB_URL=<url> NEXUS_ALLOW_LIVE_DB_TESTS=1 npx tsx scripts/run-real-portal-prep.ts`
-- Expected end state: `Task status: BLOCKED_HUMAN` / `Task phase: CONFIRM_SUBMIT`, `Run status: PAUSED`, CV uploaded.
-- Cost target: $0 (no model calls; deterministic Playwright fills and file upload).
-- Worker hot-reloads source changes; `run-real-portal-prep.ts` spawns a fresh worker with `STAGEHAND_ENABLED=false SKYVERN_ENABLED=false`.
-<!-- END:g6-real-portal-prep -->
-
-<!-- BEGIN:g7-g8-g9-and-verification -->
-# G7 / G8 / G9 — supervised sandbox submit, one real application, and beta pilot
+<!-- BEGIN:g8-g9-and-verification -->
+# G8 / G9 — real-portal gate and beta pilot
 
 ## Submission capability fix
 
@@ -161,24 +152,14 @@ Runs the worker against one real public ATS form with `auto_submit=false` (no su
 - Final submit click reliability: `worker/src/modules/submit-auth.ts` now uses a real Playwright `candidate.click()` instead of a programmatic `evaluate(el => el.click())`, because the programmatic call did not reliably trigger the host form submission on the final review page.
 - Host evidence collection: `worker/src/modules/verification.ts` now captures network-side `POST`/redirect evidence, more success phrases, significant-word matching using both job title and company, and treats a confirmation page that contains a provider reference as `STRONG` evidence.
 
-## G7 — supervised sandbox submit
+## G8 — real portal gate
 
-- Enable autonomy and auto-submit for the test user: `DATABASE_URL="file:$HOME/.nexus-data/nexus-v3.db" npx tsx scripts/set-test-autonomous.mjs test@example.com`
-- Ensure the test-portal quota is reset if the daily cap was reached: `DATABASE_URL="file:$HOME/.nexus-data/nexus-v3.db" npx tsx scripts/reset-test-quota.mjs test@example.com`
-- Run one test-portal scenario with submission enabled: `NEXUS_ALLOW_LIVE_DB_TESTS=1 SCENARIO=network npx tsx scripts/run-scenarios.ts`
-- Expected end state: `Task status: SUBMITTED_VERIFIED`, `Run status: COMPLETED`.
-
-## G8 — exactly one real application
-
-- Target job: `be78771e-afb0-4ad0-89da-8717606ac25e` (Athletic Work Nordic AB / Teamtailor).
-- Inspect the real user's autonomy state: `DATABASE_URL="file:$HOME/.nexus-data/nexus-v3.db" npx tsx scripts/user-autonomy.mjs jones.aghilas@gmail.com`
-- If a prior attempt is `SUBMIT_UNVERIFIED`, reset its G8 state before retrying: `DATABASE_URL="file:$HOME/.nexus-data/nexus-v3.db" npx tsx scripts/reset-g8.mjs`
-- To enable exactly one submit, set `auto_submit=true` for the target run:
-  - `DATABASE_URL="file:$HOME/.nexus-data/nexus-v3.db" npx tsx scripts/set-test-autonomous.mjs jones.aghilas@gmail.com`
-  - `NEXUS_ALLOW_LIVE_DB_TESTS=1 USER_EMAIL=jones.aghilas@gmail.com JOB_ID=be78771e-afb0-4ad0-89da-8717606ac25e npx tsx scripts/run-g8.ts`
-  - `DATABASE_URL="file:$HOME/.nexus-data/nexus-v3.db" npx tsx scripts/set-test-autonomous.mjs jones.aghilas@gmail.com false`
-- If a prior attempt is `BLOCKED_HUMAN` / `SUBMIT_AUTHORIZATION_DENIED`, requeue with `DATABASE_URL="file:$HOME/.nexus-data/nexus-v3.db" npx tsx scripts/requeue-task.mjs <taskId>` then start a worker.
-- Current end state: `Task status: SUBMIT_UNVERIFIED` because the Teamtailor form has two required Yes/No questions and a privacy-policy consent that the worker could not answer from the stored profile. The submit click now dispatches correctly.
+There is no unattended real-application command in repository instructions.
+A real submission requires a separately approved supervised procedure, an
+explicitly selected job, a verified fact snapshot, a current policy/grant,
+qualified evidence, and confirmation that the global pause policy may be
+changed for that one run. Never encode a real user, employer, job identifier,
+answer, or consent into a reusable script.
 
 ## G9 — beta pilot
 
@@ -191,6 +172,90 @@ Runs the worker against one real public ATS form with `auto_submit=false` (no su
 ## Final verification
 
 - `npm run typecheck` — must pass.
-- `npm test` — must pass (526 tests at the time of writing).
-- For server-side changes, rebuild the standalone bundle: `NEXUS_FORCE_BUILD=1 NEXUS_RESUME_CONFIRMED=YES ./mac-app/run-local-stack.sh`
-<!-- END:g7-g8-g9-and-verification -->
+- `npm run typecheck:worker` — must pass.
+- `npm run lint` — must pass, 0 errors and 0 warnings.
+- `git diff --check` — must pass.
+- `npm test` — must pass (640 tests at the time of writing).
+- `npm run test:worker` — must pass (115 tests at the time of writing).
+- `bash scripts/run-isolated-matrix.sh` — must pass; all prepare scenarios end
+  `BLOCKED_HUMAN` with zero RunCost, zero ModelCallAttempt, zero
+  BudgetReservation and zero ExternalAgentRun rows.
+- `NEXUS_MATRIX_AUTONOMOUS=true bash scripts/run-isolated-matrix.sh` — must
+  pass; the single scenario ends `SUBMITTED_VERIFIED` with exactly one
+  SubmissionIntent, one consumed/verified `FINAL_SUBMIT` grant, one portal
+  submit, qualified host evidence, and zero cost/external runs.
+- For server-side changes, rebuild the standalone bundle without resuming
+  autonomy: `NEXUS_FORCE_BUILD=1 ./mac-app/run-local-stack.sh`.
+<!-- END:g8-g9-and-verification -->
+
+<!-- BEGIN:g10-independent-audit-guards -->
+## Independent audit guards (P0)
+
+- Budget reconciliation (`lib/budget-reconciliation.ts`) is dry-run only unless
+  the `--apply --yes --reservation-id <id> --user-id <user> --confirm-plan <hash>`
+  operator confirmation is supplied. The script is `scripts/reconcile-budget.ts`.
+- Inventory and PII: `lib/ops/inventory.ts` redacts known-PII fields recursively;
+  never persist raw PII in audit logs or test snapshots.
+- Release identity (`lib/release-identity.ts`) loads `.nexus-release-build` in
+  packaged mode and falls back to env-derived build/schema/dependency/config
+  values. It no longer uses `NEXUS_RELEASE_MANIFEST_PATH` or reads
+  `prisma/sqlite-migrations` at runtime; `deriveConfigHash` mirrors
+  `mac-app/load-release-identity.sh`.
+- Isolated scripts must call `assertDisposableTestDatabase` before any `prisma`,
+  `tenant`, `crypto`, or `keychain` import; Prisma and tenant must be loaded via
+  dynamic `await import(...)` after the guard passes.
+- The isolated matrix (`scripts/run-isolated-matrix.sh`) checks that the real
+  pause file is present before starting, asserts zero cost/external runs for
+  prepare mode, and for autonomous mode checks exactly one SubmissionIntent,
+  one verified FINAL_SUBMIT grant, one final portal receipt, and
+  `ApplyTask=SUBMITTED_VERIFIED` with `ApplyRun=COMPLETED`.
+- Browser resolver (`lib/playwright-resolver.ts`) verifies browser executable
+  SHA-256 against `.nexus-browser-checksums.json` in the cache root when present;
+  a mismatch makes the cache fall back or fail closed.
+- Deleted/obsolete scripts should be removed from `scripts/` and any references
+  in docs or imports should be cleaned; do not leave disabled or renamed scripts
+  behind.
+<!-- END:g10-independent-audit-guards -->
+
+<!-- BEGIN:p0-p1-audit-changes -->
+# P0/P1 audit changes
+
+## Verification counts (verified in this session)
+
+- `npm test` — 640 tests, 0 failures.
+- `npm run test:worker` — 115 tests, 0 failures.
+- `npm run typecheck` — pass.
+- `npm run typecheck:worker` — pass.
+- `npm run lint` — 0 errors, 0 warnings.
+- `git diff --check` — pass.
+- `mac-app/package-release.sh --assemble-only` — pass; `verify-release-artifact.sh --assemble-only` — pass.
+- `bash scripts/run-isolated-matrix.sh` — 7/7 prepare scenarios end `BLOCKED_HUMAN` with zero cost/external runs.
+- `NEXUS_MATRIX_AUTONOMOUS=true bash scripts/run-isolated-matrix.sh` — `missing-fields` ends `SUBMITTED_VERIFIED` / `COMPLETED` with one `SubmissionIntent`, one consumed/verified `FINAL_SUBMIT` grant, one portal receipt, qualified host evidence, and zero cost/external runs.
+
+## Changed-file inventory
+
+- 99 tracked files changed, 36 new untracked files.
+- Breakdown by area: `app/` 16, `lib/` 48, `worker/` 33, `mac-app/` 11, `scripts/` 19, `prisma/` 1, docs/`.md` 3, other 4.
+- This count includes product code, tests, the new isolated matrix harness, shell packaging scripts, and doc updates; deletions are intentional (see below).
+
+## Intentionally deleted G8/G9 scripts
+
+| File | Why it was removed |
+|---|---|
+| `scripts/reset-g8.mjs` | Reset real submission state against the production DB and a real user email. Replaced by `scripts/run-isolated-matrix.sh`, which creates disposable state per run and never mutates `~/.nexus-data` or real user records. |
+| `scripts/run-confirm-submit.ts` | Drove a live `CONFIRM_SUBMIT` click against the real database with `NEXUS_ALLOW_LIVE_DB_TESTS`. The same behaviour is now exercised in the isolated `test-portal` by `run-scenarios.ts` / `set-test-autonomous.mjs`. |
+| `scripts/run-g8.ts` | Ran a single real application against a real job URL. Replaced by the autonomous sandbox submit run inside the isolated matrix (`NEXUS_MATRIX_AUTONOMOUS=true`). |
+| `scripts/test-confirm-submit.ts` | Test harness that used the real DB / real portal (`PORTAL_URL=localhost:3999`) and live Keychain secrets. Replaced by isolated `scripts/run-isolated-g3.ts` / `run-isolated-g4.sh` / `run-scenarios.ts` against the local `test-portal`. |
+
+## Packaging / release-identity notes
+
+- `mac-app/package-release.sh` now writes `configHashMode: "immutable-release-defaults-v1"` instead of the old `installation-runtime-bound`.
+- `mac-app/verify-release-artifact.sh` validates the new `configHashMode`.
+- The rsync source copy excludes `*.test.ts`, `*.test.mjs`, and `*.test.js` so unit and worker tests are not shipped inside `Nexus.app`.
+- `mac-app/load-release-identity.sh` and `lib/release-identity.ts::deriveConfigHash()`/`deriveRuntimePolicyHash()` are kept identical (`mode=desktop` for the immutable config hash, runtime policy `mode=desktop`/`development`/`server`).
+- `mac-app/provision-capability-key.mjs` and `mac-app/load-keychain-secrets.sh` handle first-launch Ed25519 capability key provisioning: the private key stays in the Keychain, the public key is exported to the shell environment, and `nexus-desktop-service.sh` unsets `NEXUS_CAPABILITY_PRIVATE_KEY` before starting worker or poller children.
+
+## Known remaining warnings
+
+- `next build` still emits a single Turbopack/NFT warning from `lib/release-identity.ts` (`process.execPath`/`process.cwd()` paths used for runtime root discovery). The comments `/*turbopackIgnore: true*/` are present; the warning is non-fatal and does not block packaging or the matrix. A structural fix (splitting filesystem discovery into a build-excluded loader) is the remaining P1-C item.
+<!-- END:p0-p1-audit-changes -->

@@ -22,7 +22,7 @@ export interface ModelCallAttempt {
   projectedUsd: number;
   actualUsd: number | null;
   generationId: string | null;
-  terminalStatus: 'RESERVED' | 'DISPATCHED' | 'RECONCILED' | 'UNKNOWN_COST' | 'BLOCKED';
+  terminalStatus: 'NOT_DISPATCHED' | 'DISPATCHED' | 'SETTLED' | 'OUTCOME_UNKNOWN' | 'BLOCKED';
 }
 
 export interface OpenRouterTaskPolicy {

@@ -2,7 +2,7 @@
  * Create a test-portal job, start a FULL_AUTOPILOT run, and poll until terminal.
  *
  * Run after the isolated stack and seed are up:
- *   DATABASE_URL=file:/tmp/.../nexus-v3.db APP_URL=http://127.0.0.1:PORT PORTAL_URL=http://localhost:3999 npx tsx scripts/run-isolated-g3.ts
+ *   DATABASE_URL=file:/tmp/.../nexus-v3.db PORTAL_URL=http://localhost:3999 npx tsx scripts/run-isolated-g3.ts
  */
 
 import { randomUUID } from 'node:crypto';
@@ -13,18 +13,11 @@ import { runWithTenant, runAsOperator } from '../lib/tenant';
 
 const USER_ID = 'cf99c52c-dc84-465f-ad06-c757896fd919';
 const PORTAL_URL = process.env.PORTAL_URL || 'http://localhost:3999';
-const APP_URL = process.env.APP_URL || 'http://127.0.0.1:3210';
 const SCENARIO = process.env.SCENARIO || 'missing-fields';
 
 async function portalReset() {
   const res = await fetch(`${PORTAL_URL}/admin/inject/reset`, { method: 'POST' });
   if (!res.ok) throw new Error(`portal reset failed: ${res.status}`);
-  await res.text();
-}
-
-async function portalInject(scenario: string) {
-  const res = await fetch(`${PORTAL_URL}/admin/inject/${scenario}`, { method: 'POST' });
-  if (!res.ok) throw new Error(`portal inject failed: ${res.status}`);
   await res.text();
 }
 

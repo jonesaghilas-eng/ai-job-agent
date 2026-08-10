@@ -358,10 +358,13 @@ function buildSignificantWords(values: string[]): string[] {
   return [...words].sort();
 }
 
-function hasSignificantWord(text: string, words: string[]): boolean {
+function hasStrongWordOverlap(text: string, words: string[]): boolean {
   if (!words.length) return false;
   const normalized = text.toLowerCase();
-  return words.some((w) => normalized.includes(w));
+  const matches = words.filter((w) => normalized.includes(w)).length;
+  if (words.length === 1) return matches === 1;
+  const required = Math.max(2, Math.ceil(words.length / 2));
+  return matches >= required;
 }
 
 const DOM_SUCCESS_REGEX = /(tack för din ansökan|tack för att du ansökte|tack.*vi (har )?(tagit emot|mottagit)|tack,.*ansökan|tack.*skicka.*ansökan|tack.*för.*ansökan|ansökan (har )?(skickats|mottagits|registrerats|tagits emot)|din ansökan är (skickad|mottagen|registrerad)|vi har (tagit emot|mottagit) din ansökan|din ansökan har (skickats|mottagits)|vi har sparat din ansökan|vi har mottagit|vi har tagit emot|tack så mycket.*ansökan|vi har skickat.*e-?post|verifiera.*e-?post|verifiera din e-?postadress|klicka på verifieringslänken|slutför ansökan|e-?postverifiering|e-?post.*verifierad|email.*verif(i|y)ied|tack.*verifierad|bekräftad|thank you for (your )?appl|thanks for applying|application (was )?(received|submitted|sent|complete)|your application has been|we('|’)?ve received your application|we have received your application|your application is (submitted|complete)|we have saved your application|application sent successfully|ansökan skickad|din ansökan har skickats|verify your email|email verification|check your email)/i;
@@ -395,7 +398,7 @@ export async function collectHostSubmissionEvidence(
       if (reference?.[1]) {
         const item = evidence('STRONG', 'HOST_DOM', 'THANK_YOU_PAGE', `${successMatch[0]}:${reference[1]}`, evidenceHash(jobKey));
         found.set(`${item.source}:${item.type}:${item.hash}`, item);
-      } else if (hasSignificantWord(normalized, significantWords)) {
+      } else if (hasStrongWordOverlap(normalized, significantWords)) {
         const item = evidence('MEDIUM', 'HOST_DOM', 'THANK_YOU_PAGE', `${successMatch[0]}:${significantWords.join(',')}`, evidenceHash(jobKey));
         found.set(`${item.source}:${item.type}:${item.hash}`, item);
       } else {
@@ -675,7 +678,13 @@ export async function verifyViaApplicationsListEvidence(page: Page, jobTitle: st
           const rows = Array.from(document.querySelectorAll(selectors));
           for (const row of rows) {
             const text = (row.textContent || '').replace(/\s+/g, ' ').trim();
-            if (status.test(text) && words.some((w) => text.toLowerCase().includes(w))) return text.slice(0, 500);
+            if (!status.test(text)) continue;
+            const normalized = text.toLowerCase();
+            const matches = words.filter((w) => normalized.includes(w)).length;
+            if (matches === 0) continue;
+            if (words.length === 1 ? matches === 1 : matches >= Math.max(2, Math.ceil(words.length / 2))) {
+              return text.slice(0, 500);
+            }
           }
           return '';
         }, significantWords).catch(() => '')

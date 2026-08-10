@@ -1,5 +1,9 @@
 import type { NextConfig } from "next";
 
+// Next.js 15+ worker threads can race when generating manifests in standalone
+// output, producing intermittent ENOENT on pages-manifest.json. Disable them.
+process.env.NEXT_PRIVATE_WORKER_THREADS = 'false';
+
 const isLocalDesktopBuild = process.env.NEXUS_LOCAL_MODE === 'true';
 
 const nextConfig: NextConfig = {
@@ -20,10 +24,53 @@ const nextConfig: NextConfig = {
       './.nexus-data/**/*',
       './.nexus-local/**/*',
       './worker/.nexus-data/**/*',
+      './bin/python-libs/**/*',
+      './mac-app/bin/python-libs/**/*',
+      './playwright-browsers/**/*',
+      './worker/playwright-browsers/**/*',
+      './skyvern-wheelhouse/**/*',
+      './worker/skyvern-wheelhouse/**/*',
+      // Build/config files and source trees that are compiled into server
+      // chunks. release-identity.ts reads runtime files from process.cwd()
+      // (the repo/runtime root) so the source tree should not be duplicated
+      // into the standalone output.
+      './next.config.ts',
+      './AGENTS.md',
+      './CLAUDE.md',
+      './CHANGELOG.md',
+      './AUDIT-REPORT.md',
+      './PHASE*.md',
+      './README.md',
+      './eslint.config.mjs',
+      './components.json',
+      './app/**/*.{ts,tsx}',
+      './components/**/*.{ts,tsx}',
+      './docs/**/*',
+      './lib/**/*.{ts,tsx}',
+      './generated/**/*.{ts,tsx}',
+      './mac-app/**/*',
+      './mac-hub/**/*',
+      './nexus-connector/**/*',
+      './design-system/**/*.{ts,tsx}',
+      './prisma/schema.*.prisma',
+      './prisma/local-migrations/**/*',
+      './prisma/sqlite-migrations/**/*',
+      './worker/src/**/*',
+      './worker/package.json',
+      './worker/package-lock.json',
+      './worker/tsconfig.json',
+      './worker/test-form-advance.mjs',
+      './worker/RUN-ON-MAC.md',
+      './worker/README.md',
+      './bin/uv',
+      './bin/python-libs/**/*',
     ],
   },
+  // Pin the project root with the module path instead of __dirname/process.cwd()
+  // so the workspace root is deterministic and does not trigger whole-project
+  // tracing. import.meta.dirname resolves to the directory containing this file.
   turbopack: {
-    root: __dirname,
+    root: import.meta.dirname,
   },
   // Turbopack leaves process.env lookups in client chunks unless these desktop
   // flags are declared explicitly. Without this, the local UI attempts to

@@ -12,7 +12,7 @@ import {
 } from '@/lib/openrouter';
 import { parsePreferences } from '@/lib/preferences';
 import { runAsOperator } from '@/lib/tenant';
-import { maxPriceFor } from '@/lib/budget';
+import { maxPriceFor, recordModelDispatch, markModelOutcomeUnknown, releaseBudget } from '@/lib/budget';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -113,17 +113,37 @@ export async function POST(request: Request) {
     return { user, keyMetadata, reservation, runOwned: autopilotRun + applyRun > 0 };
   });
   if (!authorization.user || authorization.user.is_quarantined || !authorization.runOwned || !authorization.reservation) {
+    await releaseBudget(input.reservationId).catch(() => {});
     return NextResponse.json({ success: false, error: 'MODEL_GATEWAY_BINDING_DENIED' }, { status: 403 });
   }
   const prefs = parsePreferences(authorization.user.preferences_json);
   if (prefs.external_model_consent_version !== OPENROUTER_CONSENT_VERSION || !authorization.keyMetadata) {
+    await releaseBudget(input.reservationId).catch(() => {});
     return NextResponse.json({ success: false, error: 'MODEL_GATEWAY_CONSENT_REQUIRED' }, { status: 409 });
   }
   const apiKey = await readKeychainSecret(OPENROUTER_KEYCHAIN_SERVICE, openRouterKeychainAccount(input.userId));
-  if (!apiKey) return NextResponse.json({ success: false, error: 'MODEL_KEYCHAIN_CREDENTIAL_MISSING' }, { status: 409 });
+  if (!apiKey) {
+    await releaseBudget(input.reservationId).catch(() => {});
+    return NextResponse.json({ success: false, error: 'MODEL_KEYCHAIN_CREDENTIAL_MISSING' }, { status: 409 });
+  }
 
   const upstreamRequest = sanitizeModelRequest(input.kind, input.request);
-  if (!upstreamRequest) return NextResponse.json({ success: false, error: 'MODEL_REQUEST_POLICY_DENIED' }, { status: 422 });
+  if (!upstreamRequest) {
+    await releaseBudget(input.reservationId).catch(() => {});
+    return NextResponse.json({ success: false, error: 'MODEL_REQUEST_POLICY_DENIED' }, { status: 422 });
+  }
+
+  // All local pre-dispatch checks passed. Register the dispatch now, immediately
+  // before the actual OpenRouter fetch, so any failure after this point is
+  // treated as a dispatched (not local) failure.
+  let dispatchRecorded = false;
+  try {
+    await recordModelDispatch({ reservationId: input.reservationId });
+    dispatchRecorded = true;
+  } catch (error) {
+    await markModelOutcomeUnknown(input.reservationId, error);
+    return NextResponse.json({ success: false, error: 'MODEL_DISPATCH_REGISTRATION_FAILED' }, { status: 500 });
+  }
 
   try {
     const upstream = await fetch('https://openrouter.ai/api/v1/chat/completions', {
@@ -141,10 +161,16 @@ export async function POST(request: Request) {
     if (responseBytes.length > MAX_RESPONSE_BYTES) throw new Error('MODEL_RESPONSE_TOO_LARGE');
     const body = JSON.parse(responseBytes.toString('utf8')) as Record<string, unknown>;
     if (upstream.ok && typeof body.model === 'string' && body.model !== expectedModel) {
+      await markModelOutcomeUnknown(input.reservationId, new Error('MODEL_PROVIDER_ROUTE_MISMATCH'));
       return NextResponse.json({ success: false, error: 'MODEL_PROVIDER_ROUTE_MISMATCH' }, { status: 502 });
     }
     return NextResponse.json({ success: true, upstreamStatus: upstream.status, body });
-  } catch {
+  } catch (error) {
+    if (dispatchRecorded) {
+      await markModelOutcomeUnknown(input.reservationId, error);
+    } else {
+      await releaseBudget(input.reservationId).catch(() => {});
+    }
     return NextResponse.json({ success: false, error: 'MODEL_PROVIDER_RESULT_UNKNOWN' }, { status: 502 });
   }
 }

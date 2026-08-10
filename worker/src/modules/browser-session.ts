@@ -67,6 +67,9 @@ export async function acquire(
   const profileDir = path.join(USER_DATA_DIR, safeProfileKey(profileKey));
   const context = await chromium.launchPersistentContext(profileDir, {
     headless,
+    // Playwright otherwise appends --no-sandbox to its Chromium defaults.
+    // Explicitly enable Chromium's process sandbox for every Nexus browser.
+    chromiumSandbox: true,
     userAgent: USER_AGENT,
     viewport: { width: 1280, height: 900 },
     locale: 'sv-SE',

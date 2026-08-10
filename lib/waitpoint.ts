@@ -3,6 +3,7 @@ import { prisma } from './db';
 import { recordEvent, JobEventType } from './events';
 import { notifyWaitpointOpened } from './notify';
 import { logger } from '@/lib/logger';
+import { DATA_LIMITS, assertJsonLimit } from '@/lib/data-limits';
 
 /**
  * Human-in-the-loop waitpoint primitive.
@@ -36,6 +37,36 @@ export class WaitpointNotOpenError extends Error {
   }
 }
 
+export class StaleWaitpointTaskBindingError extends Error {
+  constructor() {
+    super('Waitpoint task/attempt binding is stale or no longer parked');
+    this.name = 'StaleWaitpointTaskBindingError';
+  }
+}
+
+export type WaitpointTaskBinding = {
+  taskId: string;
+  attemptCount: number;
+  cancelEpoch: number;
+};
+
+/** Parse the immutable execution snapshot embedded by the worker. */
+export function parseWaitpointTaskBinding(prompt: unknown): WaitpointTaskBinding | null {
+  if (!prompt || typeof prompt !== 'object' || Array.isArray(prompt)) return null;
+  const value = prompt as Record<string, unknown>;
+  const taskId = typeof value.taskId === 'string' ? value.taskId.trim() : '';
+  const attemptCount = Number(value.attemptCount);
+  const cancelEpoch = Number(value.cancelEpoch);
+  if (
+    !taskId
+    || !Number.isSafeInteger(attemptCount)
+    || attemptCount < 1
+    || !Number.isSafeInteger(cancelEpoch)
+    || cancelEpoch < 0
+  ) return null;
+  return { taskId, attemptCount, cancelEpoch };
+}
+
 /** Open a waitpoint, record the event, and fire the (best-effort) notification. */
 export async function openWaitpoint(args: {
   jobKey: string;
@@ -47,6 +78,7 @@ export async function openWaitpoint(args: {
   scopeKey?: string;
   resourceHash?: string;
 }): Promise<Waitpoint> {
+  assertJsonLimit(args.prompt, DATA_LIMITS.waitpointPromptBytes, 'waitpoint prompt');
   const dedupe = {
     reason_code: args.reasonCode?.trim() || args.kind,
     scope_type: args.scopeType?.trim() || 'JOB',
@@ -135,6 +167,97 @@ export async function resolveWaitpoint(args: {
     source: 'human',
   });
   return wp;
+}
+
+/**
+ * Resolve a browser waitpoint and requeue exactly the task snapshot that opened
+ * it. No other task for the same job can be resumed as a side effect.
+ */
+export async function resolveWaitpointBoundToTask(args: {
+  id: string;
+  userId: string;
+  resolution: Prisma.InputJsonValue;
+  binding: WaitpointTaskBinding;
+}): Promise<{ waitpoint: Waitpoint; applyRunId: string }> {
+  const now = new Date();
+  const result = await prisma.$transaction(async (tx) => {
+    const waitpoint = await tx.waitpoint.findFirst({
+      where: {
+        id: args.id,
+        user_id: args.userId,
+        status: 'OPEN',
+        OR: [{ expires_at: null }, { expires_at: { gt: now } }],
+      },
+    });
+    if (!waitpoint) {
+      const current = await tx.waitpoint.findFirst({
+        where: { id: args.id, user_id: args.userId },
+        select: { status: true },
+      });
+      throw new WaitpointNotOpenError(args.id, current?.status ?? null);
+    }
+
+    const task = await tx.applyTask.findFirst({
+      where: {
+        id: args.binding.taskId,
+        user_id: args.userId,
+        job_id: waitpoint.job_key,
+        attempt_count: args.binding.attemptCount,
+        cancel_epoch: args.binding.cancelEpoch,
+        status: 'BLOCKED_HUMAN',
+      },
+      select: { id: true, apply_run_id: true },
+    });
+    if (!task) throw new StaleWaitpointTaskBindingError();
+
+    const claimed = await tx.waitpoint.updateMany({
+      where: {
+        id: waitpoint.id,
+        user_id: args.userId,
+        status: 'OPEN',
+        OR: [{ expires_at: null }, { expires_at: { gt: now } }],
+      },
+      data: { status: 'RESOLVED', resolution: args.resolution, resolved_at: now },
+    });
+    if (claimed.count !== 1) throw new StaleWaitpointTaskBindingError();
+
+    const requeued = await tx.applyTask.updateMany({
+      where: {
+        id: task.id,
+        user_id: args.userId,
+        job_id: waitpoint.job_key,
+        attempt_count: args.binding.attemptCount,
+        cancel_epoch: args.binding.cancelEpoch,
+        status: 'BLOCKED_HUMAN',
+      },
+      data: {
+        status: 'QUEUED',
+        phase: `WAITPOINT_${waitpoint.kind}_RESOLVED`,
+        next_attempt_at: now,
+        lease_until: null,
+        worker_id: null,
+        last_error: null,
+        attempt_count: 0,
+        attempt_phase: null,
+        phase_attempt_count: 0,
+        phase_started_at: null,
+        phase_deadline_at: null,
+      },
+    });
+    if (requeued.count !== 1) throw new StaleWaitpointTaskBindingError();
+    const resolvedWaitpoint = await tx.waitpoint.findUniqueOrThrow({
+      where: { id: waitpoint.id },
+    });
+    return { waitpoint: resolvedWaitpoint, applyRunId: task.apply_run_id };
+  });
+
+  await recordEvent({
+    jobKey: result.waitpoint.job_key,
+    type: JobEventType.WAITPOINT_RESOLVED,
+    payload: { waitpoint_id: result.waitpoint.id, kind: result.waitpoint.kind },
+    source: 'human',
+  });
+  return result;
 }
 
 /** Sweep overdue waitpoints to EXPIRED. Safe to call repeatedly (cron). */

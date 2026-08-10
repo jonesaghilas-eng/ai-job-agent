@@ -98,10 +98,6 @@ function providerTokens(job: CandidateJob): string[] {
   return providers;
 }
 
-function gmailQuote(value: string): string {
-  return `"${value.replace(/"/g, ' ').replace(/\s+/g, ' ').trim()}"`;
-}
-
 export function queriesFor(job: CandidateJob): string[] {
   const company = companyStem(job.company);
   const titleWords = tokens(job.title, 5).slice(0, 4).join(' ');

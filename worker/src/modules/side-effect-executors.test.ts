@@ -125,6 +125,87 @@ describe('host side-effect executors', () => {
     );
   });
 
+  it('autonomously checks required versioned terms after a one-shot host grant', async () => {
+    let checked = 0;
+    let completed = false;
+    const now = Date.now();
+    const grant = {
+      token: 'terms-token',
+      kind: 'TERMS_ACCEPT',
+      grantId: 'terms-grant',
+      userId: 'user-1',
+      jobKey: 'job-1',
+      taskId: 'task-1',
+      attempt: 1,
+      workerId: 'worker-1',
+      leaseSnapshot: 'lease-snapshot',
+      fenceSnapshot: 'fence-token',
+      fenceGeneration: 1,
+      cancelEpoch: 0,
+      policyHash: 'a'.repeat(64),
+      factHash: 'b'.repeat(64),
+      jobHash: 'c'.repeat(64),
+      documentHash: 'd'.repeat(64),
+      snapshotHash: 'e'.repeat(64),
+      effectKey: 'f'.repeat(64),
+      targetHash: '1'.repeat(64),
+      consentVersion: 'nexus-autonomy-v1',
+      origin: 'https://jobs.example.com',
+      ttlMs: 45_000,
+      issuedAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + 45_000).toISOString(),
+    };
+    const box = {
+      evaluate: async () => ({
+        checked: false,
+        disabled: false,
+        required: true,
+        label: 'Jag accepterar portalens villkor',
+        termsUrl: 'https://jobs.example.com/terms',
+        hasLinkedDocument: true,
+      }),
+      check: async () => { checked++; },
+      uncheck: async () => {},
+    };
+    const page = {
+      url: () => 'https://jobs.example.com/form',
+      frames: () => [],
+      mainFrame: () => null,
+      $$: async () => [box],
+      context: () => ({
+        newPage: async () => ({
+          goto: async () => ({
+            url: () => 'https://jobs.example.com/terms',
+            ok: () => true,
+            allHeaders: async () => ({ 'content-length': '18' }),
+            body: async () => Buffer.from('versioned terms v1'),
+          }),
+          close: async () => {},
+        }),
+      }),
+    };
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { action?: string };
+      if (body.action === 'complete') {
+        completed = true;
+        return Response.json({ success: true, ok: true });
+      }
+      return Response.json({ success: true, ok: true, grant });
+    };
+    const accepted = await acceptRequiredPortalTerms({
+      page: page as never,
+      item: item(policy({ terms_accept: 'nexus-autonomy-v1' })),
+      broker: {
+        authorizeNetworkRequest: async () => 'ALLOW',
+        registerGrant: () => {},
+        authorize: async () => 'HOST_HANDLED',
+      } as never,
+    });
+    assert.equal(accepted, 1);
+    assert.equal(checked, 1);
+    assert.equal(completed, true);
+  });
+
   it('always removes preselected marketing without requiring a grant', async () => {
     let unchecked = 0;
     const box = {

@@ -6,6 +6,7 @@ import { parsePreferences } from '@/lib/preferences';
 import { ensureActiveCandidateProfileSnapshot } from '@/lib/assessment-snapshots';
 import { isGlobalPauseActive } from '@/lib/runtime-pause';
 import { getProfileReadiness } from '@/lib/readiness';
+import { runAsOperator } from '@/lib/tenant';
 import { actOnAutopilotRun, AutopilotRunType, createAutopilotRun } from './service';
 
 export type AutomationSessionMode = 'FETCH' | 'APPLY';
@@ -198,45 +199,47 @@ async function syncQueueFromApplicationRun(userId: string, runId: string) {
 }
 
 export async function advanceAutomationSessions(limit = 10) {
-  const sessions = await prisma.automationSession.findMany({
-    where: { status: 'RUNNING' },
-    orderBy: { created_at: 'asc' },
-    take: Math.min(20, Math.max(1, limit)),
-  });
-  const results: Array<{ id: string; status: string }> = [];
-  for (const session of sessions) {
-    const user = await prisma.user.findUnique({ where: { id: session.user_id } });
-    if (!user) continue;
-    const runs = await prisma.autopilotRun.findMany({
-      where: { user_id: session.user_id, automation_session_id: session.id },
+  return runAsOperator(async () => {
+    const sessions = await prisma.automationSession.findMany({
+      where: { status: 'RUNNING' },
       orderBy: { created_at: 'asc' },
+      take: Math.min(20, Math.max(1, limit)),
     });
-    if (session.deadline_at.getTime() <= Date.now()) {
-      for (const run of runs) if (!TERMINAL_RUNS.has(run.status)) await actOnAutopilotRun(run.id, session.user_id, 'CANCEL');
-      await prisma.automationSession.update({ where: { id: session.id }, data: { status: 'COMPLETED_WITH_BLOCKERS', ended_at: new Date() } });
-      results.push({ id: session.id, status: 'COMPLETED_WITH_BLOCKERS' });
-      continue;
-    }
-
-    const discovery = runs.find((run) => run.run_type === AutopilotRunType.DISCOVERY);
-    const application = runs.find((run) => run.run_type === AutopilotRunType.APPLICATION);
-    if (application) await syncQueueFromApplicationRun(session.user_id, application.id);
-
-    const latestRuns = application && !runs.some((run) => run.id === application?.id) ? [...runs, application] : runs;
-    const expectedComplete = session.mode === 'FETCH'
-      ? Boolean(discovery && TERMINAL_RUNS.has(discovery.status))
-      : Boolean(application && TERMINAL_RUNS.has(application.status));
-    if (expectedComplete) {
-      const blockerCount = await prisma.applicationQueueItem.count({
-        where: { user_id: session.user_id, application_run_id: application?.id, status: { in: ['BLOCKED_HUMAN', 'NEEDS_REVIEW', 'POSSIBLY_COMMITTED', 'FAILED'] } },
+    const results: Array<{ id: string; status: string }> = [];
+    for (const session of sessions) {
+      const user = await prisma.user.findUnique({ where: { id: session.user_id } });
+      if (!user) continue;
+      const runs = await prisma.autopilotRun.findMany({
+        where: { user_id: session.user_id, automation_session_id: session.id },
+        orderBy: { created_at: 'asc' },
       });
-      const failed = latestRuns.some((run) => run.status === 'FAILED_SYSTEM');
-      const status = failed ? 'FAILED' : blockerCount > 0 ? 'COMPLETED_WITH_BLOCKERS' : 'COMPLETED';
-      await prisma.automationSession.update({ where: { id: session.id }, data: { status, ended_at: new Date() } });
-      results.push({ id: session.id, status });
-    } else {
-      results.push({ id: session.id, status: session.status });
+      if (session.deadline_at.getTime() <= Date.now()) {
+        for (const run of runs) if (!TERMINAL_RUNS.has(run.status)) await actOnAutopilotRun(run.id, session.user_id, 'CANCEL');
+        await prisma.automationSession.update({ where: { id: session.id }, data: { status: 'COMPLETED_WITH_BLOCKERS', ended_at: new Date() } });
+        results.push({ id: session.id, status: 'COMPLETED_WITH_BLOCKERS' });
+        continue;
+      }
+
+      const discovery = runs.find((run) => run.run_type === AutopilotRunType.DISCOVERY);
+      const application = runs.find((run) => run.run_type === AutopilotRunType.APPLICATION);
+      if (application) await syncQueueFromApplicationRun(session.user_id, application.id);
+
+      const latestRuns = application && !runs.some((run) => run.id === application?.id) ? [...runs, application] : runs;
+      const expectedComplete = session.mode === 'FETCH'
+        ? Boolean(discovery && TERMINAL_RUNS.has(discovery.status))
+        : Boolean(application && TERMINAL_RUNS.has(application.status));
+      if (expectedComplete) {
+        const blockerCount = await prisma.applicationQueueItem.count({
+          where: { user_id: session.user_id, application_run_id: application?.id, status: { in: ['BLOCKED_HUMAN', 'NEEDS_REVIEW', 'POSSIBLY_COMMITTED', 'FAILED'] } },
+        });
+        const failed = latestRuns.some((run) => run.status === 'FAILED_SYSTEM');
+        const status = failed ? 'FAILED' : blockerCount > 0 ? 'COMPLETED_WITH_BLOCKERS' : 'COMPLETED';
+        await prisma.automationSession.update({ where: { id: session.id }, data: { status, ended_at: new Date() } });
+        results.push({ id: session.id, status });
+      } else {
+        results.push({ id: session.id, status: session.status });
+      }
     }
-  }
-  return results;
+    return results;
+  });
 }

@@ -2,7 +2,15 @@ import http from 'node:http';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import type { QueueItem } from './types.js';
-import { markStagehandBudgetUnknown, reconcileStagehandBudget, reserveStagehandBudget, STAGEHAND_CALL_MAX_USD, STAGEHAND_MODEL } from './budget.js';
+import {
+  getDispatchStatus,
+  markStagehandBudgetUnknown,
+  reconcileStagehandBudget,
+  releaseStagehandBudget,
+  reserveStagehandBudget,
+  STAGEHAND_CALL_MAX_USD,
+  STAGEHAND_MODEL,
+} from './budget.js';
 import { api } from './api-client.js';
 
 // A Stagehand observation prompt is text-only. Keeping this small makes the
@@ -40,6 +48,27 @@ export function estimateStagehandReservationUsd(inputBytes: number, maxTokens: n
   const inputTokens = Math.ceil(Math.max(0, inputBytes) / 3);
   const estimate = ((inputTokens * 0.09) + (maxTokens * 0.18)) / 1_000_000;
   return Math.max(0.000_001, Math.ceil(estimate * 1.25 * 1_000_000) / 1_000_000);
+}
+
+const PRE_DISPATCH_STATUSES = new Set(['NOT_DISPATCHED', 'RESERVED', 'BLOCKED']);
+const DISPATCHED_OR_UNKNOWN_STATUSES = new Set(['DISPATCHED', 'OUTCOME_UNKNOWN', 'UNKNOWN_COST']);
+
+async function resolveUncertainStagehandOutcome(
+  reservationId: string,
+  userId: string,
+  error: unknown,
+): Promise<'RELEASED' | 'OUTCOME_UNKNOWN' | 'SETTLED'> {
+  const errorCode = error instanceof Error ? error.message : 'STAGEHAND_PROVIDER_RESULT_UNKNOWN';
+  const status = await getDispatchStatus(reservationId, userId);
+  if (PRE_DISPATCH_STATUSES.has(status.dispatchStatus)) {
+    await releaseStagehandBudget(reservationId, userId).catch(() => {});
+    return 'RELEASED';
+  }
+  if (DISPATCHED_OR_UNKNOWN_STATUSES.has(status.dispatchStatus)) {
+    await markStagehandBudgetUnknown(reservationId, userId, errorCode).catch(() => {});
+    return 'OUTCOME_UNKNOWN';
+  }
+  return status.dispatchStatus as 'SETTLED' | 'OUTCOME_UNKNOWN';
 }
 
 export async function startStagehandModelGateway(item: QueueItem): Promise<StagehandModelGateway> {
@@ -103,26 +132,27 @@ export async function startStagehandModelGateway(item: QueueItem): Promise<Stage
           const actualUsd = (inputTokens * 0.09 + outputTokens * 0.18) / 1_000_000;
           await reconcileStagehandBudget({ reservationId, userId: item.userId!, actualUsd, inputTokens, outputTokens });
         } else {
-          await markStagehandBudgetUnknown(
+          // Provider returned a non-2xx response. We do not guess the cost from
+          // the HTTP text; we check the persistent dispatch status and mark the
+          // outcome as unknown when a dispatch was recorded.
+          await resolveUncertainStagehandOutcome(
             reservationId,
             item.userId!,
-            `STAGEHAND_PROVIDER_HTTP_${upstream.upstreamStatus}`,
+            new Error(`STAGEHAND_PROVIDER_HTTP_${upstream.upstreamStatus}`),
           ).catch(() => {});
         }
         res.writeHead(upstream.upstreamStatus, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(responseBytes);
       } catch (error) {
-        // Once a provider request may have started the reservation remains held;
-        // it is never released into fresh spending headroom on an unknown result.
+        // Local gateway errors or a lost response are resolved by looking up the
+        // persistent dispatch status, never by parsing the error text.
+        let outcome: 'RELEASED' | 'OUTCOME_UNKNOWN' | 'SETTLED' | null = null;
         if (reservationId) {
-          await markStagehandBudgetUnknown(
-            reservationId,
-            item.userId!,
-            error instanceof Error ? error.message : 'STAGEHAND_PROVIDER_RESULT_UNKNOWN',
-          ).catch(() => {});
+          outcome = await resolveUncertainStagehandOutcome(reservationId, item.userId!, error).catch(() => null);
         }
-        if (!res.headersSent) res.writeHead(reservationId ? 502 : 402, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        if (!res.writableEnded) res.end(JSON.stringify({ error: { message: reservationId ? 'NEXUS_MODEL_COST_UNKNOWN' : 'NEXUS_MODEL_BUDGET_BLOCKED' } }));
+        const isPreDispatch = !reservationId || outcome === 'RELEASED';
+        if (!res.headersSent) res.writeHead(isPreDispatch ? 402 : 502, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        if (!res.writableEnded) res.end(JSON.stringify({ error: { message: isPreDispatch ? 'NEXUS_MODEL_BUDGET_BLOCKED' : 'NEXUS_MODEL_COST_UNKNOWN' } }));
       }
     })());
   });

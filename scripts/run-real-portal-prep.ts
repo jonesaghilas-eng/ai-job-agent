@@ -8,23 +8,31 @@
  * NOT click the final submit button.
  *
  * Run with an explicit URL:
- *   REAL_JOB_URL=https://job-boards.greenhouse.io/... NEXUS_ALLOW_LIVE_DB_TESTS=1 npx tsx scripts/run-real-portal-prep.ts
+ *   REAL_JOB_URL=https://job-boards.greenhouse.io/... NEXUS_ALLOW_REAL_PORTAL_PREP=true npx tsx scripts/run-real-portal-prep.ts
  */
 
 import { spawn, execSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
-import { requireLiveDatabaseTestOptIn } from './live-db-test-guard';
+import path from 'node:path';
+import { assertDisposableTestDatabase, assertExampleUser } from '../lib/scenario-runner-safety';
 
 const DB_URL = process.env.DATABASE_URL ?? `file:${os.homedir()}/.nexus-data/nexus-v3.db`;
-requireLiveDatabaseTestOptIn('run-real-portal-prep', DB_URL);
+assertDisposableTestDatabase('run-real-portal-prep', DB_URL);
+assertExampleUser(process.env.NEXUS_LOCAL_USER_EMAIL ?? 'test@example.com', 'run-real-portal-prep');
+if (process.env.NEXUS_ALLOW_REAL_PORTAL_PREP !== 'true') {
+  throw new Error('run-real-portal-prep requires NEXUS_ALLOW_REAL_PORTAL_PREP=true and a real job URL');
+}
 process.env.DATABASE_URL = DB_URL;
 
-const REAL_JOB_URL = process.env.REAL_JOB_URL
-  ?? 'https://job-boards.greenhouse.io/simplifyjobsintegrationsandbox/jobs/5851707003';
-const REPO_ROOT = '/Users/zina/ai-job-agent';
-const WORKER_DIR = `${REPO_ROOT}/worker`;
+const REAL_JOB_URL = process.env.REAL_JOB_URL;
+if (!REAL_JOB_URL) {
+  throw new Error('run-real-portal-prep requires REAL_JOB_URL environment variable');
+}
+const realJobUrl = REAL_JOB_URL;
+const REPO_ROOT = path.resolve(import.meta.dirname, '..');
+const WORKER_DIR = path.join(REPO_ROOT, 'worker');
 
 let prisma: typeof import('../lib/db').prisma;
 let createApplyRun: typeof import('../lib/apply/run').createApplyRun;
@@ -121,8 +129,8 @@ async function main() {
   if (!user) throw new Error(`Test user ${email} not found. Run scripts/seed-isolated.ts first.`);
 
   const { jobId, runId, taskId } = await runWithTenant(user.id, async () => {
-    const sep = REAL_JOB_URL.includes('?') ? '&' : '?';
-    const jobUrl = `${REAL_JOB_URL}${sep}nexus-g6-prep=${randomUUID()}`;
+    const sep = realJobUrl.includes('?') ? '&' : '?';
+    const jobUrl = `${realJobUrl}${sep}nexus-g6-prep=${randomUUID()}`;
     const job = await prisma.job.create({
       data: {
         user_id: user.id,
@@ -131,7 +139,7 @@ async function main() {
         description: 'Real ATS portal prepare-only validation (no submit).',
         url: jobUrl,
         apply_method: 'FORM',
-        apply_target: REAL_JOB_URL,
+        apply_target: realJobUrl,
         status: 'NEW',
       },
     });

@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import type { z } from 'zod';
 import { providerFromModel, type ProviderId } from './providers';
 import { isProviderHealthy, markProviderError } from './provider-health';
-import { estimateModelCallUsd, markModelCostUnknown, recordModelDispatch, reserveBudget, reconcileBudget, maxPriceFor } from './budget';
+import { estimateModelCallUsd, markModelOutcomeUnknown, recordModelDispatch, reserveBudget, reconcileBudget, maxPriceFor } from './budget';
 import { logger } from '@/lib/logger';
 import { NEXUS_NORMAL_MODEL, NEXUS_VISION_MODEL } from './runtime-config';
 
@@ -230,12 +230,14 @@ async function generateObjectForConfig<T>(cfg: LlmConfig, opts: CallOptions & { 
 }
 
 /** Try a single model for a text call. Returns the result or throws. */
-async function tryTextModel(cfg: LlmConfig, opts: CallOptions, modelId: string): Promise<{ text: string; usage: LanguageModelUsage }> {
+async function tryTextModel(cfg: LlmConfig, opts: CallOptions, modelId: string, reservationId: string): Promise<{ text: string; usage: LanguageModelUsage }> {
   const provider = providerFromModel(modelId) ?? cfg.provider;
   if (!isProviderHealthy(provider)) {
     throw new Error(`Provider ${provider} is temporarily paused`);
   }
   const modelCfg = modelConfig(cfg, modelId);
+  // Dispatch registration is the last local action before the actual provider fetch.
+  await recordModelDispatch({ reservationId });
   try {
     const result = await withTimeout('generateText', generateTextForConfig(modelCfg, opts), llmTimeoutMs());
     return result;
@@ -250,12 +252,14 @@ async function tryObjectModel<T>(
   cfg: LlmConfig,
   opts: CallOptions & { schema: z.ZodType<T> },
   modelId: string,
+  reservationId: string,
 ): Promise<{ object: T; usage: LanguageModelUsage }> {
   const provider = providerFromModel(modelId) ?? cfg.provider;
   if (!isProviderHealthy(provider)) {
     throw new Error(`Provider ${provider} is temporarily paused`);
   }
   const modelCfg = modelConfig(cfg, modelId);
+  await recordModelDispatch({ reservationId });
   try {
     return await withTimeout('generateObject', generateObjectForConfig(modelCfg, opts), llmTimeoutMs());
   } catch (error) {
@@ -285,20 +289,11 @@ export async function runText(cfg: LlmConfig, opts: CallOptions) {
     idempotencyKey: callAttemptKey,
   });
   try {
-    await recordModelDispatch({
-      userId,
-      runId: opts.budget.runId,
-      reservationId: reservation.id,
-      node: opts.budget.node,
-      model: modelId,
-      reservedUsd: reservation.max_usd,
-      callAttemptKey,
-    });
-    const result = await tryTextModel(cfg, opts, modelId);
+    const result = await tryTextModel(cfg, opts, modelId, reservation.id);
     if (reservation) await reconcileBudget(reservation.id, modelId, result.usage);
     return { text: result.text, usage: result.usage, model: modelId };
   } catch (error) {
-    if (reservation) await markModelCostUnknown(reservation.id, error).catch(() => {});
+    if (reservation) await markModelOutcomeUnknown(reservation.id, error).catch(() => {});
     logger.warn(`runText failed for ${modelId}:`, { error: error instanceof Error ? error.message : String(error) });
     throw error;
   }
@@ -328,20 +323,11 @@ export async function runObject<T>(
     idempotencyKey: callAttemptKey,
   });
   try {
-    await recordModelDispatch({
-      userId,
-      runId: opts.budget.runId,
-      reservationId: reservation.id,
-      node: opts.budget.node,
-      model: modelId,
-      reservedUsd: reservation.max_usd,
-      callAttemptKey,
-    });
-    const result = await tryObjectModel(cfg, opts, modelId);
+    const result = await tryObjectModel(cfg, opts, modelId, reservation.id);
     if (reservation) await reconcileBudget(reservation.id, modelId, result.usage);
     return { object: result.object, usage: result.usage, model: modelId };
   } catch (error) {
-    if (reservation) await markModelCostUnknown(reservation.id, error).catch(() => {});
+    if (reservation) await markModelOutcomeUnknown(reservation.id, error).catch(() => {});
     logger.warn(`runObject failed for ${modelId}:`, { error: error instanceof Error ? error.message : String(error) });
     throw error;
   }

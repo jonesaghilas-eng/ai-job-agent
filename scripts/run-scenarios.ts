@@ -1,19 +1,22 @@
-import { spawn, execSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
-import { requireLiveDatabaseTestOptIn } from './live-db-test-guard';
+import { assertDisposableTestDatabase } from './live-db-test-guard';
+import { assertExampleUser } from '../lib/scenario-runner-safety';
 
 const _APP_URL = 'http://127.0.0.1:3210';
 void _APP_URL;
-const PORTAL_URL = 'http://localhost:3999';
+const PORTAL_URL = process.env.PORTAL_URL ?? 'http://localhost:3999';
 const REPO_ROOT = '/Users/zina/ai-job-agent';
 const WORKER_DIR = `${REPO_ROOT}/worker`;
 // A caller may provide a disposable migrated SQLite file for local scenario
 // validation. The production-local default remains guarded below.
 const DB_URL = process.env.DATABASE_URL ?? `file:${os.homedir()}/.nexus-data/nexus-v3.db`;
 
-requireLiveDatabaseTestOptIn('run-scenarios', DB_URL);
+// Isolated scenario runner must not run against the real desktop database.
+assertDisposableTestDatabase('run-scenarios', DB_URL);
+assertExampleUser(process.env.NEXUS_LOCAL_USER_EMAIL ?? 'test@example.com', 'run-scenarios');
 process.env.DATABASE_URL = DB_URL;
 
 // Do not import the Prisma singleton (or code that can use encryption secrets)
@@ -54,19 +57,9 @@ function parseEnv(path: string) {
   return out;
 }
 
-const workerEnv = parseEnv(`${WORKER_DIR}/.env`);
-
-function loadKeychainSecrets() {
-  const service = 'com.nexus.desktop.secret';
-  const names = ['APP_ENCRYPTION_KEY', 'WORKER_SECRET'];
-  for (const name of names) {
-    if (process.env[name]) continue;
-    try {
-      const value = execSync(`security find-generic-password -s ${service} -a ${name} -w 2>/dev/null`, { encoding: 'utf-8' }).trim();
-      if (value) process.env[name] = value;
-    } catch { /* not in keychain */ }
-  }
-}
+const workerEnv = process.env.NEXUS_ISOLATED_RUNTIME === 'true'
+  ? {}
+  : parseEnv(`${WORKER_DIR}/.env`);
 
 async function ensureTestApplyPassword(userId: string) {
   const ciphertext = encryptSecret('password');
@@ -104,9 +97,30 @@ const allScenarios = [
   'mfa',
 ];
 
+const autonomous = process.env.NEXUS_MATRIX_AUTONOMOUS === 'true';
 const scenarios = process.env.SCENARIO
   ? [process.env.SCENARIO]
   : allScenarios;
+
+interface ExpectedOutcome {
+  taskStatus: string;
+  taskPhase: string;
+  runStatus: string;
+}
+
+const EXPECTED_OUTCOMES: Record<string, ExpectedOutcome> = autonomous
+  ? {
+      'missing-fields': { taskStatus: 'SUBMITTED_VERIFIED', taskPhase: 'SUBMITTED_VERIFIED', runStatus: 'COMPLETED' },
+    }
+  : {
+      'missing-fields': { taskStatus: 'BLOCKED_HUMAN', taskPhase: 'CONFIRM_SUBMIT', runStatus: 'PAUSED' },
+      'slow-loading': { taskStatus: 'BLOCKED_HUMAN', taskPhase: 'CONFIRM_SUBMIT', runStatus: 'PAUSED' },
+      'dom-changes': { taskStatus: 'BLOCKED_HUMAN', taskPhase: 'CONFIRM_SUBMIT', runStatus: 'PAUSED' },
+      'upload-fail': { taskStatus: 'BLOCKED_HUMAN', taskPhase: 'CONFIRM_SUBMIT', runStatus: 'PAUSED' },
+      'network': { taskStatus: 'BLOCKED_HUMAN', taskPhase: 'CONFIRM_SUBMIT', runStatus: 'PAUSED' },
+      'captcha': { taskStatus: 'BLOCKED_HUMAN', taskPhase: 'CAPTCHA_HANDOFF', runStatus: 'PAUSED' },
+      'mfa': { taskStatus: 'BLOCKED_HUMAN', taskPhase: 'CONFIRM_SUBMIT', runStatus: 'PAUSED' },
+    };
 
 async function portalReset() {
   const res = await fetch(`${PORTAL_URL}/admin/inject/reset`, { method: 'POST' });
@@ -203,7 +217,9 @@ async function runScenario(scenario: string, userId: string) {
   await portalInject(scenario);
   let pid: number | undefined;
   try {
-    pid = await startWorker(scenario, logPath);
+    if (process.env.NEXUS_USE_EXISTING_WORKER !== 'true') {
+      pid = await startWorker(scenario, logPath);
+    }
     const task = await waitForTerminal(taskId);
     const status = await portalStatus();
     const run = await runAsOperator(async () => await prisma.applyRun.findUnique({ where: { id: runId } }));
@@ -224,7 +240,6 @@ async function runScenario(scenario: string, userId: string) {
 }
 
 async function main() {
-  loadKeychainSecrets();
   await loadScenarioDependencies();
 
   const user = await prisma.user.findUnique({ where: { email: 'test@example.com' } });
@@ -248,18 +263,26 @@ async function main() {
 
   console.log('\n=== RESULT TABLE ===');
   console.log('Scenario | Outcome | ApplyTask status | Notes');
+  let exitCode = 0;
   for (const r of results) {
     if ('error' in r) {
       console.log(`${r.scenario} | ERROR | - | ${r.error}`);
+      exitCode = 1;
       continue;
+    }
+    const expected = EXPECTED_OUTCOMES[r.scenario];
+    const ok = expected && r.taskStatus === expected.taskStatus && r.taskPhase === expected.taskPhase && r.runStatus === expected.runStatus;
+    if (!ok) {
+      exitCode = 1;
+      console.error(`MISMATCH for ${r.scenario}: expected ${JSON.stringify(expected)} got task=${r.taskStatus} phase=${r.taskPhase} run=${r.runStatus}`);
     }
     const portalInjections = JSON.stringify(r.portalStatus?.injections ?? {});
     const notes = `phase=${r.taskPhase}; run=${r.runStatus}; lastError=${r.taskLastError?.slice(0, 120)}; log=${r.logPath}; portalInjections=${portalInjections}`;
-    console.log(`${r.scenario} | ${r.taskStatus === 'SUBMITTED_VERIFIED' ? 'success' : r.taskStatus === 'BLOCKED_HUMAN' ? 'blocked' : r.taskStatus === 'FAILED' ? 'failed' : r.taskStatus === 'SUBMIT_UNVERIFIED' ? 'unverified' : 'other'} | ${r.taskStatus} | ${notes}`);
+    console.log(`${r.scenario} | ${ok ? 'ok' : 'MISMATCH'} | ${r.taskStatus} | ${notes}`);
   }
 
   await prisma.$disconnect();
-  process.exit(0);
+  process.exit(exitCode);
 }
 
 main().catch((e) => {

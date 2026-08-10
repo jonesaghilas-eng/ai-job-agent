@@ -171,3 +171,57 @@ test('readiness fails closed when the verified recovery point exceeds its RPO', 
   assert.equal(result.ready, false);
   assert.equal(result.checks.find((check) => check.name === 'backup')?.reason, 'BACKUP_RPO_EXCEEDED');
 });
+
+test('readiness reports backup identity mismatch against the release manifest', () => {
+  const healthy = healthySnapshot();
+  const oldRelease = 'nexus-0.1.0-1111111111111111111111111111111111111111-014_old.sql';
+  const mismatched = {
+    ...healthy,
+    backup: { ...healthy.backup, releaseId: oldRelease, buildSha: '1111111111111111111111111111111111111111' },
+  };
+  const result = evaluateReadiness(mismatched, now);
+  assert.equal(result.ready, false);
+  const backupCheck = result.checks.find((check) => check.name === 'backup');
+  assert.equal(backupCheck?.ok, false);
+  assert.equal(backupCheck?.reason, 'BACKUP_RELEASE_MISMATCH');
+});
+
+test('readiness accepts a backup from a rollback release when it matches the active manifest', () => {
+  const commitId = 'fedcba9876543210fedcba9876543210fedcba98';
+  const schemaVersion = '015_test.sql';
+  const hash = 'a'.repeat(64);
+  const identity = {
+    releaseId: `nexus-0.1.0-${commitId}-${schemaVersion}`,
+    buildSha: commitId,
+    schemaVersion,
+    schemaHash: hash,
+    configHash: hash,
+    dependencyHash: hash,
+    budgets: { dailyUsd: 0.03, runUsd: 0.01, visionUsd: 0.005 },
+  };
+  const rollback = {
+    ...healthySnapshot(),
+    expected: identity,
+    heartbeats: healthySnapshot().heartbeats.map((heartbeat) => ({
+      ...heartbeat,
+      buildSha: identity.buildSha,
+      configHash: identity.configHash,
+      details: {
+        ...heartbeat.details,
+        releaseId: identity.releaseId,
+        schemaVersion: identity.schemaVersion,
+        schemaHash: identity.schemaHash,
+        dependencyHash: identity.dependencyHash,
+      },
+    })),
+    backup: {
+      ...healthySnapshot().backup,
+      ...identity,
+    },
+    actualSchemaVersion: identity.schemaVersion,
+    actualSchemaHash: identity.schemaHash,
+  };
+  const result = evaluateReadiness(rollback, now);
+  assert.equal(result.ready, true);
+  assert.equal(result.checks.find((check) => check.name === 'backup')?.ok, true);
+});

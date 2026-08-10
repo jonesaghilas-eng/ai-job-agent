@@ -59,6 +59,8 @@ worker/test-apply.mjs
 .nexus-data/
 .nexus-recovery/
 worker/.nexus-data/
+playwright-browsers/
+mac-app/.nexus-pilot
 mac-app/.build/
 mac-app/dist/
 mac-app/__pycache__/

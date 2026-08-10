@@ -11,6 +11,8 @@
   </array>
   <key>EnvironmentVariables</key>
   <dict>
+    <key>NEXUS_REPO</key>
+    <string>__NEXUS_REPO__</string>
     <key>NEXUS_LOCAL_MODE</key>
     <string>true</string>
     <key>NEXT_PUBLIC_NEXUS_LOCAL_MODE</key>

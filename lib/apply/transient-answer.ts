@@ -1,4 +1,5 @@
 import { decryptSecret, encryptSecret } from '../crypto';
+import { DATA_LIMITS } from '../data-limits';
 
 export type SealedTransientAnswer = {
   label: string;
@@ -8,8 +9,8 @@ export type SealedTransientAnswer = {
 
 export function sealTransientAnswer(label: string, value: string): SealedTransientAnswer {
   return {
-    label: label.trim().slice(0, 500),
-    ciphertext: encryptSecret(value.trim().slice(0, 2_000)),
+    label: label.trim().slice(0, DATA_LIMITS.waitpointLabelChars),
+    ciphertext: encryptSecret(value.trim().slice(0, DATA_LIMITS.waitpointAnswerChars)),
     transient: true,
   };
 }
@@ -38,7 +39,7 @@ export function openTaskBoundTransientAnswers(args: {
   const answers = Array.isArray(resolution.answers) ? resolution.answers : [];
   const values: Record<string, string> = {};
   const labels: string[] = [];
-  for (const item of answers) {
+  for (const item of answers.slice(0, DATA_LIMITS.transientAnswersPerTask)) {
     if (!item || typeof item !== 'object') continue;
     const answer = item as Partial<SealedTransientAnswer> & { value?: unknown };
     // Legacy plaintext state fails closed.
@@ -62,7 +63,8 @@ export function openTaskBoundTransientAnswers(args: {
       .replace(/^_|_$/g, '')
       .slice(0, 60);
     if (!key || !value) continue;
-    values[key] = value;
+    if (Object.keys(values).length >= DATA_LIMITS.transientAnswersPerTask) break;
+    values[key] = value.slice(0, DATA_LIMITS.waitpointAnswerChars);
     labels.push(answer.label);
   }
   return { values, labels };

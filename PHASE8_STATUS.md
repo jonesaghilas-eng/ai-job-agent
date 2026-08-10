@@ -1,6 +1,9 @@
-# Phase 8 — Exactly One Real Application
+# Phase 8 — Real-portal incident record
 
-Status: **one real Teamtailor application was dispatched; the submit click worked but the form has two required Yes/No questions plus a consent checkbox that the worker could not answer from the stored profile, so it parked as `SUBMIT_UNVERIFIED`. The real user is left in a safe state (`auto_submit=false`).**
+Status: **A historical supervised portal attempt ended in
+`SUBMIT_UNVERIFIED`. Its external state is uncertain, so Nexus must never reset
+or retry-submit it automatically. The global pause and normal commit safety
+rules remain authoritative.**
 
 ---
 
@@ -8,17 +11,17 @@ Status: **one real Teamtailor application was dispatched; the submit click worke
 
 Submit exactly one real application to a live, public job ad on an external ATS (Teamtailor) and have the system verify the commit using host-side evidence.
 
-## 2. Target used
+## 2. Data handling
 
-- `https://athleticwork.teamtailor.com/jobs/7993469-lagerarbetare-sokes-till-rosersberg/applications/new?promotion=2078047-arbetsformedlingen` — "Lagerarbetare sökes till Rosersberg"
-- Company: `Athletic Work Nordic AB`
-- User: `jones.aghilas@gmail.com`
+The real user, employer, job identifier, URL, and answers are intentionally not
+stored in this repository. Operational evidence belongs in the tenant-bound
+local audit store.
 
 ## 3. Run results
 
 | Metric | Value |
 |---|---|
-| Job URL | `https://athleticwork.teamtailor.com/jobs/7993469-lagerarbetare-sokes-till-rosersberg/applications/new?promotion=2078047-arbetsformedlingen` |
+| Job URL | Redacted from source control; retained only in the tenant audit store |
 | Provider | Teamtailor |
 | Final task status | `SUBMIT_UNVERIFIED` |
 | Final task phase | `SUBMIT_UNVERIFIED` |
@@ -50,29 +53,14 @@ NEXUS_ALLOW_LIVE_DB_TESTS=1 SCENARIO=network npx tsx scripts/run-scenarios.ts
 # Result: task=SUBMITTED_VERIFIED, run=COMPLETED
 ```
 
-## 6. Current safe state for the real user
+## 6. Current safe state
 
-```bash
-DATABASE_URL="file:$HOME/.nexus-data/nexus-v3.db" npx tsx scripts/user-autonomy.mjs jones.aghilas@gmail.com
-# autonomy_enabled: true
-# autonomy_mode: AUTONOMOUS
-# auto_submit: false
-```
-
-`auto_submit` is disabled to prevent accidental re-submission; the user must explicitly approve any future real application.
+The global pause marker must remain present. No reusable script may enable a
+real user's autonomy, resolve a real submit waitpoint, delete an uncertain
+submission intent, or requeue an uncertain task.
 
 ## 7. Next step
 
-To finish this specific application, the user needs to answer the two Teamtailor questions (lager experience + other occupation) and the privacy-policy consent, then either:
-
-1. Let the worker re-run by resetting the G8 task and enabling `auto_submit` one more time.
-2. Or manually complete the application and use the in-app "verify submission" flow.
-
-Command to reset G8 state for another attempt:
-
-```bash
-DATABASE_URL="file:$HOME/.nexus-data/nexus-v3.db" npx tsx scripts/reset-g8.mjs
-DATABASE_URL="file:$HOME/.nexus-data/nexus-v3.db" npx tsx scripts/set-test-autonomous.mjs jones.aghilas@gmail.com
-USER_EMAIL=jones.aghilas@gmail.com JOB_ID=be78771e-afb0-4ad0-89da-8717606ac25e npx tsx scripts/run-g8.ts
-DATABASE_URL="file:$HOME/.nexus-data/nexus-v3.db" npx tsx scripts/set-test-autonomous.mjs jones.aghilas@gmail.com false
-```
+Reconcile the external portal manually. If no strong evidence can establish
+the result, preserve `SUBMIT_UNVERIFIED` as terminal and create no replacement
+attempt for the same job.

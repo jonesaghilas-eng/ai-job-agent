@@ -3,39 +3,31 @@
  * the OpenRouter keychain reference, an apply-account password, the required
  * consent versions, and a small verified fact set for the test portal form.
  *
- * Run with: DATABASE_URL=file:/tmp/.../nexus-v3.db npx tsx scripts/seed-isolated.ts
+ * Run with: DATABASE_URL=file:/tmp/.../nexus-v3.db NEXUS_ISOLATED_STATE_DIR=/tmp/... npx tsx scripts/seed-isolated.ts
  */
 
 import { execSync } from 'node:child_process';
-import { setOperator } from '../lib/tenant';
-import { prisma } from '../lib/db';
-import { encryptSecret, maskSecret } from '../lib/crypto';
-import { writeKeychainSecret } from '../lib/keychain';
-import { openRouterKeychainRef } from '../lib/openrouter';
-import { APPLY_ACCOUNT_PASSWORD_PROVIDER } from '../lib/apply-account';
-import { upsertCandidateFact } from '../lib/profile-memory';
-
-function loadKeychainSecret(name: string): string | undefined {
-  try {
-    const v = execSync(`security find-generic-password -s com.nexus.desktop.secret -a ${name} -w 2>/dev/null`, { encoding: 'utf-8' }).trim();
-    return v || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-if (!process.env.APP_ENCRYPTION_KEY) {
-  const v = loadKeychainSecret('APP_ENCRYPTION_KEY');
-  if (v) process.env.APP_ENCRYPTION_KEY = v;
-}
-
-if (!process.env.DATABASE_URL) {
-  throw new Error('DATABASE_URL is required');
-}
+import { assertDisposableTestDatabase, assertExampleUser } from '../lib/scenario-runner-safety';
 
 const USER_ID = process.env.USER_ID || 'cf99c52c-dc84-465f-ad06-c757896fd919';
-const USER_EMAIL = 'test@example.com';
-const USER_NAME = 'Test Candidate';
+const USER_EMAIL = process.env.USER_EMAIL || 'test@example.com';
+const USER_NAME = process.env.USER_NAME || 'Test Candidate';
+
+assertDisposableTestDatabase('seed-isolated');
+assertExampleUser(USER_EMAIL, 'seed-isolated');
+
+// Load non-isolated encryption secret from the macOS Keychain only when the
+// script is not running in the isolated harness.
+async function loadAppEncryptionKey(): Promise<void> {
+  if (process.env.NEXUS_ISOLATED_RUNTIME === 'true') return;
+  if (process.env.APP_ENCRYPTION_KEY) return;
+  try {
+    const v = execSync('security find-generic-password -s com.nexus.desktop.secret -a APP_ENCRYPTION_KEY -w 2>/dev/null', { encoding: 'utf-8' }).trim();
+    if (v) process.env.APP_ENCRYPTION_KEY = v;
+  } catch {
+    // not in keychain
+  }
+}
 
 function preferencesJson() {
   return JSON.stringify({
@@ -118,13 +110,33 @@ const CV_TEXT = 'Test Candidate - Software Engineer\nExperience: 5 years at Nexu
 const CV_BASE64 = Buffer.from(CV_TEXT).toString('base64');
 
 async function main() {
+  await loadAppEncryptionKey();
+
+  if (!process.env.APP_ENCRYPTION_KEY) {
+    throw new Error('APP_ENCRYPTION_KEY is required (set explicitly or via keychain in non-isolated runs)');
+  }
+
+  // Import everything that can touch the database, keychain or profile state
+  // only after the disposable-DB guard has passed.
+  const { prisma } = await import('../lib/db');
+  const { setOperator } = await import('../lib/tenant');
+  const { encryptSecret, maskSecret } = await import('../lib/crypto');
+  const { APPLY_ACCOUNT_PASSWORD_PROVIDER } = await import('../lib/apply-account');
+  const { upsertCandidateFact } = await import('../lib/profile-memory');
+  const { openRouterKeychainRef } = await import('../lib/openrouter');
+
   setOperator();
 
-  // Ensure keychain-backed portal password for the test portal.
-  try {
-    await writeKeychainSecret('com.nexus.desktop.portal', `${USER_ID}:localhost:${USER_EMAIL}`, 'password');
-  } catch {
-    // Already present is fine.
+  // Ensure keychain-backed portal password for the test portal, but only when
+  // not in an isolated runtime. Isolated harnesses generate a temporary local
+  // state dir and must not touch the production keychain.
+  if (process.env.NEXUS_ISOLATED_RUNTIME !== 'true') {
+    const { writeKeychainSecret } = await import('../lib/keychain');
+    try {
+      await writeKeychainSecret('com.nexus.desktop.portal', `${USER_ID}:localhost:${USER_EMAIL}`, 'password');
+    } catch {
+      // Already present is fine.
+    }
   }
 
   const user = await prisma.user.upsert({

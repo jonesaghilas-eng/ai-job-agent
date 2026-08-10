@@ -362,7 +362,7 @@ export async function reserveBudget(args: {
     if (nextRun > scope.runCapUsd) throw new BudgetExceededError('run', scope.runCapUsd);
     if (nextInstallationDay > dayCap() || nextUserDay > userDayCap) throw new BudgetExceededError('day', userDayCap);
     if (args.vision && nextVision > scope.visionCapUsd) throw new BudgetExceededError('vision', scope.visionCapUsd);
-    return tx.budgetReservation.create({
+    const reservation = await tx.budgetReservation.create({
       data: {
         user_id: args.userId,
         run_id: scope.canonicalRunId,
@@ -373,6 +373,20 @@ export async function reserveBudget(args: {
         expires_at: expiresAt,
       },
     });
+    await tx.modelCallAttempt.create({
+      data: {
+        user_id: args.userId,
+        run_id: scope.canonicalRunId,
+        call_attempt_key: idempotencyKey,
+        task_kind: reservation.node,
+        model: args.model,
+        provider: 'openrouter',
+        status: 'NOT_DISPATCHED',
+        reservation_id: reservation.id,
+        reserved_usd: args.maxUsd,
+      },
+    });
+    return reservation;
   }, { timeout: 10_000, maxWait: 5_000 });
 }
 
@@ -415,7 +429,7 @@ export async function reconcileBudgetAmount(
         output: reservation.output_tokens,
       };
     }
-    if (reservation.status !== 'RESERVED') {
+    if (!['RESERVED', 'OUTCOME_UNKNOWN'].includes(reservation.status)) {
       throw new Error(`BUDGET_RESERVATION_NOT_ACTIVE:${reservation.status}`);
     }
     await tx.runCost.create({
@@ -440,9 +454,9 @@ export async function reconcileBudgetAmount(
       },
     });
     await tx.modelCallAttempt.updateMany({
-      where: { reservation_id: reservation.id, status: { in: ['RESERVED', 'DISPATCHED', 'UNKNOWN_COST'] } },
+      where: { reservation_id: reservation.id, status: { in: ['NOT_DISPATCHED', 'DISPATCHED', 'OUTCOME_UNKNOWN', 'RESERVED', 'UNKNOWN_COST'] } },
       data: {
-        status: 'RECONCILED',
+        status: 'SETTLED',
         actual_usd: cost.usd,
         input_tokens: cost.input,
         output_tokens: cost.output,
@@ -453,47 +467,110 @@ export async function reconcileBudgetAmount(
   }, { timeout: 10_000, maxWait: 5_000 });
 }
 
-export async function recordModelDispatch(args: {
-  userId: string;
-  runId: string;
-  reservationId: string;
-  node: string;
-  model: string;
-  reservedUsd: number;
-  callAttemptKey?: string;
-}) {
-  return prisma.modelCallAttempt.upsert({
-    where: { user_id_call_attempt_key: { user_id: args.userId, call_attempt_key: args.callAttemptKey ?? `reservation:${args.reservationId}` } },
-    update: {},
-    create: {
-      user_id: args.userId,
-      run_id: args.runId,
-      call_attempt_key: args.callAttemptKey ?? `reservation:${args.reservationId}`,
-      task_kind: args.node,
-      model: args.model,
-      status: 'DISPATCHED',
-      reservation_id: args.reservationId,
-      reserved_usd: args.reservedUsd,
-      dispatched_at: new Date(),
-    },
-  });
+export async function recordModelDispatch(args: { reservationId: string }) {
+  return prisma.$transaction(async (tx) => {
+    const reservation = await tx.budgetReservation.findUnique({ where: { id: args.reservationId } });
+    if (!reservation) throw new Error('BUDGET_RESERVATION_NOT_FOUND');
+    if (!['RESERVED', 'OUTCOME_UNKNOWN'].includes(reservation.status)) {
+      throw new Error(`BUDGET_RESERVATION_NOT_ACTIVE:${reservation.status}`);
+    }
+    const existing = await tx.modelCallAttempt.findFirst({
+      where: { reservation_id: args.reservationId },
+      orderBy: { created_at: 'desc' },
+    });
+    if (existing) {
+      await tx.modelCallAttempt.update({
+        where: { id: existing.id },
+        data: { status: 'DISPATCHED', dispatched_at: new Date() },
+      });
+    } else {
+      await tx.modelCallAttempt.create({
+        data: {
+          user_id: reservation.user_id,
+          run_id: reservation.run_id,
+          call_attempt_key: `reservation:${args.reservationId}`,
+          task_kind: reservation.node,
+          model: reservation.model,
+          provider: 'openrouter',
+          status: 'DISPATCHED',
+          reservation_id: args.reservationId,
+          reserved_usd: reservation.max_usd,
+          dispatched_at: new Date(),
+        },
+      });
+    }
+  }, { timeout: 10_000, maxWait: 5_000 });
 }
 
-/** Provider outcome is unknown: retain the reservation and fail closed until operator reconciliation. */
-export async function markModelCostUnknown(reservationId: string, error: unknown) {
+export const DISPATCH_STATUSES = ['NOT_DISPATCHED', 'DISPATCHED', 'SETTLED', 'OUTCOME_UNKNOWN'] as const;
+export type DispatchStatus = (typeof DISPATCH_STATUSES)[number];
+export const PRE_DISPATCH_STATUSES = new Set<string>(['NOT_DISPATCHED']);
+export const DISPATCHED_OR_UNKNOWN_STATUSES = new Set<string>(['DISPATCHED', 'OUTCOME_UNKNOWN', 'UNKNOWN_COST']);
+
+// How long an OUTCOME_UNKNOWN reservation is held before it can be released
+// without operator reconciliation. Old local-denial reservations that were
+// incorrectly held for 365 days are identified by the reconciliation tool and
+// must not be re-held by this TTL.
+export const OUTCOME_UNKNOWN_HOLD_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Report that a model call has finished with an uncertain cost. This is the
+ * fail-closed path after a provider request has been dispatched and we lost the
+ * response. If the attempt was never dispatched (e.g. auth, consent, policy or
+ * sanitization denied the request before the fetch), the reservation is
+ * released and the attempt records zero cost instead of becoming OUTCOME_UNKNOWN.
+ */
+export async function markModelOutcomeUnknown(reservationId: string, error: unknown) {
   const errorCode = error instanceof Error ? error.message.slice(0, 240) : String(error).slice(0, 240);
-  const holdUntil = new Date(Date.now() + 365 * 24 * 60 * 60_000);
-  await prisma.$transaction([
-    prisma.budgetReservation.updateMany({
-      where: { id: reservationId, status: 'RESERVED' },
-      data: { expires_at: holdUntil },
-    }),
-    prisma.modelCallAttempt.updateMany({
-      where: { reservation_id: reservationId, status: { in: ['RESERVED', 'DISPATCHED'] } },
-      data: { status: 'UNKNOWN_COST', error_code: errorCode },
-    }),
-  ]);
+  const attempt = await prisma.modelCallAttempt.findFirst({
+    where: { reservation_id: reservationId },
+    orderBy: { created_at: 'desc' },
+  });
+
+  // No attempt means the dispatch record was never created: treat as pre-dispatch.
+  if (!attempt) {
+    await releaseBudget(reservationId).catch(() => {});
+    return { status: 'RELEASED' as const, hold: false };
+  }
+
+  if (PRE_DISPATCH_STATUSES.has(attempt.status as DispatchStatus)) {
+    // Local failure before the provider fetch: release the reservation and record
+    // zero actual cost. Never create an UNKNOWN_COST or RunCost row.
+    await prisma.$transaction([
+      prisma.modelCallAttempt.updateMany({
+        where: { reservation_id: reservationId },
+        data: { actual_usd: 0, error_code: errorCode },
+      }),
+      prisma.budgetReservation.updateMany({
+        where: { id: reservationId, status: 'RESERVED' },
+        data: { status: 'RELEASED' },
+      }),
+    ]).catch(() => {});
+    await releaseBudget(reservationId).catch(() => {});
+    return { status: 'RELEASED' as const, hold: false };
+  }
+
+  if (DISPATCHED_OR_UNKNOWN_STATUSES.has(attempt.status as DispatchStatus)) {
+    const holdUntil = new Date(Date.now() + OUTCOME_UNKNOWN_HOLD_MS);
+    await prisma.$transaction([
+      prisma.budgetReservation.updateMany({
+        where: { id: reservationId, status: 'RESERVED' },
+        data: { expires_at: holdUntil },
+      }),
+      prisma.modelCallAttempt.updateMany({
+        where: { reservation_id: reservationId },
+        data: { status: 'OUTCOME_UNKNOWN', error_code: errorCode },
+      }),
+    ]);
+    return { status: 'OUTCOME_UNKNOWN' as const, hold: true };
+  }
+
+  // Already settled (SETTLED / RECONCILED) or released: idempotent.
+  return { status: attempt.status, hold: false };
 }
+
+/** Backward-compatible alias for the post-dispatch outcome handler. */
+export const markModelCostUnknown = markModelOutcomeUnknown;
 
 export async function releaseBudget(reservationId: string) {
   const activeExternalRun = await prisma.externalAgentRun.findFirst({
@@ -512,11 +589,47 @@ export async function releaseBudget(reservationId: string) {
     select: { id: true },
   });
   if (activeExternalRun) return false;
-  await prisma.budgetReservation.updateMany({
-    where: { id: reservationId, status: 'RESERVED' },
-    data: { status: 'RELEASED' },
+
+  const attempt = await prisma.modelCallAttempt.findFirst({
+    where: { reservation_id: reservationId },
+    orderBy: { created_at: 'desc' },
   });
+  if (attempt && DISPATCHED_OR_UNKNOWN_STATUSES.has(attempt.status)) {
+    return false;
+  }
+
+  await prisma.$transaction([
+    prisma.budgetReservation.updateMany({
+      where: { id: reservationId, status: 'RESERVED' },
+      data: { status: 'RELEASED' },
+    }),
+    prisma.modelCallAttempt.updateMany({
+      where: { reservation_id: reservationId, status: 'NOT_DISPATCHED' },
+      data: { actual_usd: 0 },
+    }),
+  ]);
   return true;
+}
+
+/** Return the persistent dispatch status for a reservation. */
+export async function getDispatchStatus(reservationId: string) {
+  const [reservation, attempt] = await Promise.all([
+    prisma.budgetReservation.findUnique({ where: { id: reservationId } }),
+    prisma.modelCallAttempt.findFirst({
+      where: { reservation_id: reservationId },
+      orderBy: { created_at: 'desc' },
+    }),
+  ]);
+  const status = (attempt?.status ?? 'NOT_DISPATCHED') as DispatchStatus | string;
+  return {
+    reservationId,
+    reservationStatus: reservation?.status ?? null,
+    dispatchStatus: status,
+    dispatchedAt: attempt?.dispatched_at ?? null,
+    reservedUsd: attempt?.reserved_usd ?? reservation?.max_usd ?? 0,
+    actualUsd: attempt?.actual_usd ?? 0,
+    errorCode: attempt?.error_code ?? null,
+  };
 }
 
 /** Record the real cost of one model call. Best-effort: never breaks the run. */

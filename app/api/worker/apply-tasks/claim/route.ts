@@ -29,11 +29,17 @@ import { openRouterKeychainRef } from '@/lib/openrouter';
 import { inProfileQuietHours } from '@/lib/profile-schedule';
 import { encryptSecret } from '@/lib/crypto';
 import { groundedJobContentHash } from '@/lib/grounded-documents';
+import { encodeCapability, issueEngineCapability, STAGEHAND_PILOT_VERSION, SKYVERN_PILOT_VERSION } from '@/lib/engine-capability';
+import { releaseId } from '@/lib/release-identity';
+import { AUTONOMY_POLICY_VERSION } from '@/lib/autonomy/policy';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const LEASE_MS = 15 * 60 * 1000;
+const INITIAL_CAPABILITY_LIFETIME_MS = 15 * 60 * 1000;
+const UNSAFE_RECOVERY_ENGINES = new Set(['stagehand', 'skyvern']);
+const TERMINAL_AGENT_STATUSES = new Set(['COMPLETED', 'FAILED', 'CANCELLED', 'UNKNOWN_EXTERNAL_STATE']);
 
 export async function GET(req: Request) {
   const unauthorized = checkWorkerAuth(req);
@@ -63,10 +69,40 @@ export async function GET(req: Request) {
           },
         ],
       },
-      select: { id: true, attempt_count: true, attempt_phase: true, phase_attempt_count: true },
+      select: {
+        id: true,
+        attempt_count: true,
+        attempt_phase: true,
+        phase_attempt_count: true,
+        externalAgentRuns: { select: { engine: true, status: true } },
+      },
       take: 50,
     });
     for (const task of stale) {
+      // Crash recovery is not safe for tasks that were delegated to an external
+      // agent (Stagehand/Skyvern): the host cannot observe the external state and
+      // a blind retry could produce a duplicate or account-creation side effect.
+      const unsafeAgentRun = task.externalAgentRuns.find((r) =>
+        UNSAFE_RECOVERY_ENGINES.has(r.engine.toLowerCase()) &&
+        !TERMINAL_AGENT_STATUSES.has(r.status),
+      );
+      if (unsafeAgentRun) {
+        await prisma.applyTask.updateMany({
+          where: { id: task.id, status: ApplyTaskStatus.BROWSER_RUNNING },
+          data: {
+            status: ApplyTaskStatus.FAILED,
+            phase: 'UNSAFE_ENGINE_RECOVERY_BLOCKED',
+            attempt_phase: 'WORKER_STAGNATED',
+            phase_attempt_count: task.phase_attempt_count + 1,
+            phase_deadline_at: null,
+            lease_until: null,
+            worker_id: null,
+            next_attempt_at: null,
+            last_error: `Crash recovery blocked for ${unsafeAgentRun.engine} run; the host cannot verify external state before retry`,
+          },
+        });
+        continue;
+      }
       const phaseAttempt = nextApplyPhaseAttempt(task.attempt_phase, task.phase_attempt_count, 'WORKER_STAGNATED');
       const exhausted = phaseAttempt.exhausted || task.attempt_count >= APPLY_TOTAL_MAX_ATTEMPTS;
       await prisma.applyTask.updateMany({
@@ -532,6 +568,7 @@ export async function GET(req: Request) {
           autonomyPolicy,
           factHash,
           policyHash,
+          consentVersion: p.external_model_consent_version || p.autonomy_policy_version || AUTONOMY_POLICY_VERSION,
           applyAccount: {
             name: applyProfile.name || null,
             email: verifiedEmail,
@@ -550,6 +587,32 @@ export async function GET(req: Request) {
   );
   const prefsByUser = new Map(prefsEntries);
   const ownerById = new Map(owners.map((owner) => [owner.id, owner]));
+
+  function issueInitialCapability(
+    userId: string,
+    task: typeof claimed[number],
+    engine: 'stagehand' | 'skyvern',
+    consentVersion: string,
+  ): string | undefined {
+    try {
+      const cap = issueEngineCapability({
+        userId,
+        engine,
+        releaseId: releaseId(),
+        policyVersion: engine === 'stagehand' ? STAGEHAND_PILOT_VERSION : SKYVERN_PILOT_VERSION,
+        consentVersion,
+        taskId: task.id,
+        attempt: task.attempt_count,
+        cancelEpoch: task.cancel_epoch,
+        workerId: workerId,
+        expiresAt: new Date(Date.now() + INITIAL_CAPABILITY_LIFETIME_MS).toISOString(),
+      });
+      return encodeCapability(cap);
+    } catch {
+      return undefined;
+    }
+  }
+
   const cvUploadByJob = new Map(await Promise.all(jobs.map(async (job) => {
     const owner = ownerById.get(job.user_id);
     const factHash = prefsByUser.get(job.user_id)?.factHash;
@@ -714,6 +777,10 @@ export async function GET(req: Request) {
         factHash: prefs?.factHash,
         policyHash: prefs?.policyHash,
         documentHash,
+        releaseId: releaseId(),
+        consentVersion: prefs?.consentVersion ?? AUTONOMY_POLICY_VERSION,
+        stagehandCapability: issueInitialCapability(job.user_id, task, 'stagehand', prefs?.consentVersion ?? AUTONOMY_POLICY_VERSION),
+        skyvernCapability: issueInitialCapability(job.user_id, task, 'skyvern', prefs?.consentVersion ?? AUTONOMY_POLICY_VERSION),
         applyAccount: {
           ...(prefs?.applyAccount ?? { email: null, password: null, autoCreate: false }),
           email: prefs?.applyAccount.email ?? null,

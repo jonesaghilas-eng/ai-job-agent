@@ -26,21 +26,20 @@ function candidate(args: {
           occluded: false,
         };
       }
-      if (evaluations === 2) {
-        return {
-          label: args.label,
-          formText: args.formText ?? '',
-          fieldCount: args.fieldCount ?? 3,
-          hasPassword: args.hasPassword ?? false,
-          hasApplicationControl: args.hasApplicationControl ?? true,
-          hasEmail: args.hasEmail ?? true,
-        };
-      }
-      dispatches += 1;
-      if (args.failAfterDispatch) throw new Error('execution context destroyed by navigation');
-      return true;
+      return {
+        label: args.label,
+        formText: args.formText ?? '',
+        fieldCount: args.fieldCount ?? 3,
+        hasPassword: args.hasPassword ?? false,
+        hasApplicationControl: args.hasApplicationControl ?? true,
+        hasEmail: args.hasEmail ?? true,
+      };
     },
     scrollIntoViewIfNeeded: async () => {},
+    click: async () => {
+      dispatches += 1;
+      if (args.failAfterDispatch) throw new Error('execution context destroyed by navigation');
+    },
   } as unknown as ElementHandle;
   return { handle, dispatches: () => dispatches };
 }

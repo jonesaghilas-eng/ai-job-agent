@@ -62,8 +62,10 @@ All seven scenarios recovered and completed with `auto_submit=false` (worker par
 
 Note: MFA recovery was not actually exercised because the test portal does not require login before `/apply`. This is a known real-world gap (see blockers).
 
-### 3.3 `CONFIRM_SUBMIT` pause/resume validation
-- `scripts/test-confirm-submit.ts` added to validate the manual-submit gate end-to-end: the worker pauses at `BLOCKED_HUMAN` / `CONFIRM_SUBMIT` when `auto_submit=false`, the user resolves the `CONFIRM_SUBMIT` waitpoint, and the worker resumes to `SUBMITTED_VERIFIED` without replaying LLM form mapping.
+### 3.3 `CONFIRM_SUBMIT` and autonomous commit validation
+- The disposable `scripts/run-isolated-matrix.sh` harness validates prepare-only
+  parking and the autonomous commit path without using the real database or
+  changing the global pause marker.
 
 ### 3.4 Regression tests
 - `worker/src/modules/cv-handler.test.ts` — verifies `cleanupCvTempFiles` removes temp CV files.
@@ -73,10 +75,12 @@ Note: MFA recovery was not actually exercised because the test portal does not r
 
 ---
 
-## 4. Real Portal Pilot Plan
+## 4. Real Portal Pilot Gate
 
 ### 4.1 Goal
-Validate the worker against one real job portal with human supervision, no actual applications submitted until the user explicitly approves.
+Real-portal work is not a reusable developer-script workflow. A separately
+approved supervised procedure is required for each pilot. Repository tests use
+only the local test portal and disposable state.
 
 ### 4.2 Candidate portal selection criteria
 - Supports a direct web form apply flow (not email-only or "apply with LinkedIn" only).
@@ -108,7 +112,8 @@ Recommended order:
 - Monitor `.nexus-data/logs/worker/worker.log` and the new `/api/worker/metrics` endpoint.
 
 ### 4.6 Rollback plan
-- Stop the worker: `pkill -f "tsx.*src/index.ts"` or `kill` from the UI.
+- Stop the owned worker by its recorded PID or use the UI kill-switch. Never
+  use a broad `pkill` that can terminate unrelated processes.
 - Stop the app via `mac-app/stop-local-stack.sh`.
 - Mark any `IN_FLIGHT` or `SUBMIT_UNVERIFIED` tasks as terminal from the UI.
 - If an application was submitted accidentally, use the portal's own application withdraw/delete flow.

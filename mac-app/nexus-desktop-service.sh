@@ -13,49 +13,134 @@ APP_PORT="${NEXUS_LOCAL_PORT:-3210}"
 APP_URL="http://127.0.0.1:${APP_PORT}"
 DATABASE_URL="file:$STATE_DIR/nexus-v3.db"
 export NEXUS_DESKTOP_RUNTIME=true
+export NEXUS_REPO="$REPO"
 
 mkdir -p "$STATE_DIR"
 umask 077
 PAUSE_FILE="$STATE_DIR/paused"
 SUPERVISOR_LOCK="$STATE_DIR/desktop-supervisor.lock"
 
-acquire_supervisor_lock() {
-  if mkdir "$SUPERVISOR_LOCK" 2>/dev/null; then
-    printf '%s\n' "$$" > "$SUPERVISOR_LOCK/pid"
-    printf '%s\n' "$REPO/mac-app/nexus-desktop-service.sh" > "$SUPERVISOR_LOCK/executable"
-    return 0
-  fi
+# Per-supervisor incarnation identity. This lets a new supervisor prove a lock
+# belongs to the same release and lets stop scripts identify tracked children.
+NEXUS_START_NONCE="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+export NEXUS_START_NONCE
+# shellcheck disable=SC1091
+source "$REPO/mac-app/load-release-identity.sh" >/dev/null 2>&1 || {
+  NEXUS_RELEASE_ID="${NEXUS_RELEASE_ID:-nexus-local-unknown}"
+  NEXUS_BUILD_SHA="${NEXUS_BUILD_SHA:-local}"
+  NEXUS_SCHEMA_VERSION="${NEXUS_SCHEMA_VERSION:-unversioned}"
+  NEXUS_SCHEMA_HASH="${NEXUS_SCHEMA_HASH:-UNLOCKED}"
+  NEXUS_CONFIG_HASH="${NEXUS_CONFIG_HASH:-UNLOCKED}"
+  NEXUS_DEPENDENCY_HASH="${NEXUS_DEPENDENCY_HASH:-UNLOCKED}"
+}
+export NEXUS_RELEASE_ID NEXUS_BUILD_SHA NEXUS_SCHEMA_VERSION NEXUS_SCHEMA_HASH NEXUS_CONFIG_HASH NEXUS_DEPENDENCY_HASH
 
-  local owner owner_command expected
-  owner="$(sed -n '1p' "$SUPERVISOR_LOCK/pid" 2>/dev/null || true)"
-  expected="$(sed -n '1p' "$SUPERVISOR_LOCK/executable" 2>/dev/null || true)"
-  owner_command=""
-  if [[ "$owner" =~ ^[0-9]+$ ]] && kill -0 "$owner" 2>/dev/null; then
-    owner_command="$(ps -p "$owner" -o command= 2>/dev/null || true)"
-  fi
-  if [ -n "$owner_command" ] && [ "$expected" = "$REPO/mac-app/nexus-desktop-service.sh" ] \
-    && [[ "$owner_command" == *"nexus-desktop-service.sh"* ]]; then
-    printf '[%s] Refusing duplicate desktop supervisor; pid %s owns %s.\n' \
-      "$(date '+%Y-%m-%d %H:%M:%S')" "$owner" "$SUPERVISOR_LOCK" >> "$STATE_DIR/desktop-service.err.log"
-    exit 73
-  fi
+# Runtime safety: disk and RAM margins.
+NEXUS_DISK_MARGIN_OK=false
+NEXUS_RAM_MARGIN_OK=false
 
-  rm -f "$SUPERVISOR_LOCK/pid" "$SUPERVISOR_LOCK/executable"
-  rmdir "$SUPERVISOR_LOCK" 2>/dev/null || {
-    echo "Could not reconcile stale desktop supervisor lock: $SUPERVISOR_LOCK" >&2
-    exit 73
-  }
-  mkdir "$SUPERVISOR_LOCK"
+is_uuid() {
+  [[ "$1" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+}
+
+write_supervisor_lock() {
+  local started_at="${1:-$(date -u '+%Y-%m-%dT%H:%M:%SZ')}"
+  mkdir -p "$SUPERVISOR_LOCK"
   printf '%s\n' "$$" > "$SUPERVISOR_LOCK/pid"
   printf '%s\n' "$REPO/mac-app/nexus-desktop-service.sh" > "$SUPERVISOR_LOCK/executable"
+  printf '%s\n' "$NEXUS_RELEASE_ID" > "$SUPERVISOR_LOCK/releaseId"
+  printf '%s\n' "$NEXUS_BUILD_SHA" > "$SUPERVISOR_LOCK/buildSha"
+  printf '%s\n' "$NEXUS_START_NONCE" > "$SUPERVISOR_LOCK/nonce"
+  printf '%s\n' "$started_at" > "$SUPERVISOR_LOCK/startedAt"
+  : > "$SUPERVISOR_LOCK/children"
+  chmod 600 "$SUPERVISOR_LOCK/pid" "$SUPERVISOR_LOCK/executable" "$SUPERVISOR_LOCK/releaseId" \
+    "$SUPERVISOR_LOCK/buildSha" "$SUPERVISOR_LOCK/nonce" "$SUPERVISOR_LOCK/startedAt" "$SUPERVISOR_LOCK/children"
+}
+
+update_supervisor_children() {
+  [ -d "$SUPERVISOR_LOCK" ] || return 0
+  local lock_owner
+  lock_owner="$(cat "$SUPERVISOR_LOCK/pid" 2>/dev/null || true)"
+  [ "$lock_owner" = "$$" ] || return 0
+  {
+    [ -n "$next_launcher_pid" ] && printf 'next:%s\n' "$next_launcher_pid"
+    [ -n "$next_pid" ] && printf 'next_server:%s\n' "$next_pid"
+    [ -n "$worker_pid" ] && printf 'worker:%s\n' "$worker_pid"
+    [ -n "$poller_pid" ] && printf 'poller:%s\n' "$poller_pid"
+  } > "$SUPERVISOR_LOCK/children"
 }
 
 release_supervisor_lock() {
+  [ -d "$SUPERVISOR_LOCK" ] || return 0
   local owner
-  owner="$(sed -n '1p' "$SUPERVISOR_LOCK/pid" 2>/dev/null || true)"
+  owner="$(cat "$SUPERVISOR_LOCK/pid" 2>/dev/null || true)"
   [ "$owner" = "$$" ] || return 0
-  rm -f "$SUPERVISOR_LOCK/pid" "$SUPERVISOR_LOCK/executable"
+  rm -f "$SUPERVISOR_LOCK"/*
   rmdir "$SUPERVISOR_LOCK" 2>/dev/null || true
+}
+
+acquire_supervisor_lock() {
+  if mkdir "$SUPERVISOR_LOCK" 2>/dev/null; then
+    write_supervisor_lock
+    return 0
+  fi
+
+  local owner owner_command lock_executable lock_release lock_build lock_nonce
+  owner="$(cat "$SUPERVISOR_LOCK/pid" 2>/dev/null || true)"
+  lock_executable="$(cat "$SUPERVISOR_LOCK/executable" 2>/dev/null || true)"
+  lock_release="$(cat "$SUPERVISOR_LOCK/releaseId" 2>/dev/null || true)"
+  lock_build="$(cat "$SUPERVISOR_LOCK/buildSha" 2>/dev/null || true)"
+  lock_nonce="$(cat "$SUPERVISOR_LOCK/nonce" 2>/dev/null || true)"
+  owner_command=""
+
+  if [[ "$owner" =~ ^[0-9]+$ ]] && kill -0 "$owner" 2>/dev/null; then
+    owner_command="$(ps -p "$owner" -o command= 2>/dev/null || true)"
+  fi
+
+  local live=false
+  if [ -n "$owner_command" ] \
+    && [[ "$owner_command" == *"nexus-desktop-service.sh"* ]] \
+    && [ "$lock_executable" = "$REPO/mac-app/nexus-desktop-service.sh" ] \
+    && [ -n "$lock_release" ] \
+    && [ "$lock_release" = "$NEXUS_RELEASE_ID" ] \
+    && [ -n "$lock_build" ] \
+    && [ "$lock_build" = "$NEXUS_BUILD_SHA" ] \
+    && is_uuid "$lock_nonce"; then
+    live=true
+  fi
+
+  if [ "$live" = "true" ]; then
+    printf '[%s] Refusing duplicate desktop supervisor; pid %s owns %s for release %s.\n' \
+      "$(date '+%Y-%m-%d %H:%M:%S')" "$owner" "$SUPERVISOR_LOCK" "$lock_release" >> "$STATE_DIR/desktop-service.err.log"
+    exit 73
+  fi
+
+  # The owner is stale: it is dead, no longer this executable, or a different
+  # release. We may kill a verified stale owner PID by PID only.
+  if [[ "$owner" =~ ^[0-9]+$ ]] \
+    && [ "$owner" != "$$" ] \
+    && kill -0 "$owner" 2>/dev/null \
+    && [ -n "$owner_command" ] \
+    && [[ "$owner_command" == *"nexus-desktop-service.sh"* ]]; then
+    kill "$owner" >/dev/null 2>&1 || true
+    sleep 0.5
+    for _ in $(seq 1 20); do
+      kill -0 "$owner" 2>/dev/null || break
+      sleep 0.25
+    done
+    kill -0 "$owner" 2>/dev/null && kill -9 "$owner" >/dev/null 2>&1 || true
+  fi
+
+  rm -f "$SUPERVISOR_LOCK"/*
+  rmdir "$SUPERVISOR_LOCK" 2>/dev/null || true
+  if mkdir "$SUPERVISOR_LOCK" 2>/dev/null; then
+    write_supervisor_lock
+    return 0
+  fi
+
+  printf '[%s] Could not reconcile stale desktop supervisor lock: %s\n' \
+    "$(date '+%Y-%m-%d %H:%M:%S')" "$SUPERVISOR_LOCK" >> "$STATE_DIR/desktop-service.err.log"
+  exit 73
 }
 
 acquire_supervisor_lock
@@ -139,12 +224,85 @@ export NEXUS_RUN_BUDGET_USD="${NEXUS_RUN_BUDGET_USD:-0.01}"
 export NEXUS_VISION_BUDGET_USD="${NEXUS_VISION_BUDGET_USD:-0.005}"
 export NEXUS_NORMAL_MODEL="deepseek/deepseek-v4-flash"
 export NEXUS_VISION_MODEL="qwen/qwen3-vl-8b-instruct"
-# shellcheck disable=SC1091
-source "$REPO/mac-app/load-release-identity.sh"
+export NEXUS_RELEASE_ID NEXUS_BUILD_SHA NEXUS_SCHEMA_VERSION NEXUS_SCHEMA_HASH NEXUS_CONFIG_HASH NEXUS_DEPENDENCY_HASH
 export AUTO_SOURCE_ENABLED="${AUTO_SOURCE_ENABLED:-false}"
 export AUTO_TRIGGER_EVERY_MS="${AUTO_TRIGGER_EVERY_MS:-0}"
 
 cd "$REPO"
+
+# --- System margin preflight ----------------------------------------------
+
+# Return free space in MB using df -H (SI). macOS APFS reports purgeable space
+# more generously in -H; the user-facing thresholds are in GB.
+free_mb() {
+  local raw val unit
+  raw="$(df -H / | awk 'NR==2 {print $4}')"
+  val="$(printf '%s' "$raw" | sed 's/[^0-9.]//g')"
+  unit="$(printf '%s' "$raw" | sed 's/[0-9.]//g')"
+  case "$unit" in
+    T) val="$(awk -v v="$val" 'BEGIN {print v * 1000 * 1000}')" ;;
+    G) val="$(awk -v v="$val" 'BEGIN {print v * 1000}')" ;;
+    K) val="$(awk -v v="$val" 'BEGIN {print v / 1000}')" ;;
+    *) ;;
+  esac
+  printf '%.0f' "$val"
+}
+
+free_bytes() {
+  local page_size pages_free pages_inactive pages_spec
+  page_size="$(pagesize)"
+  pages_free="$(vm_stat | awk '/^Pages free:/ {print $3}' | tr -d '.')"
+  pages_inactive="$(vm_stat | awk '/^Pages inactive:/ {print $3}' | tr -d '.')"
+  pages_spec="$(vm_stat | awk '/^Pages speculative:/ {print $3}' | tr -d '.')"
+  pages_free="${pages_free:-0}"
+  pages_inactive="${pages_inactive:-0}"
+  pages_spec="${pages_spec:-0}"
+  echo "$(( (pages_free + pages_inactive + pages_spec) * page_size ))"
+}
+
+check_system_margins() {
+  local free_mb_val free_b warn_mb fail_mb
+  free_mb_val="$(free_mb)"
+  warn_mb=5000
+  fail_mb=3000
+
+  if ! [[ "$free_mb_val" =~ ^[0-9]+$ ]]; then
+    printf '[%s] Could not determine disk free space.\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.err.log"
+    free_mb_val=0
+  fi
+
+  if [ "$free_mb_val" -lt "$fail_mb" ]; then
+    printf '[%s] Disk free space %.2f GB is below the %.2f GB hard limit. Refusing to start.\n' \
+      "$(date '+%Y-%m-%d %H:%M:%S')" "$(awk -v m="$free_mb_val" 'BEGIN {print m/1000}')" "3" >> "$STATE_DIR/desktop-service.err.log"
+    release_supervisor_lock
+    exit 1
+  elif [ "$free_mb_val" -lt "$warn_mb" ]; then
+    printf '[%s] WARNING: Disk free space %.2f GB is below the %.2f GB recommended margin.\n' \
+      "$(date '+%Y-%m-%d %H:%M:%S')" "$(awk -v m="$free_mb_val" 'BEGIN {print m/1000}')" "5" >> "$STATE_DIR/desktop-service.err.log"
+  fi
+  NEXUS_DISK_MARGIN_OK=true
+
+  free_b="$(free_bytes)"
+  if ! [[ "$free_b" =~ ^[0-9]+$ ]]; then
+    free_b=0
+  fi
+  local warn_b=$((1024 * 1024 * 1024))   # 1 GB
+  local fail_b=$((512 * 1024 * 1024))    # 512 MB
+  if [ "$free_b" -lt "$fail_b" ]; then
+    printf '[%s] RAM free %.2f MB is below the %.2f MB safety floor. Skyvern and memory-heavy workers are disabled.\n' \
+      "$(date '+%Y-%m-%d %H:%M:%S')" "$(awk -v b="$free_b" 'BEGIN {print b/1024/1024}')" "512" >> "$STATE_DIR/desktop-service.err.log"
+    NEXUS_RAM_MARGIN_OK=false
+  elif [ "$free_b" -lt "$warn_b" ]; then
+    printf '[%s] WARNING: RAM free %.2f MB is below the %.2f MB recommended margin.\n' \
+      "$(date '+%Y-%m-%d %H:%M:%S')" "$(awk -v b="$free_b" 'BEGIN {print b/1024/1024}')" "1024" >> "$STATE_DIR/desktop-service.err.log"
+    NEXUS_RAM_MARGIN_OK=true
+  else
+    NEXUS_RAM_MARGIN_OK=true
+  fi
+  export NEXUS_DISK_MARGIN_OK NEXUS_RAM_MARGIN_OK
+}
+
+check_system_margins
 
 # Schema compatibility is a control-plane preflight and must run even while
 # automation is paused. No worker is started until the execution gate opens.
@@ -156,7 +314,7 @@ if ! "$REPO/mac-app/apply-local-migrations.sh" >> "$STATE_DIR/migrations.log" 2>
 fi
 
 # Prefer standalone output (no npm/node_modules needed at runtime). Fall back to
-# the classic `next start` when standalone hasn't been built yet.
+# the classic `next start` when standalone hasn'\''t been built yet.
 STANDALONE_SERVER="$REPO/.next-local/standalone/server.js"
 if [ ! -f "$STANDALONE_SERVER" ] && [ ! -f "$REPO/.next-local/BUILD_ID" ]; then
   printf '[%s] Missing local Next bundle; attempting one automatic rebuild\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.err.log"
@@ -175,49 +333,47 @@ next_launcher_pid=""
 worker_pid=""
 poller_pid=""
 
+child_pids() {
+  local parent="${1:-}"
+  [ -n "$parent" ] || return 0
+  ps -ax -o pid,ppid | awk -v p="$parent" '$2 == p {print $1}'
+}
+
 kill_tree() {
   local pid="${1:-}"
   [ -n "$pid" ] || return 0
   local child
-  for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+  for child in $(child_pids "$pid"); do
     kill_tree "$child"
   done
-  kill "$pid" >/dev/null 2>&1 || true
+  if kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" >/dev/null 2>&1 || true
+  fi
 }
 
 kill_tree_force() {
   local pid="${1:-}"
   [ -n "$pid" ] || return 0
   local child
-  for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+  for child in $(child_pids "$pid"); do
     kill_tree_force "$child"
   done
-  kill -9 "$pid" >/dev/null 2>&1 || true
-}
-
-clear_app_port() {
-  local pid
-  for pid in $(lsof -nP -tiTCP:"$APP_PORT" -sTCP:LISTEN 2>/dev/null || true); do
-    kill_tree "$pid"
-  done
-  for _ in $(seq 1 20); do
-    lsof -nP -tiTCP:"$APP_PORT" -sTCP:LISTEN >/dev/null 2>&1 || return 0
-    sleep 0.25
-  done
-  for pid in $(lsof -nP -tiTCP:"$APP_PORT" -sTCP:LISTEN 2>/dev/null || true); do
+  if kill -0 "$pid" 2>/dev/null; then
     kill -9 "$pid" >/dev/null 2>&1 || true
-  done
+  fi
 }
 
 cleanup_children() {
+  # The supervisor only touches the children it launched and verified. No mass
+  # process killing, no pkill, no port scanning.
   kill_tree "$next_launcher_pid"
   kill_tree "$next_pid"
   kill_tree "$worker_pid"
   kill_tree "$poller_pid"
   for _ in $(seq 1 20); do
-    if ! kill -0 "${next_launcher_pid:-0}" 2>/dev/null &&
-       ! kill -0 "${next_pid:-0}" 2>/dev/null &&
-       ! kill -0 "${worker_pid:-0}" 2>/dev/null &&
+    if ! kill -0 "${next_launcher_pid:-0}" 2>/dev/null && \
+       ! kill -0 "${next_pid:-0}" 2>/dev/null && \
+       ! kill -0 "${worker_pid:-0}" 2>/dev/null && \
        ! kill -0 "${poller_pid:-0}" 2>/dev/null; then
       break
     fi
@@ -227,7 +383,11 @@ cleanup_children() {
   kill_tree_force "$next_pid"
   kill_tree_force "$worker_pid"
   kill_tree_force "$poller_pid"
-  clear_app_port
+  # In isolated mode only, as a last resort, clear the port. The normal path
+  # relies on tracked children and launchd lifecycle.
+  if [ "${NEXUS_ISOLATED_RUNTIME:-false}" = "true" ]; then
+    clear_app_port
+  fi
 }
 
 cleanup_runtime() {
@@ -253,9 +413,14 @@ rotate_log "$STATE_DIR/desktop-service.err.log"
 
 wait_for_api() {
   local url="${APP_URL}/api/health"
+  local body up
   for _ in $(seq 1 60); do
-    if curl -fsS "$url" >/dev/null 2>&1; then
-      return 0
+    body="$(curl -sS --max-time 3 "$url" 2>/dev/null)" || true
+    if [ -n "$body" ]; then
+      up="$(${NEXUS_NODE_BIN:-node} -e 'try { const j = JSON.parse(process.argv[1]); console.log(j.ok === true ? "UP" : "DOWN"); } catch { console.log("DOWN"); }' "$body" 2>/dev/null)"
+      if [ "$up" = "UP" ]; then
+        return 0
+      fi
     fi
     sleep 0.5
   done
@@ -267,24 +432,37 @@ start_poller() {
     poller_pid=""
     return 0
   fi
+  # Never start the execution plane while the global kill-switch is set.
+  [ -f "$PAUSE_FILE" ] && return 0
   (
     export APP_URL="$APP_URL"
     export WORKER_SECRET="$WORKER_SECRET"
     export NEXUS_STATE_DIR="$STATE_DIR"
     export TELEGRAM_POLL_INTERVAL_MS="${TELEGRAM_POLL_INTERVAL_MS:-1000}"
+    export NEXUS_BUILD_SHA NEXUS_CONFIG_HASH NEXUS_RELEASE_ID NEXUS_SCHEMA_VERSION NEXUS_SCHEMA_HASH NEXUS_DEPENDENCY_HASH
+    # The Telegram poller, like the worker, must never receive the capability
+    # private key. It only needs the public key if it ever verifies handoffs.
+    unset NEXUS_CAPABILITY_PRIVATE_KEY
     cd "$REPO"
     if [ -f "$REPO/bin/telegram-poller.mjs" ]; then
       exec "$REPO/bin/node" "$REPO/bin/telegram-poller.mjs"
     fi
-    exec "$REPO/node_modules/.bin/tsx" mac-app/telegram-poller.ts
+    exec "$REPO/worker/node_modules/.bin/tsx" mac-app/telegram-poller.ts
   ) >> "$STATE_DIR/poller.log" 2>&1 &
   poller_pid=$!
+  update_supervisor_children
 }
 
 start_worker() {
   local local_app_url="$APP_URL"
   local local_database_url="$DATABASE_URL"
   local local_worker_secret="$WORKER_SECRET"
+  local enable_skyvern=false
+  if [ "${SKYVERN_ENABLED:-false}" = "true" ] && [ -f "$SKYVERN_ENV_FILE" ] \
+    && [ "${NEXUS_DISK_MARGIN_OK:-false}" = "true" ] \
+    && [ "${NEXUS_RAM_MARGIN_OK:-false}" = "true" ]; then
+    enable_skyvern=true
+  fi
   (
     export APP_URL="$local_app_url"
     export DATABASE_URL="$local_database_url"
@@ -298,17 +476,24 @@ start_worker() {
     export SKYVERN_HOME="$STATE_DIR/skyvern-home"
     export SKYVERN_ENV_FILE="$STATE_DIR/skyvern.env"
     export SKYVERN_BIN="$STATE_DIR/skyvern-venv/bin/skyvern"
-    if [ "${SKYVERN_ENABLED:-false}" = "true" ] && [ -f "$SKYVERN_ENV_FILE" ]; then
+    export NEXUS_BUILD_SHA NEXUS_CONFIG_HASH NEXUS_RELEASE_ID NEXUS_SCHEMA_VERSION NEXUS_SCHEMA_HASH NEXUS_DEPENDENCY_HASH
+    # The worker verifies signed engine capabilities with the public key. It must
+    # never receive the private signing key; that is control-plane-only material.
+    unset NEXUS_CAPABILITY_PRIVATE_KEY
+    if [ "$enable_skyvern" = "true" ]; then
       set -a
       # shellcheck disable=SC1090
       source "$SKYVERN_ENV_FILE"
       set +a
       export SKYVERN_ENABLED=true
+    else
+      export SKYVERN_ENABLED=false
     fi
     cd worker
     exec "$REPO/worker/node_modules/.bin/tsx" src/index.ts
   ) >> "$STATE_DIR/worker.log" 2>&1 &
   worker_pid=$!
+  update_supervisor_children
 }
 
 stop_execution_plane() {
@@ -316,6 +501,7 @@ stop_execution_plane() {
   kill_tree "$poller_pid"
   worker_pid=""
   poller_pid=""
+  update_supervisor_children
 }
 
 start_execution_plane() {
@@ -329,31 +515,32 @@ start_execution_plane() {
   fi
 }
 
+clear_app_port() {
+  local pid
+  for pid in $(lsof -nP -tiTCP:"$APP_PORT" -sTCP:LISTEN 2>/dev/null || true); do
+    kill_tree "$pid"
+  done
+  for _ in $(seq 1 20); do
+    lsof -nP -tiTCP:"$APP_PORT" -sTCP:LISTEN >/dev/null 2>&1 || return 0
+    sleep 0.25
+  done
+  for pid in $(lsof -nP -tiTCP:"$APP_PORT" -sTCP:LISTEN 2>/dev/null || true); do
+    kill -9 "$pid" >/dev/null 2>&1 || true
+  done
+}
+
 run_pair() {
-  if [ "${NEXUS_ISOLATED_RUNTIME:-false}" != "true" ]; then
-    pkill -f "$REPO/worker/node_modules/tsx.*src/index.ts" >/dev/null 2>&1 || true
+  # Supervision is fault-tolerant: child restarts, API hiccups and transient
+  # ports are all recovered in the outer loop. Disable errexit here so a failing
+  # command inside run_pair does not tear down the whole supervisor.
+  set +e
+
+  # Isolated mode is the only place where we may clear the port, and then only
+  # because a separate supervisor is not managing the lifecycle.
+  if [ "${NEXUS_ISOLATED_RUNTIME:-false}" = "true" ]; then
+    clear_app_port
   fi
-  # A poller orphaned by an interrupted launchd restart otherwise competes for
-  # Telegram getUpdates and produces a permanent 409 conflict loop.
-  if [ "${NEXUS_ISOLATED_RUNTIME:-false}" != "true" ]; then
-    pkill -f "$REPO/node_modules/.bin/tsx mac-app/telegram-poller.ts" >/dev/null 2>&1 || true
-    pkill -f "node.*mac-app/telegram-poller" >/dev/null 2>&1 || true
-  fi
-  pkill -f "$STATE_DIR/worker-profile/.*-stagehand" >/dev/null 2>&1 || true
-  # Wait for the old Telegram poller to fully release the getUpdates session
-  # before starting a new one; Telegram punishes overlapping getUpdates calls
-  # with a 409 conflict that can persist for many seconds.
-  if [ "${NEXUS_ISOLATED_RUNTIME:-false}" != "true" ]; then
-    for _ in $(seq 1 20); do
-      if ! pgrep -f "telegram-poller\.ts" >/dev/null 2>&1; then
-        break
-      fi
-      sleep 0.25
-    done
-  fi
-  # Remove stale lock file so the new poller can start immediately.
-  rm -f "$STATE_DIR/telegram-poller.pid"
-  clear_app_port
+
   if [ -f "$STANDALONE_SERVER" ]; then
     # v3: standalone output — no npm/node_modules needed, runs with the system Node.
     # The standalone server reads PORT from the environment (no --port flag).
@@ -362,19 +549,26 @@ run_pair() {
     "$REPO/node_modules/.bin/next" start --hostname 127.0.0.1 --port "$APP_PORT" >> "$STATE_DIR/next.log" 2>&1 &
   fi
   next_launcher_pid=$!
+  update_supervisor_children
 
   next_pid=""
   for _ in $(seq 1 40); do
-    next_pid=$(lsof -nP -tiTCP:"$APP_PORT" -sTCP:LISTEN 2>/dev/null | head -n 1 || true)
+    next_pid="$(child_pids "$next_launcher_pid" | head -n 1 || true)"
     [ -n "$next_pid" ] && break
     kill -0 "$next_launcher_pid" >/dev/null 2>&1 || break
     sleep 0.25
   done
   if [ -z "$next_pid" ]; then
+    next_pid="$next_launcher_pid"
+  fi
+  update_supervisor_children
+
+  if ! kill -0 "$next_launcher_pid" >/dev/null 2>&1; then
     printf '[%s] Next.js exited during startup; see next.log\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE_DIR/desktop-service.err.log"
     kill_tree "$next_launcher_pid"
     next_launcher_pid=""
     next_pid=""
+    update_supervisor_children
     return 1
   fi
 
@@ -383,6 +577,7 @@ run_pair() {
     kill_tree "$next_launcher_pid"
     next_launcher_pid=""
     next_pid=""
+    update_supervisor_children
     return 1
   fi
 
@@ -391,12 +586,12 @@ run_pair() {
   # Docker/Homebrew owns database health and restart policy. Probing Postgres
   # through `docker compose exec` here used to fail transiently under load and
   # restart an otherwise healthy API/worker/poller trio every ~30 seconds.
-  # The API is the desktop shell's critical process. Worker and Telegram are
+  # The API is the desktop shell'\''s critical process. Worker and Telegram are
   # independently restartable auxiliaries; one crash must not tear down the UI
   # or interrupt in-flight asset/API requests.
   local worker_backoff=3
   local poller_backoff=3
-  while kill -0 "$next_pid" >/dev/null 2>&1; do
+  while kill -0 "$next_launcher_pid" >/dev/null 2>&1; do
     if [ -f "$PAUSE_FILE" ]; then
       if [ -n "$worker_pid" ] || [ -n "$poller_pid" ]; then
         printf '[%s] Execution pause observed; API remains available while worker and poller stop.\n' \
@@ -437,14 +632,16 @@ run_pair() {
   next_pid=""
   worker_pid=""
   poller_pid=""
+  update_supervisor_children
 }
 
 restart_backoff=3
 max_backoff=60
 pair_started_at=0
+
 while true; do
   pair_started_at=$(date +%s)
-  run_pair
+  run_pair || true
   pair_ended_at=$(date +%s)
   runtime=$((pair_ended_at - pair_started_at))
   # If the trio was stable for a while, reset backoff so intermittent hiccups

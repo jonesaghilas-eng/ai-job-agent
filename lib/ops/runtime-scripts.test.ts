@@ -57,10 +57,12 @@ test('an already-loaded desktop service can rebuild without booting itself out',
   assert.match(service, /NEXUS_IN_SERVICE_BOOTSTRAP=true/);
   assert.match(stack, /IN_SERVICE_BOOTSTRAP="\$\{NEXUS_IN_SERVICE_BOOTSTRAP:-false\}"/);
   const guard = stack.indexOf('if [ "$IN_SERVICE_BOOTSTRAP" != "true" ]; then');
-  const bootout = stack.indexOf('launchctl bootout', guard);
+  const cleanup = stack.indexOf('bootout_nexus_launchd', guard);
   const buildOnlyExit = stack.indexOf('if [ "$IN_SERVICE_BOOTSTRAP" = "true" ]; then');
-  assert.ok(guard >= 0 && bootout > guard, 'destructive service mutation must be guarded');
-  assert.ok(buildOnlyExit > bootout, 'in-service bootstrap must exit before launchd reinstall');
+  const reinstall = stack.indexOf('launchctl bootstrap', buildOnlyExit);
+  assert.ok(guard >= 0 && cleanup > guard, 'destructive service mutation must be guarded');
+  assert.ok(buildOnlyExit > cleanup, 'in-service bootstrap must exit after guarded cleanup');
+  assert.ok(reinstall > buildOnlyExit, 'in-service bootstrap must exit before launchd reinstall');
 });
 
 test('desktop verification uses isolated state, port and launchd labels', () => {

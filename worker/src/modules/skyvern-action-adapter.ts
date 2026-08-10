@@ -11,7 +11,14 @@ type SkyvernActionProposal = {
   description?: string;
   fieldType?: string;
   isFormSubmit?: boolean;
+  // Host-execution metadata. These are opaque proposals: the host resolves the
+  // value and authorizes every mutation through BrowserActionBroker.
+  selector?: string;
+  valueRef?: string;
+  policyBlocked?: boolean;
 };
+
+export type { SkyvernActionProposal };
 
 export type SkyvernActionAdapter = {
   url: string;
@@ -51,10 +58,18 @@ async function authorizeProposal(broker: BrowserActionBroker, proposal: SkyvernA
   if (type === 'INPUT_TEXT') {
     // Skyvern never receives candidate values or credentials. A separately
     // authorized host filler resolves FactRef/CredentialRef locally.
-    return 'HOST_HANDLED';
+    return /^(?:FactRef|CredentialRef)(?:\([A-Za-z0-9_.:-]{1,240}\)|:[A-Za-z0-9_.:-]{1,240})$/.test(proposal.valueRef ?? '')
+      ? 'HOST_HANDLED'
+      : 'DENY';
   }
   if (type === 'UPLOAD_FILE') return 'HOST_HANDLED';
-  if (type === 'SELECT_OPTION' || type === 'CHECKBOX') return 'HOST_HANDLED';
+  if (type === 'SELECT_OPTION') {
+    return /^FactRef(?:\([A-Za-z0-9_.:-]{1,240}\)|:[A-Za-z0-9_.:-]{1,240})$/.test(proposal.valueRef ?? '')
+      ? 'HOST_HANDLED'
+      : 'DENY';
+  }
+  // Checkbox semantics are ambiguous: it may be legal consent or marketing.
+  if (type === 'CHECKBOX') return 'DENY';
   // Enter/keypress, downloads, JS and unknown upstream action types are denied.
   return 'DENY';
 }
@@ -88,6 +103,9 @@ export async function startSkyvernActionAdapter(args: {
         try {
           const proposal = JSON.parse(Buffer.concat(chunks).toString('utf8')) as SkyvernActionProposal;
           if (proposal.nonce !== nonce) throw new Error('nonce_mismatch');
+          const policyBlocked = /terms|privacy|gdpr|consent|villkor|integritet|samtycke|newsletter|marketing|nyhetsbrev|erbjudanden|kampanj/i.test(
+            `${proposal.description ?? ''} ${proposal.fieldType ?? ''}`,
+          );
           const redacted = {
             actionType: proposal.actionType,
             currentUrl: proposal.currentUrl ? new URL(proposal.currentUrl).origin : undefined,
@@ -95,9 +113,12 @@ export async function startSkyvernActionAdapter(args: {
             description: proposal.description ? '[REDACTED]' : undefined,
             fieldType: proposal.fieldType?.slice(0, 80),
             isFormSubmit: Boolean(proposal.isFormSubmit),
+            selector: proposal.selector?.slice(0, 240),
+            valueRef: proposal.valueRef,
+            policyBlocked,
           };
           proposals.push(redacted);
-          const decision = await authorizeProposal(args.broker, proposal);
+          const decision = policyBlocked ? 'DENY' : await authorizeProposal(args.broker, proposal);
           res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
           res.end(JSON.stringify({ decision, jobKey: args.jobKey }));
         } catch {

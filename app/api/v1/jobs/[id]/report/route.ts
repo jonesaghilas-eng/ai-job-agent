@@ -63,6 +63,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
       artifactAudits,
       portalEvents,
       persistedReports,
+      sideEffectGrants,
     ] = await Promise.all([
       prisma.application.findMany({ where: { job_id: id, user_id: user.id }, orderBy: { timestamp: 'asc' } }),
       prisma.applyTask.findMany({
@@ -95,6 +96,21 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
       prisma.applicationReport.findMany({
         where: { job_id: id, user_id: user.id },
         orderBy: { created_at: 'asc' },
+      }),
+      prisma.sideEffectGrant.findMany({
+        where: { job_key: id, user_id: user.id },
+        orderBy: { issued_at: 'asc' },
+        select: {
+          id: true,
+          kind: true,
+          consent_version: true,
+          target_ref: true,
+          status: true,
+          origin: true,
+          issued_at: true,
+          consumed_at: true,
+          completed_at: true,
+        },
       }),
     ]);
 
@@ -186,6 +202,31 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
       ...engineSteps.filter((entry) =>
         /login|inlogg|konto|verifieringskod|magic-link|gmail/i.test(`${entry.step} ${entry.detail ?? ''}`),
       ),
+    ];
+
+    const consents = [
+      ...sideEffectGrants.map((grant) => ({
+        kind: grant.kind,
+        version: grant.consent_version,
+        target: grant.target_ref,
+        status: grant.status,
+        origin: grant.origin,
+        at: grant.issued_at,
+        consumedAt: grant.consumed_at,
+        completedAt: grant.completed_at,
+      })),
+      ...portalEvents
+        .filter((event) => event.terms_url || event.event_type === 'TERMS_ACCEPT' || event.event_type === 'TERMS_REJECT')
+        .map((event) => ({
+          kind: 'TERMS_ACCEPT' as const,
+          version: event.terms_hash ?? 'unknown',
+          target: event.terms_url,
+          status: event.status,
+          origin: event.origin,
+          at: event.occurred_at,
+          consumedAt: null,
+          completedAt: event.occurred_at,
+        })),
     ];
     const evidence = intents.flatMap((intent) => [
       ...intent.evidences.map((item) => ({
@@ -299,6 +340,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
         questionsAndAnswers,
         files,
         portalAccount,
+        consents,
         accountEvents,
         engineSteps,
         submissionEvidence: evidence,

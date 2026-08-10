@@ -50,33 +50,22 @@ after(async () => {
 });
 
 test('mapVerifiedFormAnswers', async () => {
-  await test('checks a terms consent checkbox when autonomy policy has terms_consent', async () => {
+  await test('refuses to infer a terms consent checkbox without a TERMS_ACCEPT grant', async () => {
     const fields: FormField[] = [
       { name: 'field_0', label: 'Jag godkänner villkoren', type: 'checkbox', required: true },
     ];
-    const result = await runWithTenant(user.id, () => mapVerifiedFormAnswers({ userId: user.id, fields, termsConsented: true }));
+    const result = await runWithTenant(user.id, () => mapVerifiedFormAnswers({ userId: user.id, fields }));
     assert.equal(result.answers.length, 1);
-    assert.equal(result.answers[0].value, 'true');
-    assert.equal(result.answers[0].confident, true);
-    assert.equal(result.answers[0].reason, 'terms_consent_verified');
-    assert.equal(result.answers[0].canonicalKey, 'terms_accept');
+    assert.equal(result.answers[0].value, '');
+    assert.equal(result.answers[0].confident, false);
+    assert.equal(result.answers[0].reason, 'terms_accept_grant_required');
   });
 
-  await test('selects the positive option for a terms consent radio when consented', async () => {
+  await test('refuses to infer a terms consent radio without a TERMS_ACCEPT grant', async () => {
     const fields: FormField[] = [
       { name: 'field_0', label: 'Godkänner du vår integritetspolicy?', type: 'radio', options: ['Ja', 'Nej'], required: true },
     ];
-    const result = await runWithTenant(user.id, () => mapVerifiedFormAnswers({ userId: user.id, fields, termsConsented: true }));
-    assert.equal(result.answers.length, 1);
-    assert.equal(result.answers[0].value, 'true');
-    assert.equal(result.answers[0].confident, true);
-  });
-
-  await test('refuses to infer a terms field when no autonomy consent is recorded', async () => {
-    const fields: FormField[] = [
-      { name: 'field_0', label: 'Jag godkänner villkoren', type: 'checkbox', required: true },
-    ];
-    const result = await runWithTenant(user.id, () => mapVerifiedFormAnswers({ userId: user.id, fields, termsConsented: false }));
+    const result = await runWithTenant(user.id, () => mapVerifiedFormAnswers({ userId: user.id, fields }));
     assert.equal(result.answers.length, 1);
     assert.equal(result.answers[0].value, '');
     assert.equal(result.answers[0].confident, false);
@@ -87,7 +76,7 @@ test('mapVerifiedFormAnswers', async () => {
     const fields: FormField[] = [
       { name: 'field_0', label: 'Har du körkort?', type: 'radio', options: ['Ja', 'Nej'], required: true },
     ];
-    const result = await runWithTenant(user.id, () => mapVerifiedFormAnswers({ userId: user.id, fields, termsConsented: true }));
+    const result = await runWithTenant(user.id, () => mapVerifiedFormAnswers({ userId: user.id, fields }));
     assert.equal(result.answers.length, 1);
     assert.equal(result.answers[0].value, '');
     assert.equal(result.answers[0].confident, false);

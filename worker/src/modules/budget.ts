@@ -21,6 +21,17 @@ export interface BudgetStatus {
   dayCap: number;
 }
 
+export interface DispatchStatus {
+  success: true;
+  reservationId: string;
+  reservationStatus: string | null;
+  dispatchStatus: string;
+  dispatchedAt: string | null;
+  reservedUsd: number;
+  actualUsd: number;
+  errorCode: string | null;
+}
+
 export async function checkBudget(runId: string, userId: string): Promise<BudgetStatus> {
   return api<BudgetStatus>(`/api/worker/budget?runId=${encodeURIComponent(runId)}&userId=${encodeURIComponent(userId)}`);
 }
@@ -130,6 +141,17 @@ export async function reconcileVisionBudget(args: {
       inputTokens: args.inputTokens ?? 0,
       outputTokens: args.outputTokens ?? 0,
     }),
+  });
+}
+
+export async function getDispatchStatus(reservationId: string, userId: string): Promise<DispatchStatus> {
+  return api<DispatchStatus>(`/api/worker/budget?reservationId=${encodeURIComponent(reservationId)}&userId=${encodeURIComponent(userId)}`);
+}
+
+export async function releaseStagehandBudget(reservationId: string, userId: string): Promise<void> {
+  await api('/api/worker/budget', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'release', reservationId, userId }),
   });
 }
 
